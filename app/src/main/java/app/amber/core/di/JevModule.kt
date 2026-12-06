@@ -101,6 +101,24 @@ val jevModule = module {
             context = androidContext(),
             probeStore = get(),
             displayBridge = get<DisplayBridge>(),
+            virtualDisplaySizeProvider = {
+                val windowMode = get<SettingsAggregator>().settingsFlow.value.agentRuntime.virtualDisplayWindowMode
+                if (windowMode == app.amber.core.settings.VirtualDisplayWindowMode.DOCKED &&
+                    app.amber.feature.ui.adaptive.FoldableViewportTracker.isInlineSplitPane == true
+                ) {
+                    Triple(
+                        app.amber.core.automation.display.AmberDisplayUserService.FOLDABLE_DOCKED_WIDTH,
+                        app.amber.core.automation.display.AmberDisplayUserService.FOLDABLE_DOCKED_HEIGHT,
+                        app.amber.core.automation.display.AmberDisplayUserService.FOLDABLE_DOCKED_DPI,
+                    )
+                } else {
+                    Triple(
+                        app.amber.core.automation.display.AmberDisplayUserService.DEFAULT_WIDTH,
+                        app.amber.core.automation.display.AmberDisplayUserService.DEFAULT_HEIGHT,
+                        app.amber.core.automation.display.AmberDisplayUserService.DEFAULT_DPI,
+                    )
+                }
+            },
         )
     }
     single {

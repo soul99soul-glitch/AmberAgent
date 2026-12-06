@@ -229,4 +229,53 @@ class ChatStageStateTest {
         assertTrue(unfolded.drawerOpen)
         assertFalse(unfolded.isOpen)
     }
+
+    @Test
+    fun virtualScreenTabAutoAttachesNeverHijacksRecapOrRunNeverPersistsAndDetachesCleanly() {
+        // 1. Closed sidebar auto-opens on PERSONA / VIRTUAL_SCREEN and collapses back on detach when unpinned.
+        val closed = ChatStageState(lastStageMode = StageMode.INLINE, personaTab = PersonaStageTab.NOTES, lastDurablePersonaTab = PersonaStageTab.NOTES)
+        val attached = closed.attachVirtualScreen("run-1", StageMode.INLINE)
+        assertEquals(StageContentKind.PERSONA, attached.content)
+        assertEquals(PersonaStageTab.VIRTUAL_SCREEN, attached.personaTab)
+        assertEquals(PersonaStageTab.NOTES, attached.lastDurablePersonaTab)
+        assertTrue(attached.autoOpenedForVirtualScreen)
+        assertEquals("run-1", attached.lastAutoAttachedVirtualRunId)
+
+        // Pinning while viewing VIRTUAL_SCREEN must serialize lastDurablePersonaTab, never virtual_screen.
+        val pinnedWhileVd = attached.togglePinnedOnExpanded()
+        assertEquals("persona:notes", pinnedWhileVd.serializePinPreference())
+        // Hydrating a corrupted/stale "persona:virtual_screen" falls back safely to durable tab.
+        val (hydratedCorrupt, _) = ChatStageState().hydratePinned("persona:virtual_screen", StageMode.INLINE)
+        assertEquals(PersonaStageTab.TASKS, hydratedCorrupt.personaTab)
+
+        // Detaching unpinned auto-opened stage closes sidebar and restores durable tab.
+        val detachedClosed = attached.detachVirtualScreen()
+        assertFalse(detachedClosed.isOpen)
+        assertEquals(PersonaStageTab.NOTES, detachedClosed.personaTab)
+        assertFalse(detachedClosed.autoOpenedForVirtualScreen)
+        assertNull(detachedClosed.lastAutoAttachedVirtualRunId)
+
+        // Detaching pinned auto-opened stage keeps sidebar open on restored durable tab.
+        val detachedPinned = pinnedWhileVd.detachVirtualScreen()
+        assertTrue(detachedPinned.isOpen)
+        assertEquals(PersonaStageTab.NOTES, detachedPinned.personaTab)
+        assertFalse(detachedPinned.autoOpenedForVirtualScreen)
+
+        // 2. Manual tab switch clears autoOpenedForVirtualScreen and same runId is NOT re-attached.
+        val userSwitched = attached.selectPersonaTab(PersonaStageTab.TASKS)
+        assertFalse(userSwitched.autoOpenedForVirtualScreen)
+        assertEquals(PersonaStageTab.TASKS, userSwitched.personaTab)
+        assertEquals(userSwitched, userSwitched.attachVirtualScreen("run-1", StageMode.INLINE))
+        val detachedAfterManual = userSwitched.detachVirtualScreen()
+        assertTrue("user took ownership via tab click, so detach must not auto-close", detachedAfterManual.isOpen)
+        assertEquals(PersonaStageTab.TASKS, detachedAfterManual.personaTab)
+
+        // 3. Open RECAP / RUN must NOT be hijacked by attachVirtualScreen.
+        val recapOpen = ChatStageState(lastStageMode = StageMode.INLINE).open(StageContentKind.RECAP, byUser = true, stageMode = StageMode.INLINE)
+        val afterAttachOnRecap = recapOpen.attachVirtualScreen("run-2", StageMode.INLINE)
+        assertEquals(StageContentKind.RECAP, afterAttachOnRecap.content)
+        val runOpen = ChatStageState(lastStageMode = StageMode.INLINE).openRun(StageRunSubKind.SANDBOX, byUser = true, stageMode = StageMode.INLINE)
+        val afterAttachOnRun = runOpen.attachVirtualScreen("run-3", StageMode.INLINE)
+        assertEquals(StageContentKind.RUN, afterAttachOnRun.content)
+    }
 }

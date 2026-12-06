@@ -76,6 +76,8 @@ internal fun SandboxPeekBar(
             verticalAlignment = Alignment.Bottom,
             horizontalArrangement = Arrangement.spacedBy(10.dp),
         ) {
+            val previewAspectRatio = activeRun?.displayAspectRatio(DOCKED_VIRTUAL_DISPLAY_ASPECT_RATIO)
+                ?: DOCKED_VIRTUAL_DISPLAY_ASPECT_RATIO
             AgentOperationPreviewPeek(
                 activity = activity,
                 onOpen = handleOpenVirtualDisplay,
@@ -83,7 +85,7 @@ internal fun SandboxPeekBar(
                 onOpenVirtualDisplayLive = onOpenVirtualDisplayLive,
                 modifier = Modifier
                     .width(DockedVirtualDisplayThumbnailWidth)
-                    .aspectRatio(DOCKED_VIRTUAL_DISPLAY_ASPECT_RATIO),
+                    .aspectRatio(previewAspectRatio),
             )
             SandboxStepPeek(
                 activity = activity,

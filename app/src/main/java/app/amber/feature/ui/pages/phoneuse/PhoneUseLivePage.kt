@@ -224,7 +224,7 @@ fun PhoneUseLivePage(runId: String) {
                     val image = previewImage
                     val frameAspect = image?.let {
                         (it.width.toFloat() / it.height.coerceAtLeast(1).toFloat()).coerceIn(0.45f, 1.5f)
-                    } ?: VIRTUAL_DISPLAY_ASPECT_RATIO
+                    } ?: activeRun.displayAspectRatio(VIRTUAL_DISPLAY_ASPECT_RATIO)
                     val availableAspect = if (maxHeight > 0.dp) maxWidth / maxHeight else frameAspect
                     val frameWidth = if (availableAspect >= frameAspect) maxHeight * frameAspect else maxWidth
                     val frameHeight = if (availableAspect >= frameAspect) maxHeight else maxWidth / frameAspect

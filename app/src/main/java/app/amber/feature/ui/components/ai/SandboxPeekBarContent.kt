@@ -304,6 +304,8 @@ internal fun VirtualDisplayOperationPreviewThumbnail(
     badgeText: String,
     modifier: Modifier = Modifier,
     showBadge: Boolean = true,
+    statusFontSize: androidx.compose.ui.unit.TextUnit = 9.5.sp,
+    previewTestTag: String = "operation-preview-vd-live",
     onFrameBitmap: ((ImageBitmap) -> Unit)? = null,
 ) {
     val lifecycle = LocalLifecycleOwner.current.lifecycle
@@ -349,7 +351,7 @@ internal fun VirtualDisplayOperationPreviewThumbnail(
         modifier = modifier
             .fillMaxSize()
             .background(Color(0xFF141416))
-            .testTag("operation-preview-vd-live"),
+            .testTag(previewTestTag),
         contentAlignment = Alignment.Center,
     ) {
         val image = previewImage
@@ -357,7 +359,7 @@ internal fun VirtualDisplayOperationPreviewThumbnail(
             isUnobservable -> {
                 Text(
                     text = "画面受保护",
-                    fontSize = 9.5.sp,
+                    fontSize = statusFontSize,
                     color = Color.White.copy(alpha = 0.78f),
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
@@ -374,7 +376,7 @@ internal fun VirtualDisplayOperationPreviewThumbnail(
             else -> {
                 Text(
                     text = if (controlState == VirtualDisplayRunControlState.PAUSED) "已暂停" else "连接画面…",
-                    fontSize = 9.5.sp,
+                    fontSize = statusFontSize,
                     color = Color.White.copy(alpha = 0.76f),
                     maxLines = 1,
                 )

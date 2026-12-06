@@ -317,6 +317,9 @@ class AmberDisplayUserService internal constructor(
         const val DEFAULT_WIDTH = 720
         const val DEFAULT_HEIGHT = 1280
         const val DEFAULT_DPI = 320
+        const val FOLDABLE_DOCKED_WIDTH = 720
+        const val FOLDABLE_DOCKED_HEIGHT = 1008
+        const val FOLDABLE_DOCKED_DPI = 320
 
         const val CAP_API_LEVEL = "apiLevel"
         const val CAP_UID = "uid"

@@ -399,4 +399,72 @@ class PersonalAgentSplitPaneUiTest {
             stopKoin()
         }
     }
+
+    @Test
+    fun compactRightSidebar_withVirtualScreen4thTab_fitsWithin280dpAndRendersWideStageBody() {
+        stopKoin()
+        startKoin {
+            modules(module { single { AgentPersonaAvatarStore(ApplicationProvider.getApplicationContext()) } })
+        }
+        try {
+            val layout = resolveShellLayout(widthDp = 750f, heightDp = 780f)
+            compose.setContent {
+                val controller = remember {
+                    ChatStageController(
+                        ChatStageState(lastStageMode = layout.stageMode)
+                            .attachVirtualScreen("run-wide-1", layout.stageMode),
+                    )
+                }
+                Row(modifier = Modifier.width(750.dp).height(780.dp)) {
+                    Spacer(modifier = Modifier.weight(1f).fillMaxHeight())
+                    PersonalAgentInlineSplitPane(
+                        stageState = controller.state,
+                        stageMode = layout.stageMode,
+                        stageWidthDp = layout.stageWidthDp,
+                        heroInfo = PersonaStageHeroInfo("Amber", "本机", isLiveReady = true, generating = true),
+                        activeTaskCount = 2,
+                        unreadNotesCount = 1,
+                        artifactCount = 3,
+                        recapNodeCount = 0,
+                        recapLoading = false,
+                        selectedArtifact = null,
+                        onClose = { controller.close() },
+                        onTogglePin = {},
+                        onOpenPersonaEditor = {},
+                        onSelectPersonaTab = { controller.selectPersonaTab(it) },
+                        onBackToArtifactShelf = {},
+                        onOpenProactiveSettings = {},
+                        onRefreshRecap = {},
+                        tasksBody = { Text("任务列表", modifier = Modifier.testTag("split-body-tasks")) },
+                        notesBody = { Text("动态列表") },
+                        artifactsShelfBody = { Text("产物列表") },
+                        artifactDetailBody = {},
+                        recapBody = {},
+                        runBody = {},
+                        showVirtualScreenTab = true,
+                        virtualScreenBody = { Text("虚拟屏内容", modifier = Modifier.testTag("wide-stage-vd-live")) },
+                    )
+                }
+            }
+
+            compose.waitForIdle()
+            val sidebarBounds = compose.onNodeWithTag("personal-agent-stage-inline").getUnclippedBoundsInRoot()
+            val tasksTab = compose.onNodeWithTag("persona-stage-tab-tasks").assertIsDisplayed().getUnclippedBoundsInRoot()
+            val notesTab = compose.onNodeWithTag("persona-stage-tab-notes").assertIsDisplayed().getUnclippedBoundsInRoot()
+            val artifactsTab = compose.onNodeWithTag("persona-stage-tab-artifacts").assertIsDisplayed().getUnclippedBoundsInRoot()
+            val vdTab = compose.onNodeWithTag("persona-stage-tab-virtual_screen").assertIsDisplayed().getUnclippedBoundsInRoot()
+
+            assertTrue("4th virtual_screen tab must fit inside 280dp sidebar", vdTab.right <= sidebarBounds.right + 0.5.dp)
+            assertTrue("4 tabs must not overlap horizontally", tasksTab.right <= notesTab.left + 0.5.dp && notesTab.right <= artifactsTab.left + 0.5.dp && artifactsTab.right <= vdTab.left + 0.5.dp)
+            compose.onNodeWithTag("wide-stage-vd-live").assertIsDisplayed()
+
+            // Switching to Tasks works cleanly and hides virtual screen body.
+            compose.onNodeWithTag("persona-stage-tab-tasks").performClick()
+            compose.waitForIdle()
+            compose.onNodeWithTag("split-body-tasks").assertIsDisplayed()
+            compose.onNodeWithTag("wide-stage-vd-live").assertDoesNotExist()
+        } finally {
+            stopKoin()
+        }
+    }
 }

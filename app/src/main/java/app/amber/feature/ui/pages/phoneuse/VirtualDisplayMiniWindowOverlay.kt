@@ -319,7 +319,8 @@ private fun VirtualDisplayMiniWindowFloatingHost(
     val stopAccentColor = if (tokens.isDark) Color(0xFFEF5350) else Color(0xFFC62828)
 
     val image = previewImage
-    val previewHeight = (MiniWindowWidth - 6.dp) / VIRTUAL_DISPLAY_ASPECT_RATIO
+    val displayAspectRatio = activeRun.displayAspectRatio(VIRTUAL_DISPLAY_ASPECT_RATIO)
+    val previewHeight = (MiniWindowWidth - 6.dp) / displayAspectRatio
     val width = lerp(MiniWindowWidth, 100.dp, collapse)
     val height = lerp(MiniWindowHeaderHeight + previewHeight + 3.dp, 34.dp, collapse)
     val dragModifier = Modifier
@@ -457,7 +458,7 @@ private fun VirtualDisplayMiniWindowFloatingHost(
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(start = 3.dp, end = 3.dp, bottom = 3.dp)
-                        .aspectRatio(VIRTUAL_DISPLAY_ASPECT_RATIO)
+                        .aspectRatio(displayAspectRatio)
                         .graphicsLayer { alpha = 1f - collapse }
                         .clip(RoundedCornerShape(9.dp))
                         .background(Color(0xFF141416))

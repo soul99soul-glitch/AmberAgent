@@ -93,6 +93,12 @@ class ActiveVirtualDisplayRun(
     val mainDisplayPoweredOff: StateFlow<Boolean>?
         get() = (session as? VirtualDisplaySession)?.mainDisplayPoweredOff
 
+    fun displayAspectRatio(defaultRatio: Float = 9f / 16f): Float {
+        val vd = session as? VirtualDisplaySession ?: return defaultRatio
+        if (vd.width <= 0 || vd.height <= 0) return defaultRatio
+        return (vd.width.toFloat() / vd.height.toFloat()).coerceIn(0.45f, 1.5f)
+    }
+
     fun restoreMainDisplayPower(reason: String = "run_control") {
         (session as? VirtualDisplaySession)?.restoreMainDisplayPower(reason)
     }

@@ -6,6 +6,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
@@ -24,6 +25,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import app.amber.agent.PersonalAgentMainSessionStore
 import app.amber.agent.Screen
 import app.amber.ai.ui.UIMessagePart
+import app.amber.core.automation.display.VirtualDisplayRunRegistry
 import app.amber.core.service.ChatService
 import app.amber.core.service.LocalAsyncTaskCoordinator
 import app.amber.feature.bot.SpecialistBot
@@ -38,6 +40,7 @@ import app.amber.feature.macgateway.ProactiveFeedbackAction
 import app.amber.feature.macgateway.ProactiveForegroundStageTracker
 import app.amber.feature.ui.adaptive.ChatStageController
 import app.amber.feature.ui.adaptive.ChatStageState
+import app.amber.feature.ui.adaptive.FoldableViewportTracker
 import app.amber.feature.ui.adaptive.PersonaStageTab
 import app.amber.feature.ui.adaptive.StageContentKind
 import app.amber.feature.ui.adaptive.StageMode
@@ -45,6 +48,7 @@ import app.amber.feature.ui.adaptive.WIDE_STAGE_PINNED_PREF_KEY
 import app.amber.feature.ui.adaptive.isInlineSplitPaneLayout
 import app.amber.feature.ui.adaptive.rememberWindowShellLayout
 import app.amber.feature.ui.adaptive.shouldShowBottomModeTabs
+import app.amber.feature.ui.pages.chat.shouldDockVirtualDisplayInWideStage
 import app.amber.feature.ui.components.ai.SubAgentDockState
 import app.amber.feature.ui.context.LocalNavController
 import app.amber.feature.ui.context.LocalSettings
@@ -218,13 +222,50 @@ fun PersonalAgentPage(
     val activeTaskCountState = activeTaskCountFlow.collectAsStateWithLifecycle<Int?>(initialValue = null)
 
     val context = LocalContext.current
+    val currentSettings = LocalSettings.current
     val shellLayout = rememberWindowShellLayout()
     val latestShellLayout = rememberUpdatedState(shellLayout)
+    val isInlineSplitPane = isInlineSplitPaneLayout(shellLayout)
+    DisposableEffect(isInlineSplitPane) {
+        FoldableViewportTracker.isInlineSplitPane = isInlineSplitPane
+        onDispose {
+            FoldableViewportTracker.isInlineSplitPane = null
+        }
+    }
     val stageController = rememberSaveable(saver = ChatStageController.Saver) {
         ChatStageController(ChatStageState(lastStageMode = shellLayout.stageMode))
     }
     val stageState = stageController.state
     val isWideStage = shellLayout.stageMode != StageMode.SHEET
+
+    val activeVirtualDisplayRuns by VirtualDisplayRunRegistry.activeRuns.collectAsStateWithLifecycle()
+    val dockedVirtualDisplayRunIds by VirtualDisplayRunRegistry.dockedRunIds.collectAsStateWithLifecycle()
+    val wideDockedVirtualRun = remember(
+        isInlineSplitPane,
+        activeVirtualDisplayRuns,
+        currentSettings.agentRuntime.virtualDisplayWindowMode,
+        dockedVirtualDisplayRunIds,
+        voiceCallActive,
+    ) {
+        val candidate = activeVirtualDisplayRuns.values.lastOrNull()
+        candidate?.takeIf { run ->
+            shouldDockVirtualDisplayInWideStage(
+                isInlineSplitPane = isInlineSplitPane,
+                activeVirtualDisplayRun = run,
+                virtualDisplayWindowMode = currentSettings.agentRuntime.virtualDisplayWindowMode,
+                dockedVirtualDisplayRunIds = dockedVirtualDisplayRunIds,
+                forceFloating = voiceCallActive,
+            )
+        }
+    }
+    LaunchedEffect(wideDockedVirtualRun?.runId, shellLayout.stageMode) {
+        val run = wideDockedVirtualRun
+        if (run != null) {
+            stageController.attachVirtualScreen(run.runId, shellLayout.stageMode)
+        } else {
+            stageController.detachVirtualScreen()
+        }
+    }
 
     var activeTab by rememberSaveable { mutableStateOf(PersonalAgentModeTab.CHAT) }
     val persistPinPreference: () -> Unit = {
@@ -684,6 +725,36 @@ fun PersonalAgentPage(
     }
     val personaIsLiveReady = if (effectiveDialogueRole != null) remoteConnection != null else true
 
+    val virtualScreenStageBody: (@Composable () -> Unit)? = remember(
+        wideDockedVirtualRun,
+        navController,
+        localAsyncTaskCoordinator,
+    ) {
+        wideDockedVirtualRun?.let { run ->
+            {
+                WideStageVirtualScreenBody(
+                    activeRun = run,
+                    onOpenLive = { runId ->
+                        navController.navigate(Screen.PhoneUseLive(runId)) {
+                            launchSingleTop = true
+                        }
+                    },
+                    onStopRun = {
+                        scope.launch {
+                            run.emergencyStop()
+                            val taskOwnerConvId = localAsyncTaskCoordinator.uiState.value.tasks
+                                .firstOrNull { it.workItemId == run.runId }
+                                ?.conversationId
+                                ?.let { runCatching { Uuid.parse(it) }.getOrNull() }
+                                ?: latestResolvedUuid.value
+                            localAsyncTaskCoordinator.stopTask(taskOwnerConvId, run.runId)
+                        }
+                    },
+                )
+            }
+        }
+    }
+
     val dialogueGeneration = when (effectiveDialogueRole) {
         GatewayEndpointRole.CLOUD -> gatewayState.generation
         GatewayEndpointRole.MAC -> macState.generation
@@ -707,6 +778,8 @@ fun PersonalAgentPage(
         workspaceSheet,
         tasksStageBody,
         notesStageBody,
+        wideDockedVirtualRun,
+        virtualScreenStageBody,
     ) {
         PersonalAgentStage(
             dialogueRole = effectiveDialogueRole,
@@ -732,6 +805,8 @@ fun PersonalAgentPage(
             onOpenProactiveSettings = openProactiveSettingsFromPanel,
             tasksStageBody = tasksStageBody,
             notesStageBody = notesStageBody,
+            showVirtualScreenTab = wideDockedVirtualRun != null,
+            virtualScreenStageBody = virtualScreenStageBody,
         )
     }
 
@@ -765,7 +840,6 @@ fun PersonalAgentPage(
                 bottomBar = renderBottomBar,
             )
 
-            val currentSettings = LocalSettings.current
             VirtualDisplayMiniWindowOverlay(
                 onOpenLive = { runId ->
                     navController.navigate(Screen.PhoneUseLive(runId)) {
@@ -773,7 +847,7 @@ fun PersonalAgentPage(
                     }
                 },
                 windowMode = currentSettings.agentRuntime.virtualDisplayWindowMode,
-                dockToPreviewOnMinimize = !voiceCallActive,
+                dockToPreviewOnMinimize = !voiceCallActive && !isInlineSplitPane,
                 forceFloating = voiceCallActive,
                 extraBottomSafePadding = if (voiceCallActive) MiniWindowVoiceCallExtraBottomSafePadding else 0.dp,
             )

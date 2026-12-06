@@ -15,6 +15,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -188,10 +189,11 @@ fun SettingPhoneUseDisplayPage(settingVM: SettingVM = koinViewModel()) {
                                 modifier = Modifier.settingTwoLine(),
                                 onClick = { navController.navigate(Screen.PhoneUseLive(activeRun.runId)) },
                                 leadingContent = {
+                                    val previewAspect = activeRun.displayAspectRatio(9f / 16f)
                                     Box(
                                         modifier = Modifier
                                             .width(64.dp)
-                                            .height(112.dp)
+                                            .aspectRatio(previewAspect)
                                             .clip(RoundedCornerShape(10.dp)),
                                     ) {
                                         VirtualDisplayOperationPreviewThumbnail(

@@ -116,6 +116,8 @@ data class PersonalAgentStage(
     val onOpenProactiveSettings: () -> Unit = {},
     val tasksStageBody: (@Composable () -> Unit)? = null,
     val notesStageBody: (@Composable () -> Unit)? = null,
+    val showVirtualScreenTab: Boolean = false,
+    val virtualScreenStageBody: (@Composable () -> Unit)? = null,
 ) {
     val activeBotDisplayName: String? get() = activeSpecialistBot?.let { "${it.avatarEmoji} ${it.name}" }
 }

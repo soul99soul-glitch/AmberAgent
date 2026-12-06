@@ -400,6 +400,41 @@ class VirtualDisplaySessionStateTest {
         litSession.close("done")
     }
 
+    @Test
+    fun foldableDockedSizeProviderCreates720x1008SessionWhileProbeKeepsDefault720x1280() = runTest {
+        val bridge = FakeConnectedBridge()
+        val createdSizes = mutableListOf<Triple<Int, Int, Int>>()
+        val factory = createFactory(
+            bridge = FakeBridgeConnector(bridge),
+            watcherFactory = { _, w, h, _ ->
+                createdSizes += Triple(w, h, 320)
+                Closeable {}
+            },
+            virtualDisplaySizeProvider = {
+                Triple(
+                    AmberDisplayUserService.FOLDABLE_DOCKED_WIDTH,
+                    AmberDisplayUserService.FOLDABLE_DOCKED_HEIGHT,
+                    AmberDisplayUserService.FOLDABLE_DOCKED_DPI,
+                )
+            },
+        )
+
+        val dockedSession = (factory.open("run-fold-1", "com.example.target", PhoneDisplayMode.VIRTUAL)
+            as DisplaySessionOutcome.Ready).session as VirtualDisplaySession
+        assertEquals(720, dockedSession.width)
+        assertEquals(1008, dockedSession.height)
+        assertEquals(320, dockedSession.dpi)
+        val activeRun = ActiveVirtualDisplayRun("run-fold-1", "com.example.target", "goal", dockedSession)
+        assertEquals(720f / 1008f, activeRun.displayAspectRatio(), 0.0001f)
+        dockedSession.close("done")
+
+        val probeSession = (factory.openForProbe("run-probe-1", AmberDisplayUserService.probeTargetToken(app.amber.agent.BuildConfig.APPLICATION_ID))
+            as DisplaySessionOutcome.Ready).session as VirtualDisplaySession
+        assertEquals(AmberDisplayUserService.DEFAULT_WIDTH, probeSession.width)
+        assertEquals(AmberDisplayUserService.DEFAULT_HEIGHT, probeSession.height)
+        probeSession.close("done")
+    }
+
     private fun validCaps() = DisplayCapabilities(
         apiLevel = 34,
         uid = AmberDisplayUserService.SHELL_UID,
@@ -421,6 +456,13 @@ class VirtualDisplaySessionStateTest {
         deviceReadyForInput: () -> Boolean = { true },
         watcherFactory: (Int, Int, Int, (String) -> Unit) -> Closeable? = { _, _, _, _ -> Closeable {} },
         screenOffWakeLockFactory: (onTimeout: () -> Unit) -> Closeable? = { null },
+        virtualDisplaySizeProvider: () -> Triple<Int, Int, Int> = {
+            Triple(
+                AmberDisplayUserService.DEFAULT_WIDTH,
+                AmberDisplayUserService.DEFAULT_HEIGHT,
+                AmberDisplayUserService.DEFAULT_DPI,
+            )
+        },
 
     ): PhoneDisplaySessionFactory {
         val kv = InMemoryProbeKvStore()
@@ -463,6 +505,7 @@ class VirtualDisplaySessionStateTest {
             displayWatcherFactory = watcherFactory,
             deviceReadyForInput = deviceReadyForInput,
             screenOffWakeLockFactory = screenOffWakeLockFactory,
+            virtualDisplaySizeProvider = virtualDisplaySizeProvider,
         )
     }
 

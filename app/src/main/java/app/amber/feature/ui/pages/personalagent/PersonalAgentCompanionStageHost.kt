@@ -72,10 +72,15 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import app.amber.agent.R
+import app.amber.core.automation.display.ActiveVirtualDisplayRun
+import app.amber.core.automation.display.VirtualDisplayRunControlState
+import app.amber.core.automation.display.VirtualDisplaySessionState
 import app.amber.feature.bot.SpecialistBot
 import app.amber.feature.bot.SpecialistBotStore
 import app.amber.feature.prompts.PersonaAvatarRuntimeState
 import app.amber.feature.prompts.rememberStabilizedPersonaAvatarState
+import app.amber.feature.ui.components.ai.VirtualDisplayOperationPreviewThumbnail
+import app.amber.feature.ui.pages.setting.resolveHumanAppLabel
 import kotlinx.coroutines.flow.Flow
 import app.amber.feature.ui.adaptive.ChatStageState
 import app.amber.feature.ui.adaptive.PersonaStageTab
@@ -96,10 +101,15 @@ import com.composables.icons.lucide.CircleCheck
 import com.composables.icons.lucide.ExternalLink
 import com.composables.icons.lucide.Inbox
 import com.composables.icons.lucide.Lucide
+import com.composables.icons.lucide.Maximize2
+import com.composables.icons.lucide.Pause
 import com.composables.icons.lucide.Pencil
 import com.composables.icons.lucide.Pin
+import com.composables.icons.lucide.Play
 import com.composables.icons.lucide.RefreshCw
 import com.composables.icons.lucide.Settings
+import com.composables.icons.lucide.Volume2
+import com.composables.icons.lucide.VolumeX
 import com.composables.icons.lucide.X
 
 /**
@@ -152,6 +162,8 @@ internal fun PersonalAgentInlineSplitPane(
     artifactDetailBody: @Composable (ShelfItem) -> Unit,
     recapBody: @Composable () -> Unit,
     runBody: @Composable () -> Unit,
+    showVirtualScreenTab: Boolean = false,
+    virtualScreenBody: (@Composable () -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     if (stageMode != StageMode.INLINE) return
@@ -223,6 +235,8 @@ internal fun PersonalAgentInlineSplitPane(
                     artifactDetailBody = artifactDetailBody,
                     recapBody = recapBody,
                     runBody = runBody,
+                    showVirtualScreenTab = showVirtualScreenTab,
+                    virtualScreenBody = virtualScreenBody,
                 )
             }
         }
@@ -284,6 +298,8 @@ internal fun PersonalAgentCompanionStageHost(
     artifactDetailBody: @Composable (ShelfItem) -> Unit,
     recapBody: @Composable () -> Unit,
     runBody: @Composable () -> Unit,
+    showVirtualScreenTab: Boolean = false,
+    virtualScreenBody: (@Composable () -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     if (stageMode == StageMode.SHEET) return
@@ -385,6 +401,8 @@ internal fun PersonalAgentCompanionStageHost(
                             artifactDetailBody = artifactDetailBody,
                             recapBody = recapBody,
                             runBody = runBody,
+                            showVirtualScreenTab = showVirtualScreenTab,
+                            virtualScreenBody = virtualScreenBody,
                         )
                     }
                 }
@@ -444,6 +462,8 @@ internal fun PersonalAgentCompanionStageHost(
                         artifactDetailBody = artifactDetailBody,
                         recapBody = recapBody,
                         runBody = runBody,
+                        showVirtualScreenTab = showVirtualScreenTab,
+                        virtualScreenBody = virtualScreenBody,
                     )
                 }
             }
@@ -486,6 +506,8 @@ private fun StagePanelContent(
     artifactDetailBody: @Composable (ShelfItem) -> Unit,
     recapBody: @Composable () -> Unit,
     runBody: @Composable () -> Unit,
+    showVirtualScreenTab: Boolean = false,
+    virtualScreenBody: (@Composable () -> Unit)? = null,
 ) {
     val tokens = LocalAmberTokens.current
     if (kind == StageContentKind.PERSONA) {
@@ -508,6 +530,7 @@ private fun StagePanelContent(
                 activeTaskCount = activeTaskCount,
                 unreadNotesCount = unreadNotesCount,
                 artifactCount = artifactCount,
+                showVirtualScreenTab = showVirtualScreenTab,
                 onSelectTab = onSelectPersonaTab,
             )
             Box(
@@ -531,6 +554,13 @@ private fun StagePanelContent(
                             }
                         } else {
                             artifactsShelfBody()
+                        }
+                    }
+                    PersonaStageTab.VIRTUAL_SCREEN -> {
+                        if (showVirtualScreenTab && virtualScreenBody != null) {
+                            virtualScreenBody()
+                        } else {
+                            tasksBody()
                         }
                     }
                 }
@@ -876,14 +906,16 @@ private fun PersonaSegmentedBar(
     activeTaskCount: Int,
     unreadNotesCount: Int,
     artifactCount: Int,
+    showVirtualScreenTab: Boolean = false,
     onSelectTab: (PersonaStageTab) -> Unit,
 ) {
     val tokens = LocalAmberTokens.current
+    val horizontalOuterPadding = if (showVirtualScreenTab) 10.dp else 12.dp
     Column(modifier = Modifier.fillMaxWidth()) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(start = 12.dp, end = 12.dp, bottom = 10.dp)
+                .padding(start = horizontalOuterPadding, end = horizontalOuterPadding, bottom = 10.dp)
                 .heightIn(min = 34.dp)
                 .height(IntrinsicSize.Min)
                 .clip(RoundedCornerShape(11.dp))
@@ -896,30 +928,46 @@ private fun PersonaSegmentedBar(
             PersonaSegmentChip(
                 tab = PersonaStageTab.TASKS,
                 selected = selectedTab == PersonaStageTab.TASKS,
-                icon = Lucide.CircleCheck,
+                icon = if (showVirtualScreenTab) null else Lucide.CircleCheck,
                 label = stringResource(R.string.personal_agent_tab_tasks),
                 count = activeTaskCount,
+                compact = showVirtualScreenTab,
                 onClick = { onSelectTab(PersonaStageTab.TASKS) },
                 modifier = Modifier.weight(1f),
             )
             PersonaSegmentChip(
                 tab = PersonaStageTab.NOTES,
                 selected = selectedTab == PersonaStageTab.NOTES,
-                icon = Lucide.Bell,
+                icon = if (showVirtualScreenTab) null else Lucide.Bell,
                 label = "动态",
                 count = unreadNotesCount,
+                compact = showVirtualScreenTab,
                 onClick = { onSelectTab(PersonaStageTab.NOTES) },
                 modifier = Modifier.weight(1f),
             )
             PersonaSegmentChip(
                 tab = PersonaStageTab.ARTIFACTS,
                 selected = selectedTab == PersonaStageTab.ARTIFACTS,
-                icon = Lucide.Inbox,
+                icon = if (showVirtualScreenTab) null else Lucide.Inbox,
                 label = "产物",
                 count = artifactCount,
+                compact = showVirtualScreenTab,
                 onClick = { onSelectTab(PersonaStageTab.ARTIFACTS) },
                 modifier = Modifier.weight(1f),
             )
+            if (showVirtualScreenTab) {
+                PersonaSegmentChip(
+                    tab = PersonaStageTab.VIRTUAL_SCREEN,
+                    selected = selectedTab == PersonaStageTab.VIRTUAL_SCREEN,
+                    icon = null,
+                    showLeadingAccentDot = true,
+                    label = "虚拟屏",
+                    count = 0,
+                    compact = true,
+                    onClick = { onSelectTab(PersonaStageTab.VIRTUAL_SCREEN) },
+                    modifier = Modifier.weight(1.15f),
+                )
+            }
         }
         HorizontalDivider(thickness = 0.5.dp, color = tokens.line)
     }
@@ -929,11 +977,13 @@ private fun PersonaSegmentedBar(
 private fun PersonaSegmentChip(
     tab: PersonaStageTab,
     selected: Boolean,
-    icon: ImageVector,
+    icon: ImageVector?,
     label: String,
     count: Int,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
+    compact: Boolean = false,
+    showLeadingAccentDot: Boolean = false,
 ) {
     val tokens = LocalAmberTokens.current
     val shape = RoundedCornerShape(8.dp) // nested radius: 11 - 3 = 8dp
@@ -947,21 +997,30 @@ private fun PersonaSegmentChip(
                 if (selected) Modifier.border(0.75.dp, tokens.line, shape) else Modifier,
             )
             .clickable(role = Role.Tab, onClick = onClick)
-            .padding(horizontal = 3.dp, vertical = 4.dp)
+            .padding(horizontal = if (compact) 2.dp else 3.dp, vertical = 4.dp)
             .testTag("persona-stage-tab-${tab.wireName}"),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(3.dp, Alignment.CenterHorizontally),
+        horizontalArrangement = Arrangement.spacedBy(if (compact) 2.5.dp else 3.dp, Alignment.CenterHorizontally),
     ) {
-        Icon(
-            imageVector = icon,
-            contentDescription = null,
-            tint = if (selected) tokens.ink else tokens.ink2,
-            modifier = Modifier.size(13.dp),
-        )
+        if (showLeadingAccentDot) {
+            Box(
+                modifier = Modifier
+                    .size(5.5.dp)
+                    .clip(CircleShape)
+                    .background(tokens.accent),
+            )
+        } else if (icon != null) {
+            Icon(
+                imageVector = icon,
+                contentDescription = null,
+                tint = if (selected) tokens.ink else tokens.ink2,
+                modifier = Modifier.size(13.dp),
+            )
+        }
         Text(
             text = label,
             color = if (selected) tokens.ink else tokens.ink2,
-            fontSize = 12.sp,
+            fontSize = if (compact) 11.5.sp else 12.sp,
             fontWeight = if (selected) FontWeight.Medium else FontWeight.Normal,
             maxLines = 1,
             softWrap = false,
@@ -972,12 +1031,194 @@ private fun PersonaSegmentChip(
             Text(
                 text = if (count > 99) "99+" else count.toString(),
                 color = if (selected) tokens.accent else tokens.ink3,
-                fontSize = 10.5.sp,
+                fontSize = if (compact) 10.sp else 10.5.sp,
                 fontFamily = JetBrainsMonoFamily,
                 maxLines = 1,
                 softWrap = false,
             )
         }
+    }
+}
+
+/**
+ * Frameless `1:1.4` (outer-screen aspect) docked virtual display view in the lower half
+ * of the foldable right split-pane, paired with a quiet 32dp control strip underneath.
+ */
+@Composable
+internal fun WideStageVirtualScreenBody(
+    activeRun: ActiveVirtualDisplayRun,
+    onOpenLive: (String) -> Unit,
+    onStopRun: () -> Unit,
+    audioMuted: Boolean = false,
+    onToggleMute: (() -> Unit)? = null,
+    modifier: Modifier = Modifier,
+) {
+    val context = LocalContext.current
+    val tokens = LocalAmberTokens.current
+    val controlState by activeRun.controlState.collectAsStateWithLifecycle()
+    val sessionState = activeRun.sessionState?.collectAsStateWithLifecycle()?.value
+        ?: VirtualDisplaySessionState.OPEN
+    val isPaused = controlState == VirtualDisplayRunControlState.PAUSED
+    val isRunning = controlState == VirtualDisplayRunControlState.RUNNING
+    val actionsEnabled = isRunning || isPaused
+    val isUnobservable = sessionState == VirtualDisplaySessionState.UNOBSERVABLE
+    val statusDotColor = when {
+        isUnobservable || controlState == VirtualDisplayRunControlState.STOPPED ->
+            if (tokens.isDark) Color(0xFFEF5350) else Color(0xFFB3261E)
+        isPaused -> if (tokens.isDark) Color(0xFFFFB74D) else Color(0xFFD97706)
+        else -> tokens.accent
+    }
+    val stopAccentColor = if (tokens.isDark) Color(0xFFEF5350) else Color(0xFFC62828)
+    val appLabel = remember(activeRun.packageName, context) {
+        resolveHumanAppLabel(context, activeRun.packageName).ifBlank { "虚拟屏" }
+    }
+    val displayAspect = activeRun.displayAspectRatio(defaultRatio = 1f / 1.4f)
+    val videoShape = RoundedCornerShape(20.dp)
+
+    BoxWithConstraints(
+        modifier = modifier
+            .fillMaxSize()
+            .padding(horizontal = 14.dp, vertical = 12.dp)
+            .testTag("wide-stage-vd-container"),
+        contentAlignment = Alignment.Center,
+    ) {
+        val controlBarHeight = 32.dp
+        val controlSpacing = 8.dp
+        val availW = maxWidth.coerceAtLeast(80.dp)
+        val availH = (maxHeight - controlBarHeight - controlSpacing).coerceAtLeast(100.dp)
+        val availAspect = availW / availH
+        val frameW = if (availAspect >= displayAspect) availH * displayAspect else availW
+        val frameH = if (availAspect >= displayAspect) availH else availW / displayAspect
+
+        Column(
+            modifier = Modifier.width(frameW),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(controlSpacing),
+        ) {
+            Surface(
+                modifier = Modifier
+                    .width(frameW)
+                    .height(frameH)
+                    .clickable(role = Role.Button) { onOpenLive(activeRun.runId) }
+                    .testTag("wide-stage-vd-surface"),
+                shape = videoShape,
+                color = Color(0xFF141416),
+                shadowElevation = if (tokens.isDark) 0.dp else 4.dp,
+                border = BorderStroke(0.5.dp, tokens.line),
+            ) {
+                VirtualDisplayOperationPreviewThumbnail(
+                    activeRun = activeRun,
+                    badgeText = "",
+                    showBadge = false,
+                    statusFontSize = 13.sp,
+                    previewTestTag = "wide-stage-vd-live",
+                    modifier = Modifier.fillMaxSize(),
+                )
+            }
+
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(controlBarHeight)
+                    .padding(horizontal = 4.dp)
+                    .testTag("wide-stage-vd-controls"),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(6.dp)
+                        .clip(CircleShape)
+                        .background(statusDotColor),
+                )
+                Text(
+                    text = appLabel,
+                    color = tokens.ink,
+                    fontSize = 12.5.sp,
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("wide-stage-vd-app-label"),
+                )
+                WideStageVdControlButton(
+                    tag = "wide-stage-vd-pause-resume",
+                    contentDescription = if (isPaused) "继续虚拟屏任务" else "暂停虚拟屏任务",
+                    enabled = actionsEnabled,
+                    onClick = { if (isPaused) activeRun.resume() else activeRun.pause() },
+                ) {
+                    Icon(
+                        imageVector = if (isPaused) Lucide.Play else Lucide.Pause,
+                        contentDescription = null,
+                        tint = if (actionsEnabled) tokens.ink2 else tokens.ink4,
+                        modifier = Modifier.size(14.dp),
+                    )
+                }
+                if (onToggleMute != null) {
+                    WideStageVdControlButton(
+                        tag = "wide-stage-vd-mute",
+                        contentDescription = if (audioMuted) "取消虚拟屏静音" else "虚拟屏静音",
+                        enabled = actionsEnabled,
+                        onClick = onToggleMute,
+                    ) {
+                        Icon(
+                            imageVector = if (audioMuted) Lucide.VolumeX else Lucide.Volume2,
+                            contentDescription = null,
+                            tint = if (audioMuted) tokens.accent else tokens.ink2,
+                            modifier = Modifier.size(14.dp),
+                        )
+                    }
+                }
+                WideStageVdControlButton(
+                    tag = "wide-stage-vd-fullscreen",
+                    contentDescription = "全屏查看虚拟屏",
+                    enabled = true,
+                    onClick = { onOpenLive(activeRun.runId) },
+                ) {
+                    Icon(
+                        imageVector = Lucide.Maximize2,
+                        contentDescription = null,
+                        tint = tokens.ink2,
+                        modifier = Modifier.size(14.dp),
+                    )
+                }
+                WideStageVdControlButton(
+                    tag = "wide-stage-vd-stop",
+                    contentDescription = "停止虚拟屏任务",
+                    enabled = actionsEnabled,
+                    onClick = onStopRun,
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(9.dp)
+                            .clip(RoundedCornerShape(2.dp))
+                            .background(if (actionsEnabled) stopAccentColor else tokens.ink4),
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun WideStageVdControlButton(
+    tag: String,
+    contentDescription: String,
+    enabled: Boolean,
+    onClick: () -> Unit,
+    content: @Composable () -> Unit,
+) {
+    Box(
+        modifier = Modifier
+            .size(28.dp)
+            .clip(CircleShape)
+            .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
+            .semantics { this.contentDescription = contentDescription }
+            .testTag(tag),
+        contentAlignment = Alignment.Center,
+    ) {
+        content()
     }
 }
 

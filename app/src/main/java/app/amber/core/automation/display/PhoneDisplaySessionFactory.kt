@@ -43,12 +43,26 @@ class PhoneDisplaySessionFactory internal constructor(
     private val displayWatcherFactory: (displayId: Int, width: Int, height: Int, onInvalidated: (String) -> Unit) -> Closeable?,
     private val deviceReadyForInput: () -> Boolean = { true },
     private val screenOffWakeLockFactory: (onTimeout: () -> Unit) -> Closeable? = { null },
+    private val virtualDisplaySizeProvider: () -> Triple<Int, Int, Int> = {
+        Triple(
+            AmberDisplayUserService.DEFAULT_WIDTH,
+            AmberDisplayUserService.DEFAULT_HEIGHT,
+            AmberDisplayUserService.DEFAULT_DPI,
+        )
+    },
 ) {
 
     constructor(
         context: Context,
         probeStore: VirtualDisplayProbeStore,
         displayBridge: DisplayBridge,
+        virtualDisplaySizeProvider: () -> Triple<Int, Int, Int> = {
+            Triple(
+                AmberDisplayUserService.DEFAULT_WIDTH,
+                AmberDisplayUserService.DEFAULT_HEIGHT,
+                AmberDisplayUserService.DEFAULT_DPI,
+            )
+        },
     ) : this(
         probeStore = probeStore,
         displayBridge = displayBridge,
@@ -79,6 +93,7 @@ class PhoneDisplaySessionFactory internal constructor(
         screenOffWakeLockFactory = { onTimeout ->
             PhoneDisplaySessionFactory.acquireScreenOffKeepAwakeLock(context, onTimeout)
         },
+        virtualDisplaySizeProvider = virtualDisplaySizeProvider,
     )
 
     private val generationCounter = AtomicLong(0L)
@@ -89,14 +104,17 @@ class PhoneDisplaySessionFactory internal constructor(
         requested: PhoneDisplayMode,
     ): DisplaySessionOutcome = when (requested) {
         PhoneDisplayMode.PHYSICAL -> openPhysical(packageName)
-        PhoneDisplayMode.VIRTUAL -> openVirtualInternal(
-            runId = runId,
-            packageName = packageName,
-            width = AmberDisplayUserService.DEFAULT_WIDTH,
-            height = AmberDisplayUserService.DEFAULT_HEIGHT,
-            dpi = AmberDisplayUserService.DEFAULT_DPI,
-            requireProbeVerified = true,
-        )
+        PhoneDisplayMode.VIRTUAL -> {
+            val (width, height, dpi) = virtualDisplaySizeProvider()
+            openVirtualInternal(
+                runId = runId,
+                packageName = packageName,
+                width = width,
+                height = height,
+                dpi = dpi,
+                requireProbeVerified = true,
+            )
+        }
     }
 
     /**

@@ -279,6 +279,8 @@ internal fun ChatPageScaffold(
         resourceContext = resourceContext,
         localeTag = localeTag,
         screenOwners = localScreenRuns,
+        isInlineSplitPane = app.amber.feature.ui.adaptive.isInlineSplitPaneLayout(stage.shellLayout),
+        forceFloating = voiceCallState.phase.isActive,
     )
     val sandboxTimeline = sandboxProjection.timeline
     val scopedLiveSandboxActivity = sandboxProjection.scopedLiveActivity
@@ -2654,6 +2656,8 @@ internal fun ChatPageScaffold(
                         artifactDetailBody = wideArtifactDetailBody,
                         recapBody = wideRecapBody,
                         runBody = wideRunBody,
+                        showVirtualScreenTab = stage.showVirtualScreenTab,
+                        virtualScreenBody = stage.virtualScreenStageBody,
                     )
                 }
             }
@@ -2732,6 +2736,8 @@ internal fun ChatPageScaffold(
                     artifactDetailBody = wideArtifactDetailBody,
                     recapBody = wideRecapBody,
                     runBody = wideRunBody,
+                    showVirtualScreenTab = stage.showVirtualScreenTab,
+                    virtualScreenBody = stage.virtualScreenStageBody,
                 )
             }
 

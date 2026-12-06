@@ -336,6 +336,42 @@ class SandboxActivityPresentationTest {
         // Voice call ended (forceFloating = false): restores DOCKED / dockedRunIds suppression without mutating settings.
         assertFalse(shouldShowFloatingVirtualDisplayWindow(run, VirtualDisplayWindowMode.DOCKED, emptySet(), forceFloating = false))
         assertFalse(shouldShowFloatingVirtualDisplayWindow(run, VirtualDisplayWindowMode.FLOATING, setOf("vd-voice-1"), forceFloating = false))
+
+        // Foldable wide split-pane DOCKED mode routes to right-pane 4th tab and suppresses left composer slot.
+        assertTrue(
+            app.amber.feature.ui.pages.chat.shouldDockVirtualDisplayInWideStage(
+                isInlineSplitPane = true,
+                activeVirtualDisplayRun = run,
+                virtualDisplayWindowMode = VirtualDisplayWindowMode.DOCKED,
+                dockedVirtualDisplayRunIds = emptySet(),
+                forceFloating = false,
+            ),
+        )
+        assertFalse(
+            app.amber.feature.ui.pages.chat.shouldDockVirtualDisplayInWideStage(
+                isInlineSplitPane = true,
+                activeVirtualDisplayRun = run,
+                virtualDisplayWindowMode = VirtualDisplayWindowMode.DOCKED,
+                dockedVirtualDisplayRunIds = emptySet(),
+                forceFloating = true,
+            ),
+        )
+        assertFalse(
+            app.amber.feature.ui.pages.chat.shouldDockVirtualDisplayInWideStage(
+                isInlineSplitPane = false,
+                activeVirtualDisplayRun = run,
+                virtualDisplayWindowMode = VirtualDisplayWindowMode.DOCKED,
+                dockedVirtualDisplayRunIds = emptySet(),
+            ),
+        )
+        assertFalse(
+            shouldShowDockedVirtualDisplaySlot(
+                activeVirtualDisplayRun = run,
+                virtualDisplayWindowMode = VirtualDisplayWindowMode.DOCKED,
+                dockedVirtualDisplayRunIds = emptySet(),
+                dockedInWideStage = true,
+            ),
+        )
     }
 
     @Test

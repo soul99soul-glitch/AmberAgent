@@ -32,10 +32,14 @@ enum class StageContentKind(val wireName: String) {
         get() = this == PERSONA || this == TASKS || this == NOTES || this == ARTIFACTS
 }
 
-enum class PersonaStageTab(val wireName: String) {
+enum class PersonaStageTab(
+    val wireName: String,
+    val isDurable: Boolean = true,
+) {
     TASKS("tasks"),
     NOTES("notes"),
     ARTIFACTS("artifacts"),
+    VIRTUAL_SCREEN("virtual_screen", isDurable = false),
     ;
 
     companion object {
@@ -86,6 +90,9 @@ data class ChatStageState(
     val pinnedOnExpanded: Boolean = false,
     val pinnedKind: StageContentKind = StageContentKind.TASKS,
     val personaTab: PersonaStageTab = PersonaStageTab.TASKS,
+    val lastDurablePersonaTab: PersonaStageTab = PersonaStageTab.TASKS,
+    val autoOpenedForVirtualScreen: Boolean = false,
+    val lastAutoAttachedVirtualRunId: String? = null,
     val unseenCount: Int = 0,
     val unseenTarget: StageContentKind = StageContentKind.ARTIFACTS,
     val artifactSubKind: StageArtifactSubKind = StageArtifactSubKind.SHELF,
@@ -106,18 +113,29 @@ data class ChatStageState(
             (content == StageContentKind.PERSONA && personaTab == PersonaStageTab.ARTIFACTS)) &&
             artifactSubKind == StageArtifactSubKind.DETAIL
 
+    private fun resolvedDurablePersonaTab(): PersonaStageTab =
+        if (personaTab.isDurable) personaTab else if (lastDurablePersonaTab.isDurable) lastDurablePersonaTab else PersonaStageTab.TASKS
+
     fun open(
         kind: StageContentKind,
         byUser: Boolean = true,
         stageMode: StageMode = lastStageMode,
     ): ChatStageState {
         val nextPinnedKind = if (pinnedOnExpanded && kind.isPinnable) kind else pinnedKind
+        val safePersonaTab = if (kind == StageContentKind.PERSONA && !personaTab.isDurable) {
+            resolvedDurablePersonaTab()
+        } else {
+            personaTab
+        }
         return copy(
             content = kind,
             openedByUser = byUser,
             pinnedKind = nextPinnedKind,
+            personaTab = safePersonaTab,
+            lastDurablePersonaTab = if (safePersonaTab.isDurable) safePersonaTab else resolvedDurablePersonaTab(),
+            autoOpenedForVirtualScreen = false,
             unseenCount = if (byUser) 0 else unseenCount,
-            artifactSubKind = if (kind == StageContentKind.ARTIFACTS || (kind == StageContentKind.PERSONA && personaTab == PersonaStageTab.ARTIFACTS)) {
+            artifactSubKind = if (kind == StageContentKind.ARTIFACTS || (kind == StageContentKind.PERSONA && safePersonaTab == PersonaStageTab.ARTIFACTS)) {
                 artifactSubKind
             } else {
                 StageArtifactSubKind.SHELF
@@ -132,20 +150,36 @@ data class ChatStageState(
         byUser: Boolean = true,
         stageMode: StageMode = lastStageMode,
     ): ChatStageState {
-        val resolvedTab = tab ?: personaTab
+        val durable = resolvedDurablePersonaTab()
+        val resolvedTab = when {
+            tab != null -> tab
+            personaTab.isDurable -> personaTab
+            else -> durable
+        }
         val nextArtifactSub = if (resolvedTab == PersonaStageTab.ARTIFACTS) {
             StageArtifactSubKind.SHELF
         } else {
             artifactSubKind
         }
+        val nextPinnedKind = if (pinnedOnExpanded) StageContentKind.PERSONA else pinnedKind
         return copy(
+            content = StageContentKind.PERSONA,
+            openedByUser = byUser,
+            pinnedKind = nextPinnedKind,
             personaTab = resolvedTab,
+            lastDurablePersonaTab = if (resolvedTab.isDurable) resolvedTab else durable,
+            autoOpenedForVirtualScreen = false,
+            unseenCount = if (byUser) 0 else unseenCount,
             artifactSubKind = nextArtifactSub,
-        ).open(StageContentKind.PERSONA, byUser = byUser, stageMode = stageMode)
+            runSubKind = StageRunSubKind.NONE,
+            drawerOpen = if (stageMode == StageMode.OVERLAY) false else drawerOpen,
+        )
     }
 
     fun selectPersonaTab(tab: PersonaStageTab): ChatStageState = copy(
         personaTab = tab,
+        lastDurablePersonaTab = if (tab.isDurable) tab else resolvedDurablePersonaTab(),
+        autoOpenedForVirtualScreen = false,
         artifactSubKind = StageArtifactSubKind.SHELF,
         openedByUser = true,
         unseenCount = 0,
@@ -160,11 +194,12 @@ data class ChatStageState(
             return copy(
                 artifactSubKind = subKind,
                 openedByUser = byUser,
+                autoOpenedForVirtualScreen = false,
                 unseenCount = if (byUser) 0 else unseenCount,
                 drawerOpen = if (stageMode == StageMode.OVERLAY) false else drawerOpen,
             )
         }
-        return copy(artifactSubKind = subKind)
+        return copy(artifactSubKind = subKind, autoOpenedForVirtualScreen = false)
             .open(StageContentKind.ARTIFACTS, byUser = byUser, stageMode = stageMode)
     }
 
@@ -176,15 +211,76 @@ data class ChatStageState(
         subKind: StageRunSubKind = StageRunSubKind.SANDBOX,
         byUser: Boolean = true,
         stageMode: StageMode = lastStageMode,
-    ): ChatStageState = copy(runSubKind = subKind)
+    ): ChatStageState = copy(runSubKind = subKind, autoOpenedForVirtualScreen = false)
         .open(StageContentKind.RUN, byUser = byUser, stageMode = stageMode)
 
-    fun close(): ChatStageState = copy(
-        content = null,
-        openedByUser = false,
-        artifactSubKind = StageArtifactSubKind.SHELF,
-        runSubKind = StageRunSubKind.NONE,
-    )
+    fun close(): ChatStageState {
+        val durable = resolvedDurablePersonaTab()
+        return copy(
+            content = null,
+            openedByUser = false,
+            personaTab = durable,
+            lastDurablePersonaTab = durable,
+            autoOpenedForVirtualScreen = false,
+            artifactSubKind = StageArtifactSubKind.SHELF,
+            runSubKind = StageRunSubKind.NONE,
+        )
+    }
+
+    /**
+     * Attaches a docked wide-screen virtual display run into the Persona 4th tab.
+     * - Only opens or switches tab when closed or already on `PERSONA` (never hijacks `RECAP`/`RUN`/etc.).
+     * - Deduplicates by [runId] so manual tab switches during the same run are respected.
+     */
+    fun attachVirtualScreen(
+        runId: String,
+        stageMode: StageMode = lastStageMode,
+    ): ChatStageState {
+        val cleanRunId = runId.trim()
+        if (cleanRunId.isEmpty() || lastAutoAttachedVirtualRunId == cleanRunId) return this
+        val durable = resolvedDurablePersonaTab()
+        val canAttach = !isOpen || content == StageContentKind.PERSONA
+        if (!canAttach) {
+            return copy(
+                lastDurablePersonaTab = durable,
+                lastAutoAttachedVirtualRunId = cleanRunId,
+            )
+        }
+        return copy(
+            content = StageContentKind.PERSONA,
+            personaTab = PersonaStageTab.VIRTUAL_SCREEN,
+            lastDurablePersonaTab = durable,
+            autoOpenedForVirtualScreen = if (!isOpen) true else autoOpenedForVirtualScreen,
+            openedByUser = if (!isOpen) false else openedByUser,
+            lastAutoAttachedVirtualRunId = cleanRunId,
+            artifactSubKind = StageArtifactSubKind.SHELF,
+            runSubKind = StageRunSubKind.NONE,
+            drawerOpen = if (stageMode == StageMode.OVERLAY) false else drawerOpen,
+        )
+    }
+
+    /**
+     * Detaches the virtual display tab once the docked wide-screen run ends or leaves wide docked mode.
+     * Restores [lastDurablePersonaTab] and collapses the sidebar only if it was auto-opened for the
+     * virtual screen and is not pinned on expanded.
+     */
+    fun detachVirtualScreen(): ChatStageState {
+        val durable = resolvedDurablePersonaTab()
+        val restoredTab = if (personaTab == PersonaStageTab.VIRTUAL_SCREEN) durable else personaTab
+        if (autoOpenedForVirtualScreen && !pinnedOnExpanded) {
+            return copy(
+                personaTab = restoredTab,
+                lastDurablePersonaTab = durable,
+                lastAutoAttachedVirtualRunId = null,
+            ).close()
+        }
+        return copy(
+            personaTab = restoredTab,
+            lastDurablePersonaTab = durable,
+            autoOpenedForVirtualScreen = false,
+            lastAutoAttachedVirtualRunId = null,
+        )
+    }
 
     /**
      * Opens the left workspace drawer. In [StageMode.OVERLAY] (`medium`), the left drawer
@@ -219,7 +315,7 @@ data class ChatStageState(
     fun serializePinPreference(): String {
         if (!pinnedOnExpanded) return "0"
         return when (pinnedKind) {
-            StageContentKind.PERSONA -> "persona:${personaTab.wireName}"
+            StageContentKind.PERSONA -> "persona:${resolvedDurablePersonaTab().wireName}"
             StageContentKind.TASKS,
             StageContentKind.NOTES,
             StageContentKind.ARTIFACTS,
@@ -233,7 +329,7 @@ data class ChatStageState(
         val clean = rawValue?.trim().orEmpty()
         var pinned = false
         var resolvedKind = pinnedKind
-        var resolvedPersonaTab = personaTab
+        var resolvedPersonaTab = resolvedDurablePersonaTab()
 
         when {
             clean == "1" || clean == "true" -> {
@@ -247,7 +343,7 @@ data class ChatStageState(
             clean.startsWith("persona:") -> {
                 pinned = true
                 resolvedKind = StageContentKind.PERSONA
-                val parsed = PersonaStageTab.fromWire(clean.removePrefix("persona:"))
+                val parsed = PersonaStageTab.fromWire(clean.removePrefix("persona:"))?.takeIf { it.isDurable }
                 if (parsed != null && content != StageContentKind.PERSONA) {
                     resolvedPersonaTab = parsed
                 }
@@ -270,7 +366,8 @@ data class ChatStageState(
             pinHydrated = true,
             pinnedOnExpanded = pinned,
             pinnedKind = resolvedKind,
-            personaTab = resolvedPersonaTab,
+            personaTab = if (personaTab.isDurable) resolvedPersonaTab else personaTab,
+            lastDurablePersonaTab = resolvedPersonaTab,
             lastStageMode = currentMode,
         )
         if (pinned && currentMode == StageMode.INLINE && !hydrated.isOpen) {
@@ -527,6 +624,14 @@ class ChatStageController(initial: ChatStageState = ChatStageState()) {
 
     fun close() {
         state = state.close()
+    }
+
+    fun attachVirtualScreen(runId: String, stageMode: StageMode = state.lastStageMode) {
+        state = state.attachVirtualScreen(runId = runId, stageMode = stageMode)
+    }
+
+    fun detachVirtualScreen() {
+        state = state.detachVirtualScreen()
     }
 
     fun openDrawer(stageMode: StageMode = state.lastStageMode) {

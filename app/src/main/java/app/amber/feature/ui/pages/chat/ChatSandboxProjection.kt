@@ -30,12 +30,25 @@ internal data class ChatSandboxProjection(
     val virtualRunId: String? = null,
 )
 
+internal fun shouldDockVirtualDisplayInWideStage(
+    isInlineSplitPane: Boolean,
+    activeVirtualDisplayRun: ActiveVirtualDisplayRun?,
+    virtualDisplayWindowMode: VirtualDisplayWindowMode,
+    dockedVirtualDisplayRunIds: Set<String>,
+    forceFloating: Boolean = false,
+): Boolean {
+    if (!isInlineSplitPane || forceFloating || activeVirtualDisplayRun == null) return false
+    return virtualDisplayWindowMode == VirtualDisplayWindowMode.DOCKED ||
+        activeVirtualDisplayRun.runId in dockedVirtualDisplayRunIds
+}
+
 internal fun shouldShowDockedVirtualDisplaySlot(
     activeVirtualDisplayRun: ActiveVirtualDisplayRun?,
     virtualDisplayWindowMode: VirtualDisplayWindowMode,
     dockedVirtualDisplayRunIds: Set<String>,
+    dockedInWideStage: Boolean = false,
 ): Boolean {
-    if (activeVirtualDisplayRun == null) return false
+    if (activeVirtualDisplayRun == null || dockedInWideStage) return false
     return virtualDisplayWindowMode == VirtualDisplayWindowMode.DOCKED ||
         activeVirtualDisplayRun.runId in dockedVirtualDisplayRunIds
 }
@@ -50,11 +63,13 @@ internal fun resolveSandboxProjectionTimeline(
     dockedVirtualDisplayRunIds: Set<String>,
     conversationId: String,
     idleActivityProvider: () -> SandboxActivityUiState,
+    dockedInWideStage: Boolean = false,
 ): List<SandboxActivityUiState> {
     if (!shouldShowDockedVirtualDisplaySlot(
             activeVirtualDisplayRun = activeVirtualDisplayRun,
             virtualDisplayWindowMode = virtualDisplayWindowMode,
             dockedVirtualDisplayRunIds = dockedVirtualDisplayRunIds,
+            dockedInWideStage = dockedInWideStage,
         )
     ) {
         return emptyList()
@@ -96,6 +111,8 @@ internal fun rememberChatSandboxProjection(
     resourceContext: Context,
     localeTag: String,
     screenOwners: Map<String, String>,
+    isInlineSplitPane: Boolean = false,
+    forceFloating: Boolean = false,
 ): ChatSandboxProjection {
     val conversationIdText = conversation.id.toString()
     val latestSandboxLoading by rememberUpdatedState(loading)
@@ -154,6 +171,13 @@ internal fun rememberChatSandboxProjection(
         messageActivities = messageSandboxActivities,
         liveActivity = scopedLiveSandboxActivity,
     )
+    val dockedInWideStage = shouldDockVirtualDisplayInWideStage(
+        isInlineSplitPane = isInlineSplitPane,
+        activeVirtualDisplayRun = activeVirtualDisplayRun,
+        virtualDisplayWindowMode = virtualDisplayWindowMode,
+        dockedVirtualDisplayRunIds = dockedVirtualDisplayRunIds,
+        forceFloating = forceFloating,
+    )
     val timeline = resolveSandboxProjectionTimeline(
         rawSandboxTimeline = rawSandboxTimeline,
         hasMessages = conversation.messageNodes.isNotEmpty(),
@@ -163,6 +187,7 @@ internal fun rememberChatSandboxProjection(
         dockedVirtualDisplayRunIds = dockedVirtualDisplayRunIds,
         conversationId = conversationIdText,
         idleActivityProvider = { conversation.idleSandboxActivity(resourceContext) },
+        dockedInWideStage = dockedInWideStage,
     )
     val scopedTimeline = timeline.map { step ->
         if (activeVirtualDisplayRun == null) step else step.copy(

@@ -175,6 +175,16 @@ internal data class FoldableShellContext(
 
 internal val LocalFoldableShellContext = staticCompositionLocalOf<FoldableShellContext?> { null }
 
+/**
+ * Lightweight process-local tracker reporting whether Personal Agent is currently displayed
+ * in an unfolded wide inline split-pane, so [app.amber.core.automation.display.PhoneDisplaySessionFactory]
+ * can pick the `720x1008` (`1:1.4`) docked virtual display size without coupling DI to Compose.
+ */
+object FoldableViewportTracker {
+    @Volatile
+    var isInlineSplitPane: Boolean? = null
+}
+
 @Composable
 internal fun rememberWindowShellLayout(): ShellLayout {
     val windowInfo = LocalWindowInfo.current
