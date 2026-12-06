@@ -525,6 +525,235 @@ class CrossDevicePhase2Test {
     }
 
     @Test
+    fun internalCreateDeviceCallNeverProjectsReceiptBubbleIntoChatTimeline() = runBlocking {
+        val remoteReplies = CopyOnWriteArrayList<Triple<String, String, String>>()
+        val sink = object : CloudDialogueTimelineSink by CloudDialogueTimelineSink.NoOp {
+            override fun scopedToHost(hostRole: GatewayEndpointRole) = this
+            override suspend fun appendRemoteAssistantReply(
+                conversationId: String,
+                deterministicKey: String,
+                sourceLabel: String,
+                text: String,
+                attachmentParts: List<UIMessagePart>,
+            ): Boolean {
+                remoteReplies += Triple(conversationId, sourceLabel, text)
+                return true
+            }
+        }
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0).apply {
+            fun route(path: String, json: String) {
+                createContext(path) { exchange ->
+                    exchange.requestBody.bufferedReader().readText()
+                    val bytes = json.toByteArray()
+                    exchange.sendResponseHeaders(200, bytes.size.toLong())
+                    exchange.responseBody.use { it.write(bytes) }
+                }
+            }
+            route("/v1/pair", """{"deviceId":"dev-android","token":"tok-cloud","gatewayId":"cloud","gatewayName":"Cloud"}""")
+            route("/v1/status", """{"gateway":{"id":"cloud","name":"Cloud"},"device":{"id":"dev-android","name":"Pixel"},"sessions":[]}""")
+            route("/v2/devices/x9u/calls", """{"callId":"call-internal-1","status":"accepted"}""")
+            start()
+        }
+        val root = createTempDirectory("internal-device-call-no-receipt").toFile()
+        val context = object : ContextWrapper(null) {
+            override fun getFilesDir(): File = root
+            override fun getNoBackupFilesDir(): File = root
+            override fun getCacheDir(): File = root
+            override fun getPackageName(): String = "app.amber.agent"
+        }
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val source = AtomicReference<MacGatewayClient>()
+        try {
+            val repo = MacGatewayRepository(
+                context = context,
+                appScope = scope,
+                timelineSink = sink,
+                secretStore = SecretStore(InMemorySecretBackend(), NoopSecretCipher()),
+                dataStore = PreferenceDataStoreFactory.create(scope = scope) { File(root, "prefs.preferences_pb") },
+                foregroundFlow = MutableStateFlow(true),
+                deviceToolConsentStore = InMemoryDeviceToolConsentStore(),
+                deviceToolDelegate = SystemAndroidDeviceToolDelegate(
+                    context,
+                    app.amber.feature.tools.SafeMediaSourceResolver(context, workspaceManager = null),
+                    virtualScreenBridgeProvider = { null },
+                ),
+                clientFactory = { connection, token ->
+                    MacGatewayClient(
+                        connection.addrs, connection.port, connection.fingerprint, token,
+                        scheme = "http", endpointRole = connection.role,
+                    ).also { if (connection.role == GatewayEndpointRole.CLOUD && token != null) source.set(it) }
+                },
+            )
+            repo.pair(MacGatewayPairingPayload(1, "cloud", "Cloud", listOf("127.0.0.1"), server.address.port, "fp", "sec", GatewayEndpointRole.CLOUD))
+            val generation = repo.connectionGeneration.value
+            val conversationId = Uuid.random().toString()
+
+            // Agent internal CrossDeviceTools call carrying conversationId must NOT be tracked as a composer Mac task.
+            val created = repo.createDeviceCall(
+                targetDeviceId = "x9u",
+                request = DeviceCallCreateRequest(
+                    tool = DeviceToolContract.TOOL_DEVICE_STATUS,
+                    arguments = JsonObject(emptyMap()),
+                    waitSeconds = 5,
+                    conversationId = conversationId,
+                ),
+                expectedGeneration = generation,
+            )
+            assertEquals("call-internal-1", created.callId)
+
+            val activeClient = checkNotNull(source.get())
+            // Structured JSON completion with originConversationId must never emit a fallback "已完成操作" bubble.
+            repo.handleStreamEvent(
+                activeClient,
+                CrossDeviceEventEnvelope(
+                    type = CrossDeviceEventType.DEVICE_CALL_COMPLETED,
+                    conversationId = conversationId,
+                    payload = buildJsonObject {
+                        put("callId", "call-internal-1")
+                        put("status", "completed")
+                        put("targetDeviceName", "OPPO Find X9 Ultra")
+                        put("result", buildJsonObject {
+                            put("batteryPercent", 88)
+                            put("keyguardLocked", false)
+                        })
+                    },
+                ),
+            )
+            // Untracked call with originConversationId must also be ignored.
+            repo.handleStreamEvent(
+                activeClient,
+                CrossDeviceEventEnvelope(
+                    type = CrossDeviceEventType.DEVICE_CALL_COMPLETED,
+                    conversationId = conversationId,
+                    payload = buildJsonObject {
+                        put("callId", "call-untracked-2")
+                        put("status", "completed")
+                        put("targetDeviceName", "OPPO Find X9 Ultra")
+                        put("result", buildJsonObject { put("woken", true) })
+                    },
+                ),
+            )
+            assertTrue(remoteReplies.isEmpty())
+        } finally {
+            scope.cancel()
+            server.stop(0)
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun composerMacTaskReceiptDefersWhileConversationIsGeneratingAndAppendsAfterIdle() = runBlocking {
+        val generating = MutableStateFlow(true)
+        val idleGate = CompletableDeferred<Unit>()
+        val replyAppended = CompletableDeferred<Unit>()
+        val remoteReplies = CopyOnWriteArrayList<Triple<String, String, String>>()
+        val sink = object : CloudDialogueTimelineSink by CloudDialogueTimelineSink.NoOp {
+            override fun scopedToHost(hostRole: GatewayEndpointRole) = this
+            override fun isConversationGenerating(conversationId: String): Boolean = generating.value
+            override suspend fun awaitConversationIdle(conversationId: String) {
+                idleGate.await()
+            }
+            override suspend fun appendRemoteAssistantReply(
+                conversationId: String,
+                deterministicKey: String,
+                sourceLabel: String,
+                text: String,
+                attachmentParts: List<UIMessagePart>,
+            ): Boolean {
+                remoteReplies += Triple(conversationId, sourceLabel, text)
+                replyAppended.complete(Unit)
+                return true
+            }
+        }
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0).apply {
+            fun route(path: String, json: String) {
+                createContext(path) { exchange ->
+                    exchange.requestBody.bufferedReader().readText()
+                    val bytes = json.toByteArray()
+                    exchange.sendResponseHeaders(200, bytes.size.toLong())
+                    exchange.responseBody.use { it.write(bytes) }
+                }
+            }
+            route("/v1/pair", """{"deviceId":"dev-android","token":"tok-cloud","gatewayId":"cloud","gatewayName":"Cloud"}""")
+            route("/v1/status", """{"gateway":{"id":"cloud","name":"Cloud"},"device":{"id":"dev-android","name":"Pixel"},"sessions":[]}""")
+            route("/v2/devices/capabilities", """{"devices":[{"deviceId":"mac-ready","deviceName":"Mac Studio","platform":"macos","live":true,"tools":["mac_run_task"],"consent":{"mac_run_task":true}}]}""")
+            route("/v2/devices/mac-ready/calls", """{"callId":"call-mac-defer-1","status":"accepted"}""")
+            start()
+        }
+        val root = createTempDirectory("composer-mac-defer-generating").toFile()
+        val context = object : ContextWrapper(null) {
+            override fun getFilesDir(): File = root
+            override fun getNoBackupFilesDir(): File = root
+            override fun getCacheDir(): File = root
+            override fun getPackageName(): String = "app.amber.agent"
+        }
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val source = AtomicReference<MacGatewayClient>()
+        try {
+            val repo = MacGatewayRepository(
+                context = context,
+                appScope = scope,
+                timelineSink = sink,
+                secretStore = SecretStore(InMemorySecretBackend(), NoopSecretCipher()),
+                dataStore = PreferenceDataStoreFactory.create(scope = scope) { File(root, "prefs.preferences_pb") },
+                foregroundFlow = MutableStateFlow(true),
+                deviceToolConsentStore = InMemoryDeviceToolConsentStore(),
+                deviceToolDelegate = SystemAndroidDeviceToolDelegate(
+                    context,
+                    app.amber.feature.tools.SafeMediaSourceResolver(context, workspaceManager = null),
+                    virtualScreenBridgeProvider = { null },
+                ),
+                clientFactory = { connection, token ->
+                    MacGatewayClient(
+                        connection.addrs, connection.port, connection.fingerprint, token,
+                        scheme = "http", endpointRole = connection.role,
+                    ).also { if (connection.role == GatewayEndpointRole.CLOUD && token != null) source.set(it) }
+                },
+            )
+            repo.pair(MacGatewayPairingPayload(1, "cloud", "Cloud", listOf("127.0.0.1"), server.address.port, "fp", "sec", GatewayEndpointRole.CLOUD))
+            val generation = repo.connectionGeneration.value
+            repo.listPairedDeviceCapabilities(generation)
+            val mac = checkNotNull(repo.onlineCloudMacDevice(requireTaskConsent = true))
+            val conversationId = Uuid.random().toString()
+
+            repo.sendComposerMacTask(
+                mac, conversationId, listOf(UIMessagePart.Text("整理周报")), Uuid.random().toString(), null, generation,
+            )
+
+            // SSE receipt arrives while local generation is active: must return promptly without injecting mid-turn.
+            withTimeout(2_000L) {
+                repo.handleStreamEvent(
+                    checkNotNull(source.get()),
+                    CrossDeviceEventEnvelope(
+                        type = CrossDeviceEventType.DEVICE_CALL_COMPLETED,
+                        conversationId = conversationId,
+                        payload = buildJsonObject {
+                            put("callId", "call-mac-defer-1")
+                            put("status", "completed")
+                            put("result", buildJsonObject { put("summary", "周报已整理完毕") })
+                        },
+                    ),
+                )
+            }
+            delay(100L)
+            assertTrue("Receipt must wait until active local generation completes", remoteReplies.isEmpty())
+
+            // Release local generation -> deferred composer Mac receipt flushes cleanly afterward.
+            generating.value = false
+            idleGate.complete(Unit)
+            withTimeout(3_000L) { replyAppended.await() }
+            val (owner, sourceLabel, body) = remoteReplies.single()
+            assertEquals(conversationId, owner)
+            assertEquals("Mac Studio", sourceLabel)
+            assertEquals("周报已整理完毕", body)
+        } finally {
+            scope.cancel()
+            server.stop(0)
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
     fun d6AllowsRemoteL3ApprovalWithForegroundBiometricHeadersAndBlocksWithout() = runBlocking {
         val capturedHeaders = CopyOnWriteArrayList<Map<String, String>>()
         val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)

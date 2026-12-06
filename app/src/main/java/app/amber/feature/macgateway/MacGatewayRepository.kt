@@ -531,6 +531,18 @@ class MacGatewayRepository(
     private var wave2ForegroundLoopJob: Job? = null
     private val deviceCallTargetsLock = Any()
     private val deviceCallTargets = LinkedHashMap<String, Pair<String, String>>()
+    private val deferredComposerMacRepliesLock = Any()
+    private val deferredComposerMacReplies = HashMap<String, LinkedHashMap<String, PendingComposerMacReply>>()
+    private val deferredComposerMacFlushJobs = HashMap<String, Job>()
+
+    private data class PendingComposerMacReply(
+        val source: MacGatewayClient,
+        val conversationId: String,
+        val deterministicKey: String,
+        val sourceLabel: String,
+        val text: String,
+        val attachmentParts: List<UIMessagePart>,
+    )
 
     private val cloudCoordinator: CloudDialogueCoordinator = CloudDialogueCoordinator(
         clientProvider = { activeClient() },
@@ -847,6 +859,12 @@ class MacGatewayRepository(
                     lastInboxSinceMs = 0L
                     _slotRelayItems.value = emptyList()
                     _slotCallReceipts.value = emptyList()
+                    synchronized(deviceCallTargetsLock) { deviceCallTargets.clear() }
+                    synchronized(deferredComposerMacRepliesLock) {
+                        deferredComposerMacReplies.clear()
+                        deferredComposerMacFlushJobs.values.forEach { it.cancel() }
+                        deferredComposerMacFlushJobs.clear()
+                    }
                     screenPeekRelayIds.value = emptySet()
                     activeScreenPeekTargets.value = emptyList()
                     _crossDeviceFeatures.value = CrossDeviceFeatureAvailability()
@@ -1700,16 +1718,6 @@ class MacGatewayRepository(
         return try {
             val response = activeClient.createDeviceCall(targetDeviceId, request)
             _crossDeviceFeatures.update { it.copy(deviceCallsSupported = true) }
-            val convId = request.conversationId?.trim()?.takeIf { it.isNotEmpty() }
-            if (convId != null && response.callId.isNotBlank()) {
-                val targetName = deviceToolLoopState.value.pairedDevices
-                    .firstOrNull { it.deviceId == targetDeviceId }
-                    ?.deviceName
-                    ?.trim()
-                    ?.takeIf { it.isNotEmpty() }
-                    ?: "其他设备"
-                rememberDeviceCallTarget(response.callId, convId, targetName)
-            }
             response
         } catch (auth: MacGatewayException.Unauthorized) {
             forget(activeClient, auth)
@@ -1851,7 +1859,6 @@ class MacGatewayRepository(
     private suspend fun projectComposerMacReceipt(
         source: MacGatewayClient,
         receipt: CrossDeviceCallReceipt,
-        originConversationId: String? = null,
     ): Unit =
         composerMacReceiptMutex.withLock {
             if (receipt.callId.isBlank() || client !== source) return
@@ -1859,7 +1866,11 @@ class MacGatewayRepository(
             val sink = timelineSink.scopedToHost(GatewayEndpointRole.MAC)
             val legacyCard = sink.findCrossDeviceCard("mac-task:$pairingId:${receipt.callId}")
             val tracked = resolveDeviceCallTarget(receipt.callId)
-            val conversationId = originConversationId ?: tracked?.first ?: legacyCard?.first ?: return
+            // Strict gate: only project receipts originating from the composer's explicit "交给 Mac" task
+            // (tracked via sendComposerMacTask) or a legacy mac-task card; never fall back to SSE
+            // originConversationId for internal CrossDeviceTools calls.
+            if (tracked == null && legacyCard == null) return
+            val conversationId = tracked?.first ?: legacyCard?.first ?: return
             val result = receipt.result as? JsonObject
             val acceptanceOnly = receipt.status == "accepted" ||
                 ((result?.get("accepted") as? JsonPrimitive)?.booleanOrNull == true &&
@@ -1896,16 +1907,95 @@ class MacGatewayRepository(
             } else {
                 proseText.orEmpty()
             }
-            // Spec §5.2 & user decision #3: write remote human-readable results directly as a normal
-            // attributed assistant message back into the originating conversation.
-            sink.appendRemoteAssistantReply(
+            val pending = PendingComposerMacReply(
+                source = source,
                 conversationId = conversationId,
                 deterministicKey = "device-call:${receipt.callId}",
                 sourceLabel = sourceLabel,
                 text = fallbackBody,
                 attachmentParts = localParts,
             )
+            val deferred = synchronized(deferredComposerMacRepliesLock) {
+                val hasPending = !deferredComposerMacReplies[conversationId].isNullOrEmpty()
+                if (sink.isConversationGenerating(conversationId) || hasPending) {
+                    val queue = deferredComposerMacReplies.getOrPut(conversationId) { LinkedHashMap() }
+                    queue[pending.deterministicKey] = pending
+                    scheduleDeferredComposerMacFlushLocked(conversationId)
+                    true
+                } else {
+                    false
+                }
+            }
+            if (!deferred) {
+                // Spec §5.2 & user decision #3: write remote human-readable results directly as a normal
+                // attributed assistant message back into the originating conversation.
+                sink.appendRemoteAssistantReply(
+                    conversationId = pending.conversationId,
+                    deterministicKey = pending.deterministicKey,
+                    sourceLabel = pending.sourceLabel,
+                    text = pending.text,
+                    attachmentParts = pending.attachmentParts,
+                )
+            }
         }
+
+    private fun scheduleDeferredComposerMacFlushLocked(conversationId: String) {
+        if (deferredComposerMacFlushJobs[conversationId]?.isActive == true) return
+        deferredComposerMacFlushJobs[conversationId] = backgroundScope.launch {
+            try {
+                val sink = timelineSink.scopedToHost(GatewayEndpointRole.MAC)
+                while (true) {
+                    if (sink.isConversationGenerating(conversationId)) {
+                        sink.awaitConversationIdle(conversationId)
+                        if (sink.isConversationGenerating(conversationId)) {
+                            delay(50L)
+                            continue
+                        }
+                    }
+                    val next = synchronized(deferredComposerMacRepliesLock) {
+                        val queue = deferredComposerMacReplies[conversationId]
+                        val firstKey = queue?.keys?.firstOrNull()
+                        if (firstKey == null) {
+                            deferredComposerMacReplies.remove(conversationId)
+                            null
+                        } else {
+                            queue[firstKey]
+                        }
+                    } ?: break
+
+                    if (sink.isConversationGenerating(conversationId)) continue
+
+                    composerMacReceiptMutex.withLock {
+                        if (client === next.source) {
+                            sink.appendRemoteAssistantReply(
+                                conversationId = next.conversationId,
+                                deterministicKey = next.deterministicKey,
+                                sourceLabel = next.sourceLabel,
+                                text = next.text,
+                                attachmentParts = next.attachmentParts,
+                            )
+                        }
+                    }
+                    synchronized(deferredComposerMacRepliesLock) {
+                        val queue = deferredComposerMacReplies[conversationId]
+                        queue?.remove(next.deterministicKey)
+                        if (queue.isNullOrEmpty()) {
+                            deferredComposerMacReplies.remove(conversationId)
+                        }
+                    }
+                }
+            } finally {
+                synchronized(deferredComposerMacRepliesLock) {
+                    if (deferredComposerMacReplies[conversationId].isNullOrEmpty()) {
+                        deferredComposerMacReplies.remove(conversationId)
+                    }
+                    if (deferredComposerMacFlushJobs[conversationId] === coroutineContext[Job]) {
+                        deferredComposerMacFlushJobs.remove(conversationId)
+                    }
+                }
+            }
+        }
+    }
 
     /**
      * Dispatches a single real-time SSE event received from `GET /v2/events/stream` (Phase 2 §2.2).
@@ -2030,7 +2120,7 @@ class MacGatewayRepository(
                     }
                     rebuildAggregatedWave2Inboxes()
                 }
-                projectComposerMacReceipt(sourceClient, receipt, envelope.conversationId)
+                projectComposerMacReceipt(sourceClient, receipt)
             }
 
             CrossDeviceEventType.DIALOGUE_EVENT -> {
@@ -3359,6 +3449,12 @@ class MacGatewayRepository(
                     lastInboxSinceMs = 0L
                     _slotRelayItems.value = emptyList()
                     _slotCallReceipts.value = emptyList()
+                    synchronized(deviceCallTargetsLock) { deviceCallTargets.clear() }
+                    synchronized(deferredComposerMacRepliesLock) {
+                        deferredComposerMacReplies.clear()
+                        deferredComposerMacFlushJobs.values.forEach { it.cancel() }
+                        deferredComposerMacFlushJobs.clear()
+                    }
                     screenPeekRelayIds.value = emptySet()
                     activeScreenPeekTargets.value = emptyList()
                     _crossDeviceFeatures.value = CrossDeviceFeatureAvailability()

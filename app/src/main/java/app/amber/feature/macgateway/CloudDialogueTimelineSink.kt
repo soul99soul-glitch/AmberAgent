@@ -38,6 +38,8 @@ interface CloudDialogueTimelineSink {
 
     suspend fun upsertCrossDeviceCard(conversationId: String, card: UIMessagePart.CrossDeviceCard) = Unit
     suspend fun findCrossDeviceCard(cardId: String): Pair<String, UIMessagePart.CrossDeviceCard>? = null
+    fun isConversationGenerating(conversationId: String): Boolean = false
+    suspend fun awaitConversationIdle(conversationId: String) = Unit
     suspend fun appendRemoteAssistantReply(
         conversationId: String,
         deterministicKey: String,
@@ -271,6 +273,19 @@ class ConversationStoreCloudDialogueSink(
 
     override suspend fun findCrossDeviceCard(cardId: String): Pair<String, UIMessagePart.CrossDeviceCard>? =
         conversationStore.findCrossDeviceCard(cardId)?.let { (id, card) -> id.toString() to card }
+
+    override fun isConversationGenerating(conversationId: String): Boolean {
+        val uuid = runCatching { Uuid.parse(conversationId) }.getOrNull() ?: return false
+        return conversationStore.sessionOrNull(uuid)?.isGenerating == true
+    }
+
+    override suspend fun awaitConversationIdle(conversationId: String) {
+        val uuid = runCatching { Uuid.parse(conversationId) }.getOrNull() ?: return
+        while (true) {
+            val job = conversationStore.sessionOrNull(uuid)?.getJob()?.takeIf { it.isActive } ?: break
+            job.join()
+        }
+    }
 
     override suspend fun appendRemoteAssistantReply(
         conversationId: String,
