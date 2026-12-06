@@ -70,6 +70,7 @@ import androidx.compose.ui.unit.sp
 import app.amber.agent.R
 import app.amber.feature.bot.SpecialistBot
 import app.amber.feature.bot.SpecialistBotStore
+import app.amber.feature.prompts.PersonaAvatarRuntimeState
 import app.amber.feature.ui.adaptive.ChatStageState
 import app.amber.feature.ui.adaptive.PersonaStageTab
 import app.amber.feature.ui.adaptive.StageArtifactSubKind
@@ -105,6 +106,9 @@ internal data class PersonaStageHeroInfo(
     val isLiveReady: Boolean,
     val generating: Boolean,
     val activeSpecialistBot: SpecialistBot? = null,
+    val runtimeState: PersonaAvatarRuntimeState =
+        if (generating) PersonaAvatarRuntimeState.WORKING else PersonaAvatarRuntimeState.IDLE,
+    val occluded: Boolean = false,
 )
 
 /**
@@ -640,6 +644,8 @@ private fun PersonaAvatarHero(
                         AmberPersonaMedallion(
                             diameter = 92.dp,
                             generating = heroInfo.generating,
+                            runtimeState = heroInfo.runtimeState,
+                            occluded = heroInfo.occluded,
                         )
                     }
                 }

@@ -86,6 +86,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import app.amber.agent.R
 import app.amber.feature.bot.SpecialistBot
+import app.amber.feature.prompts.PersonaAvatarRuntimeState
 import app.amber.feature.ui.components.ds.AmberGlassRole
 import app.amber.feature.ui.components.ds.amberGlass
 import app.amber.feature.ui.pages.chat.ShelfItemKind
@@ -158,6 +159,9 @@ fun PersonalAgentTopChrome(
     readingWidthDp: Int = 0,
     conversationOffsetXPx: () -> Float = { 0f },
     trailingEndInsetPx: () -> Float = { 0f },
+    personaRuntimeState: PersonaAvatarRuntimeState =
+        if (generating) PersonaAvatarRuntimeState.WORKING else PersonaAvatarRuntimeState.IDLE,
+    medallionOccluded: Boolean = false,
 ) {
     val tokens = LocalAmberTokens.current
     val density = LocalDensity.current
@@ -312,6 +316,8 @@ fun PersonalAgentTopChrome(
                                 diameter = 40.dp,
                                 generating = generating,
                                 interactionSource = medallionInteraction,
+                                runtimeState = personaRuntimeState,
+                                occluded = medallionOccluded,
                             )
                         }
                     }
@@ -383,6 +389,8 @@ fun PersonalAgentTopChrome(
                             diameter = 70.dp,
                             generating = generating,
                             interactionSource = medallionInteraction,
+                            runtimeState = personaRuntimeState,
+                            occluded = medallionOccluded,
                         )
                     }
                 }
