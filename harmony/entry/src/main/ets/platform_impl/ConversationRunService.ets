@@ -23,7 +23,7 @@ import {
   dequeueNextPendingUserMessage, preparePendingMessageForDispatch, convertSteerToFollowup,
   loadPendingQueue, persistPendingQueue, persistPendingQueueWithEvent, recordPendingQueueEvent,
   invalidateCompacts, AgentToolActivityStore, applyUserInputRegexes, jevUnverifiedChanges, jevCompletionBindingMatches,
-  collectPendingVoiceInteractions, buildHandoffAutoGreetPrompt, humanToolTitle,
+  collectPendingVoiceInteractions, buildHandoffAutoGreetPrompt, humanToolTitle, getReturnResultTimingGate,
 } from '@amber/chat-domain';
 import type { ChatRuntime, ChatProviderChoice, TaskPrompts } from '../di/ChatRuntimeContracts.ets';
 import type { ConversationRunStorage, ConversationRunExecution } from './ConversationRunPorts.ets';
@@ -382,6 +382,7 @@ export class ConversationRunService {
       this.drainHandoffOpen(session);
       this.drainRoundtrips(session);
     }
+    getReturnResultTimingGate().flushAllIdle();
   }
 
   private readonly sessions: Map<string, ConversationSession> = new Map<string, ConversationSession>();
@@ -418,6 +419,9 @@ export class ConversationRunService {
     this.drainWakeups(session);
     this.drainHandoffOpen(session);
     this.drainRoundtrips(session);
+    if (!this.isBusy(session.id) && session.pendingWrites === 0 && session.pendingQueueWrites === 0) {
+      getReturnResultTimingGate().notifyConversationIdle(session.id);
+    }
     if (session.record === null && session.newConversation === null && !session.drainActive && !session.appendActive && session.queue.length === 0
       && session.pendingWrites === 0 && session.pendingQueueWrites === 0 && session.wakeupReports.length === 0
       && session.pendingHandoffOpen === null && session.pendingRoundtrips.length === 0
@@ -608,7 +612,11 @@ export class ConversationRunService {
       session.pendingRoundtrips = [];
       this.clearCompletion(session);
     }
-    if (session === undefined) { cancelNativePluginJsConversation(conversationId); return; }
+    if (session === undefined) {
+      cancelNativePluginJsConversation(conversationId);
+      getReturnResultTimingGate().clearConversationRevealState(conversationId);
+      return;
+    }
     if (this.isBusy(conversationId) || session.pendingWrites > 0 || session.pendingQueueWrites > 0) {
       throw new Error('该会话仍在运行或保存，请稍后删除');
     }
@@ -617,6 +625,7 @@ export class ConversationRunService {
     session.state = emptySnapshot(conversationId); session.state.conversationDeleted = true;
     this.emit(session);
     this.sessions.delete(conversationId);
+    getReturnResultTimingGate().clearConversationRevealState(conversationId);
   }
   seedNewConversation(conversation: Conversation): void {
     const session: ConversationSession = this.session(conversation.id);

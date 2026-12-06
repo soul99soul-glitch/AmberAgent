@@ -3,7 +3,7 @@ import { inputMethod } from '@kit.IMEKit';
 import { vibrator } from '@kit.SensorServiceKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import type { Conversation, MessageNode, UIMessage, UIMessagePart, ConversationRepository, CompactStore, ConversationRecapService, DeepReadOpenEvent, PendingUserMessage, DisplaySetting, JevCompletionNotice, ConversationRecap, ConversationRecapNode, RecapState, MessageChunk, OpenAIChatApi, ProviderSetting, ConversationTimelineLoadState } from '@amber/chat-domain';
-import { currentMessages, runAutoTitle, makeUserMessage, makeTextGenerationParams, toChatModel, toText, patchConversation, selectMessageBranch, makeDisplaySetting, projectRecap, recapEligible, recapIsStale, nodeCurrentMessage, type KernelPhase } from '@amber/chat-domain';
+import { currentMessages, runAutoTitle, makeUserMessage, makeTextGenerationParams, toChatModel, toText, patchConversation, selectMessageBranch, makeDisplaySetting, projectRecap, recapEligible, recapIsStale, nodeCurrentMessage, getReturnResultTimingGate, hasPendingParagraphBubbleReveal, type KernelPhase } from '@amber/chat-domain';
 import type { ChatProviderChoice, TaskPrompts } from '../../di/ChatRuntimeContracts.ets';
 import type { ConversationRunService, ConversationRunSnapshot, ConversationRunHandle, ConversationRunCommand, ConversationRegenerateCommand, ConversationResumeCommand } from '../ConversationRunService.ets';
 import { beginConversationRun, conversationRestoreVersion } from '../ConversationRunGuard.ets';
@@ -11,6 +11,14 @@ import { StreamingFrameRate } from '../../components/StreamingFrameRate.ets';
 import { chatCompactionErrorText, invalidateChatConversationCompacts } from './ChatCompactionSupport.ets';
 const HILOG_DOMAIN: number = 0x0001;
 const HILOG_TAG: string = 'DeepRead.ChatPage';
+
+const isReduceMotionEnabled = (): boolean => {
+  try {
+    return AppStorage.get<boolean>('reduceMotion') === true;
+  } catch (_e) {
+    return false;
+  }
+};
 export interface ChatPresentationPorts {
   repository: ConversationRepository;
   runService: ConversationRunService;
@@ -102,7 +110,13 @@ export class ChatConversationPresentation {
   show(): void { this.pageVisible = true; this.syncStreamingFrameRate(); }
   hide(): void { this.pageVisible = false; this.closeRecap(); this.detachConversationRun(); this.syncStreamingFrameRate(); }
   dispose(): void { this.hide(); this.pageAlive = false; if (this.runConversationId.length > 0) this.deps.runService.discardNewConversation(this.runConversationId); }
-  setAppBackgrounded(backgrounded: boolean): void { this.appBackgrounded = backgrounded; this.syncStreamingFrameRate(); }
+  setAppBackgrounded(backgrounded: boolean): void {
+    this.appBackgrounded = backgrounded;
+    if (backgrounded && this.runConversationId.length > 0) {
+      getReturnResultTimingGate().clearConversationRevealState(this.runConversationId);
+    }
+    this.syncStreamingFrameRate();
+  }
   syncStreamingFrameRate(): void { this.streamingFrameRate.update(this.pageVisible && !this.appBackgrounded && this.sending); }
 
   serviceOwnsConversation(id: string): boolean {
@@ -111,6 +125,9 @@ export class ChatConversationPresentation {
   }
 
   detachConversationRun(): void {
+    if (this.runConversationId.length > 0) {
+      getReturnResultTimingGate().clearConversationRevealState(this.runConversationId);
+    }
     this.unsubscribeRecap?.(); this.unsubscribeRecap = null;
     this.unsubscribeRun?.(); this.unsubscribeRun = null;
     this.unsubscribeRunning?.(); this.unsubscribeRunning = null;
@@ -235,6 +252,11 @@ export class ChatConversationPresentation {
     // Text growth has onTextGrow; reasoning/tool updates have no such callback and follow here.
     if (snapshot.sending && (timelineChanged || tailStructureChanged)) this.deps.followStreamingUpdate();
     if (settle && wasSending && !snapshot.sending && oldRunId === snapshot.runId) {
+      if (this.pageVisible && !this.appBackgrounded && this.displaySettings.paragraphBubbleMode
+        && !isReduceMotionEnabled()
+        && hasPendingParagraphBubbleReveal(full, this.displaySettings.enableGenerativeWidgets)) {
+        getReturnResultTimingGate().beginPendingRevealHandoff(snapshot.conversationId);
+      }
       this.deps.handleGenerateEnd();
       if (snapshot.phase === 'completed') this.fireGenerationHaptic();
       this.deps.settleScroll();

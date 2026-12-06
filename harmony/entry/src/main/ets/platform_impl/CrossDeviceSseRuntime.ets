@@ -17,6 +17,7 @@ import type {
   DualSlotGatewayConfig,
   KeyValueStore,
   RawConversationHandoffItem,
+  ReturnResultDeliveryStatus,
 } from '@amber/chat-domain';
 import {
   SSE_IDLE_TIMEOUT_MS,
@@ -49,8 +50,8 @@ import {
   updateCachedOnlineDevicePresence,
 } from './CrossDeviceWave2Runtime.ets';
 import {
-  applyIncomingReturnResultHandoff,
   autoAcceptIncomingHandoff,
+  handleIncomingReturnResultHandoff,
   persistCloudDeviceCallReceipt,
 } from './CrossDeviceToolsRuntime.ets';
 import { getCrossDeviceContinuityRuntime } from './CrossDeviceContinuityRuntime.ets';
@@ -401,7 +402,8 @@ class CrossDeviceSseRuntimeController {
         item.gatewayId = conn.gatewayId;
         item.pairedDeviceId = conn.deviceId;
         if (item.kind === 'return_result') {
-          if (!await applyIncomingReturnResultHandoff(item, store)) throw new Error('接力结果尚未保存');
+          const status: ReturnResultDeliveryStatus = await handleIncomingReturnResultHandoff(item, store);
+          if (status === 'failed') throw new Error('接力结果尚未保存');
         } else {
           await autoAcceptIncomingHandoff(item, store);
         }

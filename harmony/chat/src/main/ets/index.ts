@@ -2112,3 +2112,12 @@ export type {
   CrossDeviceDeepLinkKind, CrossDeviceDeepLinkTarget, MacMigrationStatus,
   SseSyncHintPayload, SseDialogueProcessPayload,
 } from './chat/cross_device_events.ts';
+
+export {
+  DEFAULT_REVEAL_HANDOFF_TIMEOUT_MS, DEFAULT_BUBBLE_REVEAL_SAFETY_MS,
+  returnResultDedupKey, hasPendingParagraphBubbleReveal,
+  ReturnResultTimingGateController, getReturnResultTimingGate,
+} from './chat/return_result_timing_gate.ts';
+export type {
+  ReturnResultDeliveryStatus, ReturnResultBusyChecker, ReturnResultApplier,
+} from './chat/return_result_timing_gate.ts';

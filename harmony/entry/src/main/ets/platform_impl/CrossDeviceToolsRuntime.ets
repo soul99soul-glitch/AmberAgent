@@ -47,6 +47,7 @@ import type {
   KeyValueStore,
   PendingConversationContinuity,
   PendingRoundtripReply,
+  ReturnResultDeliveryStatus,
   UIMessage,
   UIMessagePart,
   PosixWorkspaceManager,
@@ -64,6 +65,7 @@ import {
   extractHandoffOriginFromConversation,
   extractMessagesAfterHandoffOrigin,
   findOnlineCloudMacDevice,
+  getReturnResultTimingGate,
   isScreenCaptureTool,
   makeCheckpointContinuityId,
   makeConversation,
@@ -1001,7 +1003,8 @@ export const continueHandoffInConversation = async (
   assistantId?: string,
 ): Promise<AcceptHandoffConversationResult> => {
   if (item.kind === 'return_result') {
-    return { ok: await applyIncomingReturnResultHandoff(item, kv), conversationId: item.targetConversationId };
+    const status: ReturnResultDeliveryStatus = await handleIncomingReturnResultHandoff(item, kv);
+    return { ok: status !== 'failed', conversationId: item.targetConversationId };
   }
   if (item.autoReturn === true) {
     return await ingestCrossDeviceRoundtripHandoff(item, kv, targetConversationId, assistantId);
@@ -1462,6 +1465,31 @@ export const applyIncomingReturnResultHandoff = async (
   if (saved === null && !alreadyExists && !conversationHasMessageId(destination, replyId)) return false;
   await dismissIncomingHandoff(item, kv);
   return true;
+};
+
+const isConversationBusyForReturnResult = (conversationId: string): boolean => {
+  try {
+    return resolveConversationRunService().isBusy(conversationId);
+  } catch (_e) {
+    return false;
+  }
+};
+
+const ensureReturnResultTimingGateConfigured = (): void => {
+  getReturnResultTimingGate().configure(isConversationBusyForReturnResult, applyIncomingReturnResultHandoff);
+};
+
+/**
+ * 跨端 return_result 统一入口（带时序闸门）：
+ * 目标对话忙或整段气泡揭示未结束时仅内存 FIFO 暂存（不落盘、不 ACK）；
+ * 目标对话空闲则立即落盘并 ACK，或由终态/揭示结束自动按 FIFO 冲刷。
+ */
+export const handleIncomingReturnResultHandoff = async (
+  item: ConversationHandoffItem,
+  kv: KeyValueStore,
+): Promise<ReturnResultDeliveryStatus> => {
+  ensureReturnResultTimingGateConfigured();
+  return await getReturnResultTimingGate().deliverOrQueue(item, kv);
 };
 
 export const downloadHandoffAttachments = async (
@@ -2111,12 +2139,14 @@ export const createEntryCrossDeviceTools = (ctx: CrossDeviceToolsContext): Agent
 };
 
 // 注册全局显式接力自动进入与结果回传处理器，确保在其他页面或后台回前台时也能无需刷新自动落入当前对话
+ensureReturnResultTimingGateConfigured();
 registerIncomingHandoffHandlers(
   async (item: ConversationHandoffItem, kv: KeyValueStore): Promise<void> => {
     await autoAcceptIncomingHandoff(item, kv);
   },
   async (item: ConversationHandoffItem, kv: KeyValueStore): Promise<void> => {
-    if (!await applyIncomingReturnResultHandoff(item, kv)) throw new Error('接力结果尚未保存');
+    const status: ReturnResultDeliveryStatus = await handleIncomingReturnResultHandoff(item, kv);
+    if (status === 'failed') throw new Error('接力结果尚未保存');
   },
 );
 registerCrossDeviceRoundtripTerminalHandler(

@@ -9,7 +9,7 @@ import type {
 import {
   ASK_USER_TOOL_NAME, buildAskUserAnswerPayload, groupMessageParts, mightContainMiniApp,
   miniAppStatusProjection, parseAskUserQuestions, parseIncomingDeviceSourceName, streamToolIndex, stripInternalCloudMessageSuffix,
-  isProcessScreenshot, isProcessScreenCard, isToolScreenFileCard, readHandoffCardPayload,
+  isProcessScreenshot, isProcessScreenCard, isToolScreenFileCard, readHandoffCardPayload, getReturnResultTimingGate,
 } from '@amber/chat-domain';
 import type { UIMessagePartCrossDeviceCard } from '@amber/chat-domain';
 import { CrossDeviceCardView, type CrossDeviceCardAction } from './CrossDeviceCardView.ets';
@@ -130,18 +130,32 @@ struct ParagraphBubbleCard {
   @Prop showLineNumbers: boolean = false;
   @Prop streamKey: string = '';
   @Prop animateReveal: boolean = false;
+  @Prop conversationId: string = '';
+  @Prop trackRevealForTimingGate: boolean = false;
   onVisibleGrow: () => void = (): void => {};
 
   @State private revealOpacity: number = 1;
   @State private revealOffsetY: number = 0;
   @State private revealScale: number = 1;
   private revealTimer: number = -1;
+  private revealLeaseId: number = 0;
+
+  private finishRevealLease(): void {
+    if (this.revealLeaseId > 0 && this.conversationId.length > 0) {
+      const leaseId: number = this.revealLeaseId;
+      this.revealLeaseId = 0;
+      getReturnResultTimingGate().endBubbleReveal(this.conversationId, leaseId);
+    }
+  }
 
   aboutToAppear(): void {
     if (this.animateReveal && !this.reduceMotion) {
       this.revealOpacity = 0;
       this.revealOffsetY = 16;
       this.revealScale = 0.97;
+      if (this.trackRevealForTimingGate && this.conversationId.length > 0) {
+        this.revealLeaseId = getReturnResultTimingGate().beginBubbleReveal(this.conversationId);
+      }
     } else {
       this.revealOpacity = 1;
       this.revealOffsetY = 0;
@@ -154,6 +168,7 @@ struct ParagraphBubbleCard {
       clearTimeout(this.revealTimer);
       this.revealTimer = -1;
     }
+    this.finishRevealLease();
   }
 
   build(): void {
@@ -184,12 +199,19 @@ struct ParagraphBubbleCard {
     .translate({ y: this.revealOffsetY })
     .scale({ x: this.revealScale, y: this.revealScale, centerX: '0%', centerY: '50%' })
     .onAppear((): void => {
-      if (!this.animateReveal || this.reduceMotion) return;
+      if (!this.animateReveal || this.reduceMotion) {
+        this.finishRevealLease();
+        return;
+      }
       if (this.revealTimer !== -1) clearTimeout(this.revealTimer);
       // 延迟一帧确保首帧 opacity=0 已提交到合成器，再执行 520ms 柔和淡入上浮
       this.revealTimer = setTimeout((): void => {
         this.revealTimer = -1;
-        this.getUIContext().animateTo({ duration: 520, curve: Curve.EaseOut }, (): void => {
+        this.getUIContext().animateTo({
+          duration: 520,
+          curve: Curve.EaseOut,
+          onFinish: (): void => { this.finishRevealLease(); },
+        }, (): void => {
           this.revealOpacity = 1;
           this.revealOffsetY = 0;
           this.revealScale = 1;
@@ -966,6 +988,9 @@ export struct AgentMessageRow {
             showLineNumbers: this.showLineNumbers,
             streamKey: `${this.streamKeyTag}${this.message.id}#${partIndex}#p${pi}`,
             animateReveal: this.streaming || this.sawStream || this.animateEntrance,
+            conversationId: this.smartUiConversationId,
+            trackRevealForTimingGate: (this.streaming || this.sawStream || this.animateEntrance)
+              && !this.message.id.startsWith('xdev-return-'),
             onVisibleGrow: (): void => { this.onTextGrow(); },
           })
         }, (_para: string, pi: number): string => `${this.message.id}-${partIndex}-p-${pi}`)

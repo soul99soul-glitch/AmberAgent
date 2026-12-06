@@ -33,7 +33,7 @@ import type {
   VisionModelHealth, VisionProbeDeps, ProviderModel, ProviderSetting, SandboxActivityUiState,
   InteractiveTurnRunResult, ChatTimelineRow, SmartUiDocument, SmartUiDraftSource, SmartUiScalar,
   SmartUiStateValue, ChatEpisodeLedger, ChatEpisodeRecord, MessageReplyTo, ComposerReplyDraft, SpecialistBot,
-  VoiceCallCardModel, VoiceCallRecapResult, VoiceHostAvailability,
+  VoiceCallCardModel, VoiceCallRecapResult, VoiceHostAvailability, ReturnResultDeliveryStatus,
 } from '@amber/chat-domain';
 import {
   currentMessages, makeConversation, newId, seedConversationWithPresets, nodeCurrentMessage,
@@ -244,10 +244,10 @@ import {
   resolveVoiceRemotePendingApproval,
 } from '../platform_impl/voice/VoiceCallHostWiring.ets';
 import {
-  applyIncomingReturnResultHandoff,
   autoAcceptIncomingHandoff,
   continueCheckpointInConversation,
   continueHandoffInConversation,
+  handleIncomingReturnResultHandoff,
   refreshPendingCrossDeviceDelegations,
   sendStoredConversationHandoff,
   persistCloudDeviceCallReceipt,
@@ -1094,7 +1094,7 @@ struct ChatPage {
       item.pairedDeviceId = cloud.deviceId;
       if (item.kind === 'return_result') {
         await crossDeviceInboxTail;
-        await applyIncomingReturnResultHandoff(item, kv);
+        await handleIncomingReturnResultHandoff(item, kv);
         return;
       }
       // 第一条验收：显式接力自动进入当前对话并主动接话一次，不再往时间线插入待接续大卡
@@ -1256,8 +1256,9 @@ struct ChatPage {
         if (!current()) return;
         const h: ConversationHandoffItem = res.handoffs[i];
         if (h.kind === 'return_result') {
-          const handled = await applyIncomingReturnResultHandoff(h, kv).catch((): boolean => false);
-          if (!handled) unappliedHandoff = true;
+          const status: ReturnResultDeliveryStatus = await handleIncomingReturnResultHandoff(h, kv)
+            .catch((): ReturnResultDeliveryStatus => 'failed');
+          if (status !== 'applied') unappliedHandoff = true;
           continue;
         }
         // 第一条验收：轮询降级发现的新显式接力也自动进入当前对话并触发 Agent 主动接话一次，不再插待接续大卡

@@ -739,6 +739,7 @@ test('SSE waits for reset reconciliation, persists the new cursor, and stops on 
     if (id === './CrossDeviceToolsRuntime.ets') return {
       autoAcceptIncomingHandoff: async (item) => { autoAccepted.push(item.id); return { ok: true }; },
       applyIncomingReturnResultHandoff: async () => true,
+      handleIncomingReturnResultHandoff: async () => 'applied',
       persistCloudDeviceCallReceipt: async () => {},
     };
     if (['./CrossDeviceWave2Runtime.ets', './AgentSoulSync.ets', './MemorySync.ets'].includes(id)) return {};
