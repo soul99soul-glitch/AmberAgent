@@ -28,6 +28,7 @@ import androidx.compose.material3.ProvideTextStyle
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
@@ -75,12 +76,14 @@ import com.composables.icons.lucide.Music
 import app.amber.agent.R
 import app.amber.agent.Screen
 import app.amber.core.model.AssistantRegex
+import app.amber.core.service.ConversationPresentationRevealTracker
 import app.amber.core.settings.ReplyDeliveryMode
 import app.amber.core.ai.generative.GenerativeWidgetCopy
 import app.amber.core.ai.generative.GenerativeWidgetParser
 import app.amber.feature.ui.components.media.ChatVideoCard
 import app.amber.feature.ui.components.media.ChatAudioPlaybackDialog
 import app.amber.feature.ui.components.richtext.GlobalSegmentedBlockEntranceRegistry
+import app.amber.feature.ui.components.richtext.LocalConversationPresentationReveal
 import app.amber.feature.ui.components.richtext.MarkdownBlock
 import app.amber.feature.ui.components.richtext.SegmentedBlockEntranceScope
 import app.amber.feature.ui.components.richtext.StreamingSingleTextMarkdown
@@ -94,6 +97,7 @@ import app.amber.feature.ui.context.LocalNavController
 import app.amber.feature.ui.context.LocalSettings
 import app.amber.feature.ui.theme.LocalAmberTokens
 import app.amber.feature.ui.pages.miniapp.components.MiniAppChatCard
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.time.Duration.Companion.milliseconds
 
 /**
@@ -1123,48 +1127,68 @@ internal fun Modifier.assistantBubbleEntrance(
     staggerIndex: Int = 0,
 ): Modifier = composed {
     if (!animate) return@composed this
+    val revealHost = LocalConversationPresentationReveal.current
     val context = LocalContext.current
     val reduceMotion = remember(context) { UIGenerationMotion.isReduceMotionEnabled(context) }
     val alphaProgress = remember { Animatable(0f) }
     val motionProgress = remember { Animatable(if (reduceMotion) 1f else 0f) }
+    var entranceFinished by remember { mutableStateOf(false) }
+    val activeLease = remember { AtomicReference<ConversationPresentationRevealTracker.Lease?>(null) }
+    DisposableEffect(revealHost, entranceFinished) {
+        val lease = if (!entranceFinished) {
+            revealHost?.tracker?.acquireReveal(revealHost.conversationId)
+        } else {
+            null
+        }
+        activeLease.getAndSet(lease)?.release()
+        onDispose {
+            activeLease.compareAndSet(lease, null)
+            lease?.release()
+        }
+    }
     LaunchedEffect(Unit) {
-        if (alphaProgress.value < 1f || motionProgress.value < 1f) {
-            withFrameNanos { }
-            val delayMs = if (reduceMotion) 0 else computeAssistantBubbleEntranceDelayMs(staggerIndex)
-            if (delayMs > 0) {
-                delay(delayMs.toLong())
-            }
-            if (reduceMotion) {
-                alphaProgress.animateTo(
-                    targetValue = 1f,
-                    animationSpec = tween(
-                        durationMillis = AssistantBubbleEntranceReducedAlphaDurationMs,
-                        easing = AssistantBubbleEntranceAlphaEasing,
-                    ),
-                )
-            } else {
-                coroutineScope {
-                    launch {
-                        alphaProgress.animateTo(
-                            targetValue = 1f,
-                            animationSpec = tween(
-                                durationMillis = AssistantBubbleEntranceAlphaDurationMs,
-                                easing = AssistantBubbleEntranceAlphaEasing,
-                            ),
-                        )
-                    }
-                    launch {
-                        motionProgress.animateTo(
-                            targetValue = 1f,
-                            animationSpec = spring(
-                                dampingRatio = AssistantBubbleEntranceSpringDampingRatio,
-                                stiffness = AssistantBubbleEntranceSpringStiffness,
-                                visibilityThreshold = AssistantBubbleEntranceSpringVisibilityThreshold,
-                            ),
-                        )
+        try {
+            if (alphaProgress.value < 1f || motionProgress.value < 1f) {
+                withFrameNanos { }
+                val delayMs = if (reduceMotion) 0 else computeAssistantBubbleEntranceDelayMs(staggerIndex)
+                if (delayMs > 0) {
+                    delay(delayMs.toLong())
+                }
+                if (reduceMotion) {
+                    alphaProgress.animateTo(
+                        targetValue = 1f,
+                        animationSpec = tween(
+                            durationMillis = AssistantBubbleEntranceReducedAlphaDurationMs,
+                            easing = AssistantBubbleEntranceAlphaEasing,
+                        ),
+                    )
+                } else {
+                    coroutineScope {
+                        launch {
+                            alphaProgress.animateTo(
+                                targetValue = 1f,
+                                animationSpec = tween(
+                                    durationMillis = AssistantBubbleEntranceAlphaDurationMs,
+                                    easing = AssistantBubbleEntranceAlphaEasing,
+                                ),
+                            )
+                        }
+                        launch {
+                            motionProgress.animateTo(
+                                targetValue = 1f,
+                                animationSpec = spring(
+                                    dampingRatio = AssistantBubbleEntranceSpringDampingRatio,
+                                    stiffness = AssistantBubbleEntranceSpringStiffness,
+                                    visibilityThreshold = AssistantBubbleEntranceSpringVisibilityThreshold,
+                                ),
+                            )
+                        }
                     }
                 }
             }
+        } finally {
+            entranceFinished = true
+            activeLease.getAndSet(null)?.release()
         }
     }
     this.graphicsLayer {

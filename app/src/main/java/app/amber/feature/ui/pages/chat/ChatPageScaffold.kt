@@ -626,10 +626,41 @@ internal fun ChatPageScaffold(
     val filesManager: app.amber.core.files.FilesManager = koinInject()
     val crossDeviceTools: app.amber.feature.tools.CrossDeviceTools = koinInject()
     val handoffCoordinator: app.amber.feature.macgateway.CrossDeviceHandoffCoordinator = koinInject()
+    val presentationRevealTracker: app.amber.core.service.ConversationPresentationRevealTracker = koinInject()
     LaunchedEffect(conversation.id) {
         handoffCoordinator.setActiveConversation(conversation.id)
     }
     val activityLifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(activityLifecycleOwner, presentationRevealTracker, conversation.id) {
+        var mountLease: app.amber.core.service.ConversationPresentationRevealTracker.Lease? =
+            if (activityLifecycleOwner.lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED)) {
+                presentationRevealTracker.acquireMount(conversation.id)
+            } else {
+                null
+            }
+        val mountObserver = androidx.lifecycle.LifecycleEventObserver { _, event ->
+            when (event) {
+                androidx.lifecycle.Lifecycle.Event.ON_START -> {
+                    if (mountLease == null) {
+                        mountLease = presentationRevealTracker.acquireMount(conversation.id)
+                    }
+                }
+                androidx.lifecycle.Lifecycle.Event.ON_STOP -> {
+                    mountLease?.release()
+                    mountLease = null
+                    presentationRevealTracker.clearReveals(conversation.id)
+                }
+                else -> Unit
+            }
+        }
+        activityLifecycleOwner.lifecycle.addObserver(mountObserver)
+        onDispose {
+            activityLifecycleOwner.lifecycle.removeObserver(mountObserver)
+            mountLease?.release()
+            mountLease = null
+            presentationRevealTracker.clearReveals(conversation.id)
+        }
+    }
     // L2 15-20s Return Dew: detect fresh screenshot or high-intent clipboard text/URL on foreground return.
     DisposableEffect(activityLifecycleOwner, context, conversation.id) {
         var wasBackgrounded = false
@@ -1495,12 +1526,20 @@ internal fun ChatPageScaffold(
         )
     }
 
+    val presentationRevealHost = remember(conversation.id, presentationRevealTracker) {
+        app.amber.feature.ui.components.richtext.ConversationPresentationRevealHost(
+            conversationId = conversation.id,
+            tracker = presentationRevealTracker,
+        )
+    }
+
     CompositionLocalProvider(
         LocalTimelineHighlight provides timelineHighlight,
         LocalChatSendStage provides sendStage,
         app.amber.feature.ui.adaptive.LocalFoldableShellContext provides foldableShellContext,
         app.amber.feature.ui.components.message.LocalChatMessageInteraction provides messageInteraction,
         app.amber.feature.ui.components.message.LocalCrossDeviceCardActions provides crossDeviceCardActions,
+        app.amber.feature.ui.components.richtext.LocalConversationPresentationReveal provides presentationRevealHost,
     ) {
         Box(
             modifier = Modifier

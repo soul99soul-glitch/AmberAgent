@@ -13,6 +13,7 @@ import app.amber.ai.ui.UIMessageAnnotation
 import app.amber.ai.ui.UIMessagePart
 import app.amber.core.model.toMessageNode
 import app.amber.core.service.ChatService
+import app.amber.core.service.ConversationPresentationRevealTracker
 import app.amber.core.service.ConversationStore
 import app.amber.core.service.DialogueNodeAppendResult
 import app.amber.core.utils.ChatSendTransitionTracker
@@ -27,7 +28,9 @@ import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.uuid.Uuid
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.combine
@@ -57,11 +60,46 @@ class CrossDeviceHandoffCoordinator(
     private val returnRetryDelaysMs: List<Long> = DEFAULT_RETURN_RETRY_DELAYS_MS,
     private val localDeviceNameProvider: () -> String = { Build.MODEL?.takeIf { it.isNotBlank() } ?: "Android" },
     private val triggerRoundtripReplyOverride: ((Uuid, String) -> Boolean)? = null,
+    private val revealTracker: ConversationPresentationRevealTracker = ConversationPresentationRevealTracker(),
+    private val postGenerationRevealGraceMs: Long = DEFAULT_POST_GENERATION_REVEAL_GRACE_MS,
 ) {
+    private class DeferredReturnResult(
+        var entry: CrossDeviceHandoffEntry,
+        val aliasEntries: LinkedHashMap<String, CrossDeviceHandoffEntry> = LinkedHashMap(),
+    ) {
+        fun merge(incoming: CrossDeviceHandoffEntry) {
+            if (incoming.item.id == entry.item.id) {
+                entry = incoming
+            } else {
+                aliasEntries[incoming.item.id] = incoming
+            }
+        }
+
+        fun allEntries(): List<CrossDeviceHandoffEntry> = buildList(1 + aliasEntries.size) {
+            add(entry)
+            addAll(aliasEntries.values)
+        }
+    }
+
     private val started = AtomicBoolean(false)
+    private val timingGateObserverStarted = AtomicBoolean(false)
     private val ingestMutex = Mutex()
     private val activeConversationId = MutableStateFlow<Uuid?>(null)
     private val inFlightReturns = ConcurrentHashMap.newKeySet<String>()
+    // Guarded by ingestMutex: per-conversation FIFO queue of deferred `return_result` handoffs.
+    private val deferredReturnResults = HashMap<Uuid, LinkedHashMap<String, DeferredReturnResult>>()
+    private val deferredConversationIds = ConcurrentHashMap.newKeySet<Uuid>()
+    private val deferredFlushLock = Any()
+    private val deferredGraceJobs = HashMap<Uuid, Job>()
+    private val deferredFlushJobs = HashMap<Uuid, Job>()
+
+    internal fun isConversationBusyForReturnResult(conversationId: Uuid): Boolean =
+        conversationStore.sessionOrNull(conversationId)?.isGenerating == true ||
+            revealTracker.isRevealing(conversationId)
+
+    internal suspend fun deferredReturnResultKeys(conversationId: Uuid): List<String> = ingestMutex.withLock {
+        deferredReturnResults[conversationId]?.keys?.toList().orEmpty()
+    }
 
     fun setActiveConversation(conversationId: Uuid) {
         activeConversationId.value = conversationId
@@ -121,6 +159,7 @@ class CrossDeviceHandoffCoordinator(
 
     fun start() {
         if (!started.compareAndSet(false, true)) return
+        ensureTimingGateObserverStarted()
         if (triggerRoundtripReplyOverride == null) {
             runCatching {
                 chatServiceProvider().bindCrossDeviceRoundtripReturnHandler(::launchDeliverReturnResult)
@@ -201,11 +240,11 @@ class CrossDeviceHandoffCoordinator(
         }
 
         // Auto-materialize incoming `kind="return_result"` handoffs as normal attributed assistant
-        // messages in their originating conversation.
+        // messages in their originating conversation (oldest-first to preserve chronological FIFO).
         appScope.launch {
             macGatewayRepository.incomingReturnResultHandoffs.collect { entries ->
                 if (entries.isEmpty()) return@collect
-                entries.forEach { entry ->
+                entries.asReversed().forEach { entry ->
                     runCatching {
                         applyReturnResultHandoff(entry)
                     }.onFailure { error ->
@@ -216,6 +255,141 @@ class CrossDeviceHandoffCoordinator(
             }
         }
     }
+
+    private fun ensureTimingGateObserverStarted() {
+        if (!timingGateObserverStarted.compareAndSet(false, true)) return
+        appScope.launch {
+            conversationStore.getConversationJobs().collect {
+                if (deferredConversationIds.isEmpty()) return@collect
+                for (conversationId in deferredConversationIds.toList()) {
+                    if (!isConversationBusyForReturnResult(conversationId)) {
+                        scheduleDeferredFlush(conversationId, waitPostGenerationGrace = true)
+                    }
+                }
+            }
+        }
+        appScope.launch {
+            revealTracker.revealingConversationIds.collect {
+                if (deferredConversationIds.isEmpty()) return@collect
+                for (conversationId in deferredConversationIds.toList()) {
+                    if (!isConversationBusyForReturnResult(conversationId)) {
+                        scheduleDeferredFlush(conversationId, waitPostGenerationGrace = false)
+                    }
+                }
+            }
+        }
+        appScope.launch {
+            revealTracker.mountedConversationIds.collect {
+                if (deferredConversationIds.isEmpty()) return@collect
+                for (conversationId in deferredConversationIds.toList()) {
+                    if (!revealTracker.isMounted(conversationId) && !isConversationBusyForReturnResult(conversationId)) {
+                        scheduleDeferredFlush(conversationId, waitPostGenerationGrace = false)
+                    }
+                }
+            }
+        }
+    }
+
+    private fun scheduleDeferredFlush(conversationId: Uuid, waitPostGenerationGrace: Boolean) {
+        if (conversationId !in deferredConversationIds) return
+        if (waitPostGenerationGrace && postGenerationRevealGraceMs > 0L && revealTracker.isMounted(conversationId)) {
+            val jobToStart = synchronized(deferredFlushLock) {
+                if (deferredFlushJobs[conversationId]?.isActive == true ||
+                    deferredGraceJobs[conversationId]?.isActive == true
+                ) {
+                    return
+                }
+                val timerJob = appScope.launch(start = CoroutineStart.LAZY) {
+                    val self = coroutineContext[Job]
+                    try {
+                        delay(postGenerationRevealGraceMs)
+                    } finally {
+                        synchronized(deferredFlushLock) {
+                            if (deferredGraceJobs[conversationId] === self) {
+                                deferredGraceJobs.remove(conversationId)
+                            }
+                        }
+                    }
+                    triggerImmediateDeferredFlush(conversationId)
+                }
+                deferredGraceJobs[conversationId] = timerJob
+                timerJob
+            }
+            jobToStart.start()
+            return
+        }
+        synchronized(deferredFlushLock) {
+            deferredGraceJobs.remove(conversationId)?.cancel()
+        }
+        triggerImmediateDeferredFlush(conversationId)
+    }
+
+    private fun triggerImmediateDeferredFlush(conversationId: Uuid) {
+        if (conversationId !in deferredConversationIds) return
+        val jobToStart = synchronized(deferredFlushLock) {
+            if (deferredFlushJobs[conversationId]?.isActive == true) return
+            val flushJob = appScope.launch(start = CoroutineStart.LAZY) {
+                val self = coroutineContext[Job]
+                var stoppedByRejection = false
+                try {
+                    stoppedByRejection = !flushDeferredReturnResults(conversationId)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (error: Exception) {
+                    Log.w(TAG, "Deferred return_result flush failed (${error.javaClass.simpleName})")
+                } finally {
+                    synchronized(deferredFlushLock) {
+                        if (deferredFlushJobs[conversationId] === self) {
+                            deferredFlushJobs.remove(conversationId)
+                        }
+                    }
+                    if (!stoppedByRejection &&
+                        conversationId in deferredConversationIds &&
+                        !isConversationBusyForReturnResult(conversationId)
+                    ) {
+                        triggerImmediateDeferredFlush(conversationId)
+                    }
+                }
+            }
+            deferredFlushJobs[conversationId] = flushJob
+            flushJob
+        }
+        jobToStart.start()
+    }
+
+    private suspend fun flushDeferredReturnResults(conversationId: Uuid): Boolean {
+        while (true) {
+            val outcome = ingestMutex.withLock {
+                if (isConversationBusyForReturnResult(conversationId)) return@withLock FlushStep.PAUSE
+                val queue = deferredReturnResults[conversationId]
+                val first = queue?.entries?.firstOrNull()
+                if (queue == null || first == null) {
+                    deferredReturnResults.remove(conversationId)
+                    deferredConversationIds.remove(conversationId)
+                    return@withLock FlushStep.DONE
+                }
+                val key = first.key
+                val record = first.value
+                val applied = applyDeferredReturnResultLocked(record, conversationId)
+                if (!applied) return@withLock FlushStep.REJECTED
+                queue.remove(key)
+                if (queue.isEmpty()) {
+                    deferredReturnResults.remove(conversationId)
+                    deferredConversationIds.remove(conversationId)
+                    FlushStep.DONE
+                } else {
+                    FlushStep.CONTINUE
+                }
+            }
+            when (outcome) {
+                FlushStep.CONTINUE -> continue
+                FlushStep.DONE, FlushStep.PAUSE -> return true
+                FlushStep.REJECTED -> return false
+            }
+        }
+    }
+
+    private enum class FlushStep { CONTINUE, DONE, PAUSE, REJECTED }
 
     /**
      * Continues an explicit incoming [entry] in-place inside [conversationId] without creating a
@@ -641,6 +815,11 @@ class CrossDeviceHandoffCoordinator(
      * Lands an incoming `kind="return_result"` handoff directly into its original conversation as
      * a normal attributed assistant message (Spec §5.2 & User Decision #3 — no result card wrapper,
      * no local LLM rewriting).
+     *
+     * Timing Gate: if the destination conversation is currently running a local generation turn or
+     * finishing a segmented/bubble/streaming reveal, defers persistence and cloud ACK into a
+     * per-conversation in-memory FIFO queue (deduplicated by `roundtripId ?: handoffId`) and
+     * flushes automatically once the conversation becomes idle.
      */
     suspend fun applyReturnResultHandoff(entry: CrossDeviceHandoffEntry): Boolean = ingestMutex.withLock {
         val item = entry.item
@@ -651,6 +830,66 @@ class CrossDeviceHandoffCoordinator(
             return@withLock macGatewayRepository.dismissHandoff(entry)
         }
 
+        if (isConversationBusyForReturnResult(destinationId) || deferredReturnResults.containsKey(destinationId)) {
+            ensureTimingGateObserverStarted()
+            val queue = deferredReturnResults.getOrPut(destinationId) { LinkedHashMap() }
+            val dedupKey = item.roundtripKey()
+            val existing = queue[dedupKey]
+            if (existing != null) {
+                existing.merge(entry)
+            } else {
+                queue[dedupKey] = DeferredReturnResult(entry)
+            }
+            deferredConversationIds.add(destinationId)
+
+            val activeJob = conversationStore.sessionOrNull(destinationId)?.getJob()?.takeIf { it.isActive }
+            activeJob?.invokeOnCompletion {
+                scheduleDeferredFlush(destinationId, waitPostGenerationGrace = true)
+            }
+            if (!isConversationBusyForReturnResult(destinationId)) {
+                scheduleDeferredFlush(destinationId, waitPostGenerationGrace = false)
+            }
+            return@withLock true
+        }
+
+        val persisted = persistReturnResultLocked(entry, destinationId, sourceSlot)
+        if (!persisted) return@withLock false
+        macGatewayRepository.dismissHandoff(entry)
+    }
+
+    private suspend fun applyDeferredReturnResultLocked(
+        record: DeferredReturnResult,
+        destinationId: Uuid,
+    ): Boolean {
+        val primary = record.entry
+        val sourceSlot = macGatewayRepository.slot(primary.slotRole)
+        if (primary.connectionGeneration != sourceSlot.connectionGeneration.value) {
+            return true
+        }
+        if (!conversationStore.existsConversation(destinationId)) {
+            record.allEntries().forEach { entry ->
+                if (entry.connectionGeneration == macGatewayRepository.slot(entry.slotRole).connectionGeneration.value) {
+                    macGatewayRepository.dismissHandoff(entry)
+                }
+            }
+            return true
+        }
+        val persisted = persistReturnResultLocked(primary, destinationId, sourceSlot)
+        if (!persisted) return false
+        record.allEntries().forEach { entry ->
+            if (entry.connectionGeneration == macGatewayRepository.slot(entry.slotRole).connectionGeneration.value) {
+                macGatewayRepository.dismissHandoff(entry)
+            }
+        }
+        return true
+    }
+
+    private suspend fun persistReturnResultLocked(
+        entry: CrossDeviceHandoffEntry,
+        destinationId: Uuid,
+        sourceSlot: MacGatewayRepository,
+    ): Boolean {
+        val item = entry.item
         val localAttachments = downloadHandoffAttachmentsBestEffort(
             attachments = item.resolvedMessages().flatMap { it.attachments }.distinctBy { it.relayId },
             destination = destinationId,
@@ -681,11 +920,11 @@ class CrossDeviceHandoffCoordinator(
             node = node,
         )
         when (outcome) {
-            DialogueNodeAppendResult.Rejected -> return@withLock false
+            DialogueNodeAppendResult.Rejected -> return false
             DialogueNodeAppendResult.Inserted -> ChatSendTransitionTracker.markLiveAssistantArrival(messageId.toString())
             DialogueNodeAppendResult.AlreadyPresent -> Unit
         }
-        macGatewayRepository.dismissHandoff(entry)
+        return true
     }
 
     private suspend fun downloadHandoffAttachmentsBestEffort(
@@ -738,6 +977,7 @@ class CrossDeviceHandoffCoordinator(
     companion object {
         private const val TAG = "CrossDeviceHandoff"
         internal val DEFAULT_RETURN_RETRY_DELAYS_MS: List<Long> = listOf(2_000L, 6_000L, 15_000L)
+        internal const val DEFAULT_POST_GENERATION_REVEAL_GRACE_MS: Long = 80L
 
         internal fun roundtripIncomingMessageId(roundtripKey: String): Uuid =
             Uuid.parse(UUID.nameUUIDFromBytes("roundtrip-in:$roundtripKey".toByteArray(Charsets.UTF_8)).toString())

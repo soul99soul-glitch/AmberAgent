@@ -15,6 +15,7 @@ import app.amber.core.utils.JsonInstant
 import android.content.Context
 import app.amber.agent.data.db.dao.ProactiveCardDao
 import app.amber.core.memory.store.MemoryRepository
+import app.amber.core.service.ConversationPresentationRevealTracker
 import app.amber.core.settings.secret.SecretStore
 import app.amber.feature.macgateway.CloudProactiveRepository
 import app.amber.feature.macgateway.ConversationStoreCloudDialogueSink
@@ -118,6 +119,10 @@ val appModule = module {
     }
 
     single {
+        ConversationPresentationRevealTracker()
+    }
+
+    single {
         CrossDeviceHandoffCoordinator(
             context = get<Context>(),
             appScope = get<AppScope>(),
@@ -126,6 +131,7 @@ val appModule = module {
             filesManager = get(),
             mainSessionStore = get(),
             chatServiceProvider = { get() },
+            revealTracker = get(),
         )
     }
 

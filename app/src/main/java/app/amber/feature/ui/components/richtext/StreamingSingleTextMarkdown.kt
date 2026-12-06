@@ -241,6 +241,15 @@ fun StreamingSingleTextMarkdown(
         }
     }
     val revealActive = streaming || visible != renderSource || windowChars > 0
+    val revealHost = LocalConversationPresentationReveal.current
+    DisposableEffect(revealHost, revealActive) {
+        val lease = if (revealActive) {
+            revealHost?.tracker?.acquireReveal(revealHost.conversationId)
+        } else {
+            null
+        }
+        onDispose { lease?.release() }
+    }
 
     if (onSettled != null) {
         val updatedOnSettled by rememberUpdatedState(onSettled)
