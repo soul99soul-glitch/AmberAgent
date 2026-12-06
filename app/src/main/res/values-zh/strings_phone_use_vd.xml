@@ -99,6 +99,10 @@
     <string name="setting_phone_use_vd_screen_off_title">息屏运行（实验性）</string>
     <string name="setting_phone_use_vd_screen_off_desc">虚拟屏运行时熄灭主屏，方便放兜里语音指挥；结束任务或按电源键可恢复亮屏</string>
     <string name="phone_use_vd_screen_off_fallback_toast">当前设备暂不支持息屏运行，已保持亮屏继续执行</string>
+    <string name="setting_phone_use_vd_auto_mute_title">虚拟屏自动静音</string>
+    <string name="setting_phone_use_vd_auto_mute_desc">仅静音虚拟屏内正在运行的应用，不影响手机其他声音</string>
+    <string name="phone_use_vd_mute">虚拟屏静音</string>
+    <string name="phone_use_vd_unmute">取消虚拟屏静音</string>
 
     <string name="setting_phone_use_vd_active_run_section">活跃虚拟屏任务</string>
     <string name="setting_phone_use_vd_active_run_open">查看实时预览（%1$s）</string>

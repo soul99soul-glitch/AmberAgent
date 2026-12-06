@@ -42,6 +42,7 @@ class VirtualDisplaySession internal constructor(
     private val displayWatcherCloser: Closeable? = null,
     private val deviceReadyForInput: () -> Boolean = { true },
     private val screenOffWakeLockFactory: (onTimeout: () -> Unit) -> Closeable? = { null },
+    private val autoMuteOnLaunch: Boolean = false,
 ) : PhoneDisplaySession {
 
     init {
@@ -68,6 +69,11 @@ class VirtualDisplaySession internal constructor(
     private var screenOffWakeLock: Closeable? = null
     private val _mainDisplayPoweredOff = MutableStateFlow(false)
     val mainDisplayPoweredOff: StateFlow<Boolean> = _mainDisplayPoweredOff.asStateFlow()
+
+    private val audioMuteLock = Any()
+    private var audioMuteCallerToken: Binder? = null
+    private val _audioMuted = MutableStateFlow(false)
+    val audioMuted: StateFlow<Boolean> = _audioMuted.asStateFlow()
 
     @Volatile internal var userPaused = false
         set(value) {
@@ -115,6 +121,9 @@ class VirtualDisplaySession internal constructor(
             mainDisplayLaunchConflict()?.let { reason ->
                 invalidate(reason)
                 return false
+            }
+            if (autoMuteOnLaunch) {
+                runCatching { setAudioMuted(true) }
             }
         }
         return runGuardedDispatch {
@@ -213,6 +222,57 @@ class VirtualDisplaySession internal constructor(
     }
 
     /**
+     * Toggles UID-scoped loopback audio muting for this virtual display's target package.
+     * Remains active across [userPaused] and is released unconditionally in [teardownResources].
+     */
+    fun setAudioMuted(muted: Boolean): Boolean = synchronized(audioMuteLock) {
+        if (!generationValid.get() || closed.get()) return false
+        if (muted) {
+            if (_audioMuted.value) return true
+            val token = Binder()
+            audioMuteCallerToken = token
+            val result = runCatching {
+                bridge.setVirtualAudioMuted(generation, muted = true, callerToken = token)
+            }.getOrDefault(AmberDisplayUserService.ERR_AUDIO_MUTE_UNSUPPORTED)
+            if (result == 0) {
+                _audioMuted.value = true
+                true
+            } else {
+                audioMuteCallerToken = null
+                false
+            }
+        } else {
+            if (!_audioMuted.value) {
+                audioMuteCallerToken = null
+                return true
+            }
+            val result = runCatching {
+                bridge.setVirtualAudioMuted(generation, muted = false, callerToken = null)
+            }.getOrDefault(AmberDisplayUserService.ERR_AUDIO_MUTE_UNSUPPORTED)
+            if (result == 0 || result == AmberDisplayUserService.ERR_STALE_GENERATION) {
+                _audioMuted.value = false
+                audioMuteCallerToken = null
+                true
+            } else {
+                Log.w(TAG, "Unable to unmute virtual audio: $result")
+                false
+            }
+        }
+    }
+
+    private fun restoreAudioMute(reason: String) = synchronized(audioMuteLock) {
+        if (_audioMuted.value) {
+            runCatching {
+                bridge.setVirtualAudioMuted(generation, muted = false, callerToken = null)
+            }.onFailure {
+                Log.w(TAG, "Unable to restore virtual audio ($reason)", it)
+            }
+        }
+        _audioMuted.value = false
+        audioMuteCallerToken = null
+    }
+
+    /**
      * Called when the display transport disconnects, the virtual display is removed, or its dimensions/rotation change.
      * Immediately invalidates `generation`; never replays or hot-downgrades to physical.
      */
@@ -251,6 +311,7 @@ class VirtualDisplaySession internal constructor(
     private fun teardownResources(reason: String) {
         if (!closed.compareAndSet(false, true)) return
         restoreMainDisplayPower(reason)
+        restoreAudioMute(reason)
         runCatching { displayWatcherCloser?.close() }
         runCatching { bridge.release(generation, reason) }
         runCatching { frameSource.close() }

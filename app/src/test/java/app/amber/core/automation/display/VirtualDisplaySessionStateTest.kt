@@ -435,6 +435,76 @@ class VirtualDisplaySessionStateTest {
         probeSession.close("done")
     }
 
+    @Test
+    fun autoMuteSettingDefaultsTrueAndPersists() {
+        val context = org.robolectric.RuntimeEnvironment.getApplication()
+        assertTrue(isPhoneUseVirtualDisplayAutoMuteEnabled(context))
+        setPhoneUseVirtualDisplayAutoMuteEnabled(context, false)
+        assertFalse(isPhoneUseVirtualDisplayAutoMuteEnabled(context))
+        setPhoneUseVirtualDisplayAutoMuteEnabled(context, true)
+        assertTrue(isPhoneUseVirtualDisplayAutoMuteEnabled(context))
+    }
+
+    @Test
+    fun autoMuteAppliesBeforeLaunchSkipsOnMainDisplayConflictPreservesAcrossPauseAndSupportsLiveToggle() = runTest {
+        // 1. Main display conflict -> launchTarget() aborts BEFORE muting (no audio flicker).
+        val conflictBridge = FakeConnectedBridge(audioMuteResultCode = 0)
+        val conflictFactory = createFactory(
+            bridge = FakeBridgeConnector(conflictBridge),
+            mainWindows = { listOf(appWindow(Display.DEFAULT_DISPLAY, "com.sina.weibo")) },
+            autoMuteEnabledProvider = { true },
+        )
+        val conflictSession = (conflictFactory.open("run-conflict", "com.sina.weibo", PhoneDisplayMode.VIRTUAL)
+            as DisplaySessionOutcome.Ready).session as VirtualDisplaySession
+        assertFalse(conflictSession.launchTarget())
+        assertTrue("must not mute when target is already foreground on main display", conflictBridge.audioMuteCalls.isEmpty())
+        assertFalse(conflictSession.audioMuted.value)
+
+        // 2. Normal launch -> mutes strictly BEFORE launchOnDisplay, survives userPaused, supports live toggle, unmutes on close.
+        val order = mutableListOf<String>()
+        val bridge = FakeConnectedBridge(
+            audioMuteResultCode = 0,
+            onOrderEvent = { order += it },
+        )
+        val factory = createFactory(
+            bridge = FakeBridgeConnector(bridge),
+            autoMuteEnabledProvider = { true },
+        )
+        val session = (factory.open("run-mute", "com.sina.weibo", PhoneDisplayMode.VIRTUAL)
+            as DisplaySessionOutcome.Ready).session as VirtualDisplaySession
+        assertTrue(session.launchTarget())
+        assertEquals(listOf("audio_mute:true", "launch"), order)
+        assertTrue(session.audioMuted.value)
+
+        val activeRun = ActiveVirtualDisplayRun("run-mute", "com.sina.weibo", "刷微博", session)
+        activeRun.pause()
+        assertTrue("mute must stay active while userPaused", session.audioMuted.value)
+
+        // Live toggle off -> on while running/paused.
+        assertTrue(activeRun.setAudioMuted(false))
+        assertFalse(session.audioMuted.value)
+        assertTrue(activeRun.setAudioMuted(true))
+        assertTrue(session.audioMuted.value)
+
+        // Close unmutes cleanly.
+        session.close("done")
+        assertFalse(session.audioMuted.value)
+        assertEquals(listOf(true, false, true, false), bridge.audioMuteCalls)
+
+        // 3. Probe session never auto-mutes even when preference is true.
+        val probeBridge = FakeConnectedBridge(audioMuteResultCode = 0)
+        val probeFactory = createFactory(
+            bridge = FakeBridgeConnector(probeBridge),
+            autoMuteEnabledProvider = { true },
+        )
+        val probeSession = (probeFactory.openForProbe("run-probe-mute", AmberDisplayUserService.probeTargetToken(app.amber.agent.BuildConfig.APPLICATION_ID))
+            as DisplaySessionOutcome.Ready).session as VirtualDisplaySession
+        assertTrue(probeSession.launchTarget())
+        assertTrue(probeBridge.audioMuteCalls.isEmpty())
+        assertFalse(probeSession.audioMuted.value)
+        probeSession.close("done")
+    }
+
     private fun validCaps() = DisplayCapabilities(
         apiLevel = 34,
         uid = AmberDisplayUserService.SHELL_UID,
@@ -463,6 +533,7 @@ class VirtualDisplaySessionStateTest {
                 AmberDisplayUserService.DEFAULT_DPI,
             )
         },
+        autoMuteEnabledProvider: () -> Boolean = { false },
 
     ): PhoneDisplaySessionFactory {
         val kv = InMemoryProbeKvStore()
@@ -506,6 +577,7 @@ class VirtualDisplaySessionStateTest {
             deviceReadyForInput = deviceReadyForInput,
             screenOffWakeLockFactory = screenOffWakeLockFactory,
             virtualDisplaySizeProvider = virtualDisplaySizeProvider,
+            autoMuteEnabledProvider = autoMuteEnabledProvider,
         )
     }
 
@@ -532,6 +604,8 @@ class VirtualDisplaySessionStateTest {
         private val displayIdToReturn: Int = 3,
         private val onMotionSideEffect: () -> Unit = {},
         private val displayPowerResultCode: Int = AmberDisplayUserService.ERR_DISPLAY_POWER_UNSUPPORTED,
+        private val audioMuteResultCode: Int = AmberDisplayUserService.ERR_AUDIO_MUTE_UNSUPPORTED,
+        private val onOrderEvent: (String) -> Unit = {},
     ) : ConnectedDisplayBridge {
         var launchCount = 0
         var authorizedPackage: String? = null
@@ -541,6 +615,7 @@ class VirtualDisplaySessionStateTest {
         var releaseCount = 0
         var disconnected = false
         val powerOffCalls = mutableListOf<Boolean>()
+        val audioMuteCalls = mutableListOf<Boolean>()
 
         override fun uid(): Int = uidValue
         override fun capabilities(): DisplayCapabilities = caps
@@ -560,6 +635,7 @@ class VirtualDisplaySessionStateTest {
         override fun launchOnDisplay(generation: Long, displayId: Int, packageName: String): Int {
             launchCount++
             launchedPackage = packageName
+            onOrderEvent("launch")
             return 0
         }
 
@@ -577,6 +653,12 @@ class VirtualDisplaySessionStateTest {
         override fun setMainDisplayPowerOff(generation: Long, powerOff: Boolean, callerToken: android.os.IBinder?): Int {
             powerOffCalls += powerOff
             return if (powerOff) displayPowerResultCode else 0
+        }
+
+        override fun setVirtualAudioMuted(generation: Long, muted: Boolean, callerToken: android.os.IBinder?): Int {
+            audioMuteCalls += muted
+            onOrderEvent("audio_mute:$muted")
+            return if (muted) audioMuteResultCode else 0
         }
 
         override fun release(generation: Long, reason: String) {

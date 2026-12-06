@@ -99,6 +99,10 @@
     <string name="setting_phone_use_vd_screen_off_title">熄屏執行（實驗性）</string>
     <string name="setting_phone_use_vd_screen_off_desc">虛擬螢幕執行時熄滅主螢幕，方便放口袋用語音指揮；結束任務或按電源鍵可恢復亮屏</string>
     <string name="phone_use_vd_screen_off_fallback_toast">目前裝置暫不支援熄屏執行，已維持亮屏繼續執行</string>
+    <string name="setting_phone_use_vd_auto_mute_title">虛擬螢幕自動靜音</string>
+    <string name="setting_phone_use_vd_auto_mute_desc">僅靜音虛擬螢幕內正在執行的應用程式，不影響手機其他聲音</string>
+    <string name="phone_use_vd_mute">虛擬螢幕靜音</string>
+    <string name="phone_use_vd_unmute">取消虛擬螢幕靜音</string>
 
     <string name="setting_phone_use_vd_active_run_section">活躍虛擬螢幕工作</string>
     <string name="setting_phone_use_vd_active_run_open">查看即時預覽（%1$s）</string>

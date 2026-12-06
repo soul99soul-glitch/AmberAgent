@@ -465,6 +465,92 @@ class DisplayInputGuardTest {
         }
     }
 
+    @Test
+    fun audioMuteLeaseUnmutesOnReleaseBinderDeathDestroyAndCleanupFailureNeverBlocksCreateDisplay() {
+        val muteEvents = mutableListOf<Pair<String, Boolean>>()
+        var failUnmuteWithException = false
+        val backend = FakeDisplayServiceBackend(
+            audioMuteSupported = true,
+            onAudioMuteChanged = { pkg, muted ->
+                if (!muted && failUnmuteWithException) {
+                    throw IllegalStateException("audio_policy_unregister_boom")
+                }
+                muteEvents += pkg to muted
+            },
+        )
+        val service = AmberDisplayUserService(backend, onDestroyProcess = {})
+        val caller = object : Binder() {
+            val recipients = mutableListOf<IBinder.DeathRecipient>()
+            var rejectsLinks = false
+
+            override fun linkToDeath(recipient: IBinder.DeathRecipient, flags: Int) {
+                if (rejectsLinks) throw RemoteException("dead")
+                recipients += recipient
+            }
+
+            override fun unlinkToDeath(recipient: IBinder.DeathRecipient, flags: Int): Boolean =
+                recipients.remove(recipient)
+        }
+        val texture = SurfaceTexture(14)
+        val surface = Surface(texture)
+        try {
+            // No active display -> stale generation.
+            assertEquals(AmberDisplayUserService.ERR_STALE_GENERATION, service.setVirtualAudioMuted(1L, true, caller))
+            assertTrue(muteEvents.isEmpty())
+
+            assertEquals(12, service.createDisplay("run-a1", "com.sina.weibo", 1L, 720, 1280, 320, surface))
+
+            // Non-shell UID, stale generation, null callerToken, dead callerToken are rejected.
+            val nonShell = AmberDisplayUserService(FakeDisplayServiceBackend(uidValue = 1000), onDestroyProcess = {})
+            assertEquals(AmberDisplayUserService.ERR_INVALID_UID, nonShell.setVirtualAudioMuted(1L, true, caller))
+            assertEquals(AmberDisplayUserService.ERR_STALE_GENERATION, service.setVirtualAudioMuted(99L, true, caller))
+            assertEquals(AmberDisplayUserService.ERR_AUDIO_MUTE_UNSUPPORTED, service.setVirtualAudioMuted(1L, true, null))
+            caller.rejectsLinks = true
+            assertEquals(AmberDisplayUserService.ERR_AUDIO_MUTE_UNSUPPORTED, service.setVirtualAudioMuted(1L, true, caller))
+            caller.rejectsLinks = false
+
+            // Mute + explicit unmute.
+            assertEquals(0, service.setVirtualAudioMuted(1L, true, caller))
+            assertEquals(listOf("com.sina.weibo" to true), muteEvents)
+            assertEquals(1, caller.recipients.size)
+            assertEquals(0, service.setVirtualAudioMuted(1L, false, null))
+            assertEquals(listOf("com.sina.weibo" to true, "com.sina.weibo" to false), muteEvents)
+            assertTrue(caller.recipients.isEmpty())
+
+            // Binder death auto-unmutes and clears lease.
+            assertEquals(0, service.setVirtualAudioMuted(1L, true, caller))
+            caller.recipients.single().binderDied()
+            assertEquals(
+                listOf("com.sina.weibo" to true, "com.sina.weibo" to false, "com.sina.weibo" to true, "com.sina.weibo" to false),
+                muteEvents,
+            )
+            assertTrue(caller.recipients.isEmpty())
+
+            // Release unmutes.
+            assertEquals(0, service.setVirtualAudioMuted(1L, true, caller))
+            service.release(1L, "done")
+            assertEquals("com.sina.weibo" to false, muteEvents.last())
+            assertTrue(caller.recipients.isEmpty())
+
+            // Cleanup exception during replace MUST NOT block createDisplay for the next generation!
+            assertEquals(12, service.createDisplay("run-a2", "com.sina.weibo", 2L, 720, 1280, 320, surface))
+            assertEquals(0, service.setVirtualAudioMuted(2L, true, caller))
+            failUnmuteWithException = true
+            assertEquals(12, service.createDisplay("run-a3", "com.xingin.xhs", 3L, 720, 1008, 320, surface))
+            assertTrue("stale audio lease must be cleared even if unmute threw", caller.recipients.isEmpty())
+
+            // Destroy unmutes cleanly.
+            failUnmuteWithException = false
+            assertEquals(0, service.setVirtualAudioMuted(3L, true, caller))
+            service.destroy()
+            assertEquals("com.xingin.xhs" to false, muteEvents.last())
+            assertTrue(caller.recipients.isEmpty())
+        } finally {
+            surface.release()
+            texture.release()
+        }
+    }
+
     private class FakeDisplayServiceBackend(
         private val uidValue: Int = AmberDisplayUserService.SHELL_UID,
         private val apiLevel: Int = 34,
@@ -476,6 +562,8 @@ class DisplayInputGuardTest {
         private val onEvent: (String) -> Unit = {},
         private val displayPowerSupported: Boolean = false,
         private val onPowerModeChanged: (Boolean) -> Unit = {},
+        private val audioMuteSupported: Boolean = false,
+        private val onAudioMuteChanged: (String, Boolean) -> Unit = { _, _ -> },
     ) : DisplayServiceBackend {
         val requestedFlags = mutableListOf<Int>()
         val injectedEvents = mutableListOf<InputEvent>()
@@ -544,6 +632,12 @@ class DisplayInputGuardTest {
         override fun setPrimaryPhysicalDisplayPowerMode(powerOff: Boolean): Boolean {
             if (!displayPowerSupported) return false
             onPowerModeChanged(powerOff)
+            return true
+        }
+
+        override fun setPackageAudioMuted(packageName: String, muted: Boolean): Boolean {
+            if (!audioMuteSupported) return false
+            onAudioMuteChanged(packageName, muted)
             return true
         }
 

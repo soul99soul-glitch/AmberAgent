@@ -50,6 +50,7 @@ class PhoneDisplaySessionFactory internal constructor(
             AmberDisplayUserService.DEFAULT_DPI,
         )
     },
+    private val autoMuteEnabledProvider: () -> Boolean = { false },
 ) {
 
     constructor(
@@ -63,6 +64,7 @@ class PhoneDisplaySessionFactory internal constructor(
                 AmberDisplayUserService.DEFAULT_DPI,
             )
         },
+        autoMuteEnabledProvider: () -> Boolean = { isPhoneUseVirtualDisplayAutoMuteEnabled(context) },
     ) : this(
         probeStore = probeStore,
         displayBridge = displayBridge,
@@ -94,6 +96,7 @@ class PhoneDisplaySessionFactory internal constructor(
             PhoneDisplaySessionFactory.acquireScreenOffKeepAwakeLock(context, onTimeout)
         },
         virtualDisplaySizeProvider = virtualDisplaySizeProvider,
+        autoMuteEnabledProvider = autoMuteEnabledProvider,
     )
 
     private val generationCounter = AtomicLong(0L)
@@ -113,6 +116,7 @@ class PhoneDisplaySessionFactory internal constructor(
                 height = height,
                 dpi = dpi,
                 requireProbeVerified = true,
+                autoMuteOnLaunch = autoMuteEnabledProvider(),
             )
         }
     }
@@ -135,6 +139,7 @@ class PhoneDisplaySessionFactory internal constructor(
         height = height,
         dpi = dpi,
         requireProbeVerified = false,
+        autoMuteOnLaunch = false,
     )
 
     private fun openPhysical(packageName: String): DisplaySessionOutcome {
@@ -150,6 +155,7 @@ class PhoneDisplaySessionFactory internal constructor(
         height: Int,
         dpi: Int,
         requireProbeVerified: Boolean,
+        autoMuteOnLaunch: Boolean,
     ): DisplaySessionOutcome {
         if (!virtualDisplayBuildAllowed()) {
             return DisplaySessionOutcome.Unavailable("virtual_display_disabled_by_build")
@@ -278,6 +284,7 @@ class PhoneDisplaySessionFactory internal constructor(
             displayWatcherCloser = watcher,
             deviceReadyForInput = deviceReadyForInput,
             screenOffWakeLockFactory = screenOffWakeLockFactory,
+            autoMuteOnLaunch = autoMuteOnLaunch,
         )
         sessionRef.set(session)
         invalidationReason.get()?.let { reason ->

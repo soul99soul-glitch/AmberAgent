@@ -20,6 +20,7 @@ import java.util.UUID
 
 const val PHONE_USE_VIRTUAL_DISPLAY_ENABLED_PREF = "phone_use_virtual_display_enabled"
 const val PHONE_USE_VIRTUAL_DISPLAY_SCREEN_OFF_PREF = "phone_use_virtual_display_screen_off"
+const val PHONE_USE_VIRTUAL_DISPLAY_AUTO_MUTE_PREF = "phone_use_virtual_display_auto_mute"
 private const val AMBER_PREFS_NAME = "amber_agent.preferences"
 
 fun isPhoneUseVirtualDisplayEnabled(context: Context): Boolean {
@@ -46,6 +47,19 @@ fun setPhoneUseVirtualDisplayScreenOffEnabled(context: Context, enabled: Boolean
         .getSharedPreferences(AMBER_PREFS_NAME, Context.MODE_PRIVATE)
         .edit()
         .putBoolean(PHONE_USE_VIRTUAL_DISPLAY_SCREEN_OFF_PREF, enabled)
+        .apply()
+}
+
+fun isPhoneUseVirtualDisplayAutoMuteEnabled(context: Context): Boolean =
+    context.applicationContext
+        .getSharedPreferences(AMBER_PREFS_NAME, Context.MODE_PRIVATE)
+        .getBoolean(PHONE_USE_VIRTUAL_DISPLAY_AUTO_MUTE_PREF, true)
+
+fun setPhoneUseVirtualDisplayAutoMuteEnabled(context: Context, enabled: Boolean) {
+    context.applicationContext
+        .getSharedPreferences(AMBER_PREFS_NAME, Context.MODE_PRIVATE)
+        .edit()
+        .putBoolean(PHONE_USE_VIRTUAL_DISPLAY_AUTO_MUTE_PREF, enabled)
         .apply()
 }
 
@@ -92,6 +106,12 @@ class ActiveVirtualDisplayRun(
 
     val mainDisplayPoweredOff: StateFlow<Boolean>?
         get() = (session as? VirtualDisplaySession)?.mainDisplayPoweredOff
+
+    val audioMuted: StateFlow<Boolean>?
+        get() = (session as? VirtualDisplaySession)?.audioMuted
+
+    fun setAudioMuted(muted: Boolean): Boolean =
+        (session as? VirtualDisplaySession)?.setAudioMuted(muted) == true
 
     fun displayAspectRatio(defaultRatio: Float = 9f / 16f): Float {
         val vd = session as? VirtualDisplaySession ?: return defaultRatio

@@ -51,6 +51,8 @@ interface ConnectedDisplayBridge {
     fun injectKey(generation: Long, displayId: Int, observedPackageName: String, event: KeyEvent): Boolean
     fun setMainDisplayPowerOff(generation: Long, powerOff: Boolean, callerToken: IBinder? = null): Int =
         AmberDisplayUserService.ERR_DISPLAY_POWER_UNSUPPORTED
+    fun setVirtualAudioMuted(generation: Long, muted: Boolean, callerToken: IBinder? = null): Int =
+        AmberDisplayUserService.ERR_AUDIO_MUTE_UNSUPPORTED
     fun release(generation: Long, reason: String)
     fun disconnect()
 }
@@ -256,6 +258,13 @@ internal abstract class BinderDisplayConnection(
             .getOrElse {
                 Log.w("DisplayBridge", "setMainDisplayPowerOff($powerOff) IPC failed", it)
                 AmberDisplayUserService.ERR_DISPLAY_POWER_UNSUPPORTED
+            }
+
+    override fun setVirtualAudioMuted(generation: Long, muted: Boolean, callerToken: IBinder?): Int =
+        runCatching { service.setVirtualAudioMuted(generation, muted, callerToken) }
+            .getOrElse {
+                Log.w("DisplayBridge", "setVirtualAudioMuted($muted) IPC failed", it)
+                AmberDisplayUserService.ERR_AUDIO_MUTE_UNSUPPORTED
             }
 
     override fun release(generation: Long, reason: String) {

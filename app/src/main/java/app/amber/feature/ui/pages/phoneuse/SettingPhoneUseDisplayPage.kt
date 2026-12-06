@@ -73,8 +73,10 @@ import app.amber.core.automation.AmberAccessibilityService
 import app.amber.core.automation.display.AmberDisplayUserService
 import app.amber.core.automation.display.EmbeddedAdbDisplayBridge
 import app.amber.core.automation.display.IsolationProbeMainActivity
+import app.amber.core.automation.display.isPhoneUseVirtualDisplayAutoMuteEnabled
 import app.amber.core.automation.display.isPhoneUseVirtualDisplayEnabled
 import app.amber.core.automation.display.isPhoneUseVirtualDisplayScreenOffEnabled
+import app.amber.core.automation.display.setPhoneUseVirtualDisplayAutoMuteEnabled
 import app.amber.core.automation.display.setPhoneUseVirtualDisplayEnabled
 import app.amber.core.automation.display.setPhoneUseVirtualDisplayScreenOffEnabled
 import app.amber.core.automation.display.ShizukuDisplayBridge
@@ -144,6 +146,7 @@ fun SettingPhoneUseDisplayPage(settingVM: SettingVM = koinViewModel()) {
     val shizukuAuthorized = remember(refreshTick) { shizukuBridge.hasShizukuPermission() }
     val virtualDisplayEnabled = remember(refreshTick) { isPhoneUseVirtualDisplayEnabled(context) }
     val virtualDisplayScreenOffEnabled = remember(refreshTick) { isPhoneUseVirtualDisplayScreenOffEnabled(context) }
+    val virtualDisplayAutoMuteEnabled = remember(refreshTick) { isPhoneUseVirtualDisplayAutoMuteEnabled(context) }
     val canEnableVirtualDisplay = BuildConfig.PHONE_USE_VIRTUAL_DISPLAY_ALLOWED &&
         compatibility == VirtualDisplayCompatibility.VERIFIED
 
@@ -416,6 +419,33 @@ fun SettingPhoneUseDisplayPage(settingVM: SettingVM = koinViewModel()) {
                                             VirtualDisplayRunRegistry.activeRuns.value.values.forEach {
                                                 it.restoreMainDisplayPower("setting_disabled")
                                             }
+                                        }
+                                        refreshTick++
+                                    }
+                                },
+                            )
+                        },
+                    )
+                    item(
+                        modifier = Modifier.settingTwoLine(),
+                        headlineContent = { Text(stringResource(R.string.setting_phone_use_vd_auto_mute_title)) },
+                        supportingContent = {
+                            Text(
+                                text = stringResource(R.string.setting_phone_use_vd_auto_mute_desc),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = workspaceColors().muted,
+                            )
+                        },
+                        trailingContent = {
+                            Switch(
+                                modifier = Modifier.testTag("vd-auto-mute-switch"),
+                                checked = virtualDisplayAutoMuteEnabled && canEnableScreenOff,
+                                enabled = canEnableScreenOff,
+                                onCheckedChange = { checked ->
+                                    if (!checked || canEnableScreenOff) {
+                                        setPhoneUseVirtualDisplayAutoMuteEnabled(context, checked)
+                                        VirtualDisplayRunRegistry.activeRuns.value.values.forEach {
+                                            it.setAudioMuted(checked)
                                         }
                                         refreshTick++
                                     }

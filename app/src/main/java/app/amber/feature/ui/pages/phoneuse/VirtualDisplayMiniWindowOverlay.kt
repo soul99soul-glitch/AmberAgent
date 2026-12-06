@@ -89,6 +89,8 @@ import com.composables.icons.lucide.Lucide
 import com.composables.icons.lucide.Maximize
 import com.composables.icons.lucide.Pause
 import com.composables.icons.lucide.Play
+import com.composables.icons.lucide.Volume2
+import com.composables.icons.lucide.VolumeX
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -310,6 +312,7 @@ private fun VirtualDisplayMiniWindowFloatingHost(
     val isPaused = controlState == VirtualDisplayRunControlState.PAUSED
     val isRunning = controlState == VirtualDisplayRunControlState.RUNNING
     val actionsEnabled = isRunning || isPaused
+    val audioMuted = activeRun.audioMuted?.collectAsStateWithLifecycle()?.value ?: false
     val statusDotColor = when {
         isUnobservable || controlState == VirtualDisplayRunControlState.STOPPED ->
             if (tokens.isDark) Color(0xFFEF5350) else Color(0xFFB3261E)
@@ -487,6 +490,31 @@ private fun VirtualDisplayMiniWindowFloatingHost(
                                 text = if (isPaused) "已暂停" else "连接画面…",
                                 style = amberType.meta.copy(fontSize = 10.5.sp, lineHeight = 14.sp),
                                 color = Color.White.copy(alpha = 0.72f),
+                            )
+                        }
+                    }
+                    if (actionsEnabled && !minimized) {
+                        Box(
+                            modifier = Modifier
+                                .align(Alignment.BottomEnd)
+                                .padding(6.dp)
+                                .size(26.dp)
+                                .clip(CircleShape)
+                                .background(Color.Black.copy(alpha = 0.54f))
+                                .clickable(role = Role.Button) {
+                                    activeRun.setAudioMuted(!audioMuted)
+                                }
+                                .semantics {
+                                    contentDescription = if (audioMuted) "取消虚拟屏静音" else "虚拟屏静音"
+                                }
+                                .testTag("vd-mini-window-mute"),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(
+                                imageVector = if (audioMuted) Lucide.VolumeX else Lucide.Volume2,
+                                contentDescription = null,
+                                tint = Color.White.copy(alpha = 0.92f),
+                                modifier = Modifier.size(13.dp),
                             )
                         }
                     }

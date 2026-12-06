@@ -99,6 +99,10 @@
     <string name="setting_phone_use_vd_screen_off_title">Run with screen off (Experimental)</string>
     <string name="setting_phone_use_vd_screen_off_desc">Turn off the main screen while the virtual screen runs for pocket voice control; finish the task or press the power button to wake it</string>
     <string name="phone_use_vd_screen_off_fallback_toast">Screen-off mode is unavailable on this device; continuing with the screen on</string>
+    <string name="setting_phone_use_vd_auto_mute_title">Auto-mute virtual display</string>
+    <string name="setting_phone_use_vd_auto_mute_desc">Mutes only the app running on the virtual display without affecting other phone audio</string>
+    <string name="phone_use_vd_mute">Mute virtual display</string>
+    <string name="phone_use_vd_unmute">Unmute virtual display</string>
 
     <string name="setting_phone_use_vd_active_run_section">Active Virtual Run</string>
     <string name="setting_phone_use_vd_active_run_open">Open live preview (%1$s)</string>

@@ -8,6 +8,8 @@ import android.content.pm.PackageManager
 import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
 import android.hardware.input.InputManager
+import android.media.AudioFormat
+import android.media.AudioManager
 import android.os.Build
 import android.os.Bundle
 import android.os.IBinder
@@ -58,9 +60,17 @@ class AmberDisplayUserService internal constructor(
     private var activeDisplay: ActiveVirtualDisplay? = null
     private var destroyed: Boolean = false
     private var screenOffLease: ScreenOffLease? = null
+    private var audioMuteLease: AudioMuteLease? = null
 
     private data class ScreenOffLease(
         val generation: Long,
+        val token: IBinder,
+        val recipient: IBinder.DeathRecipient,
+    )
+
+    private data class AudioMuteLease(
+        val generation: Long,
+        val packageName: String,
         val token: IBinder,
         val recipient: IBinder.DeathRecipient,
     )
@@ -257,13 +267,55 @@ class AmberDisplayUserService internal constructor(
         return ERR_DISPLAY_POWER_UNSUPPORTED
     }
 
+    override fun setVirtualAudioMuted(generation: Long, muted: Boolean, callerToken: IBinder?): Int = synchronized(lock) {
+        if (backend.uid() != SHELL_UID) return ERR_INVALID_UID
+        if (destroyed) return ERR_DESTROYED
+        val active = activeDisplay
+        val lease = audioMuteLease
+        if (lease != null && lease.generation != generation) return ERR_STALE_GENERATION
+        if (active != null && active.generation != generation) return ERR_STALE_GENERATION
+        if (!muted) {
+            if (lease == null) return 0
+            return if (restoreAudioMuteLocked("explicit_unmute", forceClearOnFailure = false)) 0 else ERR_AUDIO_MUTE_UNSUPPORTED
+        }
+        if (active == null) return ERR_STALE_GENERATION
+        if (lease != null) return 0
+        if (callerToken == null) return ERR_AUDIO_MUTE_UNSUPPORTED
+
+        val targetPackage = active.authorizedPackageName.removeSuffix(PROBE_TARGET_SUFFIX)
+        val recipient = object : IBinder.DeathRecipient {
+            override fun binderDied() {
+                synchronized(lock) {
+                    if (audioMuteLease?.recipient === this) {
+                        restoreAudioMuteLocked("caller_binder_died", forceClearOnFailure = true)
+                    }
+                }
+            }
+        }
+        try {
+            callerToken.linkToDeath(recipient, 0)
+        } catch (e: Exception) {
+            Log.w(TAG, "Audio mute caller unavailable", e)
+            return ERR_AUDIO_MUTE_UNSUPPORTED
+        }
+        audioMuteLease = AudioMuteLease(generation, targetPackage, callerToken, recipient)
+        if (setPackageAudioMutedSafe(targetPackage, true, "enable")) return 0
+        clearAudioMuteLeaseLocked()
+        return ERR_AUDIO_MUTE_UNSUPPORTED
+    }
+
     override fun release(generation: Long, reason: String?) {
         synchronized(lock) {
             val active = activeDisplay
             if (active != null && active.generation == generation) {
                 releaseActiveLocked(reason.orEmpty())
-            } else if (active == null && screenOffLease?.generation == generation) {
-                restoreMainDisplayPowerLocked(reason.orEmpty())
+            } else if (active == null) {
+                if (screenOffLease?.generation == generation) {
+                    restoreMainDisplayPowerLocked(reason.orEmpty())
+                }
+                if (audioMuteLease?.generation == generation) {
+                    restoreAudioMuteLocked(reason.orEmpty(), forceClearOnFailure = true)
+                }
             }
         }
     }
@@ -278,6 +330,7 @@ class AmberDisplayUserService internal constructor(
 
     private fun releaseActiveLocked(reason: String) {
         restoreMainDisplayPowerLocked(reason)
+        restoreAudioMuteLocked(reason, forceClearOnFailure = true)
         val active = activeDisplay ?: return
         activeDisplay = null
         if (active.displayId > Display.DEFAULT_DISPLAY) {
@@ -293,6 +346,32 @@ class AmberDisplayUserService internal constructor(
         screenOffLease = null
         runCatching { lease.token.unlinkToDeath(lease.recipient, 0) }
     }
+
+    private fun clearAudioMuteLeaseLocked() {
+        val lease = audioMuteLease ?: return
+        audioMuteLease = null
+        runCatching { lease.token.unlinkToDeath(lease.recipient, 0) }
+    }
+
+    private fun restoreAudioMuteLocked(reason: String, forceClearOnFailure: Boolean): Boolean {
+        val lease = audioMuteLease ?: return true
+        repeat(2) {
+            if (setPackageAudioMutedSafe(lease.packageName, false, reason)) {
+                clearAudioMuteLeaseLocked()
+                return true
+            }
+        }
+        if (forceClearOnFailure) {
+            // Audio cleanup failure must never leak a stale lease or block subsequent createDisplay calls.
+            clearAudioMuteLeaseLocked()
+        }
+        return false
+    }
+
+    private fun setPackageAudioMutedSafe(packageName: String, muted: Boolean, reason: String): Boolean =
+        runCatching { backend.setPackageAudioMuted(packageName, muted) }
+            .onFailure { Log.w(TAG, "Setting virtual audio muted=$muted for $packageName failed ($reason)", it) }
+            .getOrDefault(false)
 
     private fun restoreMainDisplayPowerLocked(reason: String): Boolean {
         if (screenOffLease == null) return true
@@ -345,6 +424,7 @@ class AmberDisplayUserService internal constructor(
         const val ERR_PACKAGE_MISMATCH = -13
         const val ERR_DESTROYED = -14
         const val ERR_DISPLAY_POWER_UNSUPPORTED = -15
+        const val ERR_AUDIO_MUTE_UNSUPPORTED = -16
 
         private const val FORBIDDEN_FLAGS_MASK =
             DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR or DisplayManager.VIRTUAL_DISPLAY_FLAG_SECURE
@@ -373,6 +453,7 @@ class AmberDisplayUserService internal constructor(
             ERR_PACKAGE_MISMATCH -> "package_mismatch_for_generation"
             ERR_DESTROYED -> "user_service_destroyed"
             ERR_DISPLAY_POWER_UNSUPPORTED -> "display_power_mode_unsupported"
+            ERR_AUDIO_MUTE_UNSUPPORTED -> "virtual_audio_mute_unsupported"
             else -> "unknown_error_$code"
         }
     }
@@ -414,6 +495,7 @@ internal interface DisplayServiceBackend {
     fun setAndReadBackDisplayId(event: InputEvent, displayId: Int): Int?
     fun injectInputEvent(event: InputEvent): Boolean
     fun setPrimaryPhysicalDisplayPowerMode(powerOff: Boolean): Boolean = false
+    fun setPackageAudioMuted(packageName: String, muted: Boolean): Boolean = false
 }
 
 /**
@@ -724,6 +806,104 @@ internal class AndroidDisplayServiceBackend(
     private var displayControlLoaded = false
     private var cachedDisplayControlClass: Class<*>? = null
     private var poweredOffDisplayToken: IBinder? = null
+
+    private val audioMuteLock = Any()
+    private var mutedAudioPolicy: Any? = null
+    private var mutedPackageName: String? = null
+
+    override fun setPackageAudioMuted(packageName: String, muted: Boolean): Boolean = synchronized(audioMuteLock) {
+        if (uid() != AmberDisplayUserService.SHELL_UID) return false
+        val ctx = resolvedContext ?: return false
+        val audioManager = ctx.getSystemService(AudioManager::class.java) ?: return false
+
+        if (!muted) {
+            return unregisterMutedAudioPolicyLocked(audioManager, packageName)
+        }
+
+        if (mutedAudioPolicy != null && mutedPackageName == packageName) return true
+        if (mutedAudioPolicy != null) {
+            unregisterMutedAudioPolicyLocked(audioManager, mutedPackageName.orEmpty())
+        }
+
+        val targetUid = runCatching {
+            ctx.packageManager.getApplicationInfo(packageName, 0).uid
+        }.onFailure {
+            Log.w(TAG, "Cannot resolve UID for virtual audio mute package=$packageName", it)
+        }.getOrNull() ?: return false
+        if (targetUid <= 0 || targetUid == AmberDisplayUserService.SHELL_UID) return false
+
+        return runCatching {
+            val ruleClass = Class.forName("android.media.audiopolicy.AudioMixingRule")
+            val ruleBuilderClass = Class.forName("android.media.audiopolicy.AudioMixingRule\$Builder")
+            val ruleMatchUid = ruleClass.getField("RULE_MATCH_UID").getInt(null)
+            val ruleBuilder = ruleBuilderClass.getConstructor().newInstance()
+            ruleBuilderClass.getMethod("addMixRule", Int::class.javaPrimitiveType, Any::class.java)
+                .invoke(ruleBuilder, ruleMatchUid, Integer.valueOf(targetUid))
+            runCatching {
+                ruleBuilderClass.getMethod("allowPrivilegedPlaybackCapture", Boolean::class.javaPrimitiveType)
+                    .invoke(ruleBuilder, true)
+            }
+            runCatching {
+                ruleBuilderClass.getMethod("voiceCommunicationCaptureAllowed", Boolean::class.javaPrimitiveType)
+                    .invoke(ruleBuilder, true)
+            }
+            val mixingRule = ruleBuilderClass.getMethod("build").invoke(ruleBuilder)
+
+            val audioMixClass = Class.forName("android.media.audiopolicy.AudioMix")
+            val audioMixBuilderClass = Class.forName("android.media.audiopolicy.AudioMix\$Builder")
+            val routeFlagLoopBack = audioMixClass.getField("ROUTE_FLAG_LOOP_BACK").getInt(null)
+            val format = AudioFormat.Builder()
+                .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                .setSampleRate(48_000)
+                .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
+                .build()
+            val mixBuilder = audioMixBuilderClass.getConstructor(ruleClass).newInstance(mixingRule)
+            audioMixBuilderClass.getMethod("setFormat", AudioFormat::class.java).invoke(mixBuilder, format)
+            audioMixBuilderClass.getMethod("setRouteFlags", Int::class.javaPrimitiveType)
+                .invoke(mixBuilder, routeFlagLoopBack)
+            val audioMix = audioMixBuilderClass.getMethod("build").invoke(mixBuilder)
+
+            val audioPolicyClass = Class.forName("android.media.audiopolicy.AudioPolicy")
+            val audioPolicyBuilderClass = Class.forName("android.media.audiopolicy.AudioPolicy\$Builder")
+            val policyBuilder = audioPolicyBuilderClass.getConstructor(Context::class.java).newInstance(ctx)
+            audioPolicyBuilderClass.getMethod("addMix", audioMixClass).invoke(policyBuilder, audioMix)
+            val policy = audioPolicyBuilderClass.getMethod("build").invoke(policyBuilder)
+
+            val status = AudioManager::class.java.getMethod("registerAudioPolicy", audioPolicyClass)
+                .invoke(audioManager, policy) as Int
+            if (status == 0) {
+                mutedAudioPolicy = policy
+                mutedPackageName = packageName
+                true
+            } else {
+                Log.w(TAG, "AudioManager.registerAudioPolicy returned status=$status for $packageName (uid=$targetUid)")
+                false
+            }
+        }.onFailure {
+            Log.w(TAG, "Reflective AudioPolicy loopback mute failed for $packageName", it)
+        }.getOrDefault(false)
+    }
+
+    private fun unregisterMutedAudioPolicyLocked(audioManager: AudioManager, packageName: String): Boolean {
+        val policy = mutedAudioPolicy ?: return true
+        mutedAudioPolicy = null
+        mutedPackageName = null
+        return runCatching {
+            val audioPolicyClass = Class.forName("android.media.audiopolicy.AudioPolicy")
+            val asyncMethod = runCatching {
+                AudioManager::class.java.getMethod("unregisterAudioPolicyAsync", audioPolicyClass)
+            }.getOrNull()
+            if (asyncMethod != null) {
+                asyncMethod.invoke(audioManager, policy)
+            } else {
+                AudioManager::class.java.getMethod("unregisterAudioPolicy", audioPolicyClass)
+                    .invoke(audioManager, policy)
+            }
+            true
+        }.onFailure {
+            Log.w(TAG, "AudioManager.unregisterAudioPolicyAsync failed for $packageName", it)
+        }.getOrDefault(false)
+    }
 
     override fun setPrimaryPhysicalDisplayPowerMode(powerOff: Boolean): Boolean = synchronized(displayPowerLock) {
         if (uid() != AmberDisplayUserService.SHELL_UID) return false

@@ -14,5 +14,6 @@ interface IAmberDisplayService {
     boolean injectKey(long generation, int displayId, String observedPackageName, in KeyEvent event) = 6;
     void release(long generation, String reason) = 7;
     int setMainDisplayPowerOff(long generation, boolean powerOff, IBinder callerToken) = 8;
+    int setVirtualAudioMuted(long generation, boolean muted, IBinder callerToken) = 9;
     void destroy() = 16777114;
 }

@@ -732,8 +732,11 @@ fun PersonalAgentPage(
     ) {
         wideDockedVirtualRun?.let { run ->
             {
+                val runAudioMuted = run.audioMuted?.collectAsStateWithLifecycle()?.value ?: false
                 WideStageVirtualScreenBody(
                     activeRun = run,
+                    audioMuted = runAudioMuted,
+                    onToggleMute = { run.setAudioMuted(!runAudioMuted) },
                     onOpenLive = { runId ->
                         navController.navigate(Screen.PhoneUseLive(runId)) {
                             launchSingleTop = true

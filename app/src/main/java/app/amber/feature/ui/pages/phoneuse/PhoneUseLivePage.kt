@@ -18,6 +18,8 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
@@ -41,9 +43,14 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.foundation.layout.size
+import com.composables.icons.lucide.Lucide
+import com.composables.icons.lucide.Volume2
+import com.composables.icons.lucide.VolumeX
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -120,11 +127,31 @@ fun PhoneUseLivePage(runId: String) {
         }
     }
 
+    val liveAudioMuted = activeRun?.audioMuted?.collectAsStateWithLifecycle()?.value ?: false
+    val canToggleAudioMute = activeRun != null &&
+        (controlState == VirtualDisplayRunControlState.RUNNING || controlState == VirtualDisplayRunControlState.PAUSED)
+
     Scaffold(
         topBar = {
             WorkspaceTopBar(
                 title = stringResource(if (activeRun == null) R.string.screen_process_run_title else R.string.phone_use_vd_live_title),
                 navigationIcon = { BackButton() },
+                actions = {
+                    if (canToggleAudioMute) {
+                        IconButton(
+                            onClick = { activeRun.setAudioMuted(!liveAudioMuted) },
+                            modifier = Modifier.testTag("vd-live-mute-toggle"),
+                        ) {
+                            Icon(
+                                imageVector = if (liveAudioMuted) Lucide.VolumeX else Lucide.Volume2,
+                                contentDescription = stringResource(
+                                    if (liveAudioMuted) R.string.phone_use_vd_unmute else R.string.phone_use_vd_mute,
+                                ),
+                                modifier = Modifier.size(20.dp),
+                            )
+                        }
+                    }
+                },
                 scrollBehavior = scrollBehavior,
             )
         },
