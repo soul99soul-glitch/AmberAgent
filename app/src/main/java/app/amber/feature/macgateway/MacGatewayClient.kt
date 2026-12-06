@@ -33,6 +33,7 @@ import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
@@ -909,6 +910,27 @@ class MacGatewayClient(
             if (error is MacGatewayException) throw error
             throw MacGatewayException.InvalidResponse()
         }
+    }
+
+    /** `PATCH /v2/devices/{deviceId}` — rename a paired device on the cloud gateway. */
+    suspend fun renameDevice(deviceId: String, name: String): String {
+        val validDeviceId = RelayContract.validateResourceId(deviceId)
+        val trimmed = AndroidDeviceNameResolver.normalize(name)
+            ?: throw IllegalArgumentException("Device name must not be blank")
+        val body = send(
+            method = "PATCH",
+            segments = listOf("v2", "devices", validDeviceId),
+            body = mapOf("name" to trimmed),
+            requireFixedPeer = true,
+        )
+        return runCatching {
+            val obj = MacGatewayJson.parseToJsonElement(body).jsonObject
+            val returned = obj["deviceName"]?.jsonPrimitive?.contentOrNull
+                ?: obj["name"]?.jsonPrimitive?.contentOrNull
+                ?: obj["device"]?.jsonObject?.get("deviceName")?.jsonPrimitive?.contentOrNull
+                ?: obj["device"]?.jsonObject?.get("name")?.jsonPrimitive?.contentOrNull
+            AndroidDeviceNameResolver.normalize(returned) ?: trimmed
+        }.getOrDefault(trimmed)
     }
 
     /** `POST /v2/relay/items` — upload an Amber Drop clipboard/image/file relay item (decoded <= 8 MB). */

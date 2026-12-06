@@ -12,10 +12,12 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -36,6 +38,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -57,8 +60,10 @@ import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -77,6 +82,7 @@ import app.amber.core.automation.display.VirtualDisplayCompatibility
 import app.amber.core.automation.display.VirtualDisplayProbeStore
 import app.amber.core.automation.display.VirtualDisplayRunRegistry
 import app.amber.core.automation.display.isPhoneUseVirtualDisplayEnabled
+import app.amber.feature.macgateway.AndroidDeviceNameResolver
 import app.amber.feature.macgateway.CloudDeviceToolConnectionState
 import app.amber.feature.macgateway.CrossDeviceActivityItem
 import app.amber.feature.macgateway.CrossDeviceActivityKind
@@ -456,7 +462,7 @@ internal fun SingleRowConnectionStatusCard(
     }
 }
 
-@OptIn(ExperimentalLayoutApi::class)
+@OptIn(ExperimentalLayoutApi::class, ExperimentalFoundationApi::class)
 @Composable
 internal fun OnlineDevicesListCard(
     repository: MacGatewayRepository,
@@ -467,6 +473,7 @@ internal fun OnlineDevicesListCard(
 ) {
     val connection = state.connection
     val context = LocalContext.current
+    val haptics = LocalHapticFeedback.current
     val scope = rememberCoroutineScope()
     val workspace = workspaceColors()
     val tokens = LocalAmberTokens.current
@@ -478,6 +485,48 @@ internal fun OnlineDevicesListCard(
     var busyDeviceId by remember { mutableStateOf<String?>(null) }
     var fileTargetDevice by remember { mutableStateOf<DeviceCapabilitiesSnapshot?>(null) }
     var screenPreviewDialog by remember { mutableStateOf<Pair<String, ImageBitmap>?>(null) }
+    var renameTarget by remember(connection?.gatewayId) { mutableStateOf<DeviceCapabilitiesSnapshot?>(null) }
+    var renameDraft by remember { mutableStateOf("") }
+    var renameSubmitting by remember { mutableStateOf(false) }
+
+    fun openRenameDialog(target: DeviceCapabilitiesSnapshot) {
+        val currentName = target.deviceName.ifBlank {
+            CrossDeviceWave2Contract.formatPlatformLabel(target.platform)
+        }
+        renameTarget = target
+        renameDraft = (AndroidDeviceNameResolver.normalize(currentName) ?: currentName.trim())
+            .take(AndroidDeviceNameResolver.MAX_LENGTH)
+    }
+
+    fun submitRename(target: DeviceCapabilitiesSnapshot, rawName: String) {
+        val normalized = AndroidDeviceNameResolver.normalize(rawName) ?: return
+        renameSubmitting = true
+        busyDeviceId = target.deviceId
+        scope.launch {
+            try {
+                devices = repository.renameDevice(
+                    deviceId = target.deviceId,
+                    name = normalized,
+                    expectedGeneration = state.generation,
+                )
+                renameTarget = null
+                onNotice("已将设备重命名为「$normalized」", false, null)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: MacGatewayException.NotFound) {
+                renameTarget = null
+                onNotice("当前服务端暂不支持重命名设备，或该设备已移除", true, null)
+            } catch (_: IllegalArgumentException) {
+                onNotice("设备名称不能为空", true, null)
+            } catch (error: Exception) {
+                renameTarget = null
+                onNotice(error.describe(context), true) { submitRename(target, normalized) }
+            } finally {
+                renameSubmitting = false
+                busyDeviceId = null
+            }
+        }
+    }
 
     LaunchedEffect(loopState.pairedDevices) {
         devices = loopState.pairedDevices
@@ -645,9 +694,17 @@ internal fun OnlineDevicesListCard(
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clickable {
-                                expandedDeviceId = if (isExpanded) null else device.deviceId
-                            }
+                            .combinedClickable(
+                                onClick = {
+                                    expandedDeviceId = if (isExpanded) null else device.deviceId
+                                },
+                                onLongClick = {
+                                    if (!busy) {
+                                        haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                        openRenameDialog(device)
+                                    }
+                                },
+                            )
                             .padding(vertical = 2.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(12.dp),
@@ -817,6 +874,9 @@ internal fun OnlineDevicesListCard(
                                         }
                                     }
                                 }
+                                MultiDevicePillButton("重命名", enabled = !busy, primary = false) {
+                                    openRenameDialog(device)
+                                }
                             }
                         }
                     }
@@ -870,6 +930,48 @@ internal fun OnlineDevicesListCard(
             },
             confirmButton = {
                 TextButton(onClick = { screenPreviewDialog = null }) { Text("关闭") }
+            },
+        )
+    }
+
+    renameTarget?.let { target ->
+        val trimmedDraft = renameDraft.trim()
+        AlertDialog(
+            onDismissRequest = { if (!renameSubmitting) renameTarget = null },
+            title = { Text("重命名设备") },
+            text = {
+                OutlinedTextField(
+                    value = renameDraft,
+                    onValueChange = { next ->
+                        renameDraft = next
+                            .replace('\n', ' ')
+                            .replace('\r', ' ')
+                            .take(AndroidDeviceNameResolver.MAX_LENGTH)
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                    singleLine = true,
+                    enabled = !renameSubmitting,
+                    placeholder = { Text("输入设备名称") },
+                    supportingText = {
+                        Text("${trimmedDraft.length}/${AndroidDeviceNameResolver.MAX_LENGTH}")
+                    },
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = { submitRename(target, renameDraft) },
+                    enabled = !renameSubmitting && trimmedDraft.isNotEmpty(),
+                ) {
+                    Text(if (renameSubmitting) "保存中…" else "确定")
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = { renameTarget = null },
+                    enabled = !renameSubmitting,
+                ) {
+                    Text("取消")
+                }
             },
         )
     }
@@ -1078,7 +1180,7 @@ internal fun LocalDeviceMultiDeviceTab(
         // 1. Single-row Status Card
         item("local_status") {
             val localDeviceTitle = remember(context) {
-                app.amber.feature.macgateway.AndroidDeviceNameResolver.resolve(context)
+                AndroidDeviceNameResolver.resolve(context)
             }
             SingleRowConnectionStatusCard(
                 title = localDeviceTitle,

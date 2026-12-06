@@ -1052,6 +1052,36 @@ class MacGatewayRepository(
         }
     }
 
+    suspend fun renameDevice(
+        deviceId: String,
+        name: String,
+        expectedGeneration: Long? = null,
+    ): List<DeviceCapabilitiesSnapshot> {
+        val activeClient = requireClient(expectedGeneration)
+        val resolvedName = try {
+            activeClient.renameDevice(deviceId, name)
+        } catch (auth: MacGatewayException.Unauthorized) {
+            forget(activeClient, auth)
+            throw auth
+        }
+        val locallyUpdated = deviceToolLoopState.value.pairedDevices.map { device ->
+            if (device.deviceId == deviceId) device.copy(deviceName = resolvedName) else device
+        }
+        deviceToolLoop?.updatePairedDevices(activeClient, locallyUpdated)
+        return try {
+            val refreshed = activeClient.listDeviceCapabilities()
+            deviceToolLoop?.updatePairedDevices(activeClient, refreshed)
+            refreshed
+        } catch (auth: MacGatewayException.Unauthorized) {
+            forget(activeClient, auth)
+            throw auth
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            locallyUpdated
+        }
+    }
+
     suspend fun createRelayItem(
         request: RelayItemCreateRequest,
         expectedGeneration: Long? = null,
