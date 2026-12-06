@@ -21,6 +21,7 @@ import app.amber.core.model.Conversation
 import app.amber.core.model.toMessageNode
 import app.amber.core.service.ConversationTimelineLoadState
 import app.amber.core.service.PendingUserMessage
+import app.amber.core.settings.DisplaySetting
 import app.amber.core.settings.Settings
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -121,5 +122,60 @@ class ChatTimelineEffectsTest {
         compose.runOnIdle { latestMessageId = Uuid.random() }
         compose.waitForIdle()
         assertFalse("a replacement tail releases the previous indicator reserve", presentation.reserveVisible)
+    }
+
+    @Test
+    fun legacyShowBottomFollowAnimationFalseNeverHidesSingleLineTailIndicator() {
+        val legacySettings = Settings(displaySetting = DisplaySetting(showBottomFollowAnimation = false))
+        var loading by mutableStateOf(true)
+        val latestMessageId = Uuid.random()
+        lateinit var presentation: TimelineTailPresentation
+        val conversationId = Uuid.random()
+        compose.setContent {
+            presentation = rememberTimelineTailPresentation(
+                conversationId = conversationId,
+                latestMessageId = latestMessageId,
+                timelineLoading = loading,
+                showBottomFollowAnimation = legacySettings.displaySetting.showBottomFollowAnimation,
+            )
+        }
+        compose.waitForIdle()
+        assertFalse(legacySettings.displaySetting.showBottomFollowAnimation)
+        assertTrue("legacy showBottomFollowAnimation=false must not hide tail reserve", presentation.reserveVisible)
+        assertTrue("legacy showBottomFollowAnimation=false must not hide working status dot", presentation.dotVisible)
+
+        compose.runOnIdle { loading = false }
+        compose.waitForIdle()
+        assertFalse(presentation.dotVisible)
+    }
+
+    @Test
+    fun remoteOrAsyncTaskProgressDrivesTailStatusWhenLocalLoadingIsFalseAndHidesOnClear() {
+        var activeTaskProgressText by mutableStateOf<String?>("正在整理云端结果…")
+        val latestMessageId = Uuid.random()
+        lateinit var presentation: TimelineTailPresentation
+        val conversationId = Uuid.random()
+        compose.setContent {
+            val inlineStatusActive = activeTaskProgressText != null
+            val tailIndicatorLoading = resolveTimelineTailIndicatorLoading(
+                timelineLoading = false,
+                loading = false,
+                waitingForAssistantContent = false,
+                assistantMessageIndex = null,
+                inlineStatusActive = inlineStatusActive,
+            )
+            presentation = rememberTimelineTailPresentation(
+                conversationId = conversationId,
+                latestMessageId = latestMessageId,
+                timelineLoading = tailIndicatorLoading,
+            )
+        }
+        compose.waitForIdle()
+        assertTrue("active remote/async progress must show tail status when loadingJob == null", presentation.reserveVisible)
+        assertTrue(presentation.dotVisible)
+
+        compose.runOnIdle { activeTaskProgressText = null }
+        compose.waitForIdle()
+        assertFalse("clearing remote/async progress must fade out tail status", presentation.dotVisible)
     }
 }

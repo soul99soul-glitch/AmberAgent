@@ -687,4 +687,58 @@ class ChatListIndicatorsTest {
         assertEquals("状态B", zeroInterval.displayedText)
         assertNull(zeroInterval.pendingText)
     }
+
+    @Test
+    fun `tail indicator loading handles local post-send handoff and remote async progress without duplication`() {
+        // Local pre-assistant-node post-send window: PostSendWaitingAssistant owns status; tail stays false.
+        assertFalse(
+            resolveTimelineTailIndicatorLoading(
+                timelineLoading = false,
+                loading = true,
+                waitingForAssistantContent = true,
+                assistantMessageIndex = null,
+                inlineStatusActive = true,
+            ),
+        )
+        // Local empty assistant node inserted: hand off to TimelineTail seamlessly.
+        assertTrue(
+            resolveTimelineTailIndicatorLoading(
+                timelineLoading = false,
+                loading = true,
+                waitingForAssistantContent = true,
+                assistantMessageIndex = 1,
+                inlineStatusActive = true,
+            ),
+        )
+        // Local streaming/tool active (both LIVE_STREAMING and SEGMENTED_BLOCKS).
+        assertTrue(
+            resolveTimelineTailIndicatorLoading(
+                timelineLoading = true,
+                loading = true,
+                waitingForAssistantContent = false,
+                assistantMessageIndex = 1,
+                inlineStatusActive = true,
+            ),
+        )
+        // Remote (Cloud/Mac) or local async task active while loadingJob == null.
+        assertTrue(
+            resolveTimelineTailIndicatorLoading(
+                timelineLoading = false,
+                loading = false,
+                waitingForAssistantContent = false,
+                assistantMessageIndex = null,
+                inlineStatusActive = true,
+            ),
+        )
+        // Idle conversation with no local loading and no active remote/async task.
+        assertFalse(
+            resolveTimelineTailIndicatorLoading(
+                timelineLoading = false,
+                loading = false,
+                waitingForAssistantContent = false,
+                assistantMessageIndex = null,
+                inlineStatusActive = false,
+            ),
+        )
+    }
 }

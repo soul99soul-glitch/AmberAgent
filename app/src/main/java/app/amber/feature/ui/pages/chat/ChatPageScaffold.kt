@@ -250,6 +250,7 @@ internal fun ChatPageScaffold(
             ?: if (!isCloudDialogueActive) livingStatus?.trim()?.takeIf { it.isNotEmpty() } else null,
     )
     val fallbackProcessingStatus = stringResource(R.string.chat_inline_status_preparing_reply)
+    val inlineStatusActive = loadingJob != null || activeTaskProgressText != null
     val pacedProcessingStatus = rememberPacedInlineStatus(
         active = loadingJob != null || effectiveProcessingStatus != null,
         rawStatus = effectiveProcessingStatus,
@@ -1983,6 +1984,7 @@ internal fun ChatPageScaffold(
                             inputState = inputState,
                             inputActions = inputActions,
                             loading = loadingJob != null,
+                            inlineStatusActive = inlineStatusActive,
                             processingStatus = pacedProcessingStatus,
                             setting = setting,
                             timelineLoadState = timelineLoadState,

@@ -249,7 +249,7 @@ class ChatStreamingScrollPerfTest {
                         scrollEffectsRecompositions.incrementAndGet()
                         val tailPresentation = rememberTimelineTailPresentation(
                             conversation.id, conversation.messageNodes.lastOrNull()?.currentMessage?.id,
-                            plan.timelineLoading, settings.displaySetting.showBottomFollowAnimation,
+                            plan.timelineLoading,
                         )
                         LazyColumn(
                             state = listState,
@@ -269,7 +269,6 @@ class ChatStreamingScrollPerfTest {
                                 drainAmortizeGrace = tailPresentation.drainAmortizeGrace,
                                 tailIndicatorReserveVisible = tailPresentation.reserveVisible,
                                 tailIndicatorDotVisible = tailPresentation.dotVisible,
-                                showBottomFollowAnimation = settings.displaySetting.showBottomFollowAnimation,
                                 processingStatus = processingStatus,
                                 agentDisplayName = "Amber",
                                 settings = settings,

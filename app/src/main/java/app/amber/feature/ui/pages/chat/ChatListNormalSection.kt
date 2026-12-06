@@ -102,6 +102,7 @@ internal fun ChatListNormal(
     streamingSummary: String,
     state: LazyListState,
     loading: Boolean,
+    inlineStatusActive: Boolean = loading,
     processingStatus: String? = null,
     settings: Settings,
     errors: List<ChatError>,
@@ -206,7 +207,6 @@ internal fun ChatListNormal(
     // has scrolled away from the tail and auto-follow must not yank them back.
     val bottomPinBufferPx = with(density) { 24.dp.toPx().roundToInt() }
     val sendTransitionSlidePx = with(density) { SendTransitionSlideDistance.roundToPx() }
-    val showBottomFollowAnimation = settings.displaySetting.showBottomFollowAnimation
     val latestMessage = conversation.messageNodes.lastOrNull()?.currentMessage
     val postSendState = chatTimelinePlan.postSendState
     val timelineLoading = chatTimelinePlan.timelineLoading
@@ -214,10 +214,18 @@ internal fun ChatListNormal(
     // When an empty assistant node has been inserted (assistantMessageIndex != null) while
     // waitingForAssistantContent is still true, PostSendWaitingAssistant is omitted from the
     // plan; hand off seamlessly to TimelineTail so the working indicator never disappears or jumps.
-    val tailIndicatorLoading = timelineLoading ||
-        (loading && postSendState.waitingForAssistantContent && postSendState.assistantMessageIndex != null)
+    // Also surface remote (Cloud/Mac) or local async task status when loading == false.
+    val tailIndicatorLoading = resolveTimelineTailIndicatorLoading(
+        timelineLoading = timelineLoading,
+        loading = loading,
+        waitingForAssistantContent = postSendState.waitingForAssistantContent,
+        assistantMessageIndex = postSendState.assistantMessageIndex,
+        inlineStatusActive = inlineStatusActive,
+    )
     val tailPresentation = rememberTimelineTailPresentation(
-        conversation.id, latestMessage?.id, tailIndicatorLoading, showBottomFollowAnimation,
+        conversationId = conversation.id,
+        latestMessageId = latestMessage?.id,
+        timelineLoading = tailIndicatorLoading,
     )
     val sendStage = LocalChatSendStage.current
     ChatTimelineScrollEffects(
@@ -418,7 +426,6 @@ internal fun ChatListNormal(
                             drainAmortizeGrace = tailPresentation.drainAmortizeGrace,
                             tailIndicatorReserveVisible = tailPresentation.reserveVisible,
                             tailIndicatorDotVisible = tailPresentation.dotVisible,
-                            showBottomFollowAnimation = showBottomFollowAnimation,
                             processingStatus = processingStatus,
                             agentDisplayName = waitingAgentDisplayName,
                             settings = settings,

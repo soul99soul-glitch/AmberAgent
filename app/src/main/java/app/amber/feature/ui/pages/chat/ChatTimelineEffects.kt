@@ -55,6 +55,23 @@ internal data class TimelineTailPresentation(
     val drainAmortizeGrace: Boolean,
 )
 
+/**
+ * Pure single-line tail indicator activation gate:
+ * - Active during normal local streaming/tool turns (`timelineLoading`)
+ * - Active during post-send handoff once an empty assistant node exists (`loading && waitingForAssistantContent && assistantMessageIndex != null`)
+ * - Active for remote (Cloud/Mac) or local async tasks when `loading == false && inlineStatusActive == true`
+ * - Stays false during pre-assistant-node `PostSendWaitingAssistant` so indicators never double up.
+ */
+internal fun resolveTimelineTailIndicatorLoading(
+    timelineLoading: Boolean,
+    loading: Boolean,
+    waitingForAssistantContent: Boolean,
+    assistantMessageIndex: Int?,
+    inlineStatusActive: Boolean,
+): Boolean = timelineLoading ||
+    (loading && waitingForAssistantContent && assistantMessageIndex != null) ||
+    (!loading && inlineStatusActive)
+
 private data class SendAppendSnapshot(
     val pendingCount: Int,
     val nodeCount: Int,
@@ -71,7 +88,7 @@ internal fun rememberTimelineTailPresentation(
     conversationId: Uuid,
     latestMessageId: Uuid?,
     timelineLoading: Boolean,
-    showBottomFollowAnimation: Boolean,
+    @Suppress("UNUSED_PARAMETER") showBottomFollowAnimation: Boolean = true,
 ): TimelineTailPresentation {
     // reverseLayout 下 TimelineTail（index 0）就在锚定边：生成结束瞬间移除它的
     // 70dp 指示器 reserve 会让整个时间线单帧下坠。保留空间直到下一条消息成为
@@ -102,15 +119,14 @@ internal fun rememberTimelineTailPresentation(
         prevTimelineLoading = timelineLoading
     }
 
-    val tailIndicatorReserveVisible = showBottomFollowAnimation &&
-        (
-            timelineLoading ||
-                (retainedTailReserveMessageId != null &&
-                    latestMessageId?.toString() == retainedTailReserveMessageId)
-            )
+    // Single-line working status is always allowed regardless of legacy showBottomFollowAnimation
+    // values persisted in older DataStore snapshots (UI toggle was removed from SettingDisplayPage).
+    val tailIndicatorReserveVisible = timelineLoading ||
+        (retainedTailReserveMessageId != null &&
+            latestMessageId?.toString() == retainedTailReserveMessageId)
     return TimelineTailPresentation(
         reserveVisible = tailIndicatorReserveVisible,
-        dotVisible = showBottomFollowAnimation && timelineLoading,
+        dotVisible = timelineLoading,
         drainAmortizeGrace = drainAmortizeGrace,
     )
 }

@@ -128,7 +128,6 @@ internal fun LazyListScope.chatTimelineItems(
     drainAmortizeGrace: Boolean,
     tailIndicatorReserveVisible: Boolean,
     tailIndicatorDotVisible: Boolean,
-    showBottomFollowAnimation: Boolean,
     processingStatus: String?,
     agentDisplayName: String? = null,
     settings: Settings,
@@ -505,7 +504,7 @@ internal fun LazyListScope.chatTimelineItems(
                     agentDisplayName = agentDisplayName,
                 )
                 PostSendWaitingIndicator(
-                    visible = showBottomFollowAnimation,
+                    visible = true,
                     processingStatus = processingStatus,
                     agentDisplayName = waitingAgentHeader,
                     modifier = Modifier.padding(bottom = TimelineItemSpacing),
