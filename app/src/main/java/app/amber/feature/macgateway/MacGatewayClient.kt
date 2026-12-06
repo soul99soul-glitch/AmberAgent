@@ -835,15 +835,25 @@ class MacGatewayClient(
     }
 
     /** `PUT /v2/devices/self/capabilities` — announce Android device capabilities and consent map. */
-    suspend fun putDeviceCapabilities(request: DeviceCapabilitiesRequest): DeviceCapabilitiesSnapshot =
-        sendAndDecode(
+    suspend fun putDeviceCapabilities(
+        request: DeviceCapabilitiesRequest,
+        deviceName: String? = request.deviceName,
+    ): DeviceCapabilitiesSnapshot {
+        val normalizedDeviceName = AndroidDeviceNameResolver.normalize(deviceName ?: request.deviceName)
+        val payload = if (normalizedDeviceName != request.deviceName) {
+            request.copy(deviceName = normalizedDeviceName)
+        } else {
+            request
+        }
+        return sendAndDecode(
             method = "PUT",
             segments = listOf("v2", "devices", "self", "capabilities"),
             requireFixedPeer = true,
             rawJsonBodyProvider = {
-                MacGatewayWireJson.encodeToString(DeviceCapabilitiesRequest.serializer(), request)
+                MacGatewayWireJson.encodeToString(DeviceCapabilitiesRequest.serializer(), payload)
             },
         )
+    }
 
     /** `GET /v2/devices/self/calls?wait=0..25` — long-poll inbound cloud-to-device tool calls. */
     suspend fun pollDeviceCalls(waitSeconds: Int = DeviceToolContract.MAX_LONG_POLL_SECONDS): List<DeviceCallPollItem> {

@@ -550,7 +550,7 @@ internal class MacGatewayCrossDeviceToolGateway(
             ?: "local-android"
 
     override fun localDeviceName(): String =
-        Build.MODEL?.takeIf { it.isNotBlank() } ?: "Android"
+        repository.resolveLocalDeviceName()
 
     override fun localCapabilities(): List<String> =
         repository.deviceToolConsent.value.announcedTools()

@@ -58,7 +58,7 @@ class CrossDeviceHandoffCoordinator(
     private val chatServiceProvider: () -> ChatService,
     private val nowMs: () -> Long = { System.currentTimeMillis() },
     private val returnRetryDelaysMs: List<Long> = DEFAULT_RETURN_RETRY_DELAYS_MS,
-    private val localDeviceNameProvider: () -> String = { Build.MODEL?.takeIf { it.isNotBlank() } ?: "Android" },
+    private val localDeviceNameProvider: () -> String = { AndroidDeviceNameResolver.resolve(context) },
     private val triggerRoundtripReplyOverride: ((Uuid, String) -> Boolean)? = null,
     private val revealTracker: ConversationPresentationRevealTracker = ConversationPresentationRevealTracker(),
     private val postGenerationRevealGraceMs: Long = DEFAULT_POST_GENERATION_REVEAL_GRACE_MS,

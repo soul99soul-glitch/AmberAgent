@@ -110,6 +110,7 @@ class MacGatewayRepository(
     deviceContextCollector: DeviceContextPresenceCollector? = null,
     deviceContextPrefStore: DeviceContextPreferenceStore? = null,
     todoSyncStateStore: TodoSyncStateStore? = null,
+    private val localDeviceNameProvider: () -> String = { AndroidDeviceNameResolver.resolve(context) },
 ) {
     data class State(
         val loaded: Boolean = false,
@@ -205,11 +206,16 @@ class MacGatewayRepository(
             root = this,
             backgroundDispatcher = backgroundDispatcher,
             filesManager = filesManager,
+            localDeviceNameProvider = localDeviceNameProvider,
         )
     }
 
     fun slot(role: GatewayEndpointRole): MacGatewayRepository =
         if (role == endpointRole) this else root?.slot(role) ?: macSlot
+
+    fun resolveLocalDeviceName(): String =
+        AndroidDeviceNameResolver.normalize(localDeviceNameProvider())
+            ?: AndroidDeviceNameResolver.DEFAULT_FALLBACK
 
     private val lifecycleObserver = LifecycleEventObserver { _, event ->
         when (event) {
@@ -237,6 +243,7 @@ class MacGatewayRepository(
                     consentProvider = { effectiveDeviceToolConsentStore.state.value },
                     delegate = deviceToolDelegate,
                     isForegroundProvider = { isForeground.value },
+                    deviceNameProvider = { resolveLocalDeviceName() },
                     nowMs = nowMs,
                 ),
                 consentStore = effectiveDeviceToolConsentStore,
@@ -792,7 +799,7 @@ class MacGatewayRepository(
 
         val generation = _connectionGeneration.value
         val candidate = MacGatewayConnection(payload.id, payload.name, payload.addrs, payload.port, payload.fp, "", endpointRole)
-        val deviceName = Build.MODEL?.takeIf { it.isNotBlank() } ?: "Android"
+        val deviceName = resolveLocalDeviceName()
         val response = clientFactory(candidate, null).pair(payload.s, deviceName)
         if (response.gatewayId != candidate.gatewayId || response.deviceId.isBlank() || response.token.isBlank()) {
             throw MacGatewayException.InvalidResponse()

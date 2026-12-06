@@ -182,6 +182,7 @@ data class DeviceCapabilitiesRequest(
     val protocol: String = DeviceToolContract.PROTOCOL_VERSION,
     val appVersion: String = "",
     val platform: String = DeviceToolContract.PLATFORM_ANDROID,
+    val deviceName: String? = null,
     val tools: List<String> = emptyList(),
     val consent: Map<String, Boolean> = emptyMap(),
     val toolSpecs: List<DeviceToolSpec>? = null,

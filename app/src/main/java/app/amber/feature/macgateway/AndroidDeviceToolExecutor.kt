@@ -101,6 +101,7 @@ class AndroidDeviceToolExecutor(
     private val consentProvider: () -> DeviceToolConsentState,
     private val delegate: AndroidDeviceToolDelegate,
     private val isForegroundProvider: () -> Boolean = { true },
+    private val deviceNameProvider: () -> String? = { null },
     private val nowMs: () -> Long = { System.currentTimeMillis() },
 ) {
     fun buildCapabilitiesRequest(appVersion: String): DeviceCapabilitiesRequest {
@@ -110,6 +111,7 @@ class AndroidDeviceToolExecutor(
             protocol = DeviceToolContract.PROTOCOL_VERSION,
             appVersion = appVersion.trim().ifEmpty { "1.0" },
             platform = DeviceToolContract.PLATFORM_ANDROID,
+            deviceName = AndroidDeviceNameResolver.normalize(deviceNameProvider()),
             tools = announced,
             consent = consent.toConsentMap(),
             toolSpecs = buildToolSpecsFor(announced).takeIf { it.isNotEmpty() },
@@ -593,10 +595,7 @@ class SystemAndroidDeviceToolDelegate(
         val deviceLocked = runCatching { keyguard?.isDeviceLocked == true }.getOrDefault(false)
         val keyguardLocked = runCatching { keyguard?.isKeyguardLocked == true }.getOrDefault(false)
 
-        val modelName = listOfNotNull(
-            Build.MANUFACTURER?.trim()?.takeIf { it.isNotEmpty() },
-            Build.MODEL?.trim()?.takeIf { it.isNotEmpty() },
-        ).distinct().joinToString(" ").ifBlank { "Android" }
+        val modelName = AndroidDeviceNameResolver.resolve(context)
 
         val activeRuns = VirtualDisplayRunRegistry.activeRuns.value
         buildJsonObject {

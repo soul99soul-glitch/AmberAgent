@@ -33,6 +33,7 @@ import app.amber.core.settings.prefs.SettingsAggregator
 import app.amber.core.sync.core.SyncRestoreWriteEpoch
 import app.amber.core.sync.core.SyncRestoreWriteGate
 import app.amber.core.utils.ChatSendTransitionTracker
+import app.amber.feature.macgateway.AndroidDeviceNameResolver
 import app.amber.feature.macgateway.CrossDeviceContinuityStore
 import app.amber.core.agent.runtime.RunStatus
 import app.amber.feature.macgateway.CrossDeviceRoundtripReplyStore
@@ -939,7 +940,7 @@ class ChatRunCoordinator(
         ) {
             return
         }
-        val localDeviceName = Build.MODEL?.takeIf { it.isNotBlank() } ?: "Android"
+        val localDeviceName = AndroidDeviceNameResolver.resolve(context)
         if (outcome.status == app.amber.core.agent.runtime.RunStatus.CANCELLED) {
             val cancelNotice = "已在 $localDeviceName 取消这次回复。"
             val pending = withContext(Dispatchers.IO) {

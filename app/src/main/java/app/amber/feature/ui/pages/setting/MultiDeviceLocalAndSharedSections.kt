@@ -1077,8 +1077,11 @@ internal fun LocalDeviceMultiDeviceTab(
 
         // 1. Single-row Status Card
         item("local_status") {
+            val localDeviceTitle = remember(context) {
+                app.amber.feature.macgateway.AndroidDeviceNameResolver.resolve(context)
+            }
             SingleRowConnectionStatusCard(
-                title = Build.MODEL?.takeIf { it.isNotBlank() } ?: "本机 Android",
+                title = localDeviceTitle,
                 statusText = collabStatusText,
                 connected = localStatusTone == ConnectionDotTone.ONLINE,
                 icon = Lucide.Smartphone,
