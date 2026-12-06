@@ -1,6 +1,7 @@
 package app.amber.feature.ui.pages.chat
 
 import android.app.Application
+import androidx.compose.animation.rememberSplineBasedDecay
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
@@ -18,13 +19,16 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.SoftwareKeyboardController
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.performTouchInput
+import androidx.compose.ui.test.swipeDown
 import androidx.compose.ui.unit.dp
 import app.amber.ai.ui.UIMessage
 import app.amber.ai.ui.UIMessagePart
@@ -275,29 +279,47 @@ class ChatSendStageTest {
         assertEquals(160, stage.updateViewportHeight(1000))
         stage.onUserDrag()
         assertFalse(stage.isActive)
-        // Spacer stays frozen during the active drag frame, then clears once scroll settles.
+        // Spacer stays preserved after drag exit and is consumed continuously rather than cleared in one frame.
         assertEquals(160, stage.spacerPx)
-        stage.clearFrozenSpacer()
+        assertEquals(60f, stage.consumeSpacerOnScroll(60f), 0.001f)
+        assertEquals(100, stage.spacerPx)
+        stage.reset()
         assertEquals(0, stage.spacerPx)
     }
 
     @Test
-    fun clearFrozenSpacerDoesNotDropActiveStageSpacerAndReclaimsInactiveSpacer() {
+    fun consumeSpacerOnScrollUsesFloatPrecisionExitsStageSynchronouslyAndIgnoresUpwardScroll() {
         val stage = ChatSendStageState()
         stage.onSubmitAccepted(SendStageIntent("local", "conv-1", 1L, Uuid.random()))
         stage.onUserNodeAppeared("u1")
         stage.updateViewportHeight(800)
         assertEquals(600, stage.updateTurnHeight(200))
 
-        // Active stage keeps spacer intact.
-        stage.clearFrozenSpacer()
-        assertEquals(600, stage.spacerPx)
+        // Upward scroll (deltaY <= 0) never consumes or clears spacer.
+        assertEquals(0f, stage.consumeSpacerOnScroll(-45.5f), 0.001f)
+        assertEquals(0f, stage.consumeSpacerOnScroll(0f), 0.001f)
+        assertTrue(stage.isActive)
+        assertEquals(600f, stage.spacerPxFloat, 0.001f)
 
-        // After user drag exits stage, clearing frozen spacer immediately reclaims bottom height.
-        stage.onUserDrag()
+        // First downward delta exits staging synchronously before subtracting Float delta,
+        // so a same-frame updateViewportHeight/updateTurnHeight cannot write H - T back.
+        assertEquals(0.4f, stage.consumeSpacerOnScroll(0.4f), 0.0001f)
         assertFalse(stage.isActive)
-        stage.clearFrozenSpacer()
+        assertEquals(599.6f, stage.spacerPxFloat, 0.001f)
+        assertEquals(600, stage.updateViewportHeight(900))
+        assertEquals(599.6f, stage.spacerPxFloat, 0.001f)
+
+        // Sub-pixel 120Hz deltas accumulate without truncation drift.
+        repeat(10) {
+            assertEquals(0.4f, stage.consumeSpacerOnScroll(0.4f), 0.0001f)
+        }
+        assertEquals(595.6f, stage.spacerPxFloat, 0.001f)
+
+        // Consuming more than remaining clamps exactly to remaining and zeroes spacer.
+        assertEquals(595.6f, stage.consumeSpacerOnScroll(700f), 0.001f)
+        assertEquals(0f, stage.spacerPxFloat, 0.0001f)
         assertEquals(0, stage.spacerPx)
+        assertEquals(0f, stage.consumeSpacerOnScroll(10f), 0.0001f)
     }
 
     @Test
@@ -794,5 +816,498 @@ class ChatSendStageTest {
         assertTrue("stage remains active after recovery", stage.isActive)
         assertTrue("expected spacer ~${expected300}px, got ${stage.spacerPx}", abs(stage.spacerPx - expected300) <= 2)
         assertTrue("user message top should lift to reading line after IME dismiss, got $userTopPx", abs(userTopPx) <= 2f)
+    }
+
+    private class ScrollContinuityHarness(
+        val stage: ChatSendStageState,
+        val listStateProvider: () -> LazyListState,
+        val userTopPxProvider: () -> Float,
+        val recordedTops: MutableList<Float>,
+    )
+
+    private fun mountRealSendStageTimeline(
+        historyCount: Int,
+        viewportHeightDp: Int = 420,
+        imeBottomPxProvider: () -> Int = { 0 },
+        keyboardController: SoftwareKeyboardController? = null,
+    ): ScrollContinuityHarness {
+        val stage = ChatSendStageState()
+        val historyNodes = List(historyCount) { UIMessage.user("history $it").toMessageNode() }
+        val sentUserNode = UIMessage.user("staged user message").toMessageNode()
+        val assistantNode = UIMessage.assistant("staged assistant reply").toMessageNode()
+        val conversation = Conversation(
+            assistantId = Uuid.random(),
+            messageNodes = historyNodes + sentUserNode + assistantNode,
+        )
+        var userTopPx = -1f
+        val recordedTops = mutableListOf<Float>()
+        lateinit var listState: LazyListState
+
+        compose.setContent {
+            val density = LocalDensity.current
+            listState = rememberLazyListState()
+            val flingDecay = rememberSplineBasedDecay<Float>()
+            val plan = buildChatTimelinePlan(
+                conversation = conversation,
+                assistant = emptyList(),
+                showAssistantBubble = true,
+                timelineLoading = false,
+                hasHistoryLoadingItem = false,
+                pendingMessageCount = 0,
+                postSendState = buildPostSendTimelineState(conversation, false),
+                virtualItemCache = remember { ChatVirtualItemCache() },
+                proactiveCards = emptyList(),
+            )
+            val stagedLazyTopIndex = remember(conversation.messageNodes, plan, stage.stagedMessageKey) {
+                findStagedLazyTopIndex(conversation, plan, stage.stagedMessageKey)
+            }
+            val contentPadding = remember(density, stage) {
+                SendStageContentPaddingValues(
+                    start = 0.dp,
+                    top = 0.dp,
+                    end = 0.dp,
+                    baseBottom = 0.dp,
+                    density = density,
+                    sendStage = stage,
+                )
+            }
+            val nestedScrollConnection = remember(stage, keyboardController, flingDecay) {
+                createChatTimelineNestedScrollConnection(
+                    sendStage = stage,
+                    keyboardController = keyboardController,
+                    imeBottomPx = imeBottomPxProvider,
+                    flingDecay = flingDecay,
+                )
+            }
+            CompositionLocalProvider(LocalChatSendStage provides stage) {
+                ChatTimelineScrollEffects(
+                    conversation = conversation,
+                    pendingUserMessages = emptyList(),
+                    activeGeneration = false,
+                    timelineLoadState = ConversationTimelineLoadState(),
+                    chatTimelinePlan = plan,
+                    chatRegexes = emptyList(),
+                    state = listState,
+                    innerPadding = PaddingValues(),
+                    settings = Settings(),
+                    onLoadOlderTimeline = {},
+                    onRecentScrollChanged = {},
+                    sendStage = stage,
+                )
+                Box(Modifier.size(320.dp, viewportHeightDp.dp)) {
+                    LazyColumn(
+                        state = listState,
+                        reverseLayout = true,
+                        contentPadding = contentPadding,
+                        modifier = Modifier
+                            .testTag("continuity-list")
+                            .fillMaxSize()
+                            .nestedScroll(nestedScrollConnection)
+                            .chatSendStageLayout(
+                                listState = listState,
+                                sendStage = stage,
+                                topPaddingPx = 0,
+                                baseBottomPaddingPx = 0,
+                                stagedLazyTopIndex = stagedLazyTopIndex,
+                            ),
+                    ) {
+                        item(key = TimelineTailKey) {
+                            Box(Modifier.fillMaxWidth().height(20.dp))
+                        }
+                        item(key = assistantNode.id) {
+                            Box(Modifier.fillMaxWidth().height(40.dp))
+                        }
+                        item(key = sentUserNode.id) {
+                            Box(
+                                Modifier
+                                    .fillMaxWidth()
+                                    .height(60.dp)
+                                    .onGloballyPositioned { coords ->
+                                        val y = coords.positionInRoot().y
+                                        userTopPx = y
+                                        recordedTops += y
+                                    },
+                            )
+                        }
+                        items(historyNodes.size, key = { historyNodes[historyNodes.lastIndex - it].id }) {
+                            Box(Modifier.fillMaxWidth().height(90.dp))
+                        }
+                    }
+                }
+            }
+        }
+
+        // Arm & activate sendStage for sentUserNode (turn = 20+40+60 = 120dp, viewport = 420dp -> spacer = 300dp).
+        compose.runOnIdle {
+            stage.onSubmitAccepted(
+                SendStageIntent(
+                    host = "local",
+                    conversationId = conversation.id.toString(),
+                    sendRevision = 1L,
+                    messageId = sentUserNode.currentMessage.id,
+                ),
+            )
+            stage.onUserNodeAppeared(sentUserNode.id)
+        }
+        compose.waitForIdle()
+        val expectedSpacerPx = with(compose.density) { (viewportHeightDp - 120).dp.roundToPx() }
+        assertTrue("stage should be active initially", stage.isActive)
+        assertTrue(
+            "expected initial spacer ~${expectedSpacerPx}px, got ${stage.spacerPx}",
+            abs(stage.spacerPx - expectedSpacerPx) <= 2,
+        )
+        assertTrue("expected user top near 0px, got $userTopPx", abs(userTopPx) <= 2f)
+        recordedTops.clear()
+        recordedTops += userTopPx
+
+        return ScrollContinuityHarness(
+            stage = stage,
+            listStateProvider = { listState },
+            userTopPxProvider = { userTopPx },
+            recordedTops = recordedTops,
+        )
+    }
+
+    @Test
+    fun longConversationSlowDownwardDragIsContinuousAndNeverJumpsOnRelease() {
+        val harness = mountRealSendStageTimeline(historyCount = 12)
+        val stepPx = with(compose.density) { 18.dp.toPx() }
+        val stepPositions = mutableListOf<Float>()
+        stepPositions += harness.userTopPxProvider()
+
+        // Drag slowly across the entire 300dp spacer and past it into history (20 * 18dp = 360dp).
+        compose.onNodeWithTag("continuity-list").performTouchInput {
+            down(Offset(160f, 40f))
+            repeat(20) {
+                moveBy(Offset(0f, stepPx), delayMillis = 32L)
+                stepPositions += harness.userTopPxProvider()
+            }
+            // Pause briefly before releasing so velocity is ~0.
+            advanceEventTime(150L)
+            up()
+        }
+        val topAtRelease = harness.userTopPxProvider()
+        compose.waitForIdle()
+        val topAfterSettle = harness.userTopPxProvider()
+
+        assertFalse("drag exits stage", harness.stage.isActive)
+        assertEquals("spacer fully consumed after 360dp downward drag", 0, harness.stage.spacerPx)
+        val listState = harness.listStateProvider()
+        assertTrue(
+            "overflow past spacer seamlessly scrolls LazyColumn into history",
+            listState.firstVisibleItemIndex > 0 || listState.firstVisibleItemScrollOffset > 0,
+        )
+        assertTrue(
+            "releasing after slow drag must not jump (release=$topAtRelease, settled=$topAfterSettle)",
+            abs(topAfterSettle - topAtRelease) <= 3f,
+        )
+        assertTrue(
+            "slow drag should move staged bubble smoothly past the 300dp spacer, got $topAfterSettle",
+            topAfterSettle >= with(compose.density) { 300.dp.toPx() },
+        )
+
+        // Verify every recorded layout position progressed downward continuously without any single-frame jump.
+        val allPositions = harness.recordedTops
+        assertTrue("expected multiple position samples, got ${allPositions.size}", allPositions.size >= 10)
+        val maxAllowedJump = stepPx + with(compose.density) { 12.dp.toPx() }
+        for (i in 1 until allPositions.size) {
+            val delta = allPositions[i] - allPositions[i - 1]
+            assertTrue(
+                "unexpected backward snap at frame $i: ${allPositions[i - 1]} -> ${allPositions[i]}",
+                delta >= -2f,
+            )
+            assertTrue(
+                "single-frame jump detected at frame $i: delta=$delta (max=$maxAllowedJump), " +
+                    "${allPositions[i - 1]} -> ${allPositions[i]}",
+                delta <= maxAllowedJump,
+            )
+        }
+    }
+
+    @Test
+    fun longConversationFastFlingDownwardCrossesSpacerWithoutJump() {
+        val harness = mountRealSendStageTimeline(historyCount = 14)
+        val swipeDistancePx = with(compose.density) { 110.dp.toPx() }
+
+        compose.mainClock.autoAdvance = false
+        try {
+            compose.onNodeWithTag("continuity-list").performTouchInput {
+                swipeDown(
+                    startY = 40f,
+                    endY = 40f + swipeDistancePx,
+                    durationMillis = 64L,
+                )
+            }
+            compose.mainClock.advanceTimeByFrame()
+            val spacerAtRelease = harness.stage.spacerPxFloat
+            assertTrue(
+                "fast short flick should leave remaining spacer at release for fling handoff, got $spacerAtRelease",
+                spacerAtRelease > with(compose.density) { 80.dp.toPx() },
+            )
+
+            // Step frame by frame through the entire fling decay and spacer -> LazyColumn handoff.
+            val frameTops = mutableListOf(harness.userTopPxProvider())
+            repeat(90) {
+                compose.mainClock.advanceTimeByFrame()
+                frameTops += harness.userTopPxProvider()
+            }
+
+            assertEquals("fast fling should finish consuming remaining spacer", 0, harness.stage.spacerPx)
+            val listState = harness.listStateProvider()
+            assertTrue(
+                "fast fling should carry momentum smoothly into LazyColumn history",
+                listState.firstVisibleItemIndex > 0 || listState.firstVisibleItemScrollOffset > 0,
+            )
+
+            // Every frame during fling must move monotonically downward without collapsing by spacerAtRelease.
+            for (i in 1 until frameTops.size) {
+                val delta = frameTops[i] - frameTops[i - 1]
+                assertTrue(
+                    "backward jump during fling at frame $i: ${frameTops[i - 1]} -> ${frameTops[i]}",
+                    delta >= -2f,
+                )
+                assertTrue(
+                    "single-frame handoff jump at frame $i: delta=$delta vs spacerAtRelease=$spacerAtRelease",
+                    delta < spacerAtRelease * 0.65f,
+                )
+            }
+        } finally {
+            compose.mainClock.autoAdvance = true
+        }
+        compose.waitForIdle()
+    }
+
+    @Test
+    fun shortConversationDragAndFlingDecaysSpacerSmoothly() {
+        val harness = mountRealSendStageTimeline(historyCount = 0)
+        val listState = harness.listStateProvider()
+        assertFalse("short conversation has no scrollable history above turn", listState.canScrollForward)
+
+        val swipeDistancePx = with(compose.density) { 80.dp.toPx() }
+        compose.mainClock.autoAdvance = false
+        try {
+            compose.onNodeWithTag("continuity-list").performTouchInput {
+                swipeDown(
+                    startY = 40f,
+                    endY = 40f + swipeDistancePx,
+                    durationMillis = 64L,
+                )
+            }
+            compose.mainClock.advanceTimeByFrame()
+            val spacerAtRelease = harness.stage.spacerPxFloat
+            val topAtRelease = harness.userTopPxProvider()
+            assertTrue(
+                "short flick leaves remaining spacer for fling decay, got $spacerAtRelease",
+                spacerAtRelease > with(compose.density) { 100.dp.toPx() },
+            )
+
+            val postReleaseTops = mutableListOf(topAtRelease)
+            val postReleaseSpacers = mutableListOf(spacerAtRelease)
+            repeat(90) {
+                compose.mainClock.advanceTimeByFrame()
+                postReleaseTops += harness.userTopPxProvider()
+                postReleaseSpacers += harness.stage.spacerPxFloat
+            }
+
+            val postReleaseTravel = postReleaseTops.last() - topAtRelease
+            assertTrue(
+                "short conversation fling must keep gliding smoothly after release instead of stopping dead " +
+                    "(travel=$postReleaseTravel, startSpacer=$spacerAtRelease, endSpacer=${postReleaseSpacers.last()})",
+                postReleaseTravel > with(compose.density) { 30.dp.toPx() },
+            )
+            val movingFrames = (1 until postReleaseSpacers.size).count {
+                postReleaseSpacers[it] < postReleaseSpacers[it - 1] - 0.1f
+            }
+            assertTrue(
+                "short conversation fling decay should span multiple smooth frames, got $movingFrames",
+                movingFrames >= 3,
+            )
+            for (i in 1 until postReleaseTops.size) {
+                val delta = postReleaseTops[i] - postReleaseTops[i - 1]
+                assertTrue("no backward snap at frame $i: $delta", delta >= -2f)
+                assertTrue(
+                    "no single-frame collapse at frame $i: delta=$delta vs spacerAtRelease=$spacerAtRelease",
+                    delta < spacerAtRelease * 0.65f,
+                )
+            }
+        } finally {
+            compose.mainClock.autoAdvance = true
+        }
+        compose.waitForIdle()
+    }
+
+    @Test
+    fun upwardNudgeAtBottomDoesNotConsumeOrCollapseSpacer() {
+        val harness = mountRealSendStageTimeline(historyCount = 10)
+        val initialSpacer = harness.stage.spacerPx
+        val initialTop = harness.userTopPxProvider()
+
+        compose.onNodeWithTag("continuity-list").performTouchInput {
+            down(Offset(160f, 300f))
+            repeat(6) {
+                moveBy(Offset(0f, -with(compose.density) { 16.dp.toPx() }), delayMillis = 24L)
+            }
+            advanceEventTime(120L)
+            up()
+        }
+        compose.waitForIdle()
+
+        assertEquals("upward nudge must not consume or clear spacer", initialSpacer, harness.stage.spacerPx)
+        assertTrue(
+            "upward nudge must not collapse bubble downward (initial=$initialTop, now=${harness.userTopPxProvider()})",
+            abs(harness.userTopPxProvider() - initialTop) <= 2f,
+        )
+        for (y in harness.recordedTops) {
+            assertTrue("bubble top must stay pinned during and after upward nudge, got $y", abs(y - initialTop) <= 2f)
+        }
+    }
+
+    @Test
+    fun halfwayReleaseStopsInPlaceWithoutJumpOrRebound() {
+        val harness = mountRealSendStageTimeline(historyCount = 10)
+        val initialSpacer = harness.stage.spacerPx
+        val dragStepPx = with(compose.density) { 16.dp.toPx() }
+
+        // Drag halfway down (~112dp of 300dp spacer), pause to zero velocity, then release.
+        compose.onNodeWithTag("continuity-list").performTouchInput {
+            down(Offset(160f, 40f))
+            repeat(7) {
+                moveBy(Offset(0f, dragStepPx), delayMillis = 32L)
+            }
+            advanceEventTime(200L)
+            up()
+        }
+        val spacerAtRelease = harness.stage.spacerPx
+        val topAtRelease = harness.userTopPxProvider()
+        compose.waitForIdle()
+
+        assertFalse(harness.stage.isActive)
+        assertTrue(
+            "halfway release should keep partial remaining spacer (initial=$initialSpacer, now=$spacerAtRelease)",
+            spacerAtRelease in 1 until initialSpacer,
+        )
+        assertEquals(
+            "remaining spacer must not collapse after scroll settles",
+            spacerAtRelease,
+            harness.stage.spacerPx,
+        )
+        assertTrue(
+            "bubble must stay stopped where finger released (release=$topAtRelease, settled=${harness.userTopPxProvider()})",
+            abs(harness.userTopPxProvider() - topAtRelease) <= 2f,
+        )
+
+        // Continuing downward drag later consumes the rest smoothly from the paused position.
+        compose.onNodeWithTag("continuity-list").performTouchInput {
+            down(Offset(160f, 40f))
+            repeat(18) {
+                moveBy(Offset(0f, dragStepPx), delayMillis = 32L)
+            }
+            advanceEventTime(150L)
+            up()
+        }
+        compose.waitForIdle()
+        assertEquals(0, harness.stage.spacerPx)
+    }
+
+    @Test
+    fun downwardDragWhileImeOpenHidesKeyboardAndConsumesSpacerWithoutJump() {
+        var simulatedImeBottomPx by mutableIntStateOf(200)
+        var hideCalls = 0
+        val spyKeyboard = object : SoftwareKeyboardController {
+            override fun show() {}
+            override fun hide() {
+                hideCalls++
+                simulatedImeBottomPx = 0
+            }
+        }
+        val harness = mountRealSendStageTimeline(
+            historyCount = 10,
+            imeBottomPxProvider = { simulatedImeBottomPx },
+            keyboardController = spyKeyboard,
+        )
+        val stepPx = with(compose.density) { 16.dp.toPx() }
+
+        compose.onNodeWithTag("continuity-list").performTouchInput {
+            down(Offset(160f, 40f))
+            repeat(8) {
+                moveBy(Offset(0f, stepPx), delayMillis = 32L)
+            }
+            advanceEventTime(150L)
+            up()
+        }
+        val topAtRelease = harness.userTopPxProvider()
+        compose.waitForIdle()
+
+        assertTrue("downward drag with IME open must still trigger keyboardController.hide()", hideCalls >= 1)
+        assertFalse(harness.stage.isActive)
+        assertTrue(
+            "no jump on release after IME-dismissing drag (release=$topAtRelease, settled=${harness.userTopPxProvider()})",
+            abs(harness.userTopPxProvider() - topAtRelease) <= 2f,
+        )
+        val maxAllowedJump = stepPx + with(compose.density) { 12.dp.toPx() }
+        for (i in 1 until harness.recordedTops.size) {
+            val delta = harness.recordedTops[i] - harness.recordedTops[i - 1]
+            assertTrue("no backward snap at frame $i: $delta", delta >= -2f)
+            assertTrue("no single-frame jump at frame $i: delta=$delta (max=$maxAllowedJump)", delta <= maxAllowedJump)
+        }
+    }
+
+    @Test
+    fun shortConversationFlingCancelsCleanlyOnNewTouchOrResetWithoutCorruptingNextStage() {
+        val harness = mountRealSendStageTimeline(historyCount = 0)
+        val swipeDistancePx = with(compose.density) { 60.dp.toPx() }
+
+        compose.mainClock.autoAdvance = false
+        try {
+            compose.onNodeWithTag("continuity-list").performTouchInput {
+                swipeDown(
+                    startY = 40f,
+                    endY = 40f + swipeDistancePx,
+                    durationMillis = 56L,
+                )
+            }
+            // Let fling decay for 2 frames, then interrupt with a new upward touch (must cancel fling, no collapse).
+            compose.mainClock.advanceTimeByFrame()
+            compose.mainClock.advanceTimeByFrame()
+            compose.mainClock.advanceTimeByFrame()
+            assertTrue("fling should still have remaining spacer mid-decay", harness.stage.spacerPxFloat > 0f)
+
+            compose.onNodeWithTag("continuity-list").performTouchInput {
+                down(Offset(160f, 300f))
+                moveBy(Offset(0f, -with(compose.density) { 24.dp.toPx() }), delayMillis = 16L)
+                up()
+            }
+            compose.mainClock.advanceTimeByFrame()
+            val spacerAfterInterrupt = harness.stage.spacerPxFloat
+            repeat(30) {
+                compose.mainClock.advanceTimeByFrame()
+            }
+            assertEquals(
+                "cancelled fling must not keep consuming spacer after interrupting touch",
+                spacerAfterInterrupt,
+                harness.stage.spacerPxFloat,
+                0.01f,
+            )
+
+            // Start a second fling, then reset mid-decay -> spacer stays cleanly at 0.
+            compose.onNodeWithTag("continuity-list").performTouchInput {
+                swipeDown(
+                    startY = 40f,
+                    endY = 40f + swipeDistancePx,
+                    durationMillis = 56L,
+                )
+            }
+            compose.mainClock.advanceTimeByFrame()
+            compose.mainClock.advanceTimeByFrame()
+            harness.stage.reset()
+            repeat(30) {
+                compose.mainClock.advanceTimeByFrame()
+            }
+            assertEquals(0f, harness.stage.spacerPxFloat, 0.001f)
+            assertFalse(harness.stage.isActive)
+        } finally {
+            compose.mainClock.autoAdvance = true
+        }
+        compose.waitForIdle()
     }
 }

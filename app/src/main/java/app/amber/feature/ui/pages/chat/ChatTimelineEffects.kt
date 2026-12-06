@@ -183,21 +183,6 @@ internal fun ChatTimelineScrollEffects(
         }
     }
 
-    // Reclaim any spacer that was briefly frozen during a drag handoff as soon as scrolling
-    // settles so the timeline never keeps a dead half-screen blank gap below the latest message.
-    LaunchedEffect(state, sendStage) {
-        if (sendStage == null) return@LaunchedEffect
-        snapshotFlow {
-            !state.isScrollInProgress && !sendStage.isActive && sendStage.spacerPx > 0
-        }
-            .distinctUntilChanged()
-            .collect { shouldClear ->
-                if (shouldClear) {
-                    sendStage.clearFrozenSpacer()
-                }
-            }
-    }
-
     // Reset stage on branch switch (any existing node up to the staged user node changes
     // selectIndex, or the staged user node disappears from the conversation).
     LaunchedEffect(conversation.id, sendStage) {

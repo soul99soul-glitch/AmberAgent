@@ -1,5 +1,8 @@
 package app.amber.feature.ui.pages.chat
 
+import androidx.compose.animation.core.AnimationState
+import androidx.compose.animation.core.DecayAnimationSpec
+import androidx.compose.animation.core.animateDecay
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.lazy.LazyListItemInfo
 import androidx.compose.foundation.lazy.LazyListState
@@ -7,24 +10,30 @@ import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.snapshots.Snapshot
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.layout.Measurable
 import androidx.compose.ui.layout.MeasureResult
 import androidx.compose.ui.layout.MeasureScope
 import androidx.compose.ui.node.LayoutModifierNode
 import androidx.compose.ui.node.ModifierNodeElement
+import androidx.compose.ui.platform.SoftwareKeyboardController
 import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.LayoutDirection
+import androidx.compose.ui.unit.Velocity
 import androidx.compose.ui.unit.dp
 import app.amber.core.model.Conversation
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlin.math.roundToInt
 import kotlin.uuid.Uuid
 import kotlinx.coroutines.launch
 
@@ -46,13 +55,16 @@ class ChatSendStageState {
     private var _activeIntent by mutableStateOf<SendStageIntent?>(null)
     private var _stagedMessageKey by mutableStateOf<Any?>(null)
     private var _isActive by mutableStateOf(false)
-    private var _spacerPx by mutableIntStateOf(0)
+    private var _spacerPxFloat by mutableFloatStateOf(0f)
 
     private var _viewportHeightPx: Int = 0
     private var _turnHeightPx: Int = 0
     private var _stagedItemSizePx: Int = 0
     private var _hasMeasuredTurn: Boolean = false
     private var _initialScrollPending: Boolean = false
+
+    internal var spacerFlingGeneration: Int = 0
+        private set
 
     val isActive: Boolean
         get() = _isActive
@@ -67,7 +79,10 @@ class ChatSendStageState {
         get() = _stagedMessageKey
 
     internal val spacerPx: Int
-        get() = _spacerPx
+        get() = _spacerPxFloat.roundToInt()
+
+    internal val spacerPxFloat: Float
+        get() = _spacerPxFloat
 
     internal val viewportHeightPx: Int
         get() = _viewportHeightPx
@@ -81,6 +96,10 @@ class ChatSendStageState {
     internal val isPending: Boolean
         get() = _pendingIntent != null
 
+    internal fun cancelSpacerFling() {
+        spacerFlingGeneration++
+    }
+
     internal fun beginLocalAdmission(messageId: Uuid) {
         admittingMessageId = messageId
     }
@@ -90,6 +109,7 @@ class ChatSendStageState {
     }
 
     fun onSubmitAccepted(intent: SendStageIntent) {
+        cancelSpacerFling()
         releasedMessageId = null
         _isActive = false
         _activeIntent = null
@@ -98,7 +118,7 @@ class ChatSendStageState {
         _hasMeasuredTurn = false
         _turnHeightPx = 0
         _stagedItemSizePx = 0
-        _spacerPx = 0
+        _spacerPxFloat = 0f
         _pendingIntent = intent
     }
 
@@ -122,18 +142,27 @@ class ChatSendStageState {
         _stagedMessageKey = null
         _initialScrollPending = false
         _isActive = false
-        // Intentionally freeze _spacerPx on drag handoff so exiting the stage
-        // does not collapse bottom space on the first drag frame; clearFrozenSpacer()
-        // reclaims it once scroll settles (or reset() clears it immediately).
+        // Preserve _spacerPxFloat on drag exit so bottom padding never collapses in a single
+        // jump; downward drag/fling continuously consumes the remainder via consumeSpacerOnScroll(),
+        // and reset() / onSubmitAccepted() clear it on conversation switch or next send.
     }
 
-    internal fun clearFrozenSpacer() {
-        if (!_isActive && _spacerPx != 0) {
-            _spacerPx = 0
+    internal fun consumeSpacerOnScroll(deltaY: Float): Float {
+        if (deltaY <= 0f || _spacerPxFloat <= 0f) return 0f
+        if (_isActive || _pendingIntent != null || admittingMessageId != null) {
+            // Synchronously exit staging before mutating spacer so a same-frame
+            // ChatSendStageLayoutNode.measure() pass cannot overwrite spacer back to H - T.
+            onUserDrag()
         }
+        val current = _spacerPxFloat
+        val consumed = minOf(deltaY, current)
+        val remaining = current - consumed
+        _spacerPxFloat = if (remaining <= SPACER_EPSILON_PX) 0f else remaining
+        return consumed
     }
 
     fun reset() {
+        cancelSpacerFling()
         admittingMessageId = null
         releasedMessageId = null
         _pendingIntent = null
@@ -144,7 +173,7 @@ class ChatSendStageState {
         _hasMeasuredTurn = false
         _turnHeightPx = 0
         _stagedItemSizePx = 0
-        _spacerPx = 0
+        _spacerPxFloat = 0f
     }
 
     internal fun consumeInitialScroll(): Boolean {
@@ -159,21 +188,21 @@ class ChatSendStageState {
         if (_isActive && _hasMeasuredTurn) {
             reconcileSpacerLocked()
         }
-        return _spacerPx
+        return spacerPx
     }
 
     internal fun updateTurnHeight(
         turnHeightPx: Int,
         stagedItemSizePx: Int? = null,
     ): Int {
-        if (!_isActive) return _spacerPx
+        if (!_isActive) return spacerPx
         _turnHeightPx = turnHeightPx.coerceAtLeast(0)
         if (stagedItemSizePx != null && stagedItemSizePx > 0) {
             _stagedItemSizePx = stagedItemSizePx
         }
         _hasMeasuredTurn = true
         reconcileSpacerLocked()
-        return _spacerPx
+        return spacerPx
     }
 
     internal fun onTurnExceededViewport() {
@@ -183,8 +212,8 @@ class ChatSendStageState {
         // staging. Clear _hasMeasuredTurn so a stale smaller height is not reused until the
         // next visible measurement succeeds; only onUserDrag() / reset() / new submit exits.
         _hasMeasuredTurn = false
-        if (_spacerPx != 0) {
-            _spacerPx = 0
+        if (_spacerPxFloat != 0f) {
+            _spacerPxFloat = 0f
         }
     }
 
@@ -192,10 +221,63 @@ class ChatSendStageState {
         val next = computeSendStageSpacerPx(
             viewportHeightPx = _viewportHeightPx,
             turnHeightPx = _turnHeightPx,
-        )
-        if (_spacerPx != next) {
-            _spacerPx = next
+        ).toFloat()
+        if (_spacerPxFloat != next) {
+            _spacerPxFloat = next
         }
+    }
+}
+
+private const val SPACER_EPSILON_PX = 0.001f
+
+internal fun createChatTimelineNestedScrollConnection(
+    sendStage: ChatSendStageState?,
+    keyboardController: SoftwareKeyboardController?,
+    imeBottomPx: () -> Int,
+    flingDecay: DecayAnimationSpec<Float>,
+): NestedScrollConnection = object : NestedScrollConnection {
+    override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
+        if (source == NestedScrollSource.UserInput) {
+            sendStage?.cancelSpacerFling()
+            if (available.y > 0f && imeBottomPx() > 0) {
+                keyboardController?.hide()
+            }
+        }
+        if (available.y > 0f && sendStage != null) {
+            val consumed = sendStage.consumeSpacerOnScroll(available.y)
+            if (consumed > 0f) {
+                return Offset(0f, consumed)
+            }
+        }
+        return Offset.Zero
+    }
+
+    override suspend fun onPostFling(consumed: Velocity, available: Velocity): Velocity {
+        if (available.y <= 0f || sendStage == null || sendStage.spacerPxFloat <= 0f) {
+            return Velocity.Zero
+        }
+        val flingGeneration = sendStage.spacerFlingGeneration
+        var lastValue = 0f
+        var velocityLeft = available.y
+        AnimationState(
+            initialValue = 0f,
+            initialVelocity = available.y,
+        ).animateDecay(flingDecay) {
+            if (sendStage.spacerFlingGeneration != flingGeneration) {
+                cancelAnimation()
+                return@animateDecay
+            }
+            val delta = value - lastValue
+            lastValue = value
+            velocityLeft = velocity
+            if (delta > 0f) {
+                val stepConsumed = sendStage.consumeSpacerOnScroll(delta)
+                if (stepConsumed < delta - 0.5f || sendStage.spacerPxFloat <= 0f) {
+                    cancelAnimation()
+                }
+            }
+        }
+        return Velocity(0f, available.y - velocityLeft)
     }
 }
 
@@ -307,9 +389,9 @@ internal class SendStageContentPaddingValues(
 
     override fun calculateBottomPadding(): Dp {
         val clearancePx = bottomClearancePx().coerceAtLeast(0)
-        val extraPx = sendStage?.spacerPx ?: 0
-        val totalExtraPx = clearancePx + extraPx.coerceAtLeast(0)
-        if (totalExtraPx <= 0) return baseBottom
+        val extraPx = sendStage?.spacerPxFloat ?: 0f
+        val totalExtraPx = clearancePx.toFloat() + extraPx.coerceAtLeast(0f)
+        if (totalExtraPx <= 0f) return baseBottom
         val extraDp = with(density) { totalExtraPx.toDp() }
         return baseBottom + extraDp
     }

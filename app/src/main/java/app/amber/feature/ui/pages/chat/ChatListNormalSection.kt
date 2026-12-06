@@ -8,6 +8,7 @@ import androidx.compose.animation.core.MutableTransitionState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.rememberSplineBasedDecay
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.BorderStroke
@@ -52,9 +53,6 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
-import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
-import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.LocalScrollCaptureInProgress
 import androidx.compose.ui.res.stringResource
@@ -312,19 +310,22 @@ internal fun ChatListNormal(
                     }
                     val keyboardController = LocalSoftwareKeyboardController.current
                     val imeInsets = WindowInsets.ime
-                    // 只收不弹：用户向下拖看历史时收起键盘；绝不因滑动把键盘带起来
-                    // （原生 imeNestedScroll 在列表到底继续上滑时会主动弹出键盘）。
-                    val hideImeOnHistoryDrag = remember(keyboardController, imeInsets, density) {
-                        object : NestedScrollConnection {
-                            override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
-                                if (source == NestedScrollSource.UserInput && available.y > 0f &&
-                                    imeInsets.getBottom(density) > 0
-                                ) {
-                                    keyboardController?.hide()
-                                }
-                                return Offset.Zero
-                            }
-                        }
+                    val flingDecay = rememberSplineBasedDecay<Float>()
+                    // 合并：1) 只收不弹（向下拖看历史时收起键盘，不因触底上滑把键盘带起来）；
+                    // 2) 连续消耗 SendStage 剩余底部留白，扣完后平滑交还 LazyColumn 滚历史。
+                    val timelineNestedScroll = remember(
+                        sendStage,
+                        keyboardController,
+                        imeInsets,
+                        density,
+                        flingDecay,
+                    ) {
+                        createChatTimelineNestedScrollConnection(
+                            sendStage = sendStage,
+                            keyboardController = keyboardController,
+                            imeBottomPx = { imeInsets.getBottom(density) },
+                            flingDecay = flingDecay,
+                        )
                     }
                     val effectiveTopPadding = TimelineTopPadding + floatingTopContentPadding
                     val timelineTopPaddingPx = with(density) { effectiveTopPadding.roundToPx() }
@@ -373,7 +374,7 @@ internal fun ChatListNormal(
                         modifier = Modifier
                             .testTag("chat-timeline-list")
                             .fillMaxSize()
-                            .nestedScroll(hideImeOnHistoryDrag)
+                            .nestedScroll(timelineNestedScroll)
                             .then(
                                 if (imeController != null) {
                                     Modifier.graphicsLayer {
