@@ -1043,7 +1043,7 @@ class MacGatewayRepository(
     suspend fun listPairedDeviceCapabilities(expectedGeneration: Long? = null): List<DeviceCapabilitiesSnapshot> {
         val activeClient = requireClient(expectedGeneration)
         return try {
-            val devices = activeClient.listDeviceCapabilities()
+            val devices = activeClient.listDeviceCapabilities().sortedByPresence()
             deviceToolLoop?.updatePairedDevices(activeClient, devices)
             devices
         } catch (auth: MacGatewayException.Unauthorized) {
@@ -1066,10 +1066,10 @@ class MacGatewayRepository(
         }
         val locallyUpdated = deviceToolLoopState.value.pairedDevices.map { device ->
             if (device.deviceId == deviceId) device.copy(deviceName = resolvedName) else device
-        }
+        }.sortedByPresence()
         deviceToolLoop?.updatePairedDevices(activeClient, locallyUpdated)
         return try {
-            val refreshed = activeClient.listDeviceCapabilities()
+            val refreshed = activeClient.listDeviceCapabilities().sortedByPresence()
             deviceToolLoop?.updatePairedDevices(activeClient, refreshed)
             refreshed
         } catch (auth: MacGatewayException.Unauthorized) {
@@ -2056,7 +2056,7 @@ class MacGatewayRepository(
                 if (snapshot.deviceId.isNotBlank()) {
                     val current = deviceToolLoopState.value.pairedDevices
                     val updated = (current.filterNot { it.deviceId == snapshot.deviceId } + snapshot)
-                        .sortedByDescending { it.updatedAtMs }
+                        .sortedByPresence()
                     deviceToolLoop?.updatePairedDevices(sourceClient, updated)
                 }
             }

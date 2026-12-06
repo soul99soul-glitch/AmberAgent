@@ -189,6 +189,15 @@ data class DeviceCapabilitiesRequest(
     val lanAccel: LanAccelInfo? = null,
 )
 
+enum class DevicePresenceState(
+    val sortRank: Int,
+    val label: String,
+) {
+    ONLINE(sortRank = 0, label = "在线"),
+    STANDBY_PUSH_REACHABLE(sortRank = 1, label = "待机 · 推送可达"),
+    OFFLINE(sortRank = 2, label = "离线"),
+}
+
 @Serializable
 data class DeviceCapabilitiesSnapshot(
     val deviceId: String = "",
@@ -202,7 +211,21 @@ data class DeviceCapabilitiesSnapshot(
     val lanAccel: LanAccelInfo? = null,
     val live: Boolean = false,
     val updatedAtMs: Long = 0L,
-)
+    val pushReachable: Boolean = false,
+) {
+    val presenceState: DevicePresenceState
+        get() = when {
+            live -> DevicePresenceState.ONLINE
+            pushReachable -> DevicePresenceState.STANDBY_PUSH_REACHABLE
+            else -> DevicePresenceState.OFFLINE
+        }
+}
+
+fun List<DeviceCapabilitiesSnapshot>.sortedByPresence(): List<DeviceCapabilitiesSnapshot> =
+    sortedWith(
+        compareBy<DeviceCapabilitiesSnapshot> { it.presenceState.sortRank }
+            .thenByDescending { it.updatedAtMs },
+    )
 
 @Serializable
 data class DeviceCallPollItem(

@@ -245,7 +245,7 @@ class CloudDeviceToolLoop(
 
     fun updatePairedDevices(client: MacGatewayClient, devices: List<DeviceCapabilitiesSnapshot>) = synchronized(lock) {
         if ((transport as? MacGatewayClientDeviceToolTransport)?.client === client) {
-            _state.update { it.copy(pairedDevices = devices) }
+            _state.update { it.copy(pairedDevices = devices.sortedByPresence()) }
         }
     }
 
@@ -261,7 +261,7 @@ class CloudDeviceToolLoop(
                     activeTransport.putDeviceCapabilities(executor.buildCapabilitiesRequest(appVersion))
                     // Capability listing was added after device-tool/1. Its absence doesn't disable polling.
                     try {
-                        val devices = activeTransport.listDeviceCapabilities()
+                        val devices = activeTransport.listDeviceCapabilities().sortedByPresence()
                         updateState(expectedGen) { it.copy(pairedDevices = devices) }
                     } catch (error: MacGatewayException) {
                         if (error is MacGatewayException.Unauthorized) throw error

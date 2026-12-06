@@ -89,6 +89,7 @@ import app.amber.feature.macgateway.CrossDeviceActivityKind
 import app.amber.feature.macgateway.CrossDeviceFeatureAvailability
 import app.amber.feature.macgateway.CrossDeviceWave2Contract
 import app.amber.feature.macgateway.DeviceCapabilitiesSnapshot
+import app.amber.feature.macgateway.DevicePresenceState
 import app.amber.feature.macgateway.DeviceScreenPeekRequest
 import app.amber.feature.macgateway.DeviceToolConsentState
 import app.amber.feature.macgateway.DeviceToolContract
@@ -99,6 +100,7 @@ import app.amber.feature.macgateway.MacGatewayException
 import app.amber.feature.macgateway.MacGatewayRepository
 import app.amber.feature.macgateway.RelayContract
 import app.amber.feature.macgateway.RelayItemCreateRequest
+import app.amber.feature.macgateway.sortedByPresence
 import app.amber.feature.ui.components.ai.VirtualDisplayOperationPreviewThumbnail
 import app.amber.feature.ui.components.ai.formatDockedVirtualDisplayAppLabel
 import app.amber.feature.ui.components.ui.Switch
@@ -658,7 +660,7 @@ internal fun OnlineDevicesListCard(
         val visibleDevices = devices.filter { device ->
             device.deviceId != connection.deviceId &&
                 (!macOnly || device.platform.lowercase() in setOf("mac", "macos"))
-        }
+        }.sortedByPresence()
         if (visibleDevices.isEmpty()) {
             Text(
                 text = "暂未发现其他在线设备。",
@@ -670,6 +672,17 @@ internal fun OnlineDevicesListCard(
                 if (idx > 0) ExperimentDivider(startPadding = 0.dp)
                 val isExpanded = expandedDeviceId == device.deviceId
                 val busy = busyDeviceId == device.deviceId
+                val presence = device.presenceState
+                val statusDotColor = when (presence) {
+                    DevicePresenceState.ONLINE -> workspace.green
+                    DevicePresenceState.STANDBY_PUSH_REACHABLE -> workspace.amber
+                    DevicePresenceState.OFFLINE -> workspace.faint
+                }
+                val statusTextColor = when (presence) {
+                    DevicePresenceState.ONLINE -> workspace.green
+                    DevicePresenceState.STANDBY_PUSH_REACHABLE -> workspace.amber
+                    DevicePresenceState.OFFLINE -> workspace.muted
+                }
                 val displayName = device.deviceName.ifBlank {
                     CrossDeviceWave2Contract.formatPlatformLabel(device.platform)
                 }
@@ -712,17 +725,23 @@ internal fun OnlineDevicesListCard(
                         Surface(
                             modifier = Modifier.size(34.dp),
                             shape = RoundedCornerShape(9.dp),
-                            color = if (device.live) {
-                                tokens.accent.copy(alpha = if (tokens.isDark) 0.18f else 0.10f)
-                            } else {
-                                workspace.row
+                            color = when (presence) {
+                                DevicePresenceState.ONLINE ->
+                                    tokens.accent.copy(alpha = if (tokens.isDark) 0.18f else 0.10f)
+                                DevicePresenceState.STANDBY_PUSH_REACHABLE ->
+                                    workspace.amber.copy(alpha = if (tokens.isDark) 0.18f else 0.12f)
+                                DevicePresenceState.OFFLINE -> workspace.row
                             },
                         ) {
                             Box(contentAlignment = Alignment.Center) {
                                 Icon(
                                     imageVector = platformIcon,
                                     contentDescription = null,
-                                    tint = if (device.live) tokens.accent else workspace.muted,
+                                    tint = when (presence) {
+                                        DevicePresenceState.ONLINE -> tokens.accent
+                                        DevicePresenceState.STANDBY_PUSH_REACHABLE -> workspace.amber
+                                        DevicePresenceState.OFFLINE -> workspace.muted
+                                    },
                                     modifier = Modifier.size(17.dp),
                                 )
                             }
@@ -746,12 +765,14 @@ internal fun OnlineDevicesListCard(
                                     modifier = Modifier
                                         .size(6.dp)
                                         .clip(CircleShape)
-                                        .background(if (device.live) workspace.green else workspace.faint),
+                                        .background(statusDotColor),
                                 )
                                 Text(
-                                    text = if (device.live) "在线" else "离线",
+                                    text = presence.label,
                                     style = MaterialTheme.typography.bodySmall,
-                                    color = if (device.live) workspace.green else workspace.muted,
+                                    color = statusTextColor,
+                                    maxLines = 1,
+                                    softWrap = false,
                                 )
                                 if (lastActiveText.isNotBlank()) {
                                     Text(
@@ -778,6 +799,27 @@ internal fun OnlineDevicesListCard(
                                 .padding(top = 2.dp, bottom = 2.dp),
                             verticalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                Text(
+                                    text = "状态：",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = workspace.muted,
+                                )
+                                Box(
+                                    modifier = Modifier
+                                        .size(6.dp)
+                                        .clip(CircleShape)
+                                        .background(statusDotColor),
+                                )
+                                Text(
+                                    text = presence.label,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = statusTextColor,
+                                )
+                            }
                             val capLabels = humanDeviceCapabilityLabels(device.tools)
                             if (capLabels.isNotEmpty()) {
                                 Text(

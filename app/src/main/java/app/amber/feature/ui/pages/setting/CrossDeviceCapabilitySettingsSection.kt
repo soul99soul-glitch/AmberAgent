@@ -37,6 +37,7 @@ import app.amber.feature.macgateway.RelayContract
 import app.amber.feature.macgateway.RelayItemCreateRequest
 import app.amber.feature.macgateway.RelayItemDetail
 import app.amber.feature.macgateway.RelayItemMeta
+import app.amber.feature.macgateway.sortedByPresence
 import app.amber.feature.tools.MediaExportTarget
 import app.amber.feature.tools.MediaStoreExporter
 import app.amber.feature.tools.SafeMediaSourceResolver
@@ -152,7 +153,7 @@ internal fun DeviceToolCapabilitySettingsSection(
                 style = MaterialTheme.typography.labelMedium,
                 color = workspace.faint,
             )
-            pairedDevices.forEach { device ->
+            pairedDevices.sortedByPresence().forEach { device ->
                 PairedDeviceStatusRow(device)
             }
         }
@@ -352,7 +353,7 @@ private fun PairedDeviceStatusRow(device: DeviceCapabilitiesSnapshot) {
         "harmony" -> "鸿蒙"
         else -> device.platform
     }
-    val statusLabel = if (device.live) "在线" else "离线"
+    val statusLabel = device.presenceState.label
     ExperimentStatusRow(
         label = device.deviceName.ifBlank { platformLabel },
         value = "$platformLabel · $statusLabel",
