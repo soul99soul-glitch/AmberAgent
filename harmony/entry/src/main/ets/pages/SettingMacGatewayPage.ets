@@ -760,11 +760,10 @@ struct SettingMacGatewayPage {
     } catch (e) {
       if (this.disposed || this.cloudConnection !== conn) return;
       const err: Error = e as Error;
-      if (err instanceof MacGatewayError && (err.kind === 'unauthorized' || err.statusCode === 401)) {
+      if (errorKind(err) === 'unauthorized') {
         this.renameSubmitting = false;
         this.renameSheetOpen = false;
         await this.forgetSlotIfRevoked('cloud', conn, err);
-        this.showNotice('连接授权已失效，请重新配对。', true);
       } else {
         this.renameError = friendlyRenameError(err);
       }
