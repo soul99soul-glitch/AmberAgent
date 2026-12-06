@@ -1,8 +1,14 @@
 package app.amber.feature.prompts
 
+import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.remember
 import app.amber.feature.runtime.ToolActivityStatus
 import java.util.Locale
+import kotlinx.coroutines.delay
 
 /**
  * Four user-configurable persona avatar slots aligned across all Amber clients:
@@ -113,12 +119,14 @@ internal fun classifyPersonaAvatarToolSlot(toolName: String?): PersonaAvatarSlot
 private val EXACT_HANDOFF_TOOLS = setOf(
     "handoff_to_device",
     "delegate_to",
+    "send_to_device",
     "relay_send_to_device",
     "relay_receive_item",
     "relay_list_inbox",
     "device_send_file",
     "device_call",
     "device_list",
+    "device_wake",
     "device_screen_snapshot",
     "device_screen_record",
     "mac_run_task",
@@ -205,6 +213,30 @@ private fun isSearchingToolName(name: String): Boolean {
 }
 
 /**
+ * Selects the highest-priority active tool name among concurrent unfinished tools:
+ * `HANDOFF > SEARCHING > WORKING`.
+ */
+internal fun selectHighestPriorityAvatarTool(toolNames: Collection<String>): String? {
+    var bestName: String? = null
+    var bestRank = Int.MAX_VALUE
+    for (raw in toolNames) {
+        val normalized = raw.trim().lowercase(Locale.ROOT)
+        if (normalized.isEmpty() || normalized == "agent_idle") continue
+        val rank = when (classifyPersonaAvatarToolSlot(normalized)) {
+            PersonaAvatarSlot.HANDOFF -> 0
+            PersonaAvatarSlot.SEARCHING -> 1
+            PersonaAvatarSlot.WORKING, PersonaAvatarSlot.IDLE -> 2
+        }
+        if (rank < bestRank) {
+            bestRank = rank
+            bestName = raw
+            if (rank == 0) break
+        }
+    }
+    return bestName
+}
+
+/**
  * Resolves the live [PersonaAvatarRuntimeState] from current conversation & tool execution signals.
  */
 internal fun resolvePersonaAvatarRuntimeState(
@@ -214,22 +246,36 @@ internal fun resolvePersonaAvatarRuntimeState(
     isHandoffActive: Boolean = false,
     needsInput: Boolean = false,
     blocked: Boolean = false,
+    activeToolNames: Collection<String> = emptyList(),
 ): PersonaAvatarRuntimeState {
     if (blocked) return PersonaAvatarRuntimeState.BLOCKED
     val normalizedTool = activeToolName?.trim()?.lowercase(Locale.ROOT).orEmpty()
+    val hasAskUser = normalizedTool == "ask_user" ||
+        activeToolNames.any { it.trim().equals("ask_user", ignoreCase = true) }
     if (needsInput ||
         activeToolStatus == ToolActivityStatus.WAITING_FOR_PERMISSION ||
-        normalizedTool == "ask_user"
+        hasAskUser
     ) {
         return PersonaAvatarRuntimeState.NEEDS_INPUT
     }
     if (isHandoffActive) return PersonaAvatarRuntimeState.HANDOFF
 
-    val toolIsActive = normalizedTool.isNotEmpty() &&
-        normalizedTool != "agent_idle" &&
-        (activeToolStatus == null || activeToolStatus == ToolActivityStatus.RUNNING)
-    if (toolIsActive) {
-        return when (classifyPersonaAvatarToolSlot(normalizedTool)) {
+    val statusAllowsRunning = activeToolStatus == null || activeToolStatus == ToolActivityStatus.RUNNING
+    val prioritizedTool = if (statusAllowsRunning) {
+        val candidates = if (activeToolNames.isEmpty()) {
+            listOfNotNull(activeToolName)
+        } else {
+            buildList(activeToolNames.size + 1) {
+                activeToolName?.let(::add)
+                addAll(activeToolNames)
+            }
+        }
+        selectHighestPriorityAvatarTool(candidates)
+    } else {
+        null
+    }
+    if (prioritizedTool != null) {
+        return when (classifyPersonaAvatarToolSlot(prioritizedTool)) {
             PersonaAvatarSlot.HANDOFF -> PersonaAvatarRuntimeState.HANDOFF
             PersonaAvatarSlot.SEARCHING -> PersonaAvatarRuntimeState.SEARCHING
             PersonaAvatarSlot.WORKING, PersonaAvatarSlot.IDLE -> PersonaAvatarRuntimeState.WORKING
@@ -238,6 +284,181 @@ internal fun resolvePersonaAvatarRuntimeState(
 
     if (generating) return PersonaAvatarRuntimeState.WORKING
     return PersonaAvatarRuntimeState.IDLE
+}
+
+/**
+ * Pure state stabilizer for 4-state animated persona avatars (aligned with iOS/macOS):
+ * - `IDLE -> active`: immediate (`0ms`).
+ * - `WORKING -> HANDOFF/SEARCHING`: debounced (`280ms`) to suppress micro-tool jitter.
+ * - `HANDOFF <-> SEARCHING`: respects minimum active GIF dwell (`1.8s`) + enter debounce (`280ms`).
+ * - `HANDOFF/SEARCHING -> WORKING`: sticky hold (`1.8s`) across brief inter-tool gaps.
+ * - `active -> IDLE`: crisp settle (`300ms`) once the turn truly finishes.
+ * - `NEEDS_INPUT` / `BLOCKED`: immediate (`0ms`).
+ */
+internal data class PersonaAvatarStateStabilizer(
+    val displayedState: PersonaAvatarRuntimeState = PersonaAvatarRuntimeState.IDLE,
+    val enteredDisplayedAtMs: Long? = null,
+    val pendingTarget: PersonaAvatarRuntimeState? = null,
+    val pendingReadyAtMs: Long? = null,
+    val toolEnterDebounceMs: Long = DEFAULT_TOOL_ENTER_DEBOUNCE_MS,
+    val minActiveDwellMs: Long = DEFAULT_MIN_ACTIVE_DWELL_MS,
+    val toolStickyHoldMs: Long = DEFAULT_TOOL_STICKY_HOLD_MS,
+    val returnToIdleDebounceMs: Long = DEFAULT_RETURN_TO_IDLE_DEBOUNCE_MS,
+) {
+    fun reduceInput(
+        rawTarget: PersonaAvatarRuntimeState,
+        nowMs: Long,
+    ): PersonaAvatarStateStabilizer {
+        if (enteredDisplayedAtMs == null && displayedState == rawTarget) {
+            return copy(
+                enteredDisplayedAtMs = nowMs,
+                pendingTarget = null,
+                pendingReadyAtMs = null,
+            )
+        }
+        if (rawTarget == displayedState) {
+            return if (pendingTarget == null && pendingReadyAtMs == null) {
+                this
+            } else {
+                copy(pendingTarget = null, pendingReadyAtMs = null)
+            }
+        }
+
+        // Urgent states and IDLE -> active take effect immediately (0ms).
+        if (rawTarget == PersonaAvatarRuntimeState.NEEDS_INPUT ||
+            rawTarget == PersonaAvatarRuntimeState.BLOCKED ||
+            (!displayedState.isLoopingState && rawTarget.isLoopingState)
+        ) {
+            return copy(
+                displayedState = rawTarget,
+                enteredDisplayedAtMs = nowMs,
+                pendingTarget = null,
+                pendingReadyAtMs = null,
+            )
+        }
+
+        val readyAt = if (pendingTarget == rawTarget && pendingReadyAtMs != null) {
+            pendingReadyAtMs
+        } else {
+            computeTargetReadyAtMs(rawTarget = rawTarget, nowMs = nowMs)
+        }
+        return if (nowMs >= readyAt) {
+            copy(
+                displayedState = rawTarget,
+                enteredDisplayedAtMs = nowMs,
+                pendingTarget = null,
+                pendingReadyAtMs = null,
+            )
+        } else if (pendingTarget == rawTarget && pendingReadyAtMs == readyAt) {
+            this
+        } else {
+            copy(pendingTarget = rawTarget, pendingReadyAtMs = readyAt)
+        }
+    }
+
+    fun nextUpdateDelayMs(nowMs: Long): Long? {
+        val target = pendingTarget ?: return null
+        val readyAt = pendingReadyAtMs ?: return null
+        if (target == displayedState) return null
+        return (readyAt - nowMs).coerceAtLeast(0L)
+    }
+
+    fun reduceTimerElapsed(nowMs: Long): PersonaAvatarStateStabilizer {
+        val target = pendingTarget ?: return this
+        val readyAt = pendingReadyAtMs ?: return copy(pendingTarget = null, pendingReadyAtMs = null)
+        if (target == displayedState) {
+            return copy(pendingTarget = null, pendingReadyAtMs = null)
+        }
+        if (nowMs < readyAt) return this
+        return copy(
+            displayedState = target,
+            enteredDisplayedAtMs = nowMs,
+            pendingTarget = null,
+            pendingReadyAtMs = null,
+        )
+    }
+
+    private fun computeTargetReadyAtMs(
+        rawTarget: PersonaAvatarRuntimeState,
+        nowMs: Long,
+    ): Long {
+        val enteredAt = enteredDisplayedAtMs ?: nowMs
+        val minDwellReadyAt = enteredAt + minActiveDwellMs.coerceAtLeast(0L)
+        return when {
+            rawTarget == PersonaAvatarRuntimeState.IDLE ->
+                nowMs + returnToIdleDebounceMs.coerceAtLeast(0L)
+
+            displayedState == PersonaAvatarRuntimeState.WORKING &&
+                (rawTarget == PersonaAvatarRuntimeState.HANDOFF || rawTarget == PersonaAvatarRuntimeState.SEARCHING) ->
+                nowMs + toolEnterDebounceMs.coerceAtLeast(0L)
+
+            (displayedState == PersonaAvatarRuntimeState.HANDOFF || displayedState == PersonaAvatarRuntimeState.SEARCHING) &&
+                rawTarget == PersonaAvatarRuntimeState.WORKING ->
+                maxOf(nowMs + toolStickyHoldMs.coerceAtLeast(0L), minDwellReadyAt)
+
+            (displayedState == PersonaAvatarRuntimeState.HANDOFF || displayedState == PersonaAvatarRuntimeState.SEARCHING) &&
+                (rawTarget == PersonaAvatarRuntimeState.HANDOFF || rawTarget == PersonaAvatarRuntimeState.SEARCHING) ->
+                maxOf(nowMs + toolEnterDebounceMs.coerceAtLeast(0L), minDwellReadyAt)
+
+            else -> nowMs
+        }
+    }
+
+    companion object {
+        const val DEFAULT_TOOL_ENTER_DEBOUNCE_MS: Long = 280L
+        const val DEFAULT_MIN_ACTIVE_DWELL_MS: Long = 1_800L
+        const val DEFAULT_TOOL_STICKY_HOLD_MS: Long = 1_800L
+        const val DEFAULT_RETURN_TO_IDLE_DEBOUNCE_MS: Long = 300L
+    }
+}
+
+private class PersonaAvatarStabilizerHolder(
+    var state: PersonaAvatarStateStabilizer,
+) {
+    fun readForRevision(@Suppress("UNUSED_PARAMETER") revision: Int): PersonaAvatarStateStabilizer = state
+}
+
+@Composable
+internal fun rememberStabilizedPersonaAvatarState(
+    rawState: PersonaAvatarRuntimeState,
+    resetKey: Any? = Unit,
+    clockMs: () -> Long = { System.nanoTime() / 1_000_000L },
+): PersonaAvatarRuntimeState {
+    val holder = remember(resetKey) {
+        PersonaAvatarStabilizerHolder(
+            PersonaAvatarStateStabilizer(
+                displayedState = rawState,
+                enteredDisplayedAtMs = clockMs(),
+            ),
+        )
+    }
+    val timerRevision = remember(resetKey) { mutableIntStateOf(0) }
+    val evaluated = holder.readForRevision(timerRevision.intValue).reduceInput(
+        rawTarget = rawState,
+        nowMs = clockMs(),
+    )
+    SideEffect {
+        holder.state = evaluated
+    }
+    LaunchedEffect(resetKey, evaluated.pendingTarget, evaluated.pendingReadyAtMs) {
+        if (evaluated.pendingTarget == null || evaluated.pendingReadyAtMs == null) return@LaunchedEffect
+        while (true) {
+            val current = holder.state
+            val delayMs = current.nextUpdateDelayMs(clockMs()) ?: break
+            if (delayMs > 0L) delay(delayMs)
+            val now = clockMs()
+            val latest = holder.state
+            val next = latest.reduceTimerElapsed(now)
+            if (next != latest) {
+                holder.state = next
+                timerRevision.intValue += 1
+                break
+            }
+            if (next.pendingTarget == null) break
+            delay(1L)
+        }
+    }
+    return evaluated.displayedState
 }
 
 /**

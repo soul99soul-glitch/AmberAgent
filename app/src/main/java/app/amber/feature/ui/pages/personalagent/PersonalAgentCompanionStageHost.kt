@@ -70,10 +70,13 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import app.amber.agent.R
 import app.amber.feature.bot.SpecialistBot
 import app.amber.feature.bot.SpecialistBotStore
 import app.amber.feature.prompts.PersonaAvatarRuntimeState
+import app.amber.feature.prompts.rememberStabilizedPersonaAvatarState
+import kotlinx.coroutines.flow.Flow
 import app.amber.feature.ui.adaptive.ChatStageState
 import app.amber.feature.ui.adaptive.PersonaStageTab
 import app.amber.feature.ui.adaptive.StageArtifactSubKind
@@ -111,6 +114,7 @@ internal data class PersonaStageHeroInfo(
     val activeSpecialistBot: SpecialistBot? = null,
     val runtimeState: PersonaAvatarRuntimeState =
         if (generating) PersonaAvatarRuntimeState.WORKING else PersonaAvatarRuntimeState.IDLE,
+    val runtimeStateFlow: Flow<PersonaAvatarRuntimeState>? = null,
     val occluded: Boolean = false,
 )
 
@@ -772,10 +776,18 @@ private fun PersonaAvatarHero(
                             )
                         }
                     } else {
+                        val rawHeroState = heroInfo.runtimeStateFlow
+                            ?.collectAsStateWithLifecycle(initialValue = heroInfo.runtimeState)
+                            ?.value
+                            ?: heroInfo.runtimeState
+                        val stabilizedHeroState = rememberStabilizedPersonaAvatarState(
+                            rawState = rawHeroState,
+                            resetKey = heroInfo.runtimeStateFlow ?: Unit,
+                        )
                         AmberPersonaMedallion(
                             diameter = 84.dp,
                             generating = heroInfo.generating,
-                            runtimeState = heroInfo.runtimeState,
+                            runtimeState = stabilizedHeroState,
                             occluded = heroInfo.occluded,
                         )
                     }

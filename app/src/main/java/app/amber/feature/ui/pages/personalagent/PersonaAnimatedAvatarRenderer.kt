@@ -60,6 +60,56 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 
+private data class AvatarFrame0CacheKey(
+    val filePath: String,
+    val updatedAtEpochMs: Long,
+    val targetPx: Int,
+)
+
+/**
+ * Lightweight bounded in-memory cache of slot frame-0 bitmaps keyed by
+ * `(filePath, updatedAtEpochMs, targetPx)` so Crossfade transitions render
+ * the incoming slot's first frame immediately without flashing the default fox.
+ */
+internal object PersonaAvatarFrame0Cache {
+    private const val MAX_ENTRIES = 16
+    private val lock = Any()
+    private val entries = object : LinkedHashMap<AvatarFrame0CacheKey, ImageBitmap>(MAX_ENTRIES, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<AvatarFrame0CacheKey, ImageBitmap>?): Boolean =
+            size > MAX_ENTRIES
+    }
+
+    fun get(filePath: String, updatedAtEpochMs: Long, targetPx: Int): ImageBitmap? = synchronized(lock) {
+        entries[AvatarFrame0CacheKey(filePath, updatedAtEpochMs, targetPx)]
+    }
+
+    fun put(filePath: String, updatedAtEpochMs: Long, targetPx: Int, bitmap: ImageBitmap) = synchronized(lock) {
+        entries[AvatarFrame0CacheKey(filePath, updatedAtEpochMs, targetPx)] = bitmap
+    }
+
+    fun clearForTest() = synchronized(lock) {
+        entries.clear()
+    }
+}
+
+internal suspend fun prewarmPersonaAvatarFrame0(
+    assets: Collection<PersonaAvatarAsset>,
+    targetPx: Int,
+) {
+    if (assets.isEmpty()) return
+    withContext(Dispatchers.IO) {
+        for (asset in assets) {
+            if (PersonaAvatarFrame0Cache.get(asset.filePath, asset.updatedAtEpochMs, targetPx) != null) continue
+            val decoded = runCatching {
+                decodePersonaAvatarFrame(File(asset.filePath), targetPx)?.asImageBitmap()
+            }.getOrNull()
+            if (decoded != null) {
+                PersonaAvatarFrame0Cache.put(asset.filePath, asset.updatedAtEpochMs, targetPx, decoded)
+            }
+        }
+    }
+}
+
 /** Renders one slot at a medallion-sized target, with a separate first frame for resting. */
 @Composable
 internal fun PersonaSlotMediaView(
@@ -82,9 +132,17 @@ internal fun PersonaSlotMediaView(
 
     key(asset, targetPx) {
         val file = remember { File(asset.filePath) }
-        val frame0 by produceState<ImageBitmap?>(null) {
-            value = withContext(Dispatchers.IO) {
+        val cachedFrame0 = remember(asset.filePath, asset.updatedAtEpochMs, targetPx) {
+            PersonaAvatarFrame0Cache.get(asset.filePath, asset.updatedAtEpochMs, targetPx)
+        }
+        val frame0 by produceState<ImageBitmap?>(cachedFrame0, asset.filePath, asset.updatedAtEpochMs, targetPx) {
+            if (value != null) return@produceState
+            val decoded = withContext(Dispatchers.IO) {
                 runCatching { decodePersonaAvatarFrame(file, targetPx)?.asImageBitmap() }.getOrNull()
+            }
+            if (decoded != null) {
+                PersonaAvatarFrame0Cache.put(asset.filePath, asset.updatedAtEpochMs, targetPx, decoded)
+                value = decoded
             }
         }
 

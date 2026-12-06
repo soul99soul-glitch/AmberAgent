@@ -21,6 +21,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.ripple
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.State
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -32,6 +33,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.draw.dropShadow
 import androidx.compose.ui.graphics.shadow.Shadow
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.DpOffset
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
@@ -55,6 +57,7 @@ import app.amber.feature.prompts.PersonaAvatarRuntimeState
 import app.amber.feature.prompts.PersonaAvatarStatePack
 import app.amber.feature.ui.theme.LocalAmberTokens
 import coil3.compose.AsyncImage
+import kotlin.math.roundToInt
 import org.koin.compose.koinInject
 
 private class DecodedPersonaAvatarCache(
@@ -131,6 +134,15 @@ fun AmberPersonaMedallion(
 
     val resolvedAsset = remember(avatarPack, runtimeState) {
         avatarPack?.resolveAsset(runtimeState)
+    }
+    val density = LocalDensity.current
+    val prewarmTargetPx = remember(diameter, density) {
+        val px = with(density) { (diameter.toPx() * 1.25f).roundToInt() }
+        MuseIdleAnimationSchedule.clampedDecodeTargetPx(px)
+    }
+    LaunchedEffect(avatarPack?.assets, prewarmTargetPx) {
+        val assets = avatarPack?.assets?.values ?: return@LaunchedEffect
+        prewarmPersonaAvatarFrame0(assets, prewarmTargetPx)
     }
     val legacyAvatar = avatar?.takeIf { it.isNotEmpty() }
         ?: avatarPack?.legacyStaticBytes?.takeIf { it.isNotEmpty() }
