@@ -90,7 +90,6 @@ import app.amber.ai.core.ReasoningLevel
 import app.amber.ai.provider.Model
 import app.amber.ai.provider.ModelAbility
 import app.amber.ai.provider.ModelType
-import app.amber.ai.ui.ToolApprovalState
 import app.amber.ai.ui.UIMessage
 import app.amber.ai.ui.UIMessagePart
 import app.amber.feature.macgateway.CloudDialogueAttachmentUploader
@@ -103,7 +102,6 @@ import app.amber.feature.prompts.AgentSoulStore
 import app.amber.feature.prompts.PersonaAvatarRuntimeState
 import app.amber.feature.prompts.rememberStabilizedPersonaAvatarState
 import app.amber.feature.prompts.resolvePersonaAvatarRuntimeState
-import app.amber.feature.prompts.selectHighestPriorityAvatarTool
 import app.amber.feature.runtime.AgentToolActivityStore
 import app.amber.feature.runtime.ToolActivityStatus
 import app.amber.feature.ui.components.ai.AgentSoulSheet
@@ -284,27 +282,18 @@ internal fun ChatPageScaffold(
     )
     val sandboxTimeline = sandboxProjection.timeline
     val scopedLiveSandboxActivity = sandboxProjection.scopedLiveActivity
-    val activeConversationToolCueFlow = remember(vm.conversation, conversation.id) {
+    val activeConversationPendingApprovalFlow = remember(vm.conversation, conversation.id) {
         val conversationId = conversation.id
         vm.conversation
             .map { conv ->
-                if (conv.id != conversationId) return@map null
-                val unfinished = conv.messageNodes.lastOrNull()?.currentMessage?.parts.orEmpty()
-                    .filterIsInstance<UIMessagePart.Tool>()
-                    .filter { !it.isExecuted }
-                val pendingTool = unfinished.lastOrNull { it.isPending }
-                if (pendingTool != null) {
-                    return@map pendingTool.toolName to true
-                }
-                val runningTools = unfinished
-                    .filter {
-                        it.approvalState == ToolApprovalState.Auto ||
-                            it.approvalState == ToolApprovalState.Approved
-                    }
-                    .map { it.toolName }
-                selectHighestPriorityAvatarTool(runningTools)?.let { it to false }
+                if (conv.id != conversationId) return@map false
+                conv.messageNodes.lastOrNull()?.currentMessage?.parts.orEmpty()
+                    .any { it is UIMessagePart.Tool && !it.isExecuted && it.isPending }
             }
             .distinctUntilChanged()
+    }
+    val activeExecutingToolsFlow = remember(activityStore, conversationIdString) {
+        activityStore.activeExecutingToolsFlow(conversationIdString)
     }
     val latestSandboxIndex = sandboxTimeline.lastIndex
     val currentSandboxIndex = selectedSandboxIndex
@@ -1820,7 +1809,6 @@ internal fun ChatPageScaffold(
                 kotlinx.coroutines.flow.MutableStateFlow(
                     PersonaAvatarExternalSignals(
                         generating = loadingJob != null,
-                        loadingActive = loadingJob?.isActive == true,
                         sandboxToolName = liveSandboxTool?.toolName,
                         sandboxToolStatus = liveSandboxTool?.status,
                         isHandoffActive = wave2OverlayBusy || handoffDevicePickerChoices != null,
@@ -1830,7 +1818,6 @@ internal fun ChatPageScaffold(
             }
             val latestExternalAvatarSignals = PersonaAvatarExternalSignals(
                 generating = loadingJob != null,
-                loadingActive = loadingJob?.isActive == true,
                 sandboxToolName = liveSandboxTool?.toolName,
                 sandboxToolStatus = liveSandboxTool?.status,
                 isHandoffActive = wave2OverlayBusy || handoffDevicePickerChoices != null,
@@ -1841,23 +1828,26 @@ internal fun ChatPageScaffold(
                     externalAvatarSignalsFlow.value = latestExternalAvatarSignals
                 }
             }
-            val personaRawRuntimeStateFlow = remember(conversation.id, activeConversationToolCueFlow, externalAvatarSignalsFlow) {
-                combine(externalAvatarSignalsFlow, activeConversationToolCueFlow) { signals, toolCue ->
-                    // Persisted unfinished tool parts can outlive a stopped run. Only approvals stay live.
-                    val messageTool = toolCue?.takeIf { (_, pending) ->
-                        pending || signals.loadingActive
-                    }
-                    val activeNames = buildList {
+            val personaRawRuntimeStateFlow = remember(
+                conversation.id,
+                activeConversationPendingApprovalFlow,
+                activeExecutingToolsFlow,
+                externalAvatarSignalsFlow,
+            ) {
+                combine(
+                    externalAvatarSignalsFlow,
+                    activeConversationPendingApprovalFlow,
+                    activeExecutingToolsFlow,
+                ) { signals, hasPendingApproval, executingTools ->
+                    val activeNames = buildList(executingTools.size + 1) {
                         if (signals.sandboxToolStatus == ToolActivityStatus.RUNNING) {
                             signals.sandboxToolName?.let(::add)
                         }
-                        if (messageTool != null && !messageTool.second) {
-                            add(messageTool.first)
-                        }
+                        addAll(executingTools)
                     }
                     val effectiveToolStatus = when {
                         signals.sandboxToolStatus == ToolActivityStatus.WAITING_FOR_PERMISSION ||
-                            messageTool?.second == true -> ToolActivityStatus.WAITING_FOR_PERMISSION
+                            hasPendingApproval -> ToolActivityStatus.WAITING_FOR_PERMISSION
                         activeNames.isNotEmpty() -> ToolActivityStatus.RUNNING
                         else -> null
                     }
@@ -1865,7 +1855,7 @@ internal fun ChatPageScaffold(
                         generating = signals.generating,
                         activeToolStatus = effectiveToolStatus,
                         isHandoffActive = signals.isHandoffActive,
-                        needsInput = signals.needsInput || messageTool?.second == true,
+                        needsInput = signals.needsInput || hasPendingApproval,
                         activeToolNames = activeNames,
                     )
                 }.distinctUntilChanged()
@@ -3121,7 +3111,6 @@ private fun PersonalAgentTopChromeOverlay(
 
 private data class PersonaAvatarExternalSignals(
     val generating: Boolean,
-    val loadingActive: Boolean,
     val sandboxToolName: String?,
     val sandboxToolStatus: ToolActivityStatus?,
     val isHandoffActive: Boolean,

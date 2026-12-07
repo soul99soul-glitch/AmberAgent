@@ -27,6 +27,7 @@ import app.amber.core.ai.transformers.visualTransforms
 import app.amber.core.ai.transformers.visualTransformsStreamingTail
 import app.amber.feature.runtime.requiresIndividualScreenApproval
 import app.amber.feature.runtime.AgentLoopBudgetPrompt
+import app.amber.feature.runtime.AgentToolActivityStore
 import app.amber.feature.runtime.AgentToolDispatcher
 import app.amber.feature.runtime.CapabilityPermissionContext
 import app.amber.feature.runtime.CapabilityPermissionStore
@@ -111,6 +112,7 @@ class DefaultRunKernel(
     private val completionCheck: app.amber.core.jev.JevCompletionCheck? = null,
     // Jev 脚本判断：只评估既有脚本/工具输出。
     private val scriptJudgment: app.amber.core.jev.JevScriptJudgment? = null,
+    private val activityStore: AgentToolActivityStore? = null,
 ) : RunKernel {
 
     override fun run(session: GenerationRunSession): Flow<GenerationChunk> = flow {
@@ -806,13 +808,15 @@ class DefaultRunKernel(
                 executionPolicy = executionPolicy,
                 shouldAbortRemaining = hasPendingSteer,
                 onToolStarted = { toolName ->
+                    activityStore?.recordToolExecutionStarted(conversation?.id?.toString(), toolName)
                     interjectionController?.onPhaseChanged(
                         phase = RunExecutionPhase.EXECUTING_TOOLS,
                         activeToolName = toolName,
                         completedToolCount = completedToolsCount,
                     )
                 },
-                onToolFinished = {
+                onToolFinished = { toolName ->
+                    activityStore?.recordToolExecutionFinished(conversation?.id?.toString(), toolName)
                     completedToolsCount++
                     interjectionController?.onPhaseChanged(
                         phase = RunExecutionPhase.EXECUTING_TOOLS,

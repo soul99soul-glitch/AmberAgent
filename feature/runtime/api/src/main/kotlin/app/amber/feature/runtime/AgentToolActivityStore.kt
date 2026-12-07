@@ -2,9 +2,12 @@ package app.amber.feature.runtime
 
 import android.util.Log
 import kotlinx.coroutines.asContextElement
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.withContext
 
@@ -13,7 +16,50 @@ class AgentToolActivityStore(
 ) {
     private val _sandboxActivity = MutableStateFlow<SandboxActivityUiState?>(null)
     val sandboxActivity: StateFlow<SandboxActivityUiState?> = _sandboxActivity.asStateFlow()
+    private val activeExecutionsLock = Any()
+    private val activeExecutionsByConversation = mutableMapOf<String, MutableList<String>>()
+    private val _executingToolsByConversation = MutableStateFlow<Map<String, List<String>>>(emptyMap())
+    val executingToolsByConversation: StateFlow<Map<String, List<String>>> =
+        _executingToolsByConversation.asStateFlow()
     private val conversationScope = ThreadLocal<String?>()
+
+    fun recordToolExecutionStarted(conversationId: String?, toolName: String) {
+        val scopeId = conversationId?.trim()?.takeIf { it.isNotEmpty() } ?: return
+        val normalizedName = toolName.trim().takeIf { it.isNotEmpty() } ?: return
+        synchronized(activeExecutionsLock) {
+            activeExecutionsByConversation
+                .getOrPut(scopeId) { mutableListOf() }
+                .add(normalizedName)
+            _executingToolsByConversation.value = snapshotExecutingToolsLocked()
+        }
+    }
+
+    fun recordToolExecutionFinished(conversationId: String?, toolName: String) {
+        val scopeId = conversationId?.trim()?.takeIf { it.isNotEmpty() } ?: return
+        val normalizedName = toolName.trim().takeIf { it.isNotEmpty() } ?: return
+        synchronized(activeExecutionsLock) {
+            val list = activeExecutionsByConversation[scopeId] ?: return
+            val index = list.indexOfLast { it == normalizedName }
+            if (index < 0) return
+            list.removeAt(index)
+            if (list.isEmpty()) {
+                activeExecutionsByConversation.remove(scopeId)
+            }
+            _executingToolsByConversation.value = snapshotExecutingToolsLocked()
+        }
+    }
+
+    fun activeExecutingToolsFlow(conversationId: String): Flow<List<String>> =
+        executingToolsByConversation
+            .map { it[conversationId].orEmpty() }
+            .distinctUntilChanged()
+
+    private fun snapshotExecutingToolsLocked(): Map<String, List<String>> =
+        if (activeExecutionsByConversation.isEmpty()) {
+            emptyMap()
+        } else {
+            activeExecutionsByConversation.mapValues { (_, tools) -> tools.toList() }
+        }
 
     fun start(activity: SandboxActivityUiState) {
         _sandboxActivity.value = activity.copy(

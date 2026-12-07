@@ -35,6 +35,7 @@ val generationModule = module {
             approvalTriage = get(),
             completionCheck = get(),
             scriptJudgment = get(),
+            activityStore = get(),
         )
     }
     single<GenerationRoundEngine> { get<ChatGenerationRoundEngine>() }

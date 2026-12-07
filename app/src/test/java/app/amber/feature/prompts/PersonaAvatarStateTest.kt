@@ -238,64 +238,223 @@ class PersonaAvatarStateTest {
     }
 
     @Test
+    fun internalFrameworkMetaToolsStayWorkingInsteadOfSearching() {
+        val internalTools = listOf(
+            "tool_search",
+            "tools_list",
+            "tool_policy_explain",
+            "search_sources_status",
+            "search_strategy_explain",
+        )
+        internalTools.forEach { name ->
+            assertEquals("Expected WORKING for $name", PersonaAvatarSlot.WORKING, classifyPersonaAvatarToolSlot(name))
+            assertEquals(
+                PersonaAvatarRuntimeState.WORKING,
+                resolvePersonaAvatarRuntimeState(
+                    generating = true,
+                    activeToolName = name,
+                    activeToolStatus = ToolActivityStatus.RUNNING,
+                ),
+            )
+        }
+        // User-facing search tools remain SEARCHING.
+        assertEquals(PersonaAvatarSlot.SEARCHING, classifyPersonaAvatarToolSlot("web_search"))
+        assertEquals(PersonaAvatarSlot.SEARCHING, classifyPersonaAvatarToolSlot("memory_search"))
+        assertEquals(PersonaAvatarSlot.SEARCHING, classifyPersonaAvatarToolSlot("file_search"))
+    }
+
+    @Test
     fun stabilizerEnforcesImmediateEntryDebounceMinDwellStickyHoldAndCrispIdleReturn() {
         var stabilizer = PersonaAvatarStateStabilizer()
 
         // 1. IDLE -> WORKING enters immediately (0ms).
         stabilizer = stabilizer.reduceInput(PersonaAvatarRuntimeState.WORKING, nowMs = 1_000L)
         assertEquals(PersonaAvatarRuntimeState.WORKING, stabilizer.displayedState)
+        assertTrue(stabilizer.enteredWorkingDirectlyFromIdle)
         assertNull(stabilizer.pendingTarget)
 
-        // 2. WORKING -> HANDOFF is debounced by 280ms; brief <280ms flash cancels cleanly.
+        // 2. IDLE -> WORKING -> HANDOFF is debounced by 400ms (no 2.0s dwell); brief <400ms flash cancels cleanly.
         stabilizer = stabilizer.reduceInput(PersonaAvatarRuntimeState.HANDOFF, nowMs = 1_100L)
         assertEquals(PersonaAvatarRuntimeState.WORKING, stabilizer.displayedState)
         assertEquals(PersonaAvatarRuntimeState.HANDOFF, stabilizer.pendingTarget)
-        assertEquals(280L, stabilizer.nextUpdateDelayMs(nowMs = 1_100L))
+        assertEquals(400L, stabilizer.nextUpdateDelayMs(nowMs = 1_100L))
 
-        // Back to WORKING before 280ms expires cancels the pending switch.
-        stabilizer = stabilizer.reduceInput(PersonaAvatarRuntimeState.WORKING, nowMs = 1_250L)
+        // Back to WORKING before 400ms expires cancels the pending switch.
+        stabilizer = stabilizer.reduceInput(PersonaAvatarRuntimeState.WORKING, nowMs = 1_350L)
         assertEquals(PersonaAvatarRuntimeState.WORKING, stabilizer.displayedState)
         assertNull(stabilizer.pendingTarget)
 
-        // Real HANDOFF tool commits after 280ms debounce.
-        stabilizer = stabilizer.reduceInput(PersonaAvatarRuntimeState.HANDOFF, nowMs = 1_300L)
-        assertEquals(PersonaAvatarRuntimeState.WORKING, stabilizer.reduceTimerElapsed(nowMs = 1_579L).displayedState)
-        stabilizer = stabilizer.reduceTimerElapsed(nowMs = 1_580L)
+        // Real HANDOFF tool commits after 400ms debounce.
+        stabilizer = stabilizer.reduceInput(PersonaAvatarRuntimeState.HANDOFF, nowMs = 1_400L)
+        assertEquals(PersonaAvatarRuntimeState.WORKING, stabilizer.reduceTimerElapsed(nowMs = 1_799L).displayedState)
+        stabilizer = stabilizer.reduceTimerElapsed(nowMs = 1_800L)
         assertEquals(PersonaAvatarRuntimeState.HANDOFF, stabilizer.displayedState)
+        assertFalse(stabilizer.enteredWorkingDirectlyFromIdle)
         assertNull(stabilizer.pendingTarget)
 
-        // 3. HANDOFF -> WORKING tool gap sticks for 1.8s; next HANDOFF tool within gap keeps GIF uninterrupted.
-        stabilizer = stabilizer.reduceInput(PersonaAvatarRuntimeState.WORKING, nowMs = 1_900L)
+        // 3. HANDOFF -> WORKING tool gap sticks for 2.0s; next HANDOFF tool within gap keeps GIF uninterrupted.
+        stabilizer = stabilizer.reduceInput(PersonaAvatarRuntimeState.WORKING, nowMs = 2_100L)
         assertEquals(PersonaAvatarRuntimeState.HANDOFF, stabilizer.displayedState)
         assertEquals(PersonaAvatarRuntimeState.WORKING, stabilizer.pendingTarget)
-        assertEquals(1_800L, stabilizer.nextUpdateDelayMs(nowMs = 1_900L))
+        assertEquals(2_000L, stabilizer.nextUpdateDelayMs(nowMs = 2_100L))
 
         // Another cross-device call starts 500ms later -> cancels drop to WORKING!
-        stabilizer = stabilizer.reduceInput(PersonaAvatarRuntimeState.HANDOFF, nowMs = 2_400L)
+        stabilizer = stabilizer.reduceInput(PersonaAvatarRuntimeState.HANDOFF, nowMs = 2_600L)
         assertEquals(PersonaAvatarRuntimeState.HANDOFF, stabilizer.displayedState)
         assertNull(stabilizer.pendingTarget)
 
-        // 4. Lateral switch HANDOFF -> SEARCHING respects minActiveDwellMs (1.8s from entry 1580ms -> 3380ms).
-        stabilizer = stabilizer.reduceInput(PersonaAvatarRuntimeState.SEARCHING, nowMs = 2_500L)
+        // 4. Lateral switch HANDOFF -> SEARCHING respects minActiveDwellMs (2.0s from entry 1800ms -> 3800ms).
+        stabilizer = stabilizer.reduceInput(PersonaAvatarRuntimeState.SEARCHING, nowMs = 2_700L)
         assertEquals(PersonaAvatarRuntimeState.HANDOFF, stabilizer.displayedState)
-        assertEquals(880L, stabilizer.nextUpdateDelayMs(nowMs = 2_500L))
-        stabilizer = stabilizer.reduceTimerElapsed(nowMs = 3_380L)
+        assertEquals(1_100L, stabilizer.nextUpdateDelayMs(nowMs = 2_700L))
+        stabilizer = stabilizer.reduceTimerElapsed(nowMs = 3_800L)
         assertEquals(PersonaAvatarRuntimeState.SEARCHING, stabilizer.displayedState)
 
-        // 5. Truly finishing to IDLE settles crisply in 300ms (not blocked by 1.8s active dwell).
-        stabilizer = stabilizer.reduceInput(PersonaAvatarRuntimeState.IDLE, nowMs = 3_500L)
+        // 5. Truly finishing to IDLE settles crisply in 300ms (not blocked by 2.0s active dwell).
+        stabilizer = stabilizer.reduceInput(PersonaAvatarRuntimeState.IDLE, nowMs = 4_000L)
         assertEquals(PersonaAvatarRuntimeState.SEARCHING, stabilizer.displayedState)
-        assertEquals(300L, stabilizer.nextUpdateDelayMs(nowMs = 3_500L))
-        assertEquals(PersonaAvatarRuntimeState.SEARCHING, stabilizer.reduceTimerElapsed(nowMs = 3_799L).displayedState)
-        stabilizer = stabilizer.reduceTimerElapsed(nowMs = 3_800L)
+        assertEquals(300L, stabilizer.nextUpdateDelayMs(nowMs = 4_000L))
+        assertEquals(PersonaAvatarRuntimeState.SEARCHING, stabilizer.reduceTimerElapsed(nowMs = 4_299L).displayedState)
+        stabilizer = stabilizer.reduceTimerElapsed(nowMs = 4_300L)
         assertEquals(PersonaAvatarRuntimeState.IDLE, stabilizer.displayedState)
 
         // 6. Urgent NEEDS_INPUT / BLOCKED apply immediately.
-        stabilizer = stabilizer.reduceInput(PersonaAvatarRuntimeState.WORKING, nowMs = 4_000L)
-        stabilizer = stabilizer.reduceInput(PersonaAvatarRuntimeState.NEEDS_INPUT, nowMs = 4_050L)
+        stabilizer = stabilizer.reduceInput(PersonaAvatarRuntimeState.WORKING, nowMs = 5_000L)
+        stabilizer = stabilizer.reduceInput(PersonaAvatarRuntimeState.NEEDS_INPUT, nowMs = 5_050L)
         assertEquals(PersonaAvatarRuntimeState.NEEDS_INPUT, stabilizer.displayedState)
-        stabilizer = stabilizer.reduceInput(PersonaAvatarRuntimeState.BLOCKED, nowMs = 4_060L)
+        stabilizer = stabilizer.reduceInput(PersonaAvatarRuntimeState.BLOCKED, nowMs = 5_060L)
         assertEquals(PersonaAvatarRuntimeState.BLOCKED, stabilizer.displayedState)
+    }
+
+    @Test
+    fun returningToWorkingFromToolStateEnforcesMinActiveDwellBeforeReEnteringToolState() {
+        // Path A: IDLE -> WORKING -> HANDOFF only waits 400ms enter debounce.
+        var direct = PersonaAvatarStateStabilizer()
+            .reduceInput(PersonaAvatarRuntimeState.WORKING, nowMs = 1_000L)
+            .reduceInput(PersonaAvatarRuntimeState.HANDOFF, nowMs = 1_100L)
+        assertEquals(400L, direct.nextUpdateDelayMs(nowMs = 1_100L))
+        direct = direct.reduceTimerElapsed(nowMs = 1_500L)
+        assertEquals(PersonaAvatarRuntimeState.HANDOFF, direct.displayedState)
+
+        // Path B: SEARCHING -> WORKING (after 2.0s sticky hold) -> HANDOFF enforces 2.0s WORKING dwell.
+        var fromSearching = PersonaAvatarStateStabilizer()
+            .reduceInput(PersonaAvatarRuntimeState.SEARCHING, nowMs = 1_000L)
+            .reduceInput(PersonaAvatarRuntimeState.WORKING, nowMs = 1_500L)
+            .reduceTimerElapsed(nowMs = 3_500L)
+        assertEquals(PersonaAvatarRuntimeState.WORKING, fromSearching.displayedState)
+        assertFalse(fromSearching.enteredWorkingDirectlyFromIdle)
+
+        // 200ms after returning to WORKING (at 3700ms), HANDOFF arrives -> must wait until 3500 + 2000 = 5500ms.
+        fromSearching = fromSearching.reduceInput(PersonaAvatarRuntimeState.HANDOFF, nowMs = 3_700L)
+        assertEquals(PersonaAvatarRuntimeState.WORKING, fromSearching.displayedState)
+        assertEquals(1_800L, fromSearching.nextUpdateDelayMs(nowMs = 3_700L))
+        assertEquals(PersonaAvatarRuntimeState.WORKING, fromSearching.reduceTimerElapsed(nowMs = 5_499L).displayedState)
+        fromSearching = fromSearching.reduceTimerElapsed(nowMs = 5_500L)
+        assertEquals(PersonaAvatarRuntimeState.HANDOFF, fromSearching.displayedState)
+
+        // Path C: HANDOFF -> WORKING (after 2.0s sticky hold) -> HANDOFF also enforces 2.0s WORKING dwell.
+        var fromHandoff = fromSearching
+            .reduceInput(PersonaAvatarRuntimeState.WORKING, nowMs = 6_000L)
+            .reduceTimerElapsed(nowMs = 8_000L)
+        assertEquals(PersonaAvatarRuntimeState.WORKING, fromHandoff.displayedState)
+        assertFalse(fromHandoff.enteredWorkingDirectlyFromIdle)
+
+        fromHandoff = fromHandoff.reduceInput(PersonaAvatarRuntimeState.HANDOFF, nowMs = 8_100L)
+        assertEquals(1_900L, fromHandoff.nextUpdateDelayMs(nowMs = 8_100L))
+        assertEquals(PersonaAvatarRuntimeState.WORKING, fromHandoff.reduceTimerElapsed(nowMs = 9_999L).displayedState)
+        fromHandoff = fromHandoff.reduceTimerElapsed(nowMs = 10_000L)
+        assertEquals(PersonaAvatarRuntimeState.HANDOFF, fromHandoff.displayedState)
+    }
+
+    @Test
+    fun xiaomiTurnSequenceToolSearchThenFastDeviceCallStaysSteadyWorkingThenIdle() {
+        var stabilizer = PersonaAvatarStateStabilizer()
+        val observedTransitions = mutableListOf(stabilizer.displayedState)
+
+        fun applyRaw(state: PersonaAvatarRuntimeState, nowMs: Long) {
+            val before = stabilizer.displayedState
+            stabilizer = stabilizer.reduceInput(state, nowMs = nowMs)
+            if (stabilizer.displayedState != before) {
+                observedTransitions += stabilizer.displayedState
+            }
+        }
+
+        fun advanceTimer(nowMs: Long) {
+            val before = stabilizer.displayedState
+            stabilizer = stabilizer.reduceTimerElapsed(nowMs = nowMs)
+            if (stabilizer.displayedState != before) {
+                observedTransitions += stabilizer.displayedState
+            }
+        }
+
+        // t=0: User sends message -> model starts generating (IDLE -> WORKING).
+        applyRaw(
+            resolvePersonaAvatarRuntimeState(generating = true),
+            nowMs = 0L,
+        )
+        assertEquals(PersonaAvatarRuntimeState.WORKING, stabilizer.displayedState)
+
+        // t=500..1066: tool_search executes for 566ms -> stays WORKING (internal meta-tool).
+        applyRaw(
+            resolvePersonaAvatarRuntimeState(
+                generating = true,
+                activeToolStatus = ToolActivityStatus.RUNNING,
+                activeToolNames = listOf("tool_search"),
+            ),
+            nowMs = 500L,
+        )
+        advanceTimer(nowMs = 1_066L)
+        assertEquals(PersonaAvatarRuntimeState.WORKING, stabilizer.displayedState)
+        assertNull(stabilizer.pendingTarget)
+
+        // t=1066..2000: model streams arguments for device_call (not executing yet -> WORKING).
+        applyRaw(
+            resolvePersonaAvatarRuntimeState(generating = true),
+            nowMs = 1_066L,
+        )
+        advanceTimer(nowMs = 2_000L)
+        assertEquals(PersonaAvatarRuntimeState.WORKING, stabilizer.displayedState)
+
+        // t=2000..2038: device_call actually executes for 38ms -> debounced by 400ms, never commits HANDOFF.
+        applyRaw(
+            resolvePersonaAvatarRuntimeState(
+                generating = true,
+                activeToolStatus = ToolActivityStatus.RUNNING,
+                activeToolNames = listOf("device_call"),
+            ),
+            nowMs = 2_000L,
+        )
+        assertEquals(PersonaAvatarRuntimeState.WORKING, stabilizer.displayedState)
+        assertEquals(PersonaAvatarRuntimeState.HANDOFF, stabilizer.pendingTarget)
+        advanceTimer(nowMs = 2_038L)
+        assertEquals(PersonaAvatarRuntimeState.WORKING, stabilizer.displayedState)
+
+        // t=2038: device_call completes -> returns to WORKING, cancelling pending HANDOFF.
+        applyRaw(
+            resolvePersonaAvatarRuntimeState(generating = true),
+            nowMs = 2_038L,
+        )
+        assertEquals(PersonaAvatarRuntimeState.WORKING, stabilizer.displayedState)
+        assertNull(stabilizer.pendingTarget)
+
+        // t=3000: Turn completes -> settles cleanly to IDLE at 3300ms.
+        applyRaw(
+            resolvePersonaAvatarRuntimeState(generating = false),
+            nowMs = 3_000L,
+        )
+        advanceTimer(nowMs = 3_299L)
+        assertEquals(PersonaAvatarRuntimeState.WORKING, stabilizer.displayedState)
+        advanceTimer(nowMs = 3_300L)
+        assertEquals(PersonaAvatarRuntimeState.IDLE, stabilizer.displayedState)
+
+        assertEquals(
+            listOf(
+                PersonaAvatarRuntimeState.IDLE,
+                PersonaAvatarRuntimeState.WORKING,
+                PersonaAvatarRuntimeState.IDLE,
+            ),
+            observedTransitions,
+        )
     }
 
     private fun fakeAsset(slot: PersonaAvatarSlot) = PersonaAvatarAsset(

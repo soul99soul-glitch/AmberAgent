@@ -111,10 +111,24 @@ internal fun classifyPersonaAvatarToolSlot(toolName: String?): PersonaAvatarSlot
     val normalized = toolName?.trim()?.lowercase(Locale.ROOT).orEmpty()
     if (normalized.isEmpty()) return PersonaAvatarSlot.WORKING
 
+    if (normalized in INTERNAL_WORKING_TOOLS) return PersonaAvatarSlot.WORKING
     if (isHandoffToolName(normalized)) return PersonaAvatarSlot.HANDOFF
     if (isSearchingToolName(normalized)) return PersonaAvatarSlot.SEARCHING
     return PersonaAvatarSlot.WORKING
 }
+
+/**
+ * Pure internal framework meta-tools (tool catalog discovery & search diagnostics)
+ * that should stay on [PersonaAvatarSlot.WORKING] even when their names contain
+ * `search_` or `_search`.
+ */
+private val INTERNAL_WORKING_TOOLS = setOf(
+    "tool_search",
+    "tools_list",
+    "tool_policy_explain",
+    "search_sources_status",
+    "search_strategy_explain",
+)
 
 private val EXACT_HANDOFF_TOOLS = setOf(
     "handoff_to_device",
@@ -154,9 +168,6 @@ private val EXACT_SEARCHING_TOOLS = setOf(
     "webview_wait_for_load",
     "webview_read",
     "search",
-    "search_sources_status",
-    "search_strategy_explain",
-    "tool_search",
     "memory_search",
     "memory_query",
     "memory_list",
@@ -289,15 +300,17 @@ internal fun resolvePersonaAvatarRuntimeState(
 /**
  * Pure state stabilizer for 4-state animated persona avatars (aligned with iOS/macOS):
  * - `IDLE -> active`: immediate (`0ms`).
- * - `WORKING -> HANDOFF/SEARCHING`: debounced (`280ms`) to suppress micro-tool jitter.
- * - `HANDOFF <-> SEARCHING`: respects minimum active GIF dwell (`1.8s`) + enter debounce (`280ms`).
- * - `HANDOFF/SEARCHING -> WORKING`: sticky hold (`1.8s`) across brief inter-tool gaps.
+ * - `WORKING -> HANDOFF/SEARCHING`: debounced (`400ms`) when entered directly from `IDLE`,
+ *   or `max(400ms, minActiveDwellMs)` (`2.0s`) after returning to `WORKING` from `HANDOFF`/`SEARCHING`.
+ * - `HANDOFF <-> SEARCHING`: respects minimum active GIF dwell (`2.0s`) + enter debounce (`400ms`).
+ * - `HANDOFF/SEARCHING -> WORKING`: sticky hold (`2.0s`) across brief inter-tool gaps.
  * - `active -> IDLE`: crisp settle (`300ms`) once the turn truly finishes.
  * - `NEEDS_INPUT` / `BLOCKED`: immediate (`0ms`).
  */
 internal data class PersonaAvatarStateStabilizer(
     val displayedState: PersonaAvatarRuntimeState = PersonaAvatarRuntimeState.IDLE,
     val enteredDisplayedAtMs: Long? = null,
+    val enteredWorkingDirectlyFromIdle: Boolean = false,
     val pendingTarget: PersonaAvatarRuntimeState? = null,
     val pendingReadyAtMs: Long? = null,
     val toolEnterDebounceMs: Long = DEFAULT_TOOL_ENTER_DEBOUNCE_MS,
@@ -329,12 +342,7 @@ internal data class PersonaAvatarStateStabilizer(
             rawTarget == PersonaAvatarRuntimeState.BLOCKED ||
             (!displayedState.isLoopingState && rawTarget.isLoopingState)
         ) {
-            return copy(
-                displayedState = rawTarget,
-                enteredDisplayedAtMs = nowMs,
-                pendingTarget = null,
-                pendingReadyAtMs = null,
-            )
+            return transitionTo(target = rawTarget, nowMs = nowMs)
         }
 
         val readyAt = if (pendingTarget == rawTarget && pendingReadyAtMs != null) {
@@ -343,12 +351,7 @@ internal data class PersonaAvatarStateStabilizer(
             computeTargetReadyAtMs(rawTarget = rawTarget, nowMs = nowMs)
         }
         return if (nowMs >= readyAt) {
-            copy(
-                displayedState = rawTarget,
-                enteredDisplayedAtMs = nowMs,
-                pendingTarget = null,
-                pendingReadyAtMs = null,
-            )
+            transitionTo(target = rawTarget, nowMs = nowMs)
         } else if (pendingTarget == rawTarget && pendingReadyAtMs == readyAt) {
             this
         } else {
@@ -370,13 +373,21 @@ internal data class PersonaAvatarStateStabilizer(
             return copy(pendingTarget = null, pendingReadyAtMs = null)
         }
         if (nowMs < readyAt) return this
-        return copy(
-            displayedState = target,
-            enteredDisplayedAtMs = nowMs,
-            pendingTarget = null,
-            pendingReadyAtMs = null,
-        )
+        return transitionTo(target = target, nowMs = nowMs)
     }
+
+    private fun transitionTo(
+        target: PersonaAvatarRuntimeState,
+        nowMs: Long,
+    ): PersonaAvatarStateStabilizer = copy(
+        displayedState = target,
+        enteredDisplayedAtMs = nowMs,
+        enteredWorkingDirectlyFromIdle =
+            displayedState == PersonaAvatarRuntimeState.IDLE &&
+                target == PersonaAvatarRuntimeState.WORKING,
+        pendingTarget = null,
+        pendingReadyAtMs = null,
+    )
 
     private fun computeTargetReadyAtMs(
         rawTarget: PersonaAvatarRuntimeState,
@@ -384,13 +395,18 @@ internal data class PersonaAvatarStateStabilizer(
     ): Long {
         val enteredAt = enteredDisplayedAtMs ?: nowMs
         val minDwellReadyAt = enteredAt + minActiveDwellMs.coerceAtLeast(0L)
+        val enterDebounceReadyAt = nowMs + toolEnterDebounceMs.coerceAtLeast(0L)
         return when {
             rawTarget == PersonaAvatarRuntimeState.IDLE ->
                 nowMs + returnToIdleDebounceMs.coerceAtLeast(0L)
 
             displayedState == PersonaAvatarRuntimeState.WORKING &&
                 (rawTarget == PersonaAvatarRuntimeState.HANDOFF || rawTarget == PersonaAvatarRuntimeState.SEARCHING) ->
-                nowMs + toolEnterDebounceMs.coerceAtLeast(0L)
+                if (enteredWorkingDirectlyFromIdle) {
+                    enterDebounceReadyAt
+                } else {
+                    maxOf(enterDebounceReadyAt, minDwellReadyAt)
+                }
 
             (displayedState == PersonaAvatarRuntimeState.HANDOFF || displayedState == PersonaAvatarRuntimeState.SEARCHING) &&
                 rawTarget == PersonaAvatarRuntimeState.WORKING ->
@@ -398,16 +414,16 @@ internal data class PersonaAvatarStateStabilizer(
 
             (displayedState == PersonaAvatarRuntimeState.HANDOFF || displayedState == PersonaAvatarRuntimeState.SEARCHING) &&
                 (rawTarget == PersonaAvatarRuntimeState.HANDOFF || rawTarget == PersonaAvatarRuntimeState.SEARCHING) ->
-                maxOf(nowMs + toolEnterDebounceMs.coerceAtLeast(0L), minDwellReadyAt)
+                maxOf(enterDebounceReadyAt, minDwellReadyAt)
 
             else -> nowMs
         }
     }
 
     companion object {
-        const val DEFAULT_TOOL_ENTER_DEBOUNCE_MS: Long = 280L
-        const val DEFAULT_MIN_ACTIVE_DWELL_MS: Long = 1_800L
-        const val DEFAULT_TOOL_STICKY_HOLD_MS: Long = 1_800L
+        const val DEFAULT_TOOL_ENTER_DEBOUNCE_MS: Long = 400L
+        const val DEFAULT_MIN_ACTIVE_DWELL_MS: Long = 2_000L
+        const val DEFAULT_TOOL_STICKY_HOLD_MS: Long = 2_000L
         const val DEFAULT_RETURN_TO_IDLE_DEBOUNCE_MS: Long = 300L
     }
 }
