@@ -1,5 +1,6 @@
 package app.amber.core.automation.display
 
+import android.annotation.SuppressLint
 import android.app.ActivityOptions
 import android.content.ComponentName
 import android.content.Context
@@ -949,6 +950,9 @@ internal class AndroidDisplayServiceBackend(
         }.getOrNull()
     }
 
+    // Runs exclusively in the Shizuku UID 2000 shell UserService process (not the app process),
+    // with runCatching fallback when services.jar / DisplayControl is unavailable.
+    @SuppressLint("BlockedPrivateApi", "PrivateApi")
     private fun loadDisplayControlClassIfNeeded(): Class<*>? {
         if (displayControlLoaded) return cachedDisplayControlClass
         displayControlLoaded = true
@@ -983,6 +987,9 @@ internal class AndroidDisplayServiceBackend(
         return cachedDisplayControlClass
     }
 
+    // Runs exclusively in the Shizuku UID 2000 shell UserService process to load libandroid_servers.so
+    // for DisplayControl JNI bindings; callers wrap failures in runCatching.
+    @SuppressLint("BlockedPrivateApi", "PrivateApi")
     private fun loadAndroidServersNative(classLoader: ClassLoader, targetClass: Class<*>) {
         val runtime = Runtime.getRuntime()
         val loadedViaTwoArg = runCatching {
