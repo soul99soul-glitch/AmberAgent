@@ -28,7 +28,7 @@ import type { RunToolCatalogSnapshot } from '../platform_impl/RunToolCatalog.ets
 import { createRunToolCatalog } from '../platform_impl/RunToolCatalog.ets';
 import { createEntryHealthReadPort } from '../platform_impl/HealthReadPort.ets';
 import { createEntryVoiceCallTool } from '../platform_impl/voice/VoiceCallTools.ets';
-import { createEntryCrossDeviceTools } from '../platform_impl/CrossDeviceToolsRuntime.ets';
+import type { CrossDeviceToolsContext } from '../platform_impl/CrossDeviceToolsRuntime.ets';
 import { getMemoryToolDeps } from '../platform_impl/MemoryStore.ets';
 import type { WebMountSession } from '../platform_impl/WebMountSession.ets';
 import { getWebMountSession } from '../platform_impl/WebMountSession.ets';
@@ -61,6 +61,7 @@ export interface ConversationToolCompositionPorts {
     jevToolSearchReranker: () => ToolSearchReranker;
     getMcpSettingsStore: () => McpSettingsPort;
     createSoulTools: () => AgentTool[];
+    createEntryCrossDeviceTools: (ctx: CrossDeviceToolsContext) => AgentTool[];
     createWebMountTools: (session: WebMountSession, includeEval: boolean, assistantEnabled?: boolean) => AgentTool[];
     guardPage: (session: WebMountSession, kv: KeyValueStore, assistantEnabled: boolean, mutating?: boolean) => Promise<string | null>;
     createWebMountAdvancedTools: (deps: WebMountAdvancedToolsDeps) => AgentTool[];
@@ -338,7 +339,7 @@ export const createConversationToolComposition = (ports: ConversationToolComposi
             ports.getPermissionsStatusTool(), ports.createJevStatusTool(), ...seed.agentCronTools,
             createRunPlanUpdateTool(), createHealthSummaryTool(createEntryHealthReadPort()),
             ...(seed.specialistBot == null ? [createEntryVoiceCallTool(ctx.conversationId, ports.getChatKvStore())] : []),
-            ...createEntryCrossDeviceTools({
+            ...ports.createEntryCrossDeviceTools({
                 conversationId: ctx.conversationId,
                 kv: ports.getChatKvStore(),
                 workspace: ports.getWorkspaceManager(),

@@ -32,12 +32,16 @@ function fixture() {
     } },
     '@kit.ArkTS': { util: { generateRandomUUID: () => 'issued-token' } },
     '@kit.PerformanceAnalysisKit': { hilog: { warn: () => {} } },
-    '@amber/chat-domain': { inputStringValue, makeAgentTool, makeInputSchemaObj },
+    '@amber/chat-domain': {
+      inputStringValue,
+      loadVoiceSettings: async () => ({ callEngineMode: 'cascaded' }),
+      makeAgentTool,
+      makeInputSchemaObj,
+    },
     '../ProductIdentity.ets': { getAppBundleName: () => 'app.amber.test' },
     '../NotificationNotifier.ets': { notificationIdFor: () => 23 },
     '../AtomicJsonFile.ets': { sharedKvMutex: { withLock: (_: string, run: () => unknown) => run() } },
     './HarmonySpeechRecognizer.ets': { hasMicrophonePermission: () => state.microphone },
-    './VoiceSettingsStore.ets': { readVoiceSettings: async () => ({ callEngineMode: 'cascaded' }) },
   };
   runInNewContext(platformSource, {
     exports: platform,

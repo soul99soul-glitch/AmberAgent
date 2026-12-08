@@ -205,14 +205,17 @@ test('Entry run tools wire the captured compress provider into the context tool'
   for (const name of ['createAssistantLocalPrimitives', 'createMcpManagementTools',
     'createProviderManagementTools', 'createMcpServerTools', 'createConversationHistoryTools',
     'createConversationQueueTools', 'createSoulTools', 'createPersonalContextTools',
-    'createDeviceScheduleTools', 'createDeepReadPlaybookTools']) host[name] = () => [];
+    'createDeviceScheduleTools', 'createDeepReadPlaybookTools', 'createEntryCrossDeviceTools',
+    'createEntryPersonalTodoTools']) host[name] = () => [];
   for (const name of ['createWebMountGoalAdapter', 'createEntryModelSlotPort', 'createModelSlotTool',
     'createMcpDescribeTool', 'getPermissionsStatusTool', 'createJevStatusTool',
     'createRunPlanUpdateTool', 'createHealthSummaryTool', 'createEntryHealthReadPort',
     'createEntryPersonalContextPort', 'createEntryWeatherPort', 'createWeatherReadTool',
     'createEntryDeviceSchedulePort', 'getAgentPromptConfigTool', 'getDeepReadPlaybookRepository',
     'createDeepReadOpenTool', 'getWorkspaceManager', 'getMcpSettingsStore', 'getMcpManager',
-    'getSkillManager', 'getChatRepository', 'getSessionGrantStore']) host[name] = () => ({});
+    'getSkillManager', 'getChatRepository', 'getSessionGrantStore', 'createEntryVoiceCallTool',
+    'createEntryLeaveNoteTool', 'createMessageReactionTool']) host[name] = () => ({});
+  host.getCachedMainSoulState = () => ({ displayName: '' });
   host.getChatCouncilTools = async () => [];
   host.getWebMountSession = () => ({});
   host.guardConversationBrowserTools = tools => tools;

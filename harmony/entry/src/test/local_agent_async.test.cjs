@@ -122,6 +122,7 @@ function createRuntimeEnvironment() {
     './EntryAbortController.ets': { EntryAbortController: MockEntryAbortController },
     './AgentRuntimePrefs.ets': {},
     './ConversationRunGuard.ets': guardMod,
+    './SpecialistBotRuntime.ets': { recordSpecialistBotReply: async () => {} },
   });
   const runServiceExports = {};
   new Function('exports', 'require', transpileEts('platform_impl/ConversationRunService.ets'))(
@@ -137,6 +138,10 @@ function createRuntimeEnvironment() {
       if (id.endsWith('GenerationProgressTracker.ets')) return { GenerationProgressTracker: MockGenerationProgressTracker };
       if (id.endsWith('ConversationBrowserGuard.ets')) return { releaseConversationBrowserRun: () => {} };
       if (id.endsWith('NativePluginJsTransport.ets')) return { cancelNativePluginJsConversation: () => {} };
+      if (id === './CrossDeviceContinuityRuntime.ets') return {
+        findReplyingRoundtripForConversation: async () => null,
+        readPendingConversationContinuity: async () => null,
+      };
       throw new Error('Unexpected import in ConversationRunService: ' + id);
     },
   );
@@ -151,6 +156,7 @@ function createRuntimeEnvironment() {
       if (id === '@amber/chat-domain') return domain;
       if (id.endsWith('MacGatewayClient.ets')) return macGatewayExports;
       if (id.endsWith('ConversationTaskRunner.ets')) return taskRunnerExports;
+      if (id === '../CrossDeviceWave2Runtime.ets') return { loadDialogueResultAttachments: async () => [] };
       throw new Error('Unexpected import in ChatCloudDialogueSession: ' + id);
     },
     (cls) => cls,
@@ -166,6 +172,7 @@ function createRuntimeEnvironment() {
       if (id.endsWith('BackgroundGenerationKeepAlive.ets')) return keepAliveMod;
       if (id.endsWith('GenerationProgressTracker.ets')) return { GenerationProgressTracker: MockGenerationProgressTracker };
       if (id.endsWith('ConversationRunService.ets')) return runServiceExports;
+      if (id.endsWith('SpecialistBotRuntime.ets')) return { recordSpecialistBotReply: async () => {} };
       if (id.endsWith('ChatCloudDialogueSession.ets')) return cloudSessionExports;
       throw new Error('Unexpected import in ConversationTaskRunner: ' + id);
     },
@@ -184,6 +191,9 @@ function createRuntimeEnvironment() {
   const { buildConversationToolLoop } = loadEntry('platform_impl/ConversationRunTools.ets', {
     '@kit.PerformanceAnalysisKit': { hilog: { warn() {} } },
     './ConversationRunToolScope.ets': loadEntry('platform_impl/ConversationRunToolScope.ets'),
+    './ChatKvStoreProvider.ets': {},
+    './CrossDeviceWave2Runtime.ets': {},
+    './MacGatewayClient.ets': macGatewayExports,
   });
   const { createEntryAgentPromptSettingsPort } = loadEntry('platform_impl/PromptConfigStore.ets', {
     '@kit.CoreFileKit': {},

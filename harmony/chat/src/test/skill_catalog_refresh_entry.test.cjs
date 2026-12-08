@@ -51,6 +51,7 @@ test('skill management refreshes the real run catalog and discovery while preser
       getRecipeStore: async () => ({ listInstalled: async () => [] }), getPluginStore: async () => ({ listInstalled: async () => [] }),
     },
     './AgentRuntimePrefs.ets': { systemLanguage: () => 'zh-CN' },
+    './ChatKvStoreProvider.ets': {}, './CrossDeviceWave2Runtime.ets': {}, './MacGatewayClient.ets': {},
     './AtomicJsonFile.ets': { sharedKvMutex: { withLock: async (_key, action) => action() } },
     './AssistantMutation.ets': { mutateAssistant: async (id, update) => { assert.equal(id, 'owner'); savedAssistant = update(savedAssistant); } },
     './AssistantLocalPrimitives.ets': { createAssistantLocalPrimitives: () => Array.from({ length: 45 }, (_, i) => dummy(`file_fixture_${i}`)) },
@@ -73,6 +74,10 @@ test('skill management refreshes the real run catalog and discovery while preser
     './SoulTools.ets': { createSoulTools: () => [] }, './WebMountSession.ets': {}, './WebMountSites.ets': {},
     './chat/ChatEpisodeStore.ets': { loadEpisodeLedger: async () => domain.createEmptyEpisodeLedger() },
     './WebMountTools.ets': {}, './WebMountAdvancedTools.ets': {}, './WebMountParityTools.ets': {}, './JevWebDecision.ets': {},
+    './PersonalTodoRuntime.ets': { createEntryPersonalTodoTools: () => [] },
+    './AgentNotesRuntime.ets': { createEntryLeaveNoteTool: () => dummy('leave_note') },
+    './SpecialistBotRuntime.ets': { getCachedMainSoulState: () => ({ displayName: '' }) },
+    './voice/VoiceCallTools.ets': { createEntryVoiceCallTool: () => dummy('voice_call') },
     './EntryPluginRuntime.ets': { createEntryPluginAdapter: () => ({ supports: () => false }) },
   };
   const entry = path.resolve(__dirname, '../../../entry/src/main/ets/platform_impl');
@@ -98,7 +103,7 @@ test('skill management refreshes the real run catalog and discovery while preser
   try {
     const rt = { assistant: originalAssistant, allSkills: skills.listSkills(), api: originalApi,
       params: { model: originalModel, temperature: 0.3 }, modelAbilities: ['tool'], modelContextWindowTokens: 16000 };
-    const ctx = { conversationId: 'conversation', conversation: domain.makeConversation('conversation'),
+    const ctx = { conversationId: 'conversation', roundtripId: null, conversation: domain.makeConversation('conversation'),
       activeConversation() { return this.conversation; },
       seed: { runtime: rt, searchSettings: { enableWebSearch: false }, agentRuntime: {
         contextCompaction: {}, speculativeToolExecution: {}, maxToolLoopSteps: 6 }, taskPrompts: {}, agentTaskTools: [], agentCronTools: [] },
@@ -113,6 +118,7 @@ test('skill management refreshes the real run catalog and discovery while preser
       jevToolSearchReranker: deps['./JevSupport.ets'].jevToolSearchReranker,
       getMcpSettingsStore: deps['./McpSettingsStore.ets'].getMcpSettingsStore,
       createSoulTools: deps['./SoulTools.ets'].createSoulTools,
+      createEntryCrossDeviceTools: () => [],
       createEntryJevAutoApprovalReview: deps['./JevAutoApprovalSupport.ets'].createEntryJevAutoApprovalReview,
       getHttpClient: () => deps['../di/AppContainer.ets'].getAppContainer().httpClient,
       compressProvider: deps['./ConversationRunDependencies.ets'].buildConversationCompressProvider,
@@ -158,6 +164,7 @@ const loadPreparation = domain => {
     if (name === './AgentRuntimePrefs.ets') return { systemLanguage: () => 'zh-CN' };
     if (name === './ConversationRunGuard.ets') return {};
     if (name === './chat/ChatEpisodeStore.ets') return { loadEpisodeLedger: async () => domain.createEmptyEpisodeLedger() };
+    if (name === './SpecialistBotRuntime.ets') return { getSpecialistBotStore: () => ({ list: async () => [] }) };
     throw new Error(`Unexpected preparation runtime import: ${name}`);
   }, Error, Promise });
   return exports;

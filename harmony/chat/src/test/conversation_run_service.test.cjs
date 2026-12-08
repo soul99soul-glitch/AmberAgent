@@ -228,6 +228,12 @@ function loadEntry(filename, imports, storage, cache = new Map()) {
     if (name === './SSHForegroundApproval.ets') {
       return { assertSSHForegroundApproval: async () => {} };
     }
+    if (name === './AgentRuntimePrefs.ets') {
+      return { systemLanguage: () => 'zh-CN' };
+    }
+    if (name === './SpecialistBotRuntime.ets') {
+      return { recordSpecialistBotReply: async () => {} };
+    }
     throw new Error('Unexpected Entry dependency: ' + name);
   };
   vm.runInNewContext(source, { exports, require: requireEntry, AppStorage: storage,
