@@ -93,11 +93,20 @@ export const makeSubAgentResult = (init: SubAgentResultInit): SubAgentResult => 
 
 export type SubAgentDeliveryMode = 'sync' | 'async';
 
+export type SubAgentExecutionMode = 'ephemeral' | 'durable';
+
+export type SubAgentCheckpointPolicy = 'none' | 'pause_for_decision';
+
+export const EPHEMERAL_SHORT_REPORT_MAX_CHARS: number = 1200;
+
 export interface SubAgentRun {
   runId: string;
   parentConversationId: string;
   deliveryMode?: SubAgentDeliveryMode;
   dispatchBatchId?: string;
+  pixelNickname?: string;
+  executionMode?: SubAgentExecutionMode;
+  checkpointPolicy?: SubAgentCheckpointPolicy;
   definition: SubAgentDefinition;
   task: SubAgentTaskSpec;
   status: SubAgentRunStatus;
@@ -107,6 +116,51 @@ export interface SubAgentRun {
   startedAtMs: number;
   updatedAtMs: number;
 }
+
+export interface EphemeralCleanupEligibilityInput {
+  executionMode?: SubAgentExecutionMode;
+  status: SubAgentRunStatus;
+  checkpointPolicy?: SubAgentCheckpointPolicy;
+  displayText: string;
+  result: SubAgentResult | null;
+  isBeingViewed: boolean;
+  hasPendingFollowup: boolean;
+  hasOpenDescendants: boolean;
+  referencedByTranscriptExcerpt: boolean;
+}
+
+/**
+ * 判定 ephemeral 临时短跑腿子代理在完整报告落盘后是否可安全清理瞬态记录：
+ * - 非 completed / 正在查看 / 存在待处理追问或子后代 / 含 transcript 引用 / 长报告 / 需要用户拍板（checkpoint）一律保留。
+ */
+export const shouldCleanupEphemeralSubAgentRun = (
+  input: EphemeralCleanupEligibilityInput,
+): boolean => {
+  if (input.executionMode !== 'ephemeral') return false;
+  if (input.status !== 'completed') return false;
+  if (input.isBeingViewed || input.hasPendingFollowup || input.hasOpenDescendants) return false;
+  if (input.referencedByTranscriptExcerpt) return false;
+  if (input.checkpointPolicy === 'pause_for_decision') return false;
+  if (input.result === null) return false;
+  const fullText: string = input.displayText.trim().length > 0
+    ? input.displayText.trim()
+    : input.result.summary.trim();
+  const structured: string = [input.result.summary, ...input.result.findings, ...input.result.evidence,
+    ...input.result.risks, ...input.result.recommendedNextSteps].join('\n');
+  if (fullText.length === 0 || Math.max(fullText.length, structured.length) > EPHEMERAL_SHORT_REPORT_MAX_CHARS) return false;
+  const lower: string = `${fullText}\n${structured}`.toLowerCase();
+  if (
+    lower.includes('等我拍板') ||
+    lower.includes('待决策') ||
+    lower.includes('待拍板') ||
+    lower.includes('请你决定') ||
+    lower.includes('请确认下一步') ||
+    lower.includes('pause_for_decision')
+  ) {
+    return false;
+  }
+  return true;
+};
 
 export interface SubAgentActivityPresentation {
   label: string;
@@ -150,6 +204,9 @@ export interface SubAgentRunInit {
   parentConversationId: string;
   deliveryMode?: SubAgentDeliveryMode;
   dispatchBatchId?: string;
+  pixelNickname?: string;
+  executionMode?: SubAgentExecutionMode;
+  checkpointPolicy?: SubAgentCheckpointPolicy;
   definition: SubAgentDefinition;
   task: SubAgentTaskSpec;
   status: SubAgentRunStatus;
@@ -165,6 +222,9 @@ export const makeSubAgentRun = (init: SubAgentRunInit): SubAgentRun => ({
   parentConversationId: init.parentConversationId,
   deliveryMode: init.deliveryMode,
   dispatchBatchId: init.dispatchBatchId,
+  pixelNickname: init.pixelNickname,
+  executionMode: init.executionMode ?? 'durable',
+  checkpointPolicy: init.checkpointPolicy ?? 'none',
   definition: init.definition,
   task: init.task,
   status: init.status,

@@ -153,4 +153,12 @@ export const createEntrySubAgentTranscriptPort = (): SubAgentTranscriptPort => (
       return Promise.resolve(fallback);
     }
   },
+
+  deleteFile: async (path: string): Promise<void> => {
+    const root: string = normalizeSegments(subAgentRunsDir());
+    const norm: string = normalizeSegments(path);
+    if (norm.startsWith(`${root}/`) && /^[^/]+\.jsonl$/.test(norm.substring(root.length + 1))) {
+      await fileIo.unlink(norm);
+    }
+  },
 });

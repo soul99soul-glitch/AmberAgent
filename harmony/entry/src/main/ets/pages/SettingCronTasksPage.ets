@@ -10,12 +10,14 @@ import type {
   ProactiveRestraintSnapshot,
   ProactiveSummaryDto,
   SpecialistBot,
+  SubAgentResolvedPixelIdentity,
 } from '@amber/chat-domain';
 import {
   HEARTBEAT_INTERVAL_PRESETS,
   HEARTBEAT_RECOMMENDED_INTERVAL_MINUTES,
   buildProactiveRestraintPatch,
   formatHeartbeatIntervalLabel,
+  resolveSubAgentPixelIdentity,
   validateHeartbeatIntervalInput,
 } from '@amber/chat-domain';
 import {
@@ -54,10 +56,10 @@ import {
   accentSoftBg,
 } from '../design/tokens.ets';
 import { FONT_MONO, FONT_SANS, FONT_SANS_SEMIBOLD } from '../design/fonts.ets';
+import { SubAgentAvatar } from '../components/SubAgentAvatar.ets';
 import {
   CardGroup,
   FooterNote,
-  IconSeat,
   NavRow,
   PageSpacer,
   PageTitleBar,
@@ -230,10 +232,17 @@ struct SettingCronTasksPage {
     return '主对话（原 Bot 已删）';
   }
 
+  private cronHelperIdentity(t: AgentCronTask): SubAgentResolvedPixelIdentity {
+    return resolveSubAgentPixelIdentity({
+      nickname: t.pixelNickname ?? null,
+      fallbackIdentity: `cron:${t.id}`,
+    });
+  }
+
   private reload(): void {
     const m: AgentCronManager | null = this.manager;
     if (m === null) return;
-    m.listTasks().then((list: AgentCronTask[]): void => {
+    m.ensurePixelNicknames().then((list: AgentCronTask[]): void => {
       if (!this.alive) return;
       this.tasks = list;
       this.loaded = true;
@@ -435,7 +444,12 @@ struct SettingCronTasksPage {
   private taskRow(t: AgentCronTask, isLast: boolean): void {
     Column() {
       Row() {
-        IconSeat({ iconName: 'clock' }).margin({ right: 12 })
+        SubAgentAvatar({
+          subagentId: this.cronHelperIdentity(t).avatarIdentity,
+          name: this.cronHelperIdentity(t).displayName,
+          avatarSize: 32,
+          status: this.isRunning(t) ? 'running' : '',
+        }).margin({ right: 12 })
         Column() {
           Row() {
             Text(t.title)
@@ -482,6 +496,14 @@ struct SettingCronTasksPage {
           }
 
           Row({ space: 6 }) {
+            Text(this.cronHelperIdentity(t).displayName)
+              .fontSize(11)
+              .fontFamily(FONT_SANS_SEMIBOLD)
+              .fontColor(INK2)
+              .padding({ left: 7, right: 7, top: 2, bottom: 2 })
+              .borderRadius(999)
+              .backgroundColor(SURFACE2)
+              .maxLines(1)
             Text(this.targetBotBadge(t))
               .fontSize(11)
               .fontFamily(FONT_SANS)

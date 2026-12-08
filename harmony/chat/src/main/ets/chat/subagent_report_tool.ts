@@ -19,6 +19,99 @@ const LIST_ITEM_MAX_CHARS: number = 1000;
 const bounded = (value: string, maxChars: number): string =>
   value.length <= maxChars ? value : value.slice(0, maxChars).trimEnd();
 
+interface RecoveredSubAgentReport {
+  text: string;
+  summary: string;
+  findings: string[];
+}
+
+const DSML_PREFIX: RegExp = /<\/?[|｜]DSML[|｜]/i;
+// Hide a partial protocol prefix at the end of streaming or truncated text.
+const DSML_PARTIAL_PREFIX: RegExp = /<\/?[|｜](?:D|DS|DSM|DSML)?$/i;
+
+const readDsmlFindings = (input: string): string[] => {
+  const raw: string = input.trim();
+  if (raw.length === 0) return [];
+  if (!raw.startsWith('[')) return [raw];
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (Array.isArray(parsed)) return parsed.filter((item: unknown): item is string => typeof item === 'string');
+  } catch { /* The provider can end the stream mid-array. */ }
+  const findings: string[] = [];
+  const quotedString: RegExp = /"(?:[^"\\]|\\.)*"/g;
+  let end: number = 1;
+  let match: RegExpExecArray | null;
+  while ((match = quotedString.exec(raw)) !== null && findings.length < LIST_MAX_ITEMS) {
+    try { findings.push(JSON.parse(match[0]) as string); } catch { /* Skip a corrupt entry. */ }
+    end = quotedString.lastIndex;
+  }
+  const tail: string = raw.substring(end).trimStart().replace(/^,\s*/, '');
+  if (findings.length < LIST_MAX_ITEMS && tail.startsWith('"') && !tail.endsWith('"')) {
+    // Remove an unfinished JSON escape before closing the partial string.
+    const partial: string = tail.replace(/\\(?:u[0-9a-f]{0,3})?$/i, '');
+    try { findings.push(JSON.parse(partial + '"') as string); } catch { /* Keep already decoded entries. */ }
+  }
+  return findings;
+};
+
+/** Restore leaked report text without ever executing a tool from the model's prose. */
+export const recoverSubAgentReportText = (raw: string): RecoveredSubAgentReport => {
+  const source: string = raw.replace(DSML_PARTIAL_PREFIX, '');
+  if (!DSML_PREFIX.test(source)) return { text: source, summary: '', findings: [] };
+
+  const tags: RegExp = /<(\/?)[|｜]DSML[|｜]([^<>]*)(?:>|(?=<)|$)/gi;
+  const visible: string[] = [];
+  const findings: string[] = [];
+  let summary: string = '';
+  let insideInvoke: boolean = false;
+  let reportInvoke: boolean = false;
+  let parameter: string | null = null;
+  const consume = (text: string): void => {
+    if (reportInvoke && parameter === 'summary') {
+      if (summary.length === 0) summary = bounded(text.trim(), SUMMARY_MAX_CHARS);
+    } else if (reportInvoke && parameter === 'findings') {
+      for (const finding of readDsmlFindings(text)) {
+        const cleaned: string = bounded(finding.trim(), LIST_ITEM_MAX_CHARS);
+        if (findings.length >= LIST_MAX_ITEMS) break;
+        if (cleaned.length > 0 && !findings.includes(cleaned)) findings.push(cleaned);
+      }
+    } else if (!insideInvoke && parameter === null) {
+      visible.push(text);
+    }
+  };
+
+  let offset: number = 0;
+  let match: RegExpExecArray | null;
+  while ((match = tags.exec(source)) !== null) {
+    consume(source.substring(offset, match.index));
+    offset = tags.lastIndex;
+    parameter = null;
+    const closing: boolean = match[1].length > 0;
+    const body: string = match[2].trim();
+    const tag: string = (body.match(/^[a-z_][a-z0-9_-]*/i)?.[0] ?? '').toLowerCase();
+    const attr: RegExpMatchArray | null = body.match(/(?:^|\s)name\s*=\s*(?:"([^"]*)"|'([^']*)')/i);
+    const name: string = (attr?.[1] ?? attr?.[2] ?? '').trim().toLowerCase();
+    if (tag === 'invoke') {
+      insideInvoke = !closing;
+      reportInvoke = !closing && name === SUBAGENT_REPORT_TOOL_NAME;
+    } else if (tag === 'parameter' && !closing) {
+      parameter = name;
+    } else if (closing && (tag === 'calls' || tag === 'function_calls')) {
+      insideInvoke = false;
+      reportInvoke = false;
+    }
+  }
+  consume(source.substring(offset));
+
+  const prose: string = visible.join('').trim();
+  const sections: string[] = prose.length > 0 ? [prose] : [];
+  if (summary.length > 0 && !prose.includes(summary)) sections.push(summary);
+  const bullets: string[] = findings.filter((item: string): boolean => !prose.includes(item))
+    .map((item: string): string => '- ' + item);
+  if (bullets.length > 0) sections.push(bullets.join('\n'));
+  return { text: sections.join('\n\n'), summary, findings };
+};
+
 const primitiveContentOrNull = (value: JsonValue | undefined): string | null => {
   if (value === undefined || value === null || typeof value === 'object') return null;
   return String(value);
@@ -47,7 +140,7 @@ const objectStringList = (object: JsonObject, name: string): string[] => {
   }
   const result: string[] = [];
   for (const item of raw) {
-    const normalized: string = bounded(item.trim(), LIST_ITEM_MAX_CHARS);
+    const normalized: string = bounded(recoverSubAgentReportText(item).text.trim(), LIST_ITEM_MAX_CHARS);
     if (normalized.trim().length > 0) result.push(normalized);
     if (result.length === LIST_MAX_ITEMS) break;
   }
@@ -83,11 +176,17 @@ const reportProperties = (): JsonObject => {
 
 const toSubAgentResult = (input: JsonValue): SubAgentResult => {
   const object: JsonObject = jsonObjectOrEmpty(input);
-  const error: string = bounded(objectString(object, 'error'), ERROR_MAX_CHARS);
+  const error: string = bounded(recoverSubAgentReportText(objectString(object, 'error')).text, ERROR_MAX_CHARS);
+  const report: RecoveredSubAgentReport = recoverSubAgentReportText(objectString(object, 'summary'));
+  const findings: string[] = objectStringList(object, 'findings');
+  for (const item of report.findings) {
+    if (findings.length >= LIST_MAX_ITEMS) break;
+    if (!findings.includes(item)) findings.push(item);
+  }
   return makeSubAgentResult({
     status: error.length > 0 ? 'failed' : 'completed',
-    summary: bounded(objectString(object, 'summary'), SUMMARY_MAX_CHARS),
-    findings: objectStringList(object, 'findings'),
+    summary: bounded(report.summary || report.text, SUMMARY_MAX_CHARS),
+    findings,
     evidence: objectStringList(object, 'evidence'),
     risks: objectStringList(object, 'risks'),
     confidence: bounded(objectString(object, 'confidence'), CONFIDENCE_MAX_CHARS),
@@ -111,6 +210,14 @@ export class SubAgentReportCapture {
 
   get hasReport(): boolean {
     return this.latestResult !== null;
+  }
+
+  recoverVisibleReport(raw: string): string {
+    const report: RecoveredSubAgentReport = recoverSubAgentReportText(raw);
+    if (this.latestResult === null && (report.summary.length > 0 || report.findings.length > 0)) {
+      this.latestResult = toSubAgentResult({ summary: report.summary, findings: report.findings });
+    }
+    return report.text;
   }
 
   tool(): AgentTool {
@@ -147,8 +254,9 @@ export class SubAgentReportCapture {
   }
 
   resultOrFallback(displayText: string): SubAgentResult {
+    const cleaned: string = this.recoverVisibleReport(displayText);
     if (this.latestResult !== null) return this.latestResult;
-    const normalized: string = bounded(displayText.trim(), SUMMARY_MAX_CHARS);
+    const normalized: string = bounded(cleaned.trim(), SUMMARY_MAX_CHARS);
     return makeSubAgentResult({
       status: 'completed',
       summary: normalized.length > 0

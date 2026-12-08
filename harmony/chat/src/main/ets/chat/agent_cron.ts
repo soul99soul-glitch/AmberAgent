@@ -38,6 +38,7 @@ import {
 
 import { cronExpressionParse, cronIsValidZoneId, cronSystemZoneId, cronNextRunAfter } from './cron_expression.ts';
 import type { CronExpression } from './cron_expression.ts';
+import { pickRandomDqNickname } from './subagent_pixel_persona.ts';
 export { cronExpressionParse, cronIsValidZoneId, cronSystemZoneId, cronNextRunAfter } from './cron_expression.ts';
 export type { CronExpression } from './cron_expression.ts';
 export { AgentCronTools } from './agent_cron_tools.ts';
@@ -68,6 +69,7 @@ export interface AgentCronTask {
   lastError: string | null;
   runCount: number;                  // 默认 0
   targetBotId?: string | null;       // 可选绑定的专职 Bot ID（null 表示主会话）
+  pixelNickname?: string | null;     // 绑定的 DQ 像素帮手昵称（异步持久化，不阻塞 UI）
 }
 
 export interface AgentCronTaskInit {
@@ -86,6 +88,7 @@ export interface AgentCronTaskInit {
   lastError?: string | null;
   runCount?: number;
   targetBotId?: string | null;
+  pixelNickname?: string | null;
 }
 
 export const makeAgentCronTask = (init: AgentCronTaskInit): AgentCronTask => ({
@@ -105,6 +108,9 @@ export const makeAgentCronTask = (init: AgentCronTaskInit): AgentCronTask => ({
   runCount: init.runCount ?? 0,
   targetBotId: init.targetBotId !== undefined && init.targetBotId !== null && init.targetBotId.trim().length > 0
     ? init.targetBotId.trim()
+    : null,
+  pixelNickname: init.pixelNickname !== undefined && init.pixelNickname !== null && init.pixelNickname.trim().length > 0
+    ? init.pixelNickname.trim()
     : null,
 });
 
@@ -159,6 +165,9 @@ const cronTaskToJson = (task: AgentCronTask): JsonObject => {
   j['runCount'] = task.runCount;
   if (task.targetBotId !== undefined && task.targetBotId !== null && task.targetBotId.length > 0) {
     j['targetBotId'] = task.targetBotId;
+  }
+  if (task.pixelNickname !== undefined && task.pixelNickname !== null && task.pixelNickname.length > 0) {
+    j['pixelNickname'] = task.pixelNickname;
   }
   return j;
 };
@@ -224,7 +233,15 @@ export class AgentCronManager {
       nextRunAtMs: nextRunAt,
       targetBotId: cleanTargetBotId,
     });
-    await this.replaceTasks((tasks: AgentCronTask[]): AgentCronTask[] => [...tasks, task]);
+    await this.replaceTasks((tasks: AgentCronTask[]): AgentCronTask[] => {
+      const used: Set<string> = new Set<string>();
+      for (const existing of tasks) {
+        const nick: string = existing.pixelNickname?.trim() ?? '';
+        if (nick.length > 0) used.add(nick);
+      }
+      task.pixelNickname = pickRandomDqNickname(used);
+      return [...tasks, task];
+    });
     this.schedule(task);
     await this.agentTaskStore.register(
       this.toAgentTaskSnapshot(task), this.cancelCallbackFor(task.id));
@@ -294,6 +311,7 @@ export class AgentCronManager {
           lastError: null,
           runCount: task.runCount,
           targetBotId: nextTargetBotId,
+          pixelNickname: task.pixelNickname ?? null,
         });
         updated = next;
         return next;
@@ -378,6 +396,7 @@ export class AgentCronManager {
           lastError: null,
           runCount: task.runCount + 1,
           targetBotId: task.targetBotId ?? null,
+          pixelNickname: task.pixelNickname ?? null,
         });
         prepared = next;
         return next;
@@ -521,6 +540,7 @@ export class AgentCronManager {
     return this.mutex.withLock(async (): Promise<void> => {
       const current: AgentCronTask[] = this.decode(await this.persistence.read());
       const next: AgentCronTask[] = transform(current);
+      if (next === current) return;
       next.sort((a: AgentCronTask, b: AgentCronTask): number =>
         (a.nextRunAtMs !== null ? a.nextRunAtMs : Number.MAX_SAFE_INTEGER) -
         (b.nextRunAtMs !== null ? b.nextRunAtMs : Number.MAX_SAFE_INTEGER));
@@ -587,6 +607,7 @@ export class AgentCronManager {
         lastError: strictStrOrNull(obj, 'lastError'),
         runCount: strictNum(obj, 'runCount'),
         targetBotId: strictStrOrNull(obj, 'targetBotId'),
+        pixelNickname: strictStrOrNull(obj, 'pixelNickname'),
       });
     });
   }
@@ -624,6 +645,7 @@ export class AgentCronManager {
         lastError: lenientStr(obj, 'lastError') ?? null,
         runCount: lenientNum(obj, 'runCount') ?? 0,
         targetBotId: lenientStr(obj, 'targetBotId') ?? null,
+        pixelNickname: lenientStr(obj, 'pixelNickname') ?? null,
       }));
     });
     return out;
@@ -668,7 +690,37 @@ export class AgentCronManager {
       lastError: task.lastError,
       runCount: task.runCount,
       targetBotId: task.targetBotId ?? null,
+      pixelNickname: task.pixelNickname ?? null,
     };
+  }
+
+  /**
+   * 为历史无像素昵称的主动/定时任务异步补齐 DQ 像素帮手（不阻塞 UI 渲染，跨任务去重）。
+   */
+  async ensurePixelNicknames(): Promise<AgentCronTask[]> {
+    const existingList: AgentCronTask[] = await this.listTasks();
+    const hasMissing: boolean = existingList.some(
+      (task: AgentCronTask): boolean => (task.pixelNickname?.trim() ?? '').length === 0,
+    );
+    if (!hasMissing) return existingList;
+    await this.replaceTasks((tasks: AgentCronTask[]): AgentCronTask[] => {
+      if (tasks.every((task: AgentCronTask): boolean => (task.pixelNickname?.trim() ?? '').length > 0)) return tasks;
+      const used: Set<string> = new Set<string>();
+      for (const task of tasks) {
+        const nick: string = task.pixelNickname?.trim() ?? '';
+        if (nick.length > 0) used.add(nick);
+      }
+      return tasks.map((task: AgentCronTask): AgentCronTask => {
+        const existing: string = task.pixelNickname?.trim() ?? '';
+        if (existing.length > 0) return task;
+        const assigned: string = pickRandomDqNickname(used);
+        used.add(assigned);
+        const init: AgentCronTaskInit = this.taskInitOf(task);
+        init.pixelNickname = assigned;
+        return makeAgentCronTask(init);
+      });
+    });
+    return this.listTasks();
   }
 
   // :362-383

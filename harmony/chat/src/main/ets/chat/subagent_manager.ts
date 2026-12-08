@@ -12,18 +12,38 @@ import {
   agentTaskStatusToQueueState, makeAgentTaskOutputRef,
   makeAgentTaskRetryPolicy, makeAgentTaskSnapshot,
 } from './agent_task.ts';
-import type { JsonObject } from './json.ts';
+import type { Conversation } from './conversation.ts';
+import type { JsonObject, JsonValue } from './json.ts';
 import type { UIMessagePart } from './message.ts';
+import { isToolExecuted } from './message.ts';
+import { toolOutputJson } from './tool_activity.ts';
 import type {
   SessionAccessGrant, SessionAccessGrantStore,
 } from './session_grant_store.ts';
 import type {
-  SubAgentResult, SubAgentRun, SubAgentRunStatus, SubAgentDeliveryMode, SubAgentTaskSpec,
+  SubAgentCheckpointPolicy,
+  SubAgentDeliveryMode,
+  SubAgentExecutionMode,
+  SubAgentResult,
+  SubAgentRun,
+  SubAgentRunStatus,
+  SubAgentTaskSpec,
 } from './subagent_models.ts';
 import {
-  makeSubAgentResult, makeSubAgentRun, subAgentRunStatusRunning,
+  makeSubAgentResult,
+  makeSubAgentRun,
+  EPHEMERAL_SHORT_REPORT_MAX_CHARS,
+  shouldCleanupEphemeralSubAgentRun,
+  subAgentRunStatusRunning,
 } from './subagent_models.ts';
+import {
+  dqSpriteIndexForName,
+  DQ_PIXEL_SPRITE_NAMES,
+  pickRandomDqNickname,
+  resolveSubAgentPixelIdentity,
+} from './subagent_pixel_persona.ts';
 import type { SubAgentRunner } from './subagent_runner.ts';
+import { recoverSubAgentReportText } from './subagent_report_tool.ts';
 import { scopedSubAgentTools } from './subagent_tool_scope.ts';
 import { isSSHProfileMainSessionOnly } from './terminal/profile_tools.ts';
 import type { SubAgentTranscriptPort } from './subagent_transcript.ts';
@@ -67,6 +87,9 @@ interface RuntimeRun {
   taskRegistered: boolean;
   pendingTerminalTaskUpdate: TerminalTaskUpdate | null;
   startedTranscriptWritten: boolean;
+  finishedTranscriptWritten: boolean;
+  parentReportPersisted: boolean;
+  cleaningTranscript: boolean;
   pendingFinishedTranscript: SubAgentRun | null;
 }
 
@@ -230,6 +253,9 @@ const copyRunWithResult = (
   parentConversationId: run.parentConversationId,
   deliveryMode: run.deliveryMode,
   dispatchBatchId: run.dispatchBatchId,
+  pixelNickname: run.pixelNickname,
+  executionMode: run.executionMode,
+  checkpointPolicy: run.checkpointPolicy,
   definition: run.definition,
   task: run.task,
   status: result.status,
@@ -239,6 +265,30 @@ const copyRunWithResult = (
   startedAtMs: run.startedAtMs,
   updatedAtMs,
 });
+
+const parseExecutionMode = (input: JsonObject): SubAgentExecutionMode => {
+  const raw = input['execution_mode'];
+  if (typeof raw === 'string' && raw.trim().toLowerCase() === 'ephemeral') {
+    return 'ephemeral';
+  }
+  return 'durable';
+};
+
+const parseCheckpointPolicy = (input: JsonObject): SubAgentCheckpointPolicy => {
+  const raw = input['checkpoint_policy'];
+  if (typeof raw === 'string' && raw.trim().toLowerCase() === 'pause_for_decision') {
+    return 'pause_for_decision';
+  }
+  return 'none';
+};
+
+const parseRequestedPixelNickname = (input: JsonObject): string | null => {
+  const raw = input['pixel_nickname'];
+  if (typeof raw === 'string' && raw.trim().length > 0) {
+    return raw.trim();
+  }
+  return null;
+};
 
 type RunTerminalListener = (run: SubAgentRun, result: SubAgentResult) => void;
 
@@ -254,6 +304,7 @@ export class SubAgentManager {
     new Map<string, Set<(text: string) => void>>();
   private readonly partsListeners: Map<string, Set<(parts: UIMessagePart[]) => void>> =
     new Map<string, Set<(parts: UIMessagePart[]) => void>>();
+  private readonly viewingRunCounts: Map<string, number> = new Map<string, number>();
 
   constructor(deps: SubAgentManagerDeps) {
     this.deps = deps;
@@ -346,11 +397,16 @@ export class SubAgentManager {
     const nowMs: number = this.deps.now();
     const runId: string = this.deps.newId();
     const transcriptPath: string = this.deps.transcriptPathForRun(runId);
+    const executionMode: SubAgentExecutionMode = parseExecutionMode(input);
+    const checkpointPolicy: SubAgentCheckpointPolicy = parseCheckpointPolicy(input);
+    const requestedNickname: string | null = parseRequestedPixelNickname(input);
     const run: SubAgentRun = makeSubAgentRun({
       runId,
       parentConversationId,
       deliveryMode,
       dispatchBatchId,
+      executionMode,
+      checkpointPolicy,
       definition: effectiveDefinition,
       task: effectiveTask,
       status: 'running',
@@ -367,6 +423,9 @@ export class SubAgentManager {
       taskRegistered: false,
       pendingTerminalTaskUpdate: null,
       startedTranscriptWritten: false,
+      finishedTranscriptWritten: false,
+      parentReportPersisted: false,
+      cleaningTranscript: false,
       pendingFinishedTranscript: null,
     };
     const admissionError: AdmissionError | null = await this.admissionMutex.withLock(
@@ -402,6 +461,28 @@ export class SubAgentManager {
             effectiveDefinition.name, `${effectiveTask.objective}|${runId}`, usedNames);
           run.definition = namedDefinition;
         }
+        // 同父会话内去重抽取 24 位 DQ 像素角色昵称（不绑死职责）
+        const usedParentNicknames: Set<string> = new Set<string>();
+        const activeNicknames: Set<string> = new Set<string>();
+        this.runs.forEach((candidate: RuntimeRun): void => {
+          if (candidate.snapshot.parentConversationId === parentConversationId) {
+            const existingNick: string = candidate.snapshot.pixelNickname?.trim() ?? '';
+            if (existingNick.length > 0) {
+              usedParentNicknames.add(existingNick);
+              if (isLiveRunStatus(candidate.snapshot.status)) activeNicknames.add(existingNick);
+            }
+          }
+        });
+        const excluded: Set<string> = usedParentNicknames.size < DQ_PIXEL_SPRITE_NAMES.length
+          ? usedParentNicknames : activeNicknames;
+        for (const label of [requestedNickname ?? '', run.definition.name]) {
+          const index: number | null = dqSpriteIndexForName(label);
+          if (index !== null && !excluded.has(DQ_PIXEL_SPRITE_NAMES[index])) {
+            run.pixelNickname = DQ_PIXEL_SPRITE_NAMES[index];
+            break;
+          }
+        }
+        if (run.pixelNickname === undefined) run.pixelNickname = pickRandomDqNickname(excluded);
         this.runs.set(runId, runtimeRun);
         return Promise.resolve(null);
       },
@@ -436,7 +517,7 @@ export class SubAgentManager {
       const pendingFinished: SubAgentRun | null = runtimeRun.pendingFinishedTranscript;
       runtimeRun.pendingFinishedTranscript = null;
       if (pendingFinished !== null) {
-        await this.appendFinishedTranscript(pendingFinished);
+        await this.appendFinishedTranscript(runtimeRun, pendingFinished);
       }
     } catch (error) {
       // 初始化失败:撤销自有 grant + 尽力收口 failed,不留幽灵 running
@@ -569,6 +650,69 @@ export class SubAgentManager {
     return this.deps.getSubAgentSetting().mode;
   }
 
+  beginViewingRun(runId: string): void {
+    const clean: string = runId.trim();
+    if (clean.length > 0) this.viewingRunCounts.set(clean, (this.viewingRunCounts.get(clean) ?? 0) + 1);
+  }
+
+  endViewingRun(runId: string): void {
+    const clean: string = runId.trim();
+    if (clean.length === 0) return;
+    const count: number = this.viewingRunCounts.get(clean) ?? 0;
+    if (count > 1) {
+      this.viewingRunCounts.set(clean, count - 1);
+      return;
+    }
+    this.viewingRunCounts.delete(clean);
+    const runtimeRun: RuntimeRun | undefined = this.runs.get(clean);
+    if (runtimeRun !== undefined) {
+      this.cleanupEphemeralRunIfSafe(runtimeRun).catch((): void => {});
+    }
+  }
+
+  // Only a saved parent conversation containing the complete report permits deletion.
+  confirmParentReportsPersisted(conversation: Conversation): void {
+    const pending = new Map<string, RuntimeRun>();
+    this.runs.forEach((entry: RuntimeRun): void => {
+      const run: SubAgentRun = entry.snapshot;
+      if (run.parentConversationId === conversation.id && run.executionMode === 'ephemeral' &&
+        run.status === 'completed' && !entry.parentReportPersisted) pending.set(run.runId, entry);
+    });
+    if (pending.size === 0) return;
+    for (const node of conversation.messageNodes) {
+      for (const message of node.messages) {
+        if (message.role !== 'assistant') continue;
+        for (const part of message.parts) {
+          if (part.type !== 'tool' || !['subagent_start', 'subagent_read', 'subagent_wait'].includes(part.toolName)) continue;
+          const payload: JsonObject = toolOutputJson(part);
+          const id: JsonValue | undefined = payload['run_id'];
+          if (typeof id !== 'string' || payload['status'] !== 'completed') continue;
+          const entry: RuntimeRun | undefined = pending.get(id);
+          if (entry === undefined) continue;
+          const expected: JsonObject = this.runToPayload(entry.snapshot);
+          if (typeof expected['display_text'] !== 'string' || payload['display_text'] !== expected['display_text'] ||
+            typeof expected['result'] !== 'string' || payload['result'] !== expected['result']) continue;
+          pending.delete(id);
+          entry.parentReportPersisted = true;
+          this.cleanupEphemeralRunIfSafe(entry).catch((): void => {});
+          if (pending.size === 0) return;
+        }
+      }
+    }
+  }
+
+  latestRunningToolName(runId: string): string | null {
+    const parts: UIMessagePart[] | undefined = this.liveParts.get(runId);
+    if (parts === undefined || parts.length === 0) return null;
+    for (let i: number = parts.length - 1; i >= 0; i--) {
+      const part: UIMessagePart = parts[i];
+      if (part.type === 'tool' && !isToolExecuted(part) && part.toolName.trim().length > 0) {
+        return part.toolName.trim();
+      }
+    }
+    return null;
+  }
+
   snapshot(runId: string): SubAgentRun | null {
     const runtimeRun: RuntimeRun | undefined = this.runs.get(runId);
     return runtimeRun !== undefined ? runtimeRun.snapshot : null;
@@ -631,6 +775,11 @@ export class SubAgentManager {
           (text: string): void => { this.updateLiveText(run.runId, text); },
           (parts: UIMessagePart[]): void => { this.updateLiveParts(run.runId, parts); },
           controller.signal,
+          {
+            pixelNickname: run.pixelNickname,
+            executionMode: run.executionMode,
+            checkpointPolicy: run.checkpointPolicy,
+          },
         ),
         run.definition.timeoutMs,
         controller,
@@ -693,7 +842,7 @@ export class SubAgentManager {
         const current: SubAgentRun = runtimeRun.snapshot;
         if (!isLiveRunStatus(current.status)) return Promise.resolve(null);
         const updated: SubAgentRun = copyRunWithResult(
-          current, result, displayText, this.deps.now());
+          current, result, recoverSubAgentReportText(displayText).text, this.deps.now());
         runtimeRun.snapshot = updated;
         return Promise.resolve(updated);
       },
@@ -737,10 +886,40 @@ export class SubAgentManager {
       runtimeRun.pendingTerminalTaskUpdate = terminalTaskUpdate;
     }
     if (runtimeRun.startedTranscriptWritten) {
-      await this.appendFinishedTranscript(next);
+      await this.appendFinishedTranscript(runtimeRun, next);
     } else {
       runtimeRun.pendingFinishedTranscript = next;
     }
+  }
+
+  private async cleanupEphemeralRunIfSafe(runtimeRun: RuntimeRun): Promise<void> {
+    if (!runtimeRun.parentReportPersisted || !runtimeRun.finishedTranscriptWritten || runtimeRun.cleaningTranscript) return;
+    const run: SubAgentRun = runtimeRun.snapshot;
+    const eligible: boolean = shouldCleanupEphemeralSubAgentRun({
+      executionMode: run.executionMode,
+      status: run.status,
+      checkpointPolicy: run.checkpointPolicy,
+      displayText: run.displayText,
+      result: run.result,
+      isBeingViewed: this.viewingRunCounts.has(run.runId),
+      // Harmony's scoped child tools cannot resume another child or spawn descendants.
+      // Parent delivery was verified against the full text, not a transcript excerpt.
+      hasPendingFollowup: false,
+      hasOpenDescendants: false,
+      referencedByTranscriptExcerpt: false,
+    });
+    if (!eligible || this.deps.transcript.deleteFile === undefined || run.transcriptPath.trim().length === 0) return;
+    runtimeRun.cleaningTranscript = true;
+    try {
+      await this.deps.transcript.deleteFile(run.transcriptPath);
+    } catch {
+      runtimeRun.cleaningTranscript = false;
+      return;
+    }
+    this.liveTexts.delete(run.runId);
+    this.liveParts.delete(run.runId);
+    this.textListeners.delete(run.runId);
+    this.partsListeners.delete(run.runId);
   }
 
   private scheduleTaskUpdate(runId: string, update: TerminalTaskUpdate): void {
@@ -753,14 +932,16 @@ export class SubAgentManager {
     }).catch((): void => {});
   }
 
-  private appendFinishedTranscript(run: SubAgentRun): Promise<void> {
-    return appendSubAgentTranscriptEvent(
+  private async appendFinishedTranscript(runtimeRun: RuntimeRun, run: SubAgentRun): Promise<void> {
+    await appendSubAgentTranscriptEvent(
       this.deps.transcript,
       run.transcriptPath,
       'finished',
       this.deps.now(),
       this.runToPayload(run, true),
     );
+    runtimeRun.finishedTranscriptWritten = run.status === 'completed';
+    await this.cleanupEphemeralRunIfSafe(runtimeRun);
   }
 
   private updateLiveText(runId: string, text: string): void {
@@ -791,6 +972,7 @@ export class SubAgentManager {
     });
     const candidates: Array<[string, number]> = [];
     ids.forEach((id: string): void => {
+      if (this.viewingRunCounts.has(id)) return;
       const runtimeRun: RuntimeRun | undefined = this.runs.get(id);
       if (runtimeRun === undefined) {
         candidates.push([id, 0]);
@@ -829,10 +1011,15 @@ export class SubAgentManager {
       subagent_id: run.definition.id,
       subagent_name: run.definition.name,
       dynamic: run.definition.dynamic,
+      execution_mode: run.executionMode ?? 'durable',
+      checkpoint_policy: run.checkpointPolicy ?? 'none',
       task_objective: run.task.objective.slice(0, 1000),
       started_at_ms: run.startedAtMs,
       updated_at_ms: run.updatedAtMs,
     };
+    if (run.pixelNickname !== undefined && run.pixelNickname.trim().length > 0) {
+      payload['pixel_nickname'] = run.pixelNickname.trim();
+    }
     if (run.task.sessionGrantId.trim().length > 0) {
       payload['session_grant_id'] = run.task.sessionGrantId;
     }
@@ -843,6 +1030,10 @@ export class SubAgentManager {
       payload['display_text_chars'] = run.displayText.length;
       if (includeDisplayText) payload['display_text'] = run.displayText;
     }
+    if (run.executionMode === 'ephemeral' && run.status === 'completed' && !includeDisplayText) {
+      const report: string = run.displayText.trim() || (run.result?.summary.trim() ?? '');
+      if (report.length > 0 && report.length <= EPHEMERAL_SHORT_REPORT_MAX_CHARS) payload['display_text'] = report;
+    }
     return payload;
   }
 
@@ -851,7 +1042,11 @@ export class SubAgentManager {
     return makeAgentTaskSnapshot({
       taskId: run.runId,
       type: 'subagent',
-      title: run.definition.name,
+      title: resolveSubAgentPixelIdentity({
+        nickname: run.pixelNickname,
+        roleName: run.definition.name,
+        fallbackIdentity: `run:${run.runId}`,
+      }).displayName,
       sourceConversationId: run.parentConversationId,
       status,
       queueState: agentTaskStatusToQueueState(status, 'subagent'),

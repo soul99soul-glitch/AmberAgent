@@ -19,6 +19,7 @@ import { buildClaudeMessageRequest } from './claude_request.ts';
 import type { ClaudeImageEncoder } from './claude_request.ts';
 import { parseClaudeResponseBody, parseClaudeStreamEvent } from './claude_parse.ts';
 import { parseOpenAiErrorDetail } from './openai_parse.ts';
+import { withProviderHttpStatus } from './provider_response_error.ts';
 import type { ChatStreamProvider, StreamOpts } from './chat_turn.ts';
 import type { CallOpts, OpenAIChatApi } from './openai_chat_api.ts';
 import { createDefaultKeyRoulette } from '../search/search_service.ts';
@@ -71,7 +72,7 @@ const buildRequest = (
 const errorFromFailureBody = (status: number, bodyRaw: string): Error => {
   if (bodyRaw.trim().length > 0) {
     try {
-      return parseOpenAiErrorDetail(JSON.parse(bodyRaw) as JsonObject);
+      return withProviderHttpStatus(parseOpenAiErrorDetail(JSON.parse(bodyRaw) as JsonObject), status);
     } catch {
       // body 解析失败 → 落到根因错误(不要用 parse 异常覆盖)
     }
@@ -117,7 +118,7 @@ export const createClaudeChatApi = (deps: ClaudeChatApiDeps): OpenAIChatApi => {
       },
     });
 
-    if (state.error !== null) throw state.error;
+    if (state.error !== null) throw withProviderHttpStatus(state.error, resp.status);
     if (state.done) return;
     if (resp.status < 200 || resp.status >= 300) {
       throw errorFromFailureBody(resp.status, resp.body);

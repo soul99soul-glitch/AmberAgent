@@ -503,7 +503,8 @@ describe('SubAgentManager registration, transcript, and terminal mapping', () =>
     const task: AgentTaskSnapshot = observedTask;
     assert.equal(task.taskId, 'run-1');
     assert.equal(task.type, 'subagent');
-    assert.equal(task.title, 'Fixer');
+    assert.equal(initial['subagent_name'], 'Fixer');
+    assert.equal(task.title, initial['pixel_nickname']);
     assert.equal(task.sourceConversationId, 'parent-conversation');
     assert.equal(task.status, 'RUNNING');
     assert.equal(task.queueState, 'ACTIVE');
@@ -1011,10 +1012,11 @@ describe('SubAgentManager dynamic English name allocation', () => {
       const names: string[] = payloads.map((payload: JsonObject): string => String(payload['subagent_name']));
       names.forEach((name: string): void => { assert.match(name, /^[A-Z][a-z]+$/); });
       assert.equal(new Set(names.map((name: string): string => name.toLowerCase())).size, 10);
+      assert.equal(new Set(payloads.map((payload: JsonObject): JsonValue | undefined => payload['pixel_nickname'])).size, 10);
       payloads.forEach((payload: JsonObject): void => {
         const runId: string = payloadRunId(payload);
         assert.equal(harness.manager.snapshot(runId)?.definition.name, payload['subagent_name']);
-        assert.equal(harness.taskStore.read(runId)?.title, payload['subagent_name']);
+        assert.equal(harness.taskStore.read(runId)?.title, payload['pixel_nickname']);
       });
     } finally {
       await Promise.all(payloads.map((payload: JsonObject): Promise<JsonObject> =>

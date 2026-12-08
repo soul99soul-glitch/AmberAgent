@@ -13,6 +13,7 @@ import type {
   NotesWallEntry,
   NotesWallProjection,
   SpecialistBot,
+  SubAgentResolvedPixelIdentity,
 } from '@amber/chat-domain';
 import {
   DEFAULT_AGENT_SOUL_NAME,
@@ -22,6 +23,7 @@ import {
   flattenNotePreviewSpans,
   formatRelativeTaskTime,
   parseNotePreviewMarkdown,
+  resolveSubAgentPixelIdentity,
   sanitizeNoteBody,
   stripNoteMarkdownSyntax,
 } from '@amber/chat-domain';
@@ -39,6 +41,10 @@ import {
   hydrateSpecialistBotStore,
 } from '../../platform_impl/SpecialistBotRuntime.ets';
 import {
+  APP_STORAGE_PROACTIVE_PIXEL_EPOCH,
+  getProactivePixelHelperStore,
+} from '../../platform_impl/ProactivePixelHelperStore.ets';
+import {
   ACCENT,
   ACCENT_INK,
   BG,
@@ -54,6 +60,7 @@ import {
 } from '../../design/tokens.ets';
 import { FONT_MONO, FONT_SANS, FONT_SANS_MEDIUM, FONT_SANS_SEMIBOLD } from '../../design/fonts.ets';
 import { AmberPersonaMedallion } from './AmberPersonaMedallion.ets';
+import { SubAgentAvatar } from '../SubAgentAvatar.ets';
 import { MarkdownText } from '../MarkdownText.ets';
 import { Icon } from '../ui/Icon.ets';
 
@@ -80,7 +87,8 @@ export struct AmberNotesWallSheet {
   @StorageProp(APP_STORAGE_AGENT_NOTES_EPOCH) notesEpoch: number = 0;
   @StorageProp(APP_STORAGE_SPECIALIST_BOTS_EPOCH) botsEpoch: number = 0;
   @StorageProp(APP_STORAGE_MAIN_CONVERSATION_ID) mainConversationIdStore: string = '';
-  @ObjectLink cloudDialogue: ChatCloudDialogueSession;
+  @StorageProp(APP_STORAGE_PROACTIVE_PIXEL_EPOCH) proactivePixelEpoch: number = 0;
+  @ObjectLink @Watch('onCloudDialogueChanged') cloudDialogue: ChatCloudDialogueSession;
   @Prop embeddedInStage: boolean = false;
 
   onBackToChat: () => void = (): void => {};
@@ -93,6 +101,46 @@ export struct AmberNotesWallSheet {
   aboutToAppear(): void {
     hydrateAgentNotesStore().catch((): void => {});
     hydrateSpecialistBotStore().catch((): void => {});
+    this.syncCloudPixelHelpersAsync();
+  }
+
+  private onCloudDialogueChanged(): void {
+    this.syncCloudPixelHelpersAsync();
+  }
+
+  private syncCloudPixelHelpersAsync(): void {
+    const keys: string[] = [];
+    for (const card of this.cloudDialogue.proactiveCards) {
+      const id: string = card.signalId.trim();
+      if (id.length > 0) keys.push(id);
+    }
+    const store = getProactivePixelHelperStore();
+    if (keys.length === 0) {
+      store.hydrate().catch((): void => {});
+      return;
+    }
+    store.ensureAssignedAsync(keys).catch((): void => {});
+  }
+
+  private isCloudPixelHelperEntry(entry: NotesWallEntry): boolean {
+    return entry.isCloudCard && entry.authorBotId === null;
+  }
+
+  private cloudHelperIdentity(entry: NotesWallEntry): SubAgentResolvedPixelIdentity {
+    const nick: string | null = this.proactivePixelEpoch >= 0
+      ? getProactivePixelHelperStore().nicknameFor(entry.rawId)
+      : null;
+    return resolveSubAgentPixelIdentity({
+      nickname: nick,
+      fallbackIdentity: `cloud:${entry.rawId}`,
+    });
+  }
+
+  private displayAuthorName(entry: NotesWallEntry): string {
+    if (this.isCloudPixelHelperEntry(entry)) {
+      return this.cloudHelperIdentity(entry).displayName;
+    }
+    return entry.authorName;
   }
 
   private currentProjection(): NotesWallProjection {
@@ -239,7 +287,13 @@ export struct AmberNotesWallSheet {
 
   @Builder
   private AuthorAvatar(entry: NotesWallEntry, diameter: number): void {
-    if (entry.isMainPersona) {
+    if (this.isCloudPixelHelperEntry(entry)) {
+      SubAgentAvatar({
+        subagentId: this.cloudHelperIdentity(entry).avatarIdentity,
+        name: this.cloudHelperIdentity(entry).displayName,
+        avatarSize: diameter,
+      })
+    } else if (entry.isMainPersona) {
       AmberPersonaMedallion({
         medallionSize: diameter,
         displayName: entry.authorName,
@@ -294,7 +348,7 @@ export struct AmberNotesWallSheet {
       Row({ space: 10 }) {
         this.AuthorAvatar(entry, 34)
         Column({ space: 1 }) {
-          Text(entry.authorName)
+          Text(this.displayAuthorName(entry))
             .fontSize(13)
             .fontFamily(FONT_SANS_SEMIBOLD)
             .fontWeight(FontWeight.Medium)
@@ -355,7 +409,7 @@ export struct AmberNotesWallSheet {
     Column({ space: 7 }) {
       Row({ space: 6 }) {
         this.AuthorAvatar(entry, 22)
-        Text(entry.authorName)
+        Text(this.displayAuthorName(entry))
           .fontSize(11.5)
           .fontFamily(FONT_SANS_MEDIUM)
           .fontColor(INK3)
@@ -517,7 +571,7 @@ export struct AmberNotesWallSheet {
       Row({ space: 10 }) {
         this.AuthorAvatar(content.entry, 38)
         Column({ space: 2 }) {
-          Text(content.entry.authorName)
+          Text(this.displayAuthorName(content.entry))
             .fontSize(15)
             .fontFamily(FONT_SANS_SEMIBOLD)
             .fontWeight(FontWeight.Medium)

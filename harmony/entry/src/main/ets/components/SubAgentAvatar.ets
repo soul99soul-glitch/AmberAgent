@@ -1,4 +1,6 @@
 // iOS ChatSubAgentPixelSpriteLibrary 的 16×16 基础像素画；固定大小避免改变聊天行布局。
+import type { DqPixelMotionPattern } from '@amber/chat-domain';
+import { dqSpriteIndexForIdentity, dqSpriteMotionPattern } from '@amber/chat-domain';
 import { SURFACE2 } from '../design/tokens.ets';
 
 interface AgentSprite { rows: string[]; body: string; accent: string; }
@@ -200,33 +202,106 @@ const SPRITES: AgentSprite[] = [
 @Component
 export struct SubAgentAvatar {
   @StorageProp('themeEpoch') @Watch('drawSprite') themeEpoch: number = 0;
-  @Prop @Watch('drawSprite') subagentId: string = '';
-  @Prop @Watch('drawSprite') name: string = '';
+  @StorageProp('reduceMotion') @Watch('syncMotionTimer') reduceMotion: boolean = false;
+  @StorageProp('appBackgrounded') @Watch('syncMotionTimer') appBackgrounded: boolean = false;
+  @Prop @Watch('onIdentityChanged') subagentId: string = '';
+  @Prop @Watch('onIdentityChanged') name: string = '';
   @Prop avatarSize: number = 20;
-  @Prop status: string = '';
+  @Prop @Watch('syncMotionTimer') status: string = '';
   private context: CanvasRenderingContext2D = new CanvasRenderingContext2D(new RenderingContextSettings(false));
+  private motionTimer: number = -1;
+  private motionStep: number = 0;
+  private canvasReady: boolean = false;
+  private mounted: boolean = false;
+
+  aboutToAppear(): void {
+    this.mounted = true;
+    this.syncMotionTimer();
+  }
+
+  aboutToDisappear(): void {
+    this.mounted = false;
+    this.canvasReady = false;
+    this.stopMotionTimer();
+  }
+
+  private onIdentityChanged(): void {
+    this.stopMotionTimer();
+    this.drawSprite();
+    this.syncMotionTimer();
+  }
+
+  private stopMotionTimer(): void {
+    if (this.motionTimer !== -1) {
+      clearInterval(this.motionTimer);
+      this.motionTimer = -1;
+    }
+    this.motionStep = 0;
+  }
+
+  private shouldAnimate(): boolean {
+    return this.mounted && this.status === 'running' && !this.reduceMotion && !this.appBackgrounded;
+  }
+
+  private syncMotionTimer(): void {
+    if (!this.shouldAnimate()) {
+      this.stopMotionTimer();
+      this.drawSprite();
+      return;
+    }
+    if (this.motionTimer !== -1) return;
+    const idx: number = this.spriteIndex();
+    const pattern: DqPixelMotionPattern = dqSpriteMotionPattern(idx);
+    const intervalMs: number = pattern === 'float' ? 520 : (pattern === 'breathe' ? 460 : 380);
+    this.motionTimer = setInterval((): void => {
+      if (!this.shouldAnimate()) {
+        this.stopMotionTimer();
+        this.drawSprite();
+        return;
+      }
+      this.motionStep = (this.motionStep + 1) % 4;
+      this.drawSprite();
+    }, intervalMs);
+  }
+
+  private spriteIndex(): number {
+    const identity: string = this.subagentId.trim().length > 0 ? this.subagentId.trim() : this.name.trim();
+    return dqSpriteIndexForIdentity(identity);
+  }
 
   private sprite(): AgentSprite {
-    const identity: string = this.subagentId.length > 0 ? this.subagentId : this.name;
-    let hash: number = 0;
-    for (let index: number = 0; index < identity.length; index++) {
-      hash = (identity.charCodeAt(index) + ((hash << 5) - hash)) | 0;
+    return SPRITES[this.spriteIndex() % SPRITES.length];
+  }
+
+  private currentRowOffset(): number {
+    if (!this.shouldAnimate()) return 0;
+    const pattern: DqPixelMotionPattern = dqSpriteMotionPattern(this.spriteIndex());
+    const step: number = this.motionStep % 4;
+    if (pattern === 'hop') {
+      return step === 1 ? 1 : (step === 2 ? -1 : 0);
     }
-    return SPRITES[Math.abs(hash) % SPRITES.length];
+    if (pattern === 'breathe') {
+      return step === 1 || step === 2 ? 1 : 0;
+    }
+    return step === 1 || step === 3 ? -1 : 0;
   }
 
   private drawSprite(): void {
+    if (!this.canvasReady) return;
     const art: AgentSprite = this.sprite();
     const cell: number = this.avatarSize * 0.8 / 16;
     const inset: number = this.avatarSize * 0.1;
+    const rowShift: number = this.currentRowOffset();
     this.context.clearRect(0, 0, this.avatarSize, this.avatarSize);
     for (let row: number = 0; row < 16; row++) {
+      const targetRow: number = row + rowShift;
+      if (targetRow < 0 || targetRow >= 16) continue;
       for (let col: number = 0; col < 16; col++) {
         const pixel: string = art.rows[row].charAt(col);
         if (pixel === '.') continue;
         this.context.fillStyle = pixel === '@' ? '#302D37'
           : (pixel === '#' ? art.body : (pixel === '+' ? art.accent : '#FFF4DC'));
-        this.context.fillRect(inset + col * cell, inset + row * cell, cell, cell);
+        this.context.fillRect(inset + col * cell, inset + targetRow * cell, cell, cell);
       }
     }
   }
@@ -234,8 +309,11 @@ export struct SubAgentAvatar {
   build(): void {
     Canvas(this.context)
       .width(this.avatarSize).height(this.avatarSize)
-      .backgroundColor(SURFACE2).borderRadius(this.avatarSize * 0.24)
-      .onReady((): void => { this.drawSprite(); })
+      .backgroundColor(SURFACE2).borderRadius(Math.max(4, this.avatarSize * 0.24))
+      .onReady((): void => {
+        this.canvasReady = true;
+        this.drawSprite();
+      })
       .onAreaChange((): void => { this.drawSprite(); })
       .accessibilityText(this.name)
   }

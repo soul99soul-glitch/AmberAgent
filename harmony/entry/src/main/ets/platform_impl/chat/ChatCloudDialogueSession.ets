@@ -31,7 +31,7 @@ import {
   validateReplyDraftForExecutionTarget,
   extractProactiveSignalIdFromMessage, resolveProactiveFeedbackActionForEmoji,
   foldReactionEvent, projectFoldedReactionsForTarget, mergeReactionsWithFolded,
-  applyReactionToUIMessage,
+  applyReactionToUIMessage, formatFriendlyProviderError, CONTENT_SAFETY_FRIENDLY_MESSAGE,
 } from '@amber/chat-domain';
 import {
   MacGatewayClient, MacGatewayError, describeMacGatewayError, sameApprovalPairing,
@@ -2572,6 +2572,7 @@ export class ChatCloudDialogueSession {
       else if (outcomeRaw === 'cancelled') finalStatus = 'cancelled';
       else if (stopTooLateFlag) finalStatus = 'completed';
       const isUnknownOutcome: boolean = finalStatus === 'unknown';
+      const resultText: string = finalStatus === 'failed' ? formatFriendlyProviderError(ev.text) : ev.text;
       const owner: string = this.conversationIdForTask(wid, topicId, evConvId);
       const card = await this.rememberEventCard(ev, owner);
       let taskTitle: string = wid.length > 0 ? `任务 ${shortWorkItemId(wid)}` : '云任务';
@@ -2596,7 +2597,7 @@ export class ChatCloudDialogueSession {
               ? (sanitizeSingleLineProgress(ev.text) || '执行结果未明，可重查、重试或放弃')
               : (stopTooLateFlag ? '停止晚于任务完成，已保留最终结果' : ''),
             stopRequested: cur.stopRequested || stopTooLateFlag,
-            resultText: ev.text,
+            resultText,
             conversationId: owner.length > 0 ? owner : cur.conversationId,
             parentRunId: parentRunId ?? cur.parentRunId,
             executorKind: executorKind ?? cur.executorKind,
@@ -2623,7 +2624,7 @@ export class ChatCloudDialogueSession {
             ? '需确认'
             : (finalStatus === 'failed' ? '失败' : '未知状态')));
       const header: string = `[${taskTitle} · ${statusLabel}]`;
-      const body: string = ev.text.trim().length > 0 ? `${header}\n${ev.text}` : header;
+      const body: string = resultText.trim().length > 0 ? `${header}\n${resultText}` : header;
       const msgId: string = cloudBubbleId('result', resolvedLedgerId, ev.id);
       let meta: JsonObject | null = null;
       if (card !== null) {
@@ -2637,7 +2638,7 @@ export class ChatCloudDialogueSession {
         ? Math.floor(ev.createdAtMs)
         : undefined;
       const targetLabel: string = remoteSource === 'mac' ? 'Mac' : '云端';
-      const detailText: string = ev.text.trim().length > 0 ? ev.text.trim() : `${taskTitle} · ${statusLabel}`;
+      const detailText: string = resultText.trim().length > 0 ? resultText.trim() : `${taskTitle} · ${statusLabel}`;
       const summaryText: string = detailText.length > 120 ? `${detailText.substring(0, 119).trimEnd()}…` : detailText;
       const resultCard: UIMessagePartCrossDeviceCard = makeResultCrossDeviceCard({
         cardId: `result-${ev.id || `${remoteSource}-${Date.now()}`}`,
@@ -2991,7 +2992,10 @@ export class ChatCloudDialogueSession {
     if (err instanceof MacGatewayError && err.errorCode === 'attachment_relay_not_found') {
       this.pendingRetry = null;
     }
-    this.ports.error(describeMacGatewayError(err));
+    const message: string = describeMacGatewayError(err);
+    this.ports.error(err instanceof MacGatewayError && err.statusCode >= 400
+      ? (err.statusCode === 422 ? CONTENT_SAFETY_FRIENDLY_MESSAGE : message)
+      : formatFriendlyProviderError(message));
   }
 
   async handleRejectedPairing(source: MacGatewayConnection): Promise<void> {

@@ -61,6 +61,11 @@ test('process-restart display restores the bounded transcript before falling bac
   assert.equal(await readSubAgentHistoricalText('run-1', tools, '/runs', files), '结果摘要');
   assert.equal(await readSubAgentHistoricalText('../foreign', [], '/runs', files), '');
   assert.equal(reads.length, 2, 'a run ID containing a path must not read another transcript');
+  const oldReport = '<｜DSML｜invoke name="subagent_report"><｜DSML｜parameter name="summary">历史核对结论';
+  transcript = JSON.stringify({ event: 'finished', payload: { display_text: oldReport } }) + '\n';
+  assert.equal(await readSubAgentHistoricalText('run-1', tools, '/runs', files), '历史核对结论');
+  assert.equal(subAgentFinalTextFromTools('run-1', [tool('run-1', JSON.stringify({ summary: oldReport }))]),
+    '历史核对结论');
 });
 
 

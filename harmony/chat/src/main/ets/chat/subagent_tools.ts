@@ -251,6 +251,16 @@ export class SubAgentTools {
           description: deps.dispatchBatchId === undefined ? 'Use sync in this context.'
             : 'Defaults to async. Async acknowledges dispatch immediately and reports results in a later assistant reply.',
         },
+        execution_mode: {
+          type: 'string',
+          enum: ['ephemeral', 'durable'],
+          description: 'Optional lifecycle mode: "ephemeral" for short self-contained errands (auto-cleaned after full report lands unless long, open, or paused for decision); "durable" (default) keeps the run transcript for follow-up.',
+        },
+        checkpoint_policy: {
+          type: 'string',
+          enum: ['none', 'pause_for_decision'],
+          description: 'Optional decision checkpoint: "none" finishes end-to-end; "pause_for_decision" pauses after reconnaissance to report options for user approval.',
+        },
         subagent_id: stringProp('Roster subagent id. Omit this when using custom_subagent; passing both is invalid. In smart dynamic mode ordinary built-ins are disabled; use custom_subagent instead. Do not pass placeholder ids like "custom" or "dynamic". For OfficePro / terminal scenarios, call the underlying tools directly instead of dispatching a subagent.'),
         custom_subagent: {
           type: 'object',
@@ -306,6 +316,14 @@ export class SubAgentTools {
         if (delivery !== null && delivery !== 'sync' && delivery !== 'async') {
           return textPart({ status: 'failed', code: 'invalid_delivery', error: 'Use async or sync delivery.' });
         }
+        const executionMode: string | null = contentOrNull(input, 'execution_mode');
+        if (executionMode !== null && executionMode !== 'ephemeral' && executionMode !== 'durable') {
+          return textPart({ status: 'failed', code: 'invalid_execution_mode', error: 'Use ephemeral or durable execution_mode.' });
+        }
+        const checkpointPolicy: string | null = contentOrNull(input, 'checkpoint_policy');
+        if (checkpointPolicy !== null && checkpointPolicy !== 'none' && checkpointPolicy !== 'pause_for_decision') {
+          return textPart({ status: 'failed', code: 'invalid_checkpoint_policy', error: 'Use none or pause_for_decision checkpoint_policy.' });
+        }
         const batchId: string | undefined = delivery === 'sync' ? undefined : deps.dispatchBatchId;
         if (delivery === 'async' && batchId === undefined) {
           return textPart({ status: 'failed', code: 'async_unavailable', error: 'Async delivery is unavailable in this context.' });
@@ -320,8 +338,19 @@ export class SubAgentTools {
         const runId: JsonValue | undefined = payload['run_id'];
         if (batchId === undefined || typeof runId !== 'string') return textPart(payload);
         deps.onAsyncDispatch?.(runId);
-        return textPart({ status: 'dispatched', run_id: runId, batch_id: batchId,
-          subagent_name: payload['subagent_name'] });
+        const receipt: JsonObject = {
+          status: 'dispatched',
+          run_id: runId,
+          batch_id: batchId,
+          subagent_name: payload['subagent_name'],
+        };
+        if (typeof payload['pixel_nickname'] === 'string') {
+          receipt['pixel_nickname'] = payload['pixel_nickname'];
+        }
+        if (typeof payload['execution_mode'] === 'string') {
+          receipt['execution_mode'] = payload['execution_mode'];
+        }
+        return textPart(receipt);
       },
     });
   }

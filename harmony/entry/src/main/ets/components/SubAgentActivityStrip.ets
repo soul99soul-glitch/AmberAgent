@@ -1,23 +1,41 @@
-// SubAgentActivityStrip — 子代理跨会话活动条(C5-4;iOS ChatSubAgentActivityBar 对齐)
+// SubAgentActivityStrip — 像素小分队活人白话实时活动条（对齐 iOS ChatSubAgentActivityBar）
 //
-// 数据源:SubAgentManager.listActive()(内存态运行表);1s 轮询刷新(计时语义),
-//   不往 domain 加响应式管道。点按 → 来源会话(parentConversationId)。
-// 无运行中子代理时自隐(空渲染);D5-2:结束后保留 4s 真实终态再自隐。
+// 数据源：SubAgentManager.listActive() + latestRunningToolName(runId)，1s 轮询计时；
+// 显示 24vp 动态 DQ 像素头像 + 角色昵称 + 活人白话状态短语（正在查资料… / 翻网页核对中… / 刚交卷）；
+// 无运行中子代理时自隐，结束后保留 4s 真实终态再自隐。
 
 import { router } from '@kit.ArkUI';
-import type { SubAgentManager, SubAgentRun, SubAgentActivityPresentation } from '@amber/chat-domain';
-import { subAgentActivityPresentation } from '@amber/chat-domain';
+import type {
+  SubAgentManager,
+  SubAgentResolvedPixelIdentity,
+  SubAgentRun,
+} from '@amber/chat-domain';
+import {
+  resolveSubAgentPixelIdentity,
+  subAgentHumanStatusPhrase,
+} from '@amber/chat-domain';
 import { getSubAgentManager } from '../di/AppContainer.ets';
-import { ACCENT, INK2, INK3, LINE, META, SURFACE, SUCCESS_FG, ERROR, WARNING_FG } from '../design/tokens.ets';
+import {
+  ACCENT, ERROR, INK, INK2, INK3, LINE, META, SUCCESS_FG, SURFACE, SURFACE2, WARNING_FG,
+} from '../design/tokens.ets';
+import { SubAgentAvatar } from './SubAgentAvatar.ets';
 import { Icon } from './ui/Icon.ets';
+
+interface ActivityStripItem {
+  run: SubAgentRun;
+  identity: SubAgentResolvedPixelIdentity;
+  phrase: string;
+}
 
 @Component
 export struct SubAgentActivityStrip {
   @StorageProp('themeEpoch') themeEpoch: number = 0; // 主题重建订阅(勿删):epoch 递增即重读令牌
   @StorageProp('accentColor') accentColorStore: string = ACCENT;
-  @State runs: SubAgentRun[] = [];
+  @StorageProp('reduceMotion') reduceMotion: boolean = false;
+  @StorageProp('appBackgrounded') appBackgrounded: boolean = false;
+  @State items: ActivityStripItem[] = [];
   @State nowMs: number = Date.now();
-  // D5-2:结束时刻(>0 时 runs 保存真实终态,4s 后清空)
+  // D5-2:结束时刻(>0 时保留真实终态 4s 再自隐)
   @State completedAtMs: number = 0;
   private timer: number = -1;
   private alive: boolean = false;
@@ -36,23 +54,40 @@ export struct SubAgentActivityStrip {
     }
   }
 
+  private toItem(run: SubAgentRun, mgr: SubAgentManager): ActivityStripItem {
+    const identity: SubAgentResolvedPixelIdentity = resolveSubAgentPixelIdentity({
+      nickname: run.pixelNickname ?? null,
+      roleName: run.definition.name,
+      rawIdentifier: run.definition.id,
+      fallbackIdentity: `run:${run.runId}`,
+    });
+    const latestTool: string | null = mgr.latestRunningToolName(run.runId);
+    const phrase: string = subAgentHumanStatusPhrase(
+      run.status,
+      run.task.objective,
+      latestTool,
+      identity.avatarIdentity,
+    );
+    return { run, identity, phrase };
+  }
+
   private refresh(): void {
     getSubAgentManager().then((mgr: SubAgentManager): void => {
       if (!this.alive) return;
       const next: SubAgentRun[] = mgr.listActive();
       if (next.length > 0) {
         this.completedAtMs = 0;
-        this.runs = next;
-      } else if (this.runs.length > 0 && this.completedAtMs === 0) {
-        const ended: SubAgentRun[] = [];
-        for (const previous of this.runs) {
-          const snapshot: SubAgentRun | null = mgr.snapshot(previous.runId);
-          if (snapshot !== null) ended.push(snapshot);
+        this.items = next.map((run: SubAgentRun): ActivityStripItem => this.toItem(run, mgr));
+      } else if (this.items.length > 0 && this.completedAtMs === 0) {
+        const ended: ActivityStripItem[] = [];
+        for (const prev of this.items) {
+          const snapshot: SubAgentRun | null = mgr.snapshot(prev.run.runId);
+          if (snapshot !== null) ended.push(this.toItem(snapshot, mgr));
         }
-        this.runs = ended;
+        this.items = ended;
         this.completedAtMs = ended.length > 0 ? Date.now() : 0;
       } else if (this.completedAtMs > 0 && Date.now() - this.completedAtMs >= 4000) {
-        this.runs = [];
+        this.items = [];
         this.completedAtMs = 0;
       }
       this.nowMs = Date.now();
@@ -60,25 +95,25 @@ export struct SubAgentActivityStrip {
   }
 
   private elapsed(run: SubAgentRun): string {
-    const s: number = Math.max(0, Math.floor((this.nowMs - run.startedAtMs) / 1000));
+    const endMs: number = run.status === 'running' ? this.nowMs : run.updatedAtMs;
+    const s: number = Math.max(0, Math.floor((endMs - run.startedAtMs) / 1000));
     if (s < 60) return `${s}s`;
     return `${Math.floor(s / 60)}m${s % 60}s`;
   }
 
-  private topLabel(run: SubAgentRun): string {
-    const objective: string = run.task.objective.trim().replace(/\s+/g, ' ');
-    const head: string = objective.length > 24 ? `${objective.substring(0, 24)}…` : objective;
-    const name: string = run.definition.name.trim();
-    return name.length > 0 ? `${name} · ${head}` : head;
+  private statusDotColor(status: string): string {
+    if (status === 'completed') return SUCCESS_FG;
+    if (status === 'failed' || status === 'timed_out') return ERROR;
+    if (status === 'approval_required' || status === 'interrupted' || status === 'cancelled') return WARNING_FG;
+    return this.accentColorStore;
   }
 
-  private terminalPresentation(): SubAgentActivityPresentation {
-    return subAgentActivityPresentation(this.runs);
-  }
-
-  private terminalColor(): string {
-    const tone: string = this.terminalPresentation().tone;
-    return tone === 'success' ? SUCCESS_FG : (tone === 'error' ? ERROR : WARNING_FG);
+  private runningCount(): number {
+    let count: number = 0;
+    for (const item of this.items) {
+      if (item.run.status === 'running') count += 1;
+    }
+    return count;
   }
 
   private openSource(run: SubAgentRun): void {
@@ -88,40 +123,94 @@ export struct SubAgentActivityStrip {
     router.pushUrl({ url: 'pages/ChatPage', params: params });
   }
 
-  build(): void {
-    if (this.themeEpoch >= 0 && this.runs.length > 0) {
-      Row() {
-        if (this.completedAtMs > 0) {
-          Icon({ name: this.terminalPresentation().icon, iconSize: 12, color: this.terminalColor() })
-        } else {
-          // 呼吸点(1s 轮询自然形成的脉动,不加动画框架)
-          Column()
-            .width(8).height(8).borderRadius(4)
-            .backgroundColor(this.accentColorStore)
-            .opacity(this.nowMs % 2000 < 1000 ? 1 : 0.35)
-        }
-        Text(this.completedAtMs > 0
-          ? (this.runs.length === 1
-            ? `${this.terminalPresentation().label} · ${this.topLabel(this.runs[0])}`
-            : this.terminalPresentation().label)
-          : (this.runs.length === 1
-            ? `子代理运行中 · ${this.topLabel(this.runs[0])} · ${this.elapsed(this.runs[0])}`
-            : `子代理运行中 ${this.runs.length} 个 · ${this.elapsed(this.runs[0])}`))
-          .fontSize(META).fontColor(INK2)
-          .margin({ left: 8 })
-          .layoutWeight(1)
+  @Builder
+  private ActivityCapsule(item: ActivityStripItem): void {
+    Row({ space: 8 }) {
+      SubAgentAvatar({
+        subagentId: item.identity.avatarIdentity,
+        name: item.identity.displayName,
+        avatarSize: 26,
+        status: item.run.status,
+      })
+
+      Column({ space: 1 }) {
+        Text(item.identity.displayName)
+          .fontSize(12)
+          .fontWeight(FontWeight.Medium)
+          .fontColor(INK)
           .maxLines(1)
           .textOverflow({ overflow: TextOverflow.Ellipsis })
-        Icon({ name: 'chevron_right', iconSize: 14, color: INK3 })
+
+        Row({ space: 4 }) {
+          Column()
+            .width(5)
+            .height(5)
+            .borderRadius(3)
+            .backgroundColor(this.statusDotColor(item.run.status))
+            .opacity(item.run.status === 'running' && !this.reduceMotion && !this.appBackgrounded &&
+              this.nowMs % 2000 >= 1000 ? 0.4 : 1)
+
+          Text(item.run.status === 'completed'
+            ? item.phrase
+            : `${item.phrase} · ${this.elapsed(item.run)}`)
+            .fontSize(11)
+            .fontColor(INK3)
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+        }
+        .alignItems(VerticalAlign.Center)
+      }
+      .alignItems(HorizontalAlign.Start)
+      .constraintSize({ maxWidth: this.items.length === 1 ? 220 : 140 })
+
+      if (this.items.length === 1) {
+        Icon({ name: 'chevron_right', iconSize: 12, color: INK3 })
+      }
+    }
+    .height(42)
+    .padding({ left: 8, right: 10 })
+    .backgroundColor(SURFACE)
+    .borderRadius(21)
+    .border({ width: 0.75, color: LINE })
+    .alignItems(VerticalAlign.Center)
+    .onClick((): void => { this.openSource(item.run); })
+    .accessibilityText(`${item.identity.displayName}，${item.phrase}，点击查看来源会话`)
+  }
+
+  build(): void {
+    if (this.themeEpoch >= 0 && this.items.length > 0) {
+      Row({ space: 6 }) {
+        if (this.items.length > 1) {
+          Row() {
+            Text(`${this.runningCount() > 0 ? this.runningCount() : this.items.length}`)
+              .fontSize(META)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(INK2)
+          }
+          .width(30)
+          .height(30)
+          .borderRadius(15)
+          .backgroundColor(SURFACE2)
+          .border({ width: 0.75, color: LINE })
+          .justifyContent(FlexAlign.Center)
+          .alignItems(VerticalAlign.Center)
+        }
+
+        Scroll() {
+          Row({ space: 6 }) {
+            ForEach(this.items, (item: ActivityStripItem): void => {
+              this.ActivityCapsule(item)
+            }, (item: ActivityStripItem): string => `${item.run.runId}-${item.run.status}-${item.phrase}`)
+          }
+          .alignItems(VerticalAlign.Center)
+        }
+        .scrollable(ScrollDirection.Horizontal)
+        .scrollBar(BarState.Off)
+        .layoutWeight(1)
       }
       .width('100%')
-      .padding({ left: 14, right: 14, top: 8, bottom: 8 })
-      .margin({ left: 20, right: 20, bottom: 2 })
-      .backgroundColor(SURFACE)
-      .borderRadius(10)
-      .border({ width: 1, color: LINE })
-      .onClick((): void => { this.openSource(this.runs[0]); })
-      .accessibilityText('子代理运行状态,点击查看来源会话')
+      .padding({ left: 16, right: 16, top: 2, bottom: 4 })
+      .alignItems(VerticalAlign.Center)
     }
   }
 }

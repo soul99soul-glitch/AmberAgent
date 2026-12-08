@@ -3,13 +3,14 @@
 
 import { MOTION_OVERLAY, INK, INK3, SURFACE, SURFACE2, USER_BG, USER_INK, ACCENT, accentSoftBg, LINE } from '../design/tokens.ets';
 import type {
-  AskUserQuestion, MessagePartBlock, MessageReplyTo, ReasoningCardState, ThinkingStep, UIMessage, UIMessagePart,
+  AskUserQuestion, MessagePartBlock, MessageReplyTo, ReasoningCardState, SubAgentTaskStep, ThinkingStep, UIMessage, UIMessagePart,
   UIMessagePartDocument, UIMessagePartReasoning, UIMessagePartTool,
 } from '@amber/chat-domain';
 import {
   ASK_USER_TOOL_NAME, buildAskUserAnswerPayload, groupMessageParts, mightContainMiniApp,
   miniAppStatusProjection, parseAskUserQuestions, parseIncomingDeviceSourceName, streamToolIndex, stripInternalCloudMessageSuffix,
   isProcessScreenshot, isProcessScreenCard, isToolScreenFileCard, readHandoffCardPayload, getReturnResultTimingGate,
+  subAgentStatusFromTools,
 } from '@amber/chat-domain';
 import type { UIMessagePartCrossDeviceCard } from '@amber/chat-domain';
 import { CrossDeviceCardView, type CrossDeviceCardAction } from './CrossDeviceCardView.ets';
@@ -29,6 +30,7 @@ import { pluginAskUserPart } from './PluginApprovalSummary.ets';
 import { ChatMessageAvatar } from './ChatMessageAvatar.ets';
 import { ChatTurnProgressRow } from './chat/ChatTurnProgressRow.ets';
 import { ChatMessageSubAgentStep } from './ChatMessageSubAgentStep.ets';
+import { SubAgentReturnStackCapsule } from './SubAgentResultCard.ets';
 import { ChatMessageCouncilStep } from './ChatMessageCouncilStep.ets';
 import { WidgetMessageContent } from './WidgetMessageContent.ets';
 import { parseResponseContent, applySvgValidation, declaredResponseContentIds } from '@amber/chat-domain';
@@ -770,6 +772,34 @@ export struct AgentMessageRow {
       (item: MessageSvgValidation): boolean => item.partIndex !== partIndex || item.start !== start || item.id !== id).concat([result]);
   }
 
+  private isCompletedSubAgentBlock(block: MessagePartBlock | undefined): boolean {
+    if (block === undefined || block.kind !== 'subagent') return false;
+    return subAgentStatusFromTools(block.step.tools) === 'completed';
+  }
+
+  private isInCompletedSubAgentRun(blocks: MessagePartBlock[], index: number): boolean {
+    if (!this.isCompletedSubAgentBlock(blocks[index])) return false;
+    return this.isCompletedSubAgentBlock(blocks[index - 1]) || this.isCompletedSubAgentBlock(blocks[index + 1]);
+  }
+
+  private completedSubAgentBatchEndingAt(blocks: MessagePartBlock[], index: number): SubAgentTaskStep[] {
+    if (!this.isCompletedSubAgentBlock(blocks[index])) return [];
+    if (this.isCompletedSubAgentBlock(blocks[index + 1])) return [];
+    let start: number = index;
+    while (start > 0 && this.isCompletedSubAgentBlock(blocks[start - 1])) {
+      start--;
+    }
+    if (index - start + 1 < 2) return [];
+    const batch: SubAgentTaskStep[] = [];
+    for (let i: number = start; i <= index; i++) {
+      const b: MessagePartBlock = blocks[i];
+      if (b.kind === 'subagent') {
+        batch.push(b.step);
+      }
+    }
+    return batch;
+  }
+
   private miniAppStatusPartAt(blocks: MessagePartBlock[], index: number): UIMessagePartMiniApp | null {
     if (index + 1 >= blocks.length) return null;
     const block: MessagePartBlock = blocks[index];
@@ -1273,14 +1303,24 @@ export struct AgentMessageRow {
           })
         }
       } else if (block.kind === 'subagent') {
-        ChatMessageSubAgentStep({
-          viewState: this.viewState,
-          tools: block.step.tools,
-          runId: block.step.runId,
-          canOpenRun: this.capabilities.openSubAgentRun,
-          onOpenRun: (rid: string): void => { this.onOpenSubAgentRun(rid, block.step.tools); },
-          onResultToggle: (): void => { this.onSubAgentResultToggle(); },
-        })
+        if (this.completedSubAgentBatchEndingAt(this.getBlocks(), bi).length >= 2) {
+          SubAgentReturnStackCapsule({
+            steps: this.completedSubAgentBatchEndingAt(this.getBlocks(), bi),
+            viewState: this.viewState,
+            canOpenRun: this.capabilities.openSubAgentRun,
+            onToggleResult: (): void => { this.onSubAgentResultToggle(); },
+            onOpenRun: (rid: string, tools: UIMessagePartTool[]): void => { this.onOpenSubAgentRun(rid, tools); },
+          })
+        } else if (!this.isInCompletedSubAgentRun(this.getBlocks(), bi)) {
+          ChatMessageSubAgentStep({
+            viewState: this.viewState,
+            tools: block.step.tools,
+            runId: block.step.runId,
+            canOpenRun: this.capabilities.openSubAgentRun,
+            onOpenRun: (rid: string): void => { this.onOpenSubAgentRun(rid, block.step.tools); },
+            onResultToggle: (): void => { this.onSubAgentResultToggle(); },
+          })
+        }
       } else if (block.kind === 'council') {
         ChatMessageCouncilStep({
           viewState: this.viewState,

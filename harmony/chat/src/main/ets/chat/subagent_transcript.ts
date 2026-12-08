@@ -16,6 +16,7 @@ export interface SubAgentTranscriptPort {
   isRegularFile(path: string): Promise<boolean>;
   isPathInside(root: string, path: string): Promise<boolean>;
   readTail(path: string, maxBytes: number): Promise<SubAgentTranscriptTail>;
+  deleteFile?(path: string): Promise<void>;
 }
 
 type SubAgentTranscriptEventName = 'started' | 'finished';

@@ -1,6 +1,12 @@
 // 子代理在聊天中只显示紧凑身份和状态；完整任务与输出由运行详情承载。
-import type { UIMessagePartTool } from '@amber/chat-domain';
-import { subAgentNameFromTools, subAgentWorkSummary, subAgentStatusFromTools, subAgentStatusLabel } from '@amber/chat-domain';
+import type { SubAgentResolvedPixelIdentity, UIMessagePartTool } from '@amber/chat-domain';
+import {
+  subAgentHumanStatusPhrase,
+  subAgentResolvedIdentityFromTools,
+  subAgentStatusFromTools,
+  subAgentStatusLabel,
+  subAgentWorkSummary,
+} from '@amber/chat-domain';
 import { INK2, INK3, SURFACE2, LINE, ACCENT, META, SUCCESS_FG, ERROR } from '../design/tokens.ets';
 import { SubAgentAvatar } from './SubAgentAvatar.ets';
 import { Icon } from './ui/Icon.ets';
@@ -17,6 +23,10 @@ export struct ChatMessageSubAgentStep {
   onOpenRun: (runId: string) => void = (_id: string): void => {};
   onResultToggle: () => void = (): void => {};
 
+  private resolvedIdentity(): SubAgentResolvedPixelIdentity {
+    return subAgentResolvedIdentityFromTools(this.runId, this.tools);
+  }
+
   private statusColor(): string {
     const status: string = subAgentStatusFromTools(this.tools);
     if (status === 'completed') return SUCCESS_FG;
@@ -24,20 +34,26 @@ export struct ChatMessageSubAgentStep {
     return status === 'running' ? ACCENT : INK3;
   }
 
+  private statusHint(): string {
+    const status: string = subAgentStatusFromTools(this.tools);
+    if (status === 'completed') return subAgentWorkSummary(this.tools);
+    return subAgentHumanStatusPhrase(status, subAgentWorkSummary(this.tools), null, this.resolvedIdentity().avatarIdentity);
+  }
+
   build(): void {
     Column() {
       Row({ space: 7 }) {
         SubAgentAvatar({
-          subagentId: subAgentNameFromTools(this.tools),
-          name: subAgentNameFromTools(this.tools),
+          subagentId: this.resolvedIdentity().avatarIdentity,
+          name: this.resolvedIdentity().displayName,
           avatarSize: 20,
           status: subAgentStatusFromTools(this.tools),
         })
-        Text(`@${subAgentNameFromTools(this.tools)}`)
+        Text(this.resolvedIdentity().displayName)
           .fontSize(META).fontWeight(FontWeight.Medium).fontColor(INK2)
           .constraintSize({ maxWidth: '55%' })
           .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
-        Text(subAgentWorkSummary(this.tools))
+        Text(this.statusHint())
           .fontSize(10).fontWeight(FontWeight.Medium).fontColor(this.statusColor())
           .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
         if (subAgentStatusFromTools(this.tools) === 'completed') {
@@ -61,7 +77,7 @@ export struct ChatMessageSubAgentStep {
       .onClick((): void => {
         if (this.canOpenRun) this.onOpenRun(this.runId);
       })
-      .accessibilityText(`@${subAgentNameFromTools(this.tools)}，${subAgentStatusLabel(subAgentStatusFromTools(this.tools))}，查看任务和输出`)
+      .accessibilityText(`${this.resolvedIdentity().displayName}，${subAgentStatusLabel(subAgentStatusFromTools(this.tools))}，查看任务和输出`)
       if (subAgentStatusFromTools(this.tools) === 'completed') {
         SubAgentResultCard({
           runId: this.runId, tools: this.tools, viewState: this.viewState,

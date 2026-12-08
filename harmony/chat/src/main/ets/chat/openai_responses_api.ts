@@ -9,7 +9,7 @@ import type { SseEvent } from '@amber/deepread-domain';
 import type { MessageChunk, UIMessage, UIMessageChoice, UIMessagePart } from './message.ts';
 import { makeAssistantMessage } from './message.ts';
 import { MessageStreamAccumulator } from './stream_accumulator.ts';
-import { ProviderResponseError } from './provider_response_error.ts';
+import { ProviderResponseError, withProviderHttpStatus } from './provider_response_error.ts';
 import type { ProviderSettingOpenAI, TextGenerationParams } from './provider_model.ts';
 import type { ImageEncoder } from './openai_request.ts';
 import { hostOf } from './openai_request.ts';
@@ -119,7 +119,7 @@ const errorFromFailure = (status: number, bodyRaw: string, isSiwc: boolean = fal
       if (typeof parsed === 'object' && parsed !== null) {
         if (isSiwc) {
           const usageMsg = formatSiwcUsageErrorMessage(extractSiwcUsageErrorCode(parsed as JsonValue), status);
-          if (usageMsg !== null) return new Error(usageMsg);
+          if (usageMsg !== null) return withProviderHttpStatus(new Error(usageMsg), status);
         }
         const detail: Error = parseOpenAiErrorDetail(parsed as JsonValue);
         return new Error(`Failed to get response: ${status} ${detail.message}`);
@@ -130,7 +130,7 @@ const errorFromFailure = (status: number, bodyRaw: string, isSiwc: boolean = fal
   }
   if (isSiwc) {
     const usageMsg: string | null = formatSiwcUsageErrorMessage(extractSiwcUsageErrorCode(bodyRaw), status);
-    if (usageMsg !== null) return new Error(usageMsg);
+    if (usageMsg !== null) return withProviderHttpStatus(new Error(usageMsg), status);
   }
   return new Error(`Failed to get response: ${status} ${bodyRaw}`);
 };
@@ -319,7 +319,7 @@ export const createOpenAIResponsesApi = (deps: OpenAIResponsesApiDeps): OpenAIRe
       return null;
     });
     await checkpointQueue;
-    if (state.error !== null) throw state.error;
+    if (state.error !== null) throw resp === null ? state.error : withProviderHttpStatus(state.error, resp.status);
     if (transportError !== null) throw transportError;
     if (resp === null) throw new Error('Responses transport did not return a response');
     if (resp.status < 200 || resp.status >= 300) {

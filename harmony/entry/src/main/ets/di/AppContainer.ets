@@ -415,6 +415,9 @@ const createConversationExecution = (): ConversationRunExecution => {
 let localSuperAgent: LocalSuperAgentOrchestrator | null = null;
 const loadConversationSubAgentTools = async (ctx: DetachedConversationContext): Promise<AgentTool[]> => {
     const manager: SubAgentManager = await getSubAgentManager();
+    ctx.onSubAgentReportsSaved = (conversation: Conversation): void => {
+        manager.confirmParentReportsPersisted(conversation);
+    };
     if (ctx.allowAsyncDispatch && localSuperAgent === null) {
         getConversationTaskRunner(); // Registers existing detached-task admission with the run service.
         localSuperAgent = new LocalSuperAgentOrchestrator(manager, getConversationRunService());

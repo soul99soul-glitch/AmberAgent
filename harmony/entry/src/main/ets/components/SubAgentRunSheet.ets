@@ -6,18 +6,25 @@
 // Harmony 后端: SubAgentManager.snapshot(runId) + subscribeLiveText(runId, listener)
 //   ChatPage 获取 manager 后注入本组件
 
-import type { UIMessagePartTool } from '@amber/chat-domain';
-import { subAgentNameFromTools, subAgentObjectiveFromTools, subAgentStatusFromTools, subAgentStatusLabel, subAgentFinalTextFromTools } from '@amber/chat-domain';
+import type { SubAgentManager, SubAgentResolvedPixelIdentity, UIMessagePartTool } from '@amber/chat-domain';
+import {
+  subAgentFinalTextFromTools,
+  subAgentObjectiveFromTools,
+  subAgentResolvedIdentityFromTools,
+  subAgentStatusFromTools,
+  subAgentStatusLabel,
+} from '@amber/chat-domain';
 import { INK, INK2, INK3, SURFACE, SURFACE2, LINE, BODY, META, LABEL } from '../design/tokens.ets';
 import { MarkdownText } from './MarkdownText.ets';
 import { Icon } from './ui/Icon.ets';
 import { SubAgentAvatar } from './SubAgentAvatar.ets';
 import { loadSubAgentHistoricalText } from '../platform_impl/SubAgentRunDisplaySupport.ets';
+import { getSubAgentManager } from '../di/AppContainer.ets';
 
 @Component
 export struct SubAgentRunSheet {
   @StorageProp('themeEpoch') themeEpoch: number = 0; // 主题重建订阅(勿删):epoch 递增即重读令牌
-  @Prop @Watch('loadHistory') runId: string = '';
+  @Prop @Watch('onRunIdChanged') runId: string = '';
   @Prop @Watch('loadHistory') tools: UIMessagePartTool[];
   // 父组件注入的实时文本(由 ChatPage subscribeLiveText 更新)
   @Prop liveText: string = '';
@@ -27,14 +34,46 @@ export struct SubAgentRunSheet {
   private sheetAlive: boolean = false;
   private historySequence: number = 0;
 
+  private viewingRunId: string = '';
+  private viewingManager: SubAgentManager | null = null;
+  private viewingSequence: number = 0;
+
   aboutToAppear(): void {
     this.sheetAlive = true;
-    this.loadHistory();
+    this.onRunIdChanged();
   }
 
   aboutToDisappear(): void {
     this.sheetAlive = false;
     this.historySequence++;
+    this.releaseViewingRun();
+  }
+
+  private releaseViewingRun(): void {
+    this.viewingSequence++;
+    this.viewingManager?.endViewingRun(this.viewingRunId);
+    this.viewingManager = null;
+    this.viewingRunId = '';
+  }
+
+  private onRunIdChanged(): void {
+    if (!this.sheetAlive) return;
+    this.releaseViewingRun();
+    const rid: string = this.runId;
+    const sequence: number = this.viewingSequence;
+    if (rid.length > 0) {
+      getSubAgentManager().then((mgr: SubAgentManager): void => {
+        if (!this.sheetAlive || sequence !== this.viewingSequence) return;
+        this.viewingRunId = rid;
+        this.viewingManager = mgr;
+        mgr.beginViewingRun(rid);
+      }).catch((): void => {});
+    }
+    this.loadHistory();
+  }
+
+  private resolvedIdentity(): SubAgentResolvedPixelIdentity {
+    return subAgentResolvedIdentityFromTools(this.runId, this.tools);
   }
 
   private loadHistory(): void {
@@ -62,17 +101,18 @@ export struct SubAgentRunSheet {
     Column() {
       Row({ space: 8 }) {
         SubAgentAvatar({
-          subagentId: subAgentNameFromTools(this.tools),
-          name: subAgentNameFromTools(this.tools),
-          avatarSize: 20,
+          subagentId: this.resolvedIdentity().avatarIdentity,
+          name: this.resolvedIdentity().displayName,
+          avatarSize: 24,
           status: subAgentStatusFromTools(this.tools),
         })
         Column({ space: 2 }) {
-          Text(`@${subAgentNameFromTools(this.tools)}`)
+          Text(this.resolvedIdentity().displayName)
             .fontSize(BODY).fontWeight(FontWeight.Medium).fontColor(INK)
             .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
           Text(subAgentStatusLabel(subAgentStatusFromTools(this.tools)))
             .fontSize(LABEL).fontColor(INK3)
+            .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
         }
         .layoutWeight(1).alignItems(HorizontalAlign.Start)
         Row() {

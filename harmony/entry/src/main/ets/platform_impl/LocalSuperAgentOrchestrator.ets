@@ -1,4 +1,5 @@
-import type { SubAgentManager, SubAgentResult, SubAgentRun } from '@amber/chat-domain';
+import type { Conversation, JsonObject, SubAgentManager, SubAgentResult, SubAgentRun } from '@amber/chat-domain';
+import { applySubAgentReturns } from '@amber/chat-domain';
 import type { DetachedConversationContext, ConversationRunService } from './ConversationRunService.ets';
 
 interface DispatchBatch {
@@ -45,18 +46,33 @@ export class LocalSuperAgentOrchestrator {
       if (run === null || result === null) return;
       if (result.status === 'cancelled') continue;
       reports.push(JSON.stringify({
-        title: run.definition.name,
+        title: run.pixelNickname ?? run.definition.name,
         objective: run.task.objective,
         status: result.status,
         summary: result.summary,
         findings: result.findings,
         evidence: result.evidence,
         risks: result.risks,
+        recommended_next_steps: result.recommendedNextSteps,
+        confidence: result.confidence,
         error: result.error,
       }));
     }
     // A sealed batch is consumed once, including when every child was cancelled.
     this.batches.delete(batchId);
-    if (reports.length > 0) this.runService.enqueueSubAgentWakeup(batch.conversationId, reports.join('\n'));
+    this.persistReturns(batch).catch((): void => { /* Keep the child transcript if delivery cannot be saved. */ })
+      .then((): void => {
+        if (reports.length > 0) this.runService.enqueueSubAgentWakeup(batch.conversationId, reports.join('\n'));
+      });
+  }
+
+  private async persistReturns(batch: DispatchBatch): Promise<void> {
+    const results: Map<string, JsonObject> = new Map<string, JsonObject>();
+    for (const runId of batch.runIds) {
+      results.set(runId, await this.manager.read(runId));
+    }
+    const saved: Conversation | null = await this.runService.mutateAfterActiveRun(batch.conversationId,
+      (latest: Conversation): Conversation | null => applySubAgentReturns(latest, results));
+    if (saved !== null) this.manager.confirmParentReportsPersisted(saved);
   }
 }

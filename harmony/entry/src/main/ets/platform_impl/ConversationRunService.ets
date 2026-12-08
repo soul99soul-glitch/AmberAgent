@@ -24,6 +24,7 @@ import {
   loadPendingQueue, persistPendingQueue, persistPendingQueueWithEvent, recordPendingQueueEvent,
   invalidateCompacts, AgentToolActivityStore, applyUserInputRegexes, jevUnverifiedChanges, jevCompletionBindingMatches,
   collectPendingVoiceInteractions, buildHandoffAutoGreetPrompt, humanToolTitle, getReturnResultTimingGate,
+  formatFriendlyProviderError, providerErrorHttpStatus,
 } from '@amber/chat-domain';
 import type { ChatRuntime, ChatProviderChoice, TaskPrompts } from '../di/ChatRuntimeContracts.ets';
 import type { ConversationRunStorage, ConversationRunExecution } from './ConversationRunPorts.ets';
@@ -157,6 +158,7 @@ export class DetachedConversationContext {
   roundtripSourceDeviceName: string = '';
   roundtripContextPrompt: string = '';
   sealSubAgentBatch: (() => void) | null = null;
+  onSubAgentReportsSaved: ((conversation: Conversation) => void) | null = null;
   readonly allowAsyncDispatch: boolean;
   readonly isWakeupSynthesis: boolean;
   readonly isHiddenTrigger: boolean;
@@ -292,7 +294,8 @@ interface ConversationSession {
   navigation: Array<(event: DeepReadOpenEvent) => void>;
 }
 const errorText = (error: Error): string => error instanceof ContextCompactionFailedError
-  ? '上下文已满，压缩失败，请配置任务模型' : error.message;
+  ? '上下文已满，压缩失败，请配置任务模型'
+  : formatFriendlyProviderError(error.message, providerErrorHttpStatus(error));
 const pendingToolNodeId = (conversation: Conversation): string => {
   for (let index: number = conversation.messageNodes.length - 1; index >= 0; index--) {
     const node = conversation.messageNodes[index];
@@ -983,12 +986,16 @@ export class ConversationRunService {
     return this.mutateStoredConversation(context.conversationId, update);
   }
   // Engine checkpoints replace the message list. Order independent voice transcript writes after them.
-  async mutateVoiceTranscript(conversationId: string,
+  mutateVoiceTranscript(conversationId: string,
+    update: (latest: Conversation) => Conversation | null): Promise<Conversation | null> {
+    return this.mutateAfterActiveRun(conversationId, update);
+  }
+  async mutateAfterActiveRun(conversationId: string,
     update: (latest: Conversation) => Conversation | null): Promise<Conversation | null> {
     const active: ActiveRun | null = this.sessions.get(conversationId)?.record ?? null;
     if (active !== null) {
       await active.done.catch((): void => {});
-      return this.mutateVoiceTranscript(conversationId, update);
+      return this.mutateAfterActiveRun(conversationId, update);
     }
     return this.mutateStoredConversation(conversationId, update);
   }
@@ -1449,6 +1456,9 @@ export class ConversationRunService {
         catch (error) { failure = error instanceof Error ? error : new Error(String(error)); }
       }
       if (record.unsubscribeActivity !== null) record.unsubscribeActivity();
+      if (record.writeError === null && session.latest !== null) {
+        record.context?.onSubAgentReportsSaved?.(session.latest);
+      }
       record.context?.sealSubAgentBatch?.();
       if (command.kind === 'handoff_open') {
         const lockKey: string = this.handoffAutoGreetLockKey(session.id, command.continuityId);

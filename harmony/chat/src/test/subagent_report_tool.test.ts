@@ -5,7 +5,7 @@ import { test } from 'node:test';
 import type { JsonObject, JsonValue } from '../main/ets/chat/json.ts';
 import type { UIMessagePart, UIMessagePartText } from '../main/ets/chat/message.ts';
 import {
-  SUBAGENT_REPORT_TOOL_NAME, SubAgentReportCapture,
+  SUBAGENT_REPORT_TOOL_NAME, SubAgentReportCapture, recoverSubAgentReportText,
 } from '../main/ets/chat/subagent_report_tool.ts';
 
 const outputText = (parts: UIMessagePart[]): string => {
@@ -272,4 +272,28 @@ test('blank fallback uses the exact Android default text', () => {
   assert.deepEqual(result.risks, [
     'Subagent finished without calling subagent_report; summary was derived from visible text.',
   ]);
+});
+
+test('DSML restores the same structured report with full-width and ASCII bars', () => {
+  const source = '核对好了。\n<|DSML|calls><|DSML|invoke name="subagent_report">' +
+    '<|DSML|parameter name="summary" string="true">已确认两项。' +
+    '</|DSML|parameter><|DSML|parameter name="findings" string="false">' +
+    JSON.stringify(['资料已找到', '已核对 "来源"']) +
+    '</|DSML|parameter></|DSML|invoke></|DSML|calls>';
+  for (const input of [source, source.replace(/\|/g, '｜')]) {
+    const recovered = recoverSubAgentReportText(input);
+    assert.equal(recovered.summary, '已确认两项。');
+    assert.deepEqual(recovered.findings, ['资料已找到', '已核对 "来源"']);
+    assert.equal(recovered.text, '核对好了。\n\n已确认两项。\n\n- 资料已找到\n- 已核对 "来源"');
+  }
+});
+
+test('DSML drops unrelated tool payloads and recovers a truncated report and findings array', () => {
+  const input = '<|DSML|invoke name="some_tool"><|DSML|parameter name="arg">内部参数' +
+    '</|DSML|parameter></|DSML|invoke><｜DSML｜invoke name="subagent_report">' +
+    '<｜DSML｜parameter name="summary">已核对</｜DSML｜parameter>' +
+    '<|DSML|parameter name="findings">["首条结果","还有可读的尾段';
+  assert.equal(recoverSubAgentReportText(input).text, '已核对\n\n- 首条结果\n- 还有可读的尾段');
+  assert.equal(recoverSubAgentReportText('已核对</｜DSML｜par').text, '已核对');
+  assert.equal(recoverSubAgentReportText('已核对<|DSM').text, '已核对');
 });

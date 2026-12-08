@@ -1,7 +1,18 @@
 // Owns subagent lifecycle and isolated generation ports.
-import type { KeyValueStore, Assistant, OpenAIChatApi, TextGenerationParams, ProviderSetting, ProviderModel, AgentTool, ChatStreamProvider, CustomHeader, SubAgentRuntimeSetting, SubAgentManagerDeps, SubAgentRunner, SubAgentGenerationRequest, SubAgentAssistantResolution, SubAgentGenerationPort, ProviderAuthSnapshot, ToolLoopOptions } from '@amber/chat-domain';
-import { loadProviders, SessionAccessGrantStore, AgentTaskStore, asChatStreamProvider, makeGenerationRetrySetting, SubAgentManager, GenerationSubAgentRunner, ChatStreamSubAgentGenerationPort, SubAgentTools } from '@amber/chat-domain';
+import type {
+  KeyValueStore, Assistant, OpenAIChatApi, TextGenerationParams, ProviderSetting, ProviderModel,
+  AgentTool, ChatStreamProvider, CustomHeader, SubAgentRuntimeSetting, SubAgentManagerDeps,
+  SubAgentRunner, SubAgentGenerationRequest, SubAgentAssistantResolution, SubAgentGenerationPort,
+  ProviderAuthSnapshot, ToolLoopOptions, SubAgentModelSelection, SubAgentModelPoolCandidate,
+  SubAgentModelPoolReservation, SubAgentPoolFallbackReason,
+} from '@amber/chat-domain';
+import {
+  loadProviders, SessionAccessGrantStore, AgentTaskStore, asChatStreamProvider,
+  makeGenerationRetrySetting, SubAgentManager, GenerationSubAgentRunner,
+  ChatStreamSubAgentGenerationPort, SubAgentTools, SubAgentModelPool,
+} from '@amber/chat-domain';
 import { createEntrySubAgentTranscriptPort, subAgentTranscriptPathForRun } from '../platform_impl/SubAgentStore.ets';
+import { APP_STORAGE_SOUL_DISPLAY_NAME } from '../platform_impl/AgentSoulSync.ets';
 import type { AgentRuntimeSnapshot } from '../platform_impl/AgentRuntimePrefs.ets';
 import { loadAgentRuntimeSnapshot } from '../platform_impl/AgentRuntimePrefs.ets';
 import { util } from '@kit.ArkTS';
@@ -28,16 +39,59 @@ export interface SubAgentRuntime {
     buildSubAgentGenerationPort: (parentRuntime?: ChatRuntime | null, parentAgentRuntime?: AgentRuntimeSnapshot | null, parentConversationId?: string | null) => SubAgentGenerationPort;
 }
 export const createSubAgentRuntime = (ports: SubAgentRuntimePorts): SubAgentRuntime => {
+    const modelPool: SubAgentModelPool = new SubAgentModelPool();
     // 子代理 generation port(SubAgentRunner.kt:52-55 model/assistant 解析):
     //   resolveModel = findModelById(modelId) ?: getCurrentChatModel(= resolveChatProviderChoice)
+    //   resolveModelSelection = 跨 Provider 模型池打散 + 并发槽位预占
+    //   resolveFallbackModel = 422/429 正文前自动换池重试（最多 1 次，跨 Provider 优先）
     //   resolveAssistant = getCurrentAssistant + agentRuntime generationRetry/autoApprove 快照
-    //     (runner 内部 isolatedAssistant 应用隔离字段;此处只返回 parent + retry/flags)
-    //   makeProvider = buildProviderApi + asChatStreamProvider(同步;provider 由
-    //     resolveModel 阶段已解析并以 model.id 为键缓存,makeProvider 按 model.id 取)
+    //     (runner 内部 isolatedAssistant 彻底隔离主代理 AgentSoul 并注入 DQ 像素人设)
     const buildSubAgentGenerationPort = (parentRuntime: ChatRuntime | null = null, parentAgentRuntime: AgentRuntimeSnapshot | null = null, parentConversationId: string | null = null): SubAgentGenerationPort => {
         // model.id → 已刷新的 provider/accountId(resolveModel 异步解析后缓存;makeProvider 同步取)
         //   并行子代理按各自 model.id 取 provider,不互相干扰;同 model → 同 provider(正确)
         const providerByModelId: Map<string, ProviderAuthSnapshot> = new Map<string, ProviderAuthSnapshot>();
+        const collectPoolChoices = async (): Promise<Map<string, ChatProviderChoice>> => {
+            const current: ChatProviderChoice | null = parentRuntime === null
+                ? await ports.resolveChatProviderChoice() : parentRuntime.resolvedChoice;
+            const providers: ProviderSetting[] = (await loadProviders(ports.getChatKvStore())) ?? [];
+            const choices: Map<string, ChatProviderChoice> = new Map<string, ChatProviderChoice>();
+            if (current !== null) {
+                choices.set(current.model.id, current);
+            }
+            // 先给每家服务商一个候选，避免第一个模型很多的服务商占满整个池。
+            for (const p of providers) {
+                if (choices.size >= 12) break;
+                if (!p.enabled || p.id === current?.provider.id) continue;
+                const first: ProviderModel | undefined = p.models.find((m: ProviderModel): boolean => m.type === 'chat');
+                if (first !== undefined && !choices.has(first.id)) {
+                    choices.set(first.id, { provider: p, model: first, providerContainerId: p.id });
+                }
+            }
+            for (const p of providers) {
+                if (choices.size >= 12) break;
+                if (!p.enabled)
+                    continue;
+                for (const m of p.models) {
+                    if (m.type !== 'chat') continue;
+                    if (!choices.has(m.id)) {
+                        choices.set(m.id, { provider: p, model: m, providerContainerId: p.id });
+                    }
+                    if (choices.size >= 12) break;
+                }
+            }
+            return choices;
+        };
+        const toPoolCandidates = (choices: Map<string, ChatProviderChoice>): SubAgentModelPoolCandidate[] => {
+            const list: SubAgentModelPoolCandidate[] = [];
+            choices.forEach((choice: ChatProviderChoice): void => {
+                list.push({
+                    modelId: choice.model.id,
+                    apiModelId: choice.model.modelId,
+                    providerId: choice.provider.id,
+                });
+            });
+            return list;
+        };
         // D5-1:Jev 模型路由(无 override 且有任务上下文时):候选 = 当前聊天模型 +
         //   各启用服务商首个 chat 模型(≤6);ACTIVE 用选中,SHADOW/失败/无路由空间 → null
         const jevRouteModel = async (taskHint: string): Promise<ChatProviderChoice | null> => {
@@ -69,8 +123,12 @@ export const createSubAgentRuntime = (ports: SubAgentRuntimePorts): SubAgentRunt
             return choices.get(r.selected) ?? null;
         };
         const resolveModel = async (modelSettingId: string | null, taskHint?: string): Promise<ProviderModel | null> => {
-            // Per-role override → Jev 路由(有上下文时)→ fallback current chat model
-            //   (SubAgentRunner.kt:52-54 语义的 Jev 增强,失败/未配置回退链不变)
+            const selection: SubAgentModelSelection | null = await resolveModelSelection(modelSettingId, taskHint);
+            if (selection === null) return null;
+            modelPool.release(selection.reservation);
+            return selection.model;
+        };
+        const resolveModelSelection = async (modelSettingId: string | null, taskHint?: string): Promise<SubAgentModelSelection | null> => {
             let choice: ChatProviderChoice | null = null;
             if (modelSettingId !== null && modelSettingId.length > 0) {
                 choice = await ports.resolveTaskChatModelChoice(modelSettingId, parentRuntime?.resolvedChoice);
@@ -78,13 +136,67 @@ export const createSubAgentRuntime = (ports: SubAgentRuntimePorts): SubAgentRunt
             if (choice === null && taskHint !== undefined && taskHint.length > 0) {
                 choice = await jevRouteModel(taskHint);
             }
-            if (choice === null)
+            if (choice === null) {
+                const choices: Map<string, ChatProviderChoice> = await collectPoolChoices();
+                const candidates: SubAgentModelPoolCandidate[] = toPoolCandidates(choices);
+                const picked: SubAgentModelPoolCandidate | null = modelPool.select(candidates);
+                if (picked !== null) {
+                    choice = choices.get(picked.modelId) ?? null;
+                }
+            }
+            if (choice === null) {
                 choice = parentRuntime === null
                     ? await ports.resolveChatProviderChoice() : parentRuntime.resolvedChoice;
-            if (choice === null)
+            }
+            if (choice === null) return null;
+            const candidate: SubAgentModelPoolCandidate = {
+                modelId: choice.model.id,
+                apiModelId: choice.model.modelId,
+                providerId: choice.provider.id,
+            };
+            const reservation: SubAgentModelPoolReservation = modelPool.reserve(candidate);
+            try {
+                providerByModelId.set(choice.model.id, await ports.prepareChoiceAuth(choice.provider));
+            } catch (e) {
+                modelPool.release(reservation);
+                throw e instanceof Error ? e : new Error(String(e));
+            }
+            return {
+                model: choice.model,
+                providerId: choice.provider.id,
+                reservation,
+            };
+        };
+        const resolveFallbackModel = async (
+            failedModel: ProviderModel,
+            failedProviderId: string,
+            _reason: SubAgentPoolFallbackReason,
+        ): Promise<SubAgentModelSelection | null> => {
+            const choices: Map<string, ChatProviderChoice> = await collectPoolChoices();
+            const candidates: SubAgentModelPoolCandidate[] = toPoolCandidates(choices);
+            const fallback: SubAgentModelPoolCandidate | null = modelPool.selectFallbackCandidate(candidates, {
+                failedModelId: failedModel.id,
+                failedApiModelId: failedModel.modelId,
+                failedProviderId,
+            });
+            if (fallback === null) return null;
+            const choice: ChatProviderChoice | undefined = choices.get(fallback.modelId);
+            if (choice === undefined) return null;
+            const reservation: SubAgentModelPoolReservation = modelPool.reserve(fallback);
+            try {
+                providerByModelId.set(choice.model.id, await ports.prepareChoiceAuth(choice.provider));
+            } catch (_e) {
+                modelPool.release(reservation);
                 return null;
-            providerByModelId.set(choice.model.id, await ports.prepareChoiceAuth(choice.provider));
-            return choice.model;
+            }
+            return {
+                model: choice.model,
+                providerId: choice.provider.id,
+                reservation,
+            };
+        };
+        const releaseReservation = (reservation: SubAgentModelPoolReservation | null): void => {
+            modelPool.release(reservation);
         };
         const resolveAssistant = async (): Promise<SubAgentAssistantResolution | null> => {
             const assistants: Assistant[] = await ports.getChatAssistants();
@@ -96,11 +208,19 @@ export const createSubAgentRuntime = (ports: SubAgentRuntimePorts): SubAgentRunt
                 enabled: snapshot.generationRetry.enabled,
                 maxRetries: snapshot.generationRetry.maxRetries,
             });
+            let mainAgentName: string = 'Amber';
+            try {
+                const stored: string | undefined = AppStorage.get<string>(APP_STORAGE_SOUL_DISPLAY_NAME);
+                if (typeof stored === 'string' && stored.trim().length > 0) {
+                    mainAgentName = stored.trim();
+                }
+            } catch (_e) {}
             return {
                 assistant,
                 generationRetry,
                 autoApproveTools: snapshot.autoApproveAllToolCalls || snapshot.autoApproveHighRiskToolCalls,
                 autoApproveHighRiskTools: snapshot.autoApproveHighRiskToolCalls,
+                mainAgentName,
             };
         };
         const makeProvider = (model: ProviderModel, params: TextGenerationParams, headers: CustomHeader[]): ChatStreamProvider => {
@@ -120,7 +240,13 @@ export const createSubAgentRuntime = (ports: SubAgentRuntimePorts): SubAgentRunt
             const api: OpenAIChatApi = ports.buildProviderApi(cached.provider, customHeaderRecord, cached.accountId);
             return asChatStreamProvider(api, (): TextGenerationParams => params);
         };
-        return new ChatStreamSubAgentGenerationPort({ resolveModel, resolveAssistant, makeProvider,
+        return new ChatStreamSubAgentGenerationPort({
+            resolveModel,
+            resolveModelSelection,
+            resolveFallbackModel,
+            releaseReservation,
+            resolveAssistant,
+            makeProvider,
             configureRecipeLoop: (loop: ToolLoopOptions, request: SubAgentGenerationRequest): Promise<void> => ports.configureRecipeLoop(loop, request, parentConversationId),
         });
     };

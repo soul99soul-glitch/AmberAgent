@@ -23,6 +23,7 @@ import {
   parseGoogleStreamEventData, unwrapGoogleResponse, googleFailedFinishReason,
 } from './google_parse.ts';
 import { parseOpenAiErrorDetail } from './openai_parse.ts';
+import { withProviderHttpStatus } from './provider_response_error.ts';
 import type { JsonValue } from './json.ts';
 import type { ChatStreamProvider, StreamOpts } from './chat_turn.ts';
 import type { CallOpts, OpenAIChatApi } from './openai_chat_api.ts';
@@ -176,9 +177,9 @@ const errorFromFailureBody = (status: number, bodyRaw: string): Error => {
       const errRaw = parsed['error'] ?? unwrapGoogleResponse(parsed)['error'];
       if (typeof errRaw === 'object' && errRaw !== null && !Array.isArray(errRaw)) {
         const msg = (errRaw as JsonObject)['message'];
-        return new Error(typeof msg === 'string' ? msg : 'unknown');
+        return withProviderHttpStatus(new Error(typeof msg === 'string' ? msg : 'unknown'), status);
       }
-      return new Error('unknown');
+      return withProviderHttpStatus(new Error('unknown'), status);
     } catch {
       // body 解析失败 → 落到根因错误
     }
@@ -247,7 +248,7 @@ export const createGoogleChatApi = (deps: GoogleChatApiDeps): OpenAIChatApi => {
       },
     });
 
-    if (state.error !== null) throw state.error;
+    if (state.error !== null) throw withProviderHttpStatus(state.error, resp.status);
     if (resp.status < 200 || resp.status >= 300) {
       throw errorFromFailureBody(resp.status, resp.body);
     }

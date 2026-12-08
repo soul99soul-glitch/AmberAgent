@@ -3,7 +3,7 @@ import { inputMethod } from '@kit.IMEKit';
 import { vibrator } from '@kit.SensorServiceKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import type { Conversation, MessageNode, UIMessage, UIMessagePart, ConversationRepository, CompactStore, ConversationRecapService, DeepReadOpenEvent, PendingUserMessage, DisplaySetting, JevCompletionNotice, ConversationRecap, ConversationRecapNode, RecapState, MessageChunk, OpenAIChatApi, ProviderSetting, ConversationTimelineLoadState } from '@amber/chat-domain';
-import { currentMessages, runAutoTitle, makeUserMessage, makeTextGenerationParams, toChatModel, toText, patchConversation, selectMessageBranch, makeDisplaySetting, projectRecap, recapEligible, recapIsStale, nodeCurrentMessage, getReturnResultTimingGate, hasPendingParagraphBubbleReveal, type KernelPhase } from '@amber/chat-domain';
+import { currentMessages, runAutoTitle, makeUserMessage, makeTextGenerationParams, toChatModel, toText, patchConversation, selectMessageBranch, makeDisplaySetting, projectRecap, recapEligible, recapIsStale, nodeCurrentMessage, getReturnResultTimingGate, hasPendingParagraphBubbleReveal, formatFriendlyProviderError, providerErrorHttpStatus, type KernelPhase } from '@amber/chat-domain';
 import type { ChatProviderChoice, TaskPrompts } from '../../di/ChatRuntimeContracts.ets';
 import type { ConversationRunService, ConversationRunSnapshot, ConversationRunHandle, ConversationRunCommand, ConversationRegenerateCommand, ConversationResumeCommand } from '../ConversationRunService.ets';
 import { beginConversationRun, conversationRestoreVersion } from '../ConversationRunGuard.ets';
@@ -277,11 +277,11 @@ export class ChatConversationPresentation {
       const handle: ConversationRunHandle = this.deps.runService.start(id, command);
       handle.done.catch((error: Error): void => {
         if (this.pageAlive && this.pageVisible && this.runConversationId === id && this.currentRunId === handle.runId)
-          this.errorMsg = chatCompactionErrorText(error);
+          this.errorMsg = formatFriendlyProviderError(chatCompactionErrorText(error), providerErrorHttpStatus(error));
       });
       return true;
     } catch (error) {
-      this.errorMsg = error instanceof Error ? error.message : String(error);
+      this.errorMsg = formatFriendlyProviderError(error instanceof Error ? error.message : String(error), providerErrorHttpStatus(error));
       return false;
     }
   }

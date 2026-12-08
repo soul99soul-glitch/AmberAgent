@@ -1112,13 +1112,16 @@ export type {
   SubAgentRunStatus, SubAgentResult, SubAgentResultInit,
   SubAgentRun, SubAgentRunInit, SubAgentValidationResult,
   SubAgentActivityPresentation,
+  SubAgentExecutionMode, SubAgentCheckpointPolicy, EphemeralCleanupEligibilityInput,
 } from './chat/subagent_models.ts';
 export {
   EXTENDED_SUB_AGENT_TIMEOUT_MS, EXTENDED_SUB_AGENT_OUTPUT_BUDGET_CHARS,
+  EPHEMERAL_SHORT_REPORT_MAX_CHARS,
   makeSubAgentTaskSpec, subAgentRunStatusRunning,
   makeSubAgentResult,
   makeSubAgentRun, makeSubAgentValidationResult,
   subAgentActivityPresentation,
+  shouldCleanupEphemeralSubAgentRun,
 } from './chat/subagent_models.ts';
 
 // ===== D-132a Task 2:subagent 稳定名称与验证器 =====
@@ -1142,13 +1145,42 @@ export type {
 export {
   appendSubAgentTranscriptEvent, readSubAgentDisplayTextFromTranscript,
 } from './chat/subagent_transcript.ts';
-export { subAgentNameFromTools, subAgentObjectiveFromTools, subAgentWorkSummary, subAgentStatusFromTools, subAgentStatusLabel,
-  subAgentFinalTextFromTools, readSubAgentHistoricalText } from './chat/subagent_display.ts';
+export {
+  subAgentNameFromTools, subAgentPixelNicknameFromTools, subAgentResolvedIdentityFromTools,
+  subAgentObjectiveFromTools, subAgentWorkSummary, subAgentStatusFromTools, subAgentStatusLabel,
+  subAgentFinalTextFromTools, readSubAgentHistoricalText, applySubAgentReturns,
+} from './chat/subagent_display.ts';
+
+// ===== 像素子代理 6 项升级：422 风控 / 24 位 DQ 人设 / 活人白话 / 归队叠放 / 跨 Provider 模型池 =====
+export type {
+  DqPixelMotionPattern, SubAgentResolvedPixelIdentity, SubAgentPixelIdentityInput,
+  SubAgentReturnBatchItem,
+} from './chat/subagent_pixel_persona.ts';
+export {
+  CONTENT_SAFETY_FRIENDLY_MESSAGE, DQ_PIXEL_SPRITE_NAMES,
+  extractProviderHttpStatus, providerErrorHttpStatus, isContentSafetyRejection, formatFriendlyProviderError,
+  dqSpriteIndexForName, dqSpriteIndexForIdentity, dqSpriteNameForIdentity, dqSpriteMotionPattern,
+  cleanSubAgentFallbackDisplayName, isMeaningfulChineseSubAgentName,
+  resolveSubAgentPixelIdentity, pickRandomDqNickname,
+  subAgentPixelPersonaFlavor, buildSubAgentPixelPersonaPrompt,
+  subAgentHumanStatusPhrase, subAgentCompactResultSummary,
+  formatSubAgentReturnBatchPreviewNames, stackedSubAgentAvatarIdentities,
+  formatSubAgentReturnBatchTitle, formatSubAgentReturnBatchHeadline,
+} from './chat/subagent_pixel_persona.ts';
+
+export type {
+  SubAgentPoolFallbackReason, SubAgentModelPoolCandidate,
+  SubAgentModelPoolReservation, SubAgentPoolFallbackQuery,
+} from './chat/subagent_model_pool.ts';
+export {
+  subAgentPoolFallbackReason, SubAgentModelPool,
+} from './chat/subagent_model_pool.ts';
 
 // ===== D-132b Task 6:isolated child runner =====
 export type {
   SubAgentAssistantResolution, SubAgentGenerationRequest, SubAgentGenerationPort,
   ChatStreamSubAgentGenerationPortDeps, SubAgentRunner,
+  SubAgentModelSelection, SubAgentRunExecutionOptions,
 } from './chat/subagent_runner.ts';
 export {
   ChatStreamSubAgentGenerationPort, GenerationSubAgentRunner,

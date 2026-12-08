@@ -90,7 +90,7 @@ const parentAssistant = (): Assistant => makeAssistant({
   reasoningLevel: 'high',
   maxTokens: 4096,
   customHeaders: [{ name: 'x-parent', value: 'kept' }],
-  customBodies: [{ key: 'parent_body', value: true }],
+  customBodies: [{ key: 'parent_body', value: true }, { key: 'instructions', value: 'private parent persona' }],
   mcpServers: ['mcp-1'],
   localTools: ['time_info', 'workspace_files'],
   toolProfile: 'coding',
@@ -549,7 +549,8 @@ describe('GenerationSubAgentRunner model resolution and isolation', () => {
     const request = port.requests[0];
     const assistant = request.assistant;
     assert.equal(assistant.name, 'Micro Poet');
-    assert.equal(assistant.systemPrompt, definition().systemPrompt);
+    assert.ok(assistant.systemPrompt.startsWith(definition().systemPrompt));
+    assert.ok(assistant.systemPrompt.includes('像素小分队成员'));
     assert.equal(assistant.streamOutput, true);
     assert.equal(assistant.contextMessageSize, 0);
     assert.equal(assistant.enableMemory, false);
@@ -834,6 +835,24 @@ describe('GenerationSubAgentRunner provider errors and cancellation', () => {
 });
 
 describe('GenerationSubAgentRunner approval and report retry', () => {
+  it('records a leaked DSML report before retry and only shows its clean text', async () => {
+    const port = new FakeGenerationPort();
+    const raw = '<|DSML|invoke name="subagent_report"><|DSML|parameter name="summary">核对完毕' +
+      '</|DSML|parameter><|DSML|parameter name="findings">["一项已通过","另一项已通过"';
+    port.scripts.push(async (request) => {
+      const messages = [...request.messages, makeAssistantMessage(raw)];
+      request.onUpdate(messages);
+      return messages;
+    });
+    const display: string[] = [];
+    const result = await run(port, definition(), [], display);
+    assert.equal(port.requests.length, 1);
+    assert.equal(result.summary, '核对完毕');
+    assert.deepEqual(result.findings, ['一项已通过', '另一项已通过']);
+    assert.ok(display.every((text) => !text.includes('DSML')));
+    assert.equal(display.at(-1), '核对完毕\n\n- 一项已通过\n- 另一项已通过');
+  });
+
   it('returns approval_required when the report retry stops at a pending tool', async () => {
     const port = new FakeGenerationPort();
     const first = [makeUserMessage('task'), makeAssistantMessage('Original visible answer')];

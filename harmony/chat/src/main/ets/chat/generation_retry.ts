@@ -12,6 +12,8 @@
 //   - 类名 → err.constructor.name(SocketTimeoutException 等具体类由 adapter 抛)
 //   - Kotlin Long 位移 shl → JS <<(指数合理范围内同语义)
 
+import { extractProviderHttpStatus, isContentSafetyRejection, providerErrorHttpStatus } from './subagent_pixel_persona.ts';
+
 // strings.xml:386 逐字
 export const RETRY_STATUS_TEMPLATE: string =
   'Connection interrupted. Retrying in %1$d s (%2$d/%3$d): %4$s';
@@ -100,6 +102,17 @@ export const classifyGenerationFailure = (error: Error): GenerationFailureClassi
   }
 
   const text: string = errorText(error);
+  const httpStatus: number | null = providerErrorHttpStatus(error) ?? extractProviderHttpStatus(text);
+
+  if (httpStatus === 422) {
+    return { category: 'SAFETY', retryable: false, reason: 'content was blocked by safety policy' };
+  }
+  if (httpStatus === 429) {
+    return { category: 'RATE_LIMIT', retryable: true, reason: 'provider rate limited the request' };
+  }
+  if (httpStatus !== null && httpStatus >= 500) {
+    return { category: 'SERVER', retryable: true, reason: 'provider is temporarily unavailable' };
+  }
 
   if (containsAny(text, ['context_length', 'context too large', 'maximum context', 'too many tokens'])) {
     return { category: 'CONTEXT', retryable: false, reason: 'context is too large' };
@@ -107,16 +120,17 @@ export const classifyGenerationFailure = (error: Error): GenerationFailureClassi
   if (containsAny(text, ['insufficient_quota', 'quota', 'balance', '余额', 'credit'])) {
     return { category: 'QUOTA', retryable: false, reason: 'quota or balance is insufficient' };
   }
-  if (containsAny(text, ['content_policy', 'safety', 'moderation', 'blocked by policy', '安全'])) {
+  if (httpStatus === null && (isContentSafetyRejection(error.message) ||
+    containsAny(text, ['content_policy', 'safety', 'moderation', 'blocked by policy', '安全']))) {
     return { category: 'SAFETY', retryable: false, reason: 'content was blocked by safety policy' };
   }
-  if (containsAny(text, ['401', 'unauthorized', 'invalid api key', 'api key', 'authentication'])) {
+  if (httpStatus === 401 || containsAny(text, ['401', 'unauthorized', 'invalid api key', 'api key', 'authentication'])) {
     return { category: 'AUTH', retryable: false, reason: 'authentication failed' };
   }
-  if (containsAny(text, ['403', 'forbidden', 'permission denied'])) {
+  if (httpStatus === 403 || containsAny(text, ['403', 'forbidden', 'permission denied'])) {
     return { category: 'AUTH', retryable: false, reason: 'permission was denied' };
   }
-  if (containsAny(text, ['400', 'bad request', 'invalid request', 'invalid parameter', 'model not found', 'model_not_found'])) {
+  if (httpStatus === 400 || containsAny(text, ['400', 'bad request', 'invalid request', 'invalid parameter', 'model not found', 'model_not_found'])) {
     return { category: 'BAD_REQUEST', retryable: false, reason: 'request is invalid' };
   }
   if (containsAny(text, ['429', 'rate limit', 'too many requests'])) {

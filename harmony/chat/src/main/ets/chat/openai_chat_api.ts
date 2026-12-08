@@ -15,6 +15,7 @@ import type { SseEvent } from '@amber/deepread-domain';
 
 import type { MessageChunk, UIMessage, UIMessageChoice } from './message.ts';
 import type { JsonObject, JsonValue } from './json.ts';
+import { withProviderHttpStatus } from './provider_response_error.ts';
 import type { OpenAIAuthMode, ProviderSettingOpenAI, TextGenerationParams } from './provider_model.ts';
 import { buildChatCompletionRequest, hostOf } from './openai_request.ts';
 import type { ImageEncoder } from './openai_request.ts';
@@ -155,7 +156,7 @@ export const createOpenAIChatApi = (deps: OpenAIChatApiDeps): OpenAIChatApi => {
       },
     });
 
-    if (state.error !== null) throw state.error;
+    if (state.error !== null) throw withProviderHttpStatus(state.error, resp.status);
     // 协议 [DONE] 已达成:即使 Port 因提前收口回传 status=0 也算成功
     if (state.done) return;
     if (resp.status < 200 || resp.status >= 300) {
