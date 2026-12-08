@@ -38,7 +38,27 @@ data class SubAgentRuntimeSetting(
      * with an unbounded tool allowlist or budget, bypassing the runtime caps.
      */
     val customDefinitions: List<SubAgentDefinition> = emptyList(),
+    /** Optional user-configured model pool for cross-provider fan-out and 422/429 failover. */
+    val modelPool: List<Uuid> = emptyList(),
 )
+
+@Serializable
+enum class SubAgentExecutionMode {
+    @SerialName("ephemeral")
+    EPHEMERAL,
+
+    @SerialName("durable")
+    DURABLE,
+    ;
+
+    companion object {
+        fun parseOrNull(raw: String?): SubAgentExecutionMode? = when (raw?.trim()?.lowercase()) {
+            "ephemeral" -> EPHEMERAL
+            "durable" -> DURABLE
+            else -> null
+        }
+    }
+}
 
 @Serializable
 enum class SubAgentMode {
@@ -110,6 +130,8 @@ data class SubAgentDefinition(
      * actual state. Empty = UI falls back to a generic "运行中..." label.
      */
     val phaseLabels: List<String> = emptyList(),
+    /** Assigned Dragon-Quest RPG pixel helper nickname (random & deduplicated per parent conversation). */
+    val nickname: String = "",
 )
 
 /**
@@ -211,6 +233,14 @@ data class SubAgentResult(
     @SerialName("recommended_next_steps")
     val recommendedNextSteps: List<String> = emptyList(),
     val error: String = "",
+    @SerialName("pool_fallback_reason")
+    val poolFallbackReason: String? = null,
+    @SerialName("pool_fallback_from_model")
+    val poolFallbackFromModel: String? = null,
+    @SerialName("pool_fallback_to_model")
+    val poolFallbackToModel: String? = null,
+    @SerialName("pool_fallback_to_provider")
+    val poolFallbackToProvider: String? = null,
 ) : app.amber.core.agent.runtime.AgentArtifact
 
 @Serializable
@@ -231,6 +261,8 @@ data class SubAgentRun(
     val startedAtMs: Long,
     @SerialName("updated_at_ms")
     val updatedAtMs: Long = startedAtMs,
+    @SerialName("execution_mode")
+    val executionMode: SubAgentExecutionMode = SubAgentExecutionMode.DURABLE,
 )
 
 data class SubAgentValidationResult(

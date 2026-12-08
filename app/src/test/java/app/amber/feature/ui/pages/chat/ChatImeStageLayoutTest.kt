@@ -1,11 +1,37 @@
 package app.amber.feature.ui.pages.chat
 
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.dp
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class ChatImeStageLayoutTest {
+
+    @Test
+    fun floatingDockReservesListEndSpaceWithoutMovingComposerBoundary() {
+        val controller = ChatImeInsetsController(
+            imeInsets = WindowInsets(bottom = 200),
+            imeTargetInsets = WindowInsets(bottom = 240),
+            navInsets = WindowInsets(bottom = 24),
+            density = Density(1f),
+            allowGpuTranslation = mutableStateOf(true),
+        )
+        controller.composerHeightPx = 80
+        controller.bottomOverlayHeightPx = 56
+
+        assertEquals(280.dp, controller.liveInnerPadding.calculateBottomPadding())
+        assertEquals(160, controller.settledBottomClearancePx())
+        assertEquals(160.dp, controller.restingInnerPadding.calculateBottomPadding())
+        assertEquals(-176f, controller.timelineTranslationYPx(), 0.001f)
+
+        controller.bottomOverlayHeightPx = 0
+        assertEquals(280.dp, controller.liveInnerPadding.calculateBottomPadding())
+        assertEquals(104, controller.settledBottomClearancePx())
+    }
 
     @Test
     fun restingClosedUsesNavigationBarInsetWithZeroTranslation() {

@@ -1,5 +1,6 @@
 package app.amber.feature.cron
 
+import app.amber.feature.subagent.SubAgentPixelSpriteCatalog
 import kotlinx.serialization.Serializable
 
 @Serializable
@@ -20,7 +21,13 @@ data class AgentCronTask(
     val lastResultSummary: String? = null,
     val runCount: Int = 0,
     val targetBotId: String? = null,
-)
+    /** Persistent Dragon-Quest pixel helper assigned to this scheduled proactive task. */
+    val pixelHelperName: String? = null,
+) {
+    fun resolvedPixelHelperName(): String =
+        pixelHelperName?.trim()?.takeIf { it.isNotEmpty() }
+            ?: SubAgentPixelSpriteCatalog.spriteName("cron:$id")
+}
 
 @Serializable
 enum class AgentCronTaskStatus {

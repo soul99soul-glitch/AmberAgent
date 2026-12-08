@@ -6,10 +6,19 @@ import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.jsonPrimitive
+import okhttp3.Response
 
 class HttpException(
-    message: String
-) : RuntimeException(message)
+    message: String,
+    val statusCode: Int? = null,
+    cause: Throwable? = null,
+) : RuntimeException(message, cause)
+
+internal fun Response.toProviderHttpException(cause: Throwable?): HttpException {
+    val detail = body.stringSafe().orEmpty()
+    val message = if (detail.isBlank()) "HTTP $code" else "HTTP $code: $detail"
+    return HttpException(message, statusCode = code, cause = cause)
+}
 
 fun JsonElement.parseErrorDetail(): HttpException {
     return when (this) {

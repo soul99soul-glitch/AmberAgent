@@ -1888,6 +1888,13 @@ internal fun ChatPageScaffold(
                     imeController = imeController,
                     backdropColor = composerBackdropColor,
                     modifier = stageModifier,
+                    bottomOverlay = {
+                        if (!voiceCallState.showsChatTalkBar(conversation.id)) {
+                            ChatSubAgentDockOverlay(conversation.id) { sourceId ->
+                                navController.navigate(Screen.Chat(id = sourceId.toString()))
+                            }
+                        }
+                    },
                 composer = {
                     AmberTraceSection("Amber ChatComposer compose") {
                         ChatPageComposerHost(
@@ -1965,7 +1972,6 @@ internal fun ChatPageScaffold(
                                 val owner = currentChatModel?.findProvider(setting.providers, checkOverwrite = false)
                                 navController.navigate(owner?.let { Screen.SettingProviderDetail(it.id.toString()) } ?: Screen.SettingProvider)
                             },
-                            onOpenConversation = { sourceId -> navController.navigate(Screen.Chat(id = sourceId.toString())) },
                             onOpenWebMountSession = { sessionId, reopen ->
                                 navController.navigate(Screen.WebMountSession(sessionId = sessionId, reopen = reopen))
                             },

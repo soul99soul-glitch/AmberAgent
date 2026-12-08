@@ -25,6 +25,29 @@ object SubAgentValidator {
         "general", "helper", "all-purpose", "allpurpose", "fullstack", "universal", "万能", "通用", "全能", "全栈"
     )
 
+    fun parseExecutionMode(
+        input: JsonObject,
+        definition: SubAgentDefinition,
+    ): SubAgentExecutionMode {
+        val pauseForDecision = pausesForDecision(input)
+        if (input.containsKey("execution_mode")) {
+            val rawMode = input["execution_mode"]?.jsonPrimitive?.contentOrNull?.trim()
+            if (!rawMode.isNullOrEmpty()) {
+                val parsed = SubAgentExecutionMode.parseOrNull(rawMode)
+                    ?: error("execution_mode must be \"ephemeral\" or \"durable\", got: $rawMode")
+                return if (pauseForDecision) SubAgentExecutionMode.DURABLE else parsed
+            }
+        }
+        return SubAgentExecutionMode.DURABLE
+    }
+
+    internal fun pausesForDecision(input: JsonObject): Boolean =
+        when (val policy = input["checkpoint_policy"]?.jsonPrimitive?.contentOrNull?.trim()?.lowercase()) {
+            null, "", "none" -> false
+            "pause_for_decision" -> true
+            else -> error("checkpoint_policy must be \"none\" or \"pause_for_decision\", got: $policy")
+        }
+
     val defaultDynamicReadOnlyTools = setOf(
         "tools_list", "file_list", "file_read", "file_search",
         "conversation_search", "conversation_expand",

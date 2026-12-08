@@ -9,10 +9,12 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import kotlin.uuid.Uuid
 
 /**
  * P4-02 pure logic tests for the persisted thread graph (cold-start
@@ -103,6 +105,39 @@ class ThreadGraphManagerTest {
     }
 
     @Test
+    fun finishesOnlyPersistedNodesAndRestoresEphemeralReport() = runBlocking {
+        val store = FakeThreadGraphStore()
+        val manager = manager(store)
+        val result = SubAgentResult(
+            status = SubAgentRunStatus.COMPLETED,
+            summary = "Short summary",
+            poolFallbackReason = "http_429_rate_limit",
+        )
+        val threadId = "thread_1"
+        assertFalse(manager.finishNode(threadId, result.status, result, "Full report"))
+        manager.startNode(
+            SubAgentRun(
+                runId = threadId,
+                parentConversationId = Uuid.random(),
+                definition = definition.copy(nickname = "勇者"),
+                task = task,
+                status = SubAgentRunStatus.RUNNING,
+                transcriptPath = "thread_1.jsonl",
+                startedAtMs = 1_000,
+                executionMode = SubAgentExecutionMode.EPHEMERAL,
+            ),
+            rootRunId = "root_1",
+        )
+        assertTrue(manager.finishNode(threadId, result.status, result, "Full report"))
+        val payload = manager(store).restorePayload(threadId)!!
+        assertEquals("勇者", payload["nickname"]?.jsonPrimitive?.contentOrNull)
+        assertEquals("ephemeral", payload["execution_mode"]?.jsonPrimitive?.contentOrNull)
+        assertEquals("Full report", manager.getState(threadId)?.finalAnswer)
+        val restoredResult = json.decodeFromString<SubAgentResult>(payload["result"]!!.jsonPrimitive.content)
+        assertEquals(result.copy(summary = "Full report"), restoredResult)
+    }
+
+    @Test
     fun cancelPersistedMarksStaleThreadCancelled() = runBlocking {
         val store = FakeThreadGraphStore()
         val manager = manager(store)
@@ -181,10 +216,16 @@ class ThreadGraphManagerTest {
         manager.finishNode(
             runId = "thread_1",
             status = SubAgentRunStatus.COMPLETED,
-            result = SubAgentResult(status = SubAgentRunStatus.COMPLETED),
+            result = SubAgentResult(
+                status = SubAgentRunStatus.COMPLETED,
+                summary = "Structured report",
+                findings = listOf("First finding"),
+            ),
             displayText = "",
         )
         assertEquals(ThreadDeliveryState.PERSISTED.name, store.messages[message.messageId]!!.deliveryState)
+        assertEquals("", manager.getState("thread_1")?.finalAnswer)
+        assertEquals("Structured report\n\n- First finding", manager.getState("thread_1")?.reportSummary)
     }
 
     // ── interrupt keeps the thread ────────────────────────────────────────

@@ -693,6 +693,10 @@
   <string name="setting_subagent_smart_roles_hidden">智能模式下，普通内置角色不再暴露给主 Agent。用户保存的自定义角色和 Council 仍然保留。</string>
   <string name="setting_subagent_section_custom">自定义角色</string>
   <string name="setting_subagent_role_model">模型</string>
+  <string name="setting_subagent_model_pool_title">子代理模型池</string>
+  <string name="setting_subagent_model_pool_description">为并发子代理选择模型。留空时使用当前对话模型。</string>
+  <string name="setting_subagent_model_pool_add">添加模型</string>
+  <string name="setting_subagent_model_pool_unavailable">模型已不可用</string>
   <string name="setting_subagent_role_reasoning">推理强度</string>
   <string name="setting_subagent_role_routing">何时调用</string>
   <string name="setting_subagent_role_reset">恢复默认</string>

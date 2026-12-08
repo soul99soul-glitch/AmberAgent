@@ -10,6 +10,7 @@ import androidx.work.WorkInfo
 import androidx.work.WorkManager
 import androidx.work.workDataOf
 import app.amber.feature.reminder.ReminderScheduler
+import app.amber.feature.subagent.SubAgentPixelSpriteCatalog
 import app.amber.feature.task.AgentTaskSnapshot
 import app.amber.feature.task.AgentTaskStatus
 import app.amber.feature.task.AgentTaskStore
@@ -93,6 +94,7 @@ class AgentCronManager(
         timezoneId: String?,
         enabled: Boolean,
         targetBotId: String? = null,
+        pixelHelperName: String? = null,
     ): AgentCronTask = withContext(Dispatchers.IO) {
         mutationMutex.withLock {
             val safePrompt = prompt.trim()
@@ -106,6 +108,13 @@ class AgentCronManager(
                 requireNotNull(nextRunAt) { "Schedule expression has no run time in the next 366 days" }
             }
             val cleanTargetBotId = targetBotId?.trim()?.takeIf { it.isNotEmpty() }
+            val existingTasks = listTasks()
+            val activeHelpers = existingTasks
+                .filter { it.enabled }
+                .mapNotNull { it.pixelHelperName?.trim()?.takeIf(String::isNotEmpty) }
+                .toSet()
+            val resolvedHelper = pixelHelperName?.trim()?.takeIf { it.isNotEmpty() }
+                ?: SubAgentPixelSpriteCatalog.pickRandomNickname(excluding = activeHelpers)
             val task = AgentCronTask(
                 id = Uuid.random().toString(),
                 title = safeTitle.take(80),
@@ -118,11 +127,35 @@ class AgentCronManager(
                 updatedAtMs = now,
                 nextRunAtMs = nextRunAt,
                 targetBotId = cleanTargetBotId,
+                pixelHelperName = resolvedHelper,
             )
             replaceTasks { tasks -> tasks + task }
             schedule(task)
             agentTaskStore.register(task.toAgentTaskSnapshot())
             task
+        }
+    }
+
+    /**
+     * Asynchronously binds a durable DQ pixel helper name onto a legacy cron task
+     * whose [AgentCronTask.pixelHelperName] is still null. Always executes on IO.
+     */
+    suspend fun ensurePixelHelperAssigned(taskId: String): String? = withContext(Dispatchers.IO) {
+        mutationMutex.withLock {
+            var assigned: String? = null
+            replaceTasks { tasks ->
+                val target = tasks.firstOrNull { it.id == taskId } ?: return@replaceTasks tasks
+                val existing = target.pixelHelperName?.trim()?.takeIf { it.isNotEmpty() }
+                if (existing != null) {
+                    assigned = existing
+                    return@replaceTasks tasks
+                }
+                val used = tasks.mapNotNull { it.pixelHelperName?.trim()?.takeIf(String::isNotEmpty) }.toSet()
+                val chosen = SubAgentPixelSpriteCatalog.pickRandomNickname(excluding = used)
+                assigned = chosen
+                tasks.map { if (it.id == taskId) it.copy(pixelHelperName = chosen) else it }
+            }
+            assigned
         }
     }
 

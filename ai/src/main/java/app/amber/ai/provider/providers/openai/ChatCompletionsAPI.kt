@@ -57,6 +57,7 @@ import app.amber.ai.util.mergeCustomBody
 import app.amber.ai.util.parseErrorDetail
 import app.amber.ai.util.stringSafe
 import app.amber.ai.util.toHeaders
+import app.amber.ai.util.toProviderHttpException
 import app.amber.common.http.jsonArrayOrNull
 import app.amber.common.http.jsonObjectOrNull
 import app.amber.common.http.jsonPrimitiveOrNull
@@ -298,6 +299,10 @@ class ChatCompletionsAPI(
                 if (providerSetting.authMode == OpenAIAuthMode.GROK_OAUTH && response?.code == 401) {
                     response.close()
                     close(GrokUnauthorizedException())
+                    return
+                }
+                if (response != null && !response.isSuccessful) {
+                    close(response.toProviderHttpException(t))
                     return
                 }
                 var exception = t

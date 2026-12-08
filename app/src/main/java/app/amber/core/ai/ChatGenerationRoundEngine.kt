@@ -394,7 +394,7 @@ class ChatGenerationRoundEngine(
         extraSystemPrompt: String = "",
     ): List<UIMessagePart> {
         val staticPrompt = listOf(
-            buildAgentSoulPrompt(settings.agentSoulMarkdown),
+            if (settings.isolateAgentPersona) "" else buildAgentSoulPrompt(settings.agentSoulMarkdown),
             settings.systemPrompt,
             settings.specialistBotPrompt.orEmpty(),
             "可播放的 HTTP(S) 视频直链（mp4、mov、m4v、m3u8）可单独成段，用 [视频说明](视频直链) 展示播放卡片。视频网页保留普通链接，遵守用户要求的输出格式。",
@@ -403,6 +403,7 @@ class ChatGenerationRoundEngine(
 
         val dynamicPrompt = buildList {
             if (
+                !settings.isolateAgentPersona &&
                 settings.specialistBotPrompt == null &&
                 agentSoulStore != null &&
                 (settings.agentSoulMarkdown.isNotBlank() || tools.any { it.name == "agent_soul_update" })
@@ -422,7 +423,7 @@ class ChatGenerationRoundEngine(
                 settingsPath = context.getString(R.string.setting_page_model_and_services) +
                     " → " + context.getString(R.string.setting_model_page_image_gen_model),
             ).takeIf { it.isNotBlank() }?.let(::add)
-            if (settings.enableRecentChatsReference) {
+            if (!settings.isolateAgentPersona && settings.enableRecentChatsReference) {
                 add(buildRecentChatsPrompt(conversationRepo, context.appLocale()))
             }
         }.joinToString("\n\n")

@@ -2,7 +2,9 @@ package app.amber.feature.ui.components.ai
 
 import app.amber.core.infra.AppScope
 import app.amber.core.settings.prefs.SettingsAggregator
+import app.amber.feature.subagent.SubAgentEphemeralRetention
 import app.amber.feature.subagent.SubAgentManager
+import app.amber.feature.subagent.SubAgentPixelNaming
 import app.amber.feature.subagent.SubAgentRun
 import app.amber.feature.subagent.SubAgentRunStatus
 import app.amber.feature.subagent.SUB_AGENT_DOCK_AUTO_HIDE_NEVER
@@ -65,6 +67,10 @@ data class SubAgentDockTask(
     val startedAtMs: Long,
     /** Null while the current generation has not reached a terminal state. */
     val finishedAtMs: Long? = null,
+    /** Aligned DQ pixel sprite identity (matches dispatch card & return capsule). */
+    val avatarIdentity: String = key.taskId,
+    /** Latest observed tool/step name for plain-language activity copy (never transcript text). */
+    val latestToolOrStep: String? = null,
 )
 
 data class SubAgentDockUiState(
@@ -89,6 +95,7 @@ class SubAgentDockState(
     private val tracker = SubAgentDockTracker()
     private val collectors = mutableMapOf<String, RunCollector>()
     private val liveRuns = mutableMapOf<String, SubAgentRun?>()
+    private val latestToolNames = mutableMapOf<String, String?>()
     /** Approval survives in ThreadGraph while AgentTaskStore recovers its legacy RUNNING row. */
     private val persistedStatuses = mutableMapOf<SubAgentDockRunKey, SubAgentRunStatus>()
     private val persistedStatusJobs = mutableMapOf<SubAgentDockRunKey, Job>()
@@ -156,6 +163,14 @@ class SubAgentDockState(
      * an already-expired row is then hidden on the next synchronous publish.
      */
     fun keepDetailsOpen(key: SubAgentDockRunKey?) {
+        detailsOpenKey?.let { previous ->
+            if (previous != key) {
+                SubAgentEphemeralRetention.setTranscriptVisible(previous.taskId, visible = false)
+            }
+        }
+        if (key != null && key != detailsOpenKey) {
+            SubAgentEphemeralRetention.setTranscriptVisible(key.taskId, visible = true)
+        }
         detailsOpenKey = key
         publishAndReschedule()
     }
@@ -185,18 +200,21 @@ class SubAgentDockState(
         collectors.entries.toList().forEach { (taskId, collector) ->
             if (activeKeys[taskId] != collector.key) {
                 collector.job?.cancel()
+                collector.partsJob?.cancel()
                 collectors.remove(taskId)
                 // A fresh generation may reuse the task id. Its flow must not borrow the prior
                 // generation's live status while the new collector is being established.
                 val replacement = activeKeys[taskId]
                 if (replacement != null && replacement.createdAtMs != collector.key.createdAtMs) {
                     liveRuns.remove(taskId)
+                    latestToolNames.remove(taskId)
                 }
             }
         }
 
         val snapshotTaskIds = taskSnapshots.mapTo(mutableSetOf()) { it.taskId }
         liveRuns.keys.retainAll(snapshotTaskIds)
+        latestToolNames.keys.retainAll(snapshotTaskIds)
 
         activeSnapshots.forEach { snapshot ->
             val key = snapshot.toDockRunKey()
@@ -211,6 +229,18 @@ class SubAgentDockState(
                     if (collectors[snapshot.taskId]?.key != key) return@collect
                     liveRuns[snapshot.taskId] = run
                     publishAndReschedule()
+                }
+            }
+            subAgentManager.livePartsFlow(snapshot.taskId)?.let { partsFlow ->
+                collector.partsJob = appScope.launch {
+                    partsFlow.collect { parts ->
+                        if (collectors[snapshot.taskId]?.key != key) return@collect
+                        val latestTool = SubAgentHumanStatus.latestRunningToolName(parts)
+                        if (latestToolNames[snapshot.taskId] != latestTool) {
+                            latestToolNames[snapshot.taskId] = latestTool
+                            publishAndReschedule()
+                        }
+                    }
                 }
             }
         }
@@ -270,6 +300,7 @@ class SubAgentDockState(
             liveRuns = liveRuns,
             processRunKeys = processRunKeys,
             persistedStatuses = persistedStatuses,
+            latestToolNames = latestToolNames,
         ).copy(enabled = dockEnabled)
         scheduleAutoHide()
     }
@@ -307,6 +338,7 @@ class SubAgentDockState(
     private class RunCollector(
         val key: SubAgentDockRunKey,
         var job: Job? = null,
+        var partsJob: Job? = null,
     )
 
     private companion object {
@@ -329,6 +361,7 @@ internal class SubAgentDockTracker {
         processRunKeys: Set<SubAgentDockRunKey> = emptySet(),
         /** Persisted lifecycle overrides keyed to one exact task generation. */
         persistedStatuses: Map<SubAgentDockRunKey, SubAgentRunStatus> = emptyMap(),
+        latestToolNames: Map<String, String?> = emptyMap(),
     ): SubAgentDockUiState {
         val subagentSnapshots = snapshots.filter { it.type == SUBAGENT_TASK_TYPE }
         val snapshotTaskIds = subagentSnapshots.mapTo(mutableSetOf()) { it.taskId }
@@ -364,15 +397,27 @@ internal class SubAgentDockTracker {
                     dismissed.remove(it)
                 }
 
+            val resolvedIdentity = SubAgentPixelNaming.resolve(
+                nickname = live?.definition?.nickname,
+                roleName = live?.definition?.name ?: snapshot.title,
+                rawIdentifier = live?.definition?.id ?: snapshot.title,
+                fallbackIdentity = snapshot.taskId,
+            )
+            val effectiveTitle = resolvedIdentity.displayName
+            val effectiveAvatarIdentity = resolvedIdentity.avatarIdentity
+            val latestTool = latestToolNames[snapshot.taskId]
+
             if (status.keepsDockVisible) {
                 tracked[key] = SubAgentDockTask(
                     key = key,
-                    title = snapshot.title,
+                    title = effectiveTitle,
                     sourceConversationId = snapshot.sourceConversationId.toUuidOrNull(),
                     status = status,
                     startedAtMs = snapshot.createdAtMs,
                     // An active status has no real finish timestamp.
                     finishedAtMs = null,
+                    avatarIdentity = effectiveAvatarIdentity,
+                    latestToolOrStep = latestTool,
                 )
             } else {
                 val previous = tracked[key]
@@ -380,7 +425,7 @@ internal class SubAgentDockTracker {
                 if (previous == null) {
                     tracked[key] = SubAgentDockTask(
                         key = key,
-                        title = snapshot.title,
+                        title = effectiveTitle,
                         sourceConversationId = snapshot.sourceConversationId.toUuidOrNull(),
                         status = status,
                         startedAtMs = snapshot.createdAtMs,
@@ -388,11 +433,13 @@ internal class SubAgentDockTracker {
                             ?.takeIf { !it.status.keepsDockVisible }
                             ?.updatedAtMs
                             ?: snapshot.updatedAtMs,
+                        avatarIdentity = effectiveAvatarIdentity,
+                        latestToolOrStep = latestTool,
                     )
                     return@forEach
                 }
                 tracked[key] = previous.copy(
-                    title = snapshot.title.ifBlank { previous.title },
+                    title = effectiveTitle.ifBlank { previous.title },
                     sourceConversationId = snapshot.sourceConversationId.toUuidOrNull(),
                     status = status,
                     // Freeze the first terminal timestamp. Later task-summary writes must never
@@ -403,6 +450,8 @@ internal class SubAgentDockTracker {
                             ?.takeIf { !it.status.keepsDockVisible }
                             ?.updatedAtMs
                         ?: snapshot.updatedAtMs,
+                    avatarIdentity = effectiveAvatarIdentity,
+                    latestToolOrStep = latestTool ?: previous.latestToolOrStep,
                 )
             }
         }

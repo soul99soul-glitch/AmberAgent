@@ -1,6 +1,7 @@
 package app.amber.feature.ui.pages.chat
 
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.ime
@@ -87,6 +88,7 @@ internal class ChatImeInsetsController(
     private val allowGpuTranslation: State<Boolean>,
 ) {
     internal var composerHeightPx by mutableIntStateOf(0)
+    internal var bottomOverlayHeightPx by mutableIntStateOf(0)
     internal var imeSettledFallback by mutableStateOf(false)
 
     private val settledBottomInsetPxState: State<Int> = derivedStateOf {
@@ -100,16 +102,18 @@ internal class ChatImeInsetsController(
     }
 
     private val restingBottomClearancePxState: State<Int> = derivedStateOf {
-        composerHeightPx + navInsets.getBottom(density).coerceAtLeast(0)
+        composerHeightPx + bottomOverlayHeightPx + navInsets.getBottom(density).coerceAtLeast(0)
     }
 
     /**
      * Bottom clearance committed to LazyColumn's `contentPadding` and `ChatSendStage`.
+     * Reserve room for the floating dock at the end of the list without clipping the viewport there.
      * Backed by [derivedStateOf] so 120Hz in-flight IME frames do not invalidate LazyColumn measure.
      */
-    fun settledBottomClearancePx(): Int = composerHeightPx + settledBottomInsetPxState.value
+    fun settledBottomClearancePx(): Int =
+        composerHeightPx + bottomOverlayHeightPx + settledBottomInsetPxState.value
 
-    /** Resting bottom clearance (composer + navigation bar) for bottom overlays using GPU translation. */
+    /** Resting clearance for the timeline controls floating above the dock. */
     fun restingBottomClearancePx(): Int = restingBottomClearancePxState.value
 
     /** Current unified `max(ime, navigationBars)` bottom inset in pixels (read in layout/draw only). */
@@ -202,10 +206,11 @@ internal fun rememberChatImeInsetsController(
 }
 
 /**
- * Lightweight 3-layer chat stage replacing Material3 [androidx.compose.material3.Scaffold]:
+ * Chat stage that measures the composer and floating dock independently:
  * 1. [timeline]: full-screen message list (constant viewport height; never re-measured by Scaffold).
  * 2. [topOverlay]: full-screen floating header & top panels (0 re-measures on IME frames).
- * 3. [composer]: measured at its natural height and placed in layout-placement phase at
+ * 3. [bottomOverlay]: floats directly above the composer; its height only reserves space at the end of the timeline.
+ * 4. [composer]: measured at its natural height and placed in layout-placement phase at
  *    `height - composerHeight - max(ime, navBars)` with a solid [backdropColor] skirt beneath it.
  *    The input box itself owns its opaque surface so floating suggestion chips stay over the timeline.
  */
@@ -216,6 +221,7 @@ internal fun ChatImeStageLayout(
     modifier: Modifier = Modifier,
     timeline: @Composable () -> Unit,
     topOverlay: @Composable () -> Unit,
+    bottomOverlay: @Composable () -> Unit,
     composer: @Composable () -> Unit,
 ) {
     Layout(
@@ -223,7 +229,7 @@ internal fun ChatImeStageLayout(
         content = {
             timeline()
             topOverlay()
-            androidx.compose.foundation.layout.Box(
+            Box(
                 modifier = Modifier.drawBehind {
                     val skirtHeight = imeController.currentBottomInsetPx().toFloat()
                     if (skirtHeight > 0f) {
@@ -237,14 +243,18 @@ internal fun ChatImeStageLayout(
             ) {
                 composer()
             }
+            Box { bottomOverlay() }
         },
     ) { measurables, constraints ->
         val looseConstraints = constraints.copy(minWidth = 0, minHeight = 0)
         val composerConstraints = constraints.copy(minHeight = 0)
         val composerPlaceable = measurables[2].measure(composerConstraints)
-        // Publish composer height before measuring timeline so SendStage and contentPadding
-        // observe the exact height in the same measure pass.
+        val bottomOverlayPlaceable = measurables[3].measure(
+            composerConstraints.copy(maxHeight = (constraints.maxHeight - composerPlaceable.height).coerceAtLeast(0)),
+        )
+        // Publish both heights before the timeline measures its content padding.
         imeController.composerHeightPx = composerPlaceable.height
+        imeController.bottomOverlayHeightPx = bottomOverlayPlaceable.height
         val timelinePlaceable = measurables[0].measure(constraints)
         val topOverlayPlaceable = measurables[1].measure(looseConstraints)
 
@@ -252,12 +262,13 @@ internal fun ChatImeStageLayout(
         val layoutHeight = constraints.maxHeight
         layout(layoutWidth, layoutHeight) {
             timelinePlaceable.placeRelative(0, 0)
-            topOverlayPlaceable.placeRelative(0, 0)
             // Reading IME/nav insets ONLY in placement keeps composer measure count at 0
             // across every single 120Hz IME animation frame.
             val bottomInsetPx = imeController.currentBottomInsetPx()
             val composerY = (layoutHeight - composerPlaceable.height - bottomInsetPx)
                 .coerceAtLeast(0)
+            bottomOverlayPlaceable.placeRelative(0, (composerY - bottomOverlayPlaceable.height).coerceAtLeast(0))
+            topOverlayPlaceable.placeRelative(0, 0)
             composerPlaceable.placeRelative(0, composerY)
         }
     }

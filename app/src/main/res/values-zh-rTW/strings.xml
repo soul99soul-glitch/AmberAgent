@@ -1002,6 +1002,10 @@
   <string name="setting_subagent_smart_roles_hidden">在智慧模式中，一般內建角色會對主要 Agent 隱藏。使用者儲存的自訂角色和審議會仍可使用。</string>
   <string name="setting_subagent_section_custom">自訂角色</string>
   <string name="setting_subagent_role_model">模型</string>
+  <string name="setting_subagent_model_pool_title">子代理模型池</string>
+  <string name="setting_subagent_model_pool_description">為並行子代理選擇模型。留空時使用目前的對話模型。</string>
+  <string name="setting_subagent_model_pool_add">新增模型</string>
+  <string name="setting_subagent_model_pool_unavailable">模型已無法使用</string>
   <string name="setting_subagent_role_reasoning">推理</string>
   <string name="setting_subagent_role_routing">使用時機</string>
   <string name="setting_subagent_role_reset">重設為預設值</string>

@@ -147,6 +147,12 @@ internal sealed interface ChatMessageVirtualItem {
         override val keySuffix: String = "subagent-${block.step.runId}"
     }
 
+    data class SubAgentReturnStack(
+        val block: MessagePartBlock.SubAgentReturnStackBlock,
+    ) : ChatMessageVirtualItem {
+        override val keySuffix: String = "subagent-stack-${block.steps.joinToString("-") { it.runId }}"
+    }
+
     /** Standalone Model Council task card — same lifting rationale as [SubAgent]. */
     data class Council(
         val block: MessagePartBlock.CouncilBlock,
@@ -376,6 +382,10 @@ internal fun buildChatMessageVirtualItems(
                     add(ChatMessageVirtualItem.SubAgent(block))
                 }
 
+                is MessagePartBlock.SubAgentReturnStackBlock -> {
+                    add(ChatMessageVirtualItem.SubAgentReturnStack(block))
+                }
+
                 is MessagePartBlock.CouncilBlock -> {
                     add(ChatMessageVirtualItem.Council(block))
                 }
@@ -595,6 +605,14 @@ internal fun ChatMessageVirtualItemContent(
                     SubAgentTaskStepView(
                         step = item.block.step,
                         loading = loading,
+                    )
+                }
+            }
+
+            is ChatMessageVirtualItem.SubAgentReturnStack -> {
+                ProvideTextStyle(textStyle) {
+                    SubAgentReturnStackCapsule(
+                        steps = item.block.steps,
                     )
                 }
             }

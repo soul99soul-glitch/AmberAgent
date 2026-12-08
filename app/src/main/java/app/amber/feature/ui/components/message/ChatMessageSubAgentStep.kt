@@ -1,29 +1,51 @@
 package app.amber.feature.ui.components.message
 
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.Crossfade
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.wrapContentHeight
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -34,12 +56,26 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import kotlinx.coroutines.delay
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.zIndex
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
@@ -49,15 +85,25 @@ import kotlinx.serialization.json.longOrNull
 import app.amber.ai.ui.UIMessagePart
 import app.amber.agent.R
 import app.amber.common.http.jsonObjectOrNull
+import com.composables.icons.lucide.ChevronDown
+import com.composables.icons.lucide.ChevronUp
 import com.composables.icons.lucide.Lucide
 import com.composables.icons.lucide.WandSparkles
 import app.amber.feature.subagent.SubAgentDefinitions
+import app.amber.feature.subagent.SubAgentEphemeralRetention
 import app.amber.feature.subagent.SubAgentManager
+import app.amber.feature.subagent.SubAgentPixelNaming
+import app.amber.feature.subagent.SubAgentResolvedIdentity
+import app.amber.feature.subagent.SubAgentRun
 import app.amber.feature.subagent.SubAgentRunStatus
+import app.amber.feature.subagent.cleanSubAgentReportText
+import app.amber.feature.ui.components.ai.SubAgentHumanStatus
+import app.amber.feature.ui.components.ai.SubAgentReturnBatchFormatter
 import app.amber.feature.ui.components.richtext.MarkdownBlock
 import app.amber.feature.ui.components.ui.SubAgentAvatar
 import app.amber.feature.ui.components.ui.workspaceColors
 import app.amber.feature.ui.subagent.AppSubAgentDisplayLocalizer
+import app.amber.feature.ui.theme.LocalAmberTokens
 import org.koin.compose.koinInject
 import java.io.File
 
@@ -68,9 +114,7 @@ import java.io.File
  *
  * Status is derived from the latest lifecycle result and the manager's live
  * thread state; operation receipts remain visibly pending until a turn result
- * exists. While running, cycles through the role's [phaseLabels] every few
- * seconds to give a sense of progression. Phase 5 wires the click to an
- * expandable run sheet.
+ * exists. While running, the card describes the currently active tool.
  */
 @Composable
 fun SubAgentTaskStepView(
@@ -78,22 +122,9 @@ fun SubAgentTaskStepView(
     loading: Boolean,
 ) {
     var showSheet by remember(step.runId) { mutableStateOf(false) }
-    val anchor = step.anchor
-    val arguments = remember(anchor.input) { MessageRenderCache.toolInputJson(anchor.input) }
-    val subagentId = arguments.getStringContent("subagent_id") ?: "subagent"
-    val def = remember(subagentId) { SubAgentDefinitions.find(subagentId) }
     val context = LocalContext.current
     val localeTag = context.resources.configuration.locales.toLanguageTags()
     val displayLocalizer = remember(localeTag) { AppSubAgentDisplayLocalizer(context) }
-    val display = def?.let(displayLocalizer::localize)
-    val customName = arguments.jsonObjectOrNull
-        ?.payloadObject("custom_subagent")
-        ?.getStringContent("name")
-        ?.takeIf { it.isNotBlank() }
-    val displayName = display?.name
-        ?: extractLatestSubAgentName(step.tools)
-        ?: customName
-        ?: subagentId
 
     // coalesceSubAgentSteps rebuilds step.tools each render even when contents are identical,
     // so remember(step.tools) wouldn't actually memoize — drop the wrap; the parse is cheap.
@@ -108,6 +139,12 @@ fun SubAgentTaskStepView(
     val observedRunFlow = remember(step.runId) { manager.runStateFlow(step.runId) }
     val observedRunState = observedRunFlow.collectAsState(initial = null)
     val observedRun = observedRunState.value
+    val resolvedIdentity = resolveSubAgentStepIdentity(
+        step = step,
+        observedRun = observedRun,
+        displayLocalizer = displayLocalizer,
+    )
+    val displayName = resolvedIdentity.displayName
     var persistedState by remember(step.runId) {
         mutableStateOf<app.amber.feature.subagent.ThreadGraphManager.ThreadGraphState?>(null)
     }
@@ -131,28 +168,15 @@ fun SubAgentTaskStepView(
     }
     val isRunning = cardState.isCurrentTurnActive(effectiveStatus)
 
-    val phaseLabels = display?.phaseLabels.orEmpty()
-    // Reset cycle when role's phaseLabels list changes (mid-run edits to a custom role would
-    // otherwise leave phaseIndex pointing past the new list's end).
-    var phaseIndex by remember(step.runId, phaseLabels) { mutableIntStateOf(0) }
-    LaunchedEffect(step.runId, isRunning, phaseLabels.size) {
-        if (!isRunning || phaseLabels.size <= 1) return@LaunchedEffect
-        while (true) {
-            delay(PHASE_LABEL_INTERVAL_MS)
-            phaseIndex = (phaseIndex + 1) % phaseLabels.size
+    val statusVerb = if (isRunning && !cardState.isPendingReceipt) {
+        val parts = manager.livePartsFlow(step.runId)
+        val activeToolFlow = remember(parts) {
+            parts?.map(SubAgentHumanStatus::latestRunningToolName)?.distinctUntilChanged()
         }
-    }
-    val currentPhase = when {
-        phaseLabels.isEmpty() -> ""
-        isRunning -> phaseLabels[phaseIndex.coerceIn(phaseLabels.indices)]
-        else -> phaseLabels.last()
-    }
-
-    val statusVerb = cardState.localizedStatusVerb(effectiveStatus)
-    val title = if (isRunning && currentPhase.isNotBlank() && !cardState.isAccepted && !cardState.isDelivered) {
-        "@$displayName $statusVerb · $currentPhase"
+        val activeTool = activeToolFlow?.collectAsState(initial = null)?.value
+        SubAgentHumanStatus.phrase(effectiveStatus, latestToolOrStep = activeTool, identity = step.runId)
     } else {
-        "@$displayName $statusVerb"
+        cardState.localizedStatusVerb(effectiveStatus)
     }
 
     // Accepted/queued/delivered are operation receipts, not task completion.
@@ -166,7 +190,7 @@ fun SubAgentTaskStepView(
     }
 
     AgentToolCallCapsule(
-        title = title,
+        title = "$displayName $statusVerb",
         toolName = "subagent_task",
         icon = Lucide.WandSparkles,
         kind = AgentToolKind.GENERIC,
@@ -176,10 +200,11 @@ fun SubAgentTaskStepView(
         approvalActions = null,
         leadingContent = {
             SubAgentAvatar(
-                id = subagentId,
+                id = resolvedIdentity.avatarIdentity,
                 name = displayName,
-                avatarSize = 16.dp,
+                avatarSize = 18.dp,
                 status = effectiveStatus,
+                showBadgeBackground = true,
             )
         },
     )
@@ -191,6 +216,7 @@ fun SubAgentTaskStepView(
         SubAgentRunSheet(
             step = step,
             displayName = displayName,
+            avatarIdentity = resolvedIdentity.avatarIdentity,
             onDismiss = { showSheet = false },
         )
     }
@@ -413,6 +439,43 @@ private fun extractLatestSubAgentName(tools: List<UIMessagePart.Tool>): String? 
     return null
 }
 
+private fun extractLatestSubAgentNickname(tools: List<UIMessagePart.Tool>): String? {
+    for (tool in tools.asReversed()) {
+        val parsed = tool.cachedSubAgentOutputJsonObject() ?: continue
+        val nickname = parsed.getStringContent("nickname")
+            ?: parsed.getStringContent("pixel_nickname")
+        if (!nickname.isNullOrBlank()) return nickname
+    }
+    return null
+}
+
+internal fun resolveSubAgentStepIdentity(
+    step: ThinkingStep.SubAgentTaskStep,
+    observedRun: SubAgentRun?,
+    displayLocalizer: AppSubAgentDisplayLocalizer,
+): SubAgentResolvedIdentity {
+    val arguments = MessageRenderCache.toolInputJson(step.anchor.input)
+    val subagentId = arguments.getStringContent("subagent_id")
+    val def = subagentId?.let { SubAgentDefinitions.find(it) }
+    val localizedRoleName = def?.let(displayLocalizer::localize)?.name
+    val customName = arguments.jsonObjectOrNull
+        ?.payloadObject("custom_subagent")
+        ?.getStringContent("name")
+        ?.takeIf { it.isNotBlank() }
+    val explicitNickname = observedRun?.definition?.nickname?.takeIf { it.isNotBlank() }
+        ?: extractLatestSubAgentNickname(step.tools)
+    val rawName = extractLatestSubAgentName(step.tools)
+        ?: customName
+        ?: localizedRoleName
+        ?: subagentId
+    return SubAgentPixelNaming.resolve(
+        nickname = explicitNickname,
+        roleName = customName ?: localizedRoleName ?: rawName,
+        rawIdentifier = subagentId ?: rawName,
+        fallbackIdentity = step.runId,
+    )
+}
+
 private fun UIMessagePart.Tool.cachedSubAgentOutputJsonObject(): JsonObject? =
     MessageRenderCache.toolOutputJson(output) as? JsonObject
 
@@ -438,8 +501,15 @@ private fun SubAgentRunStatus.toAgentToolStatus(): AgentToolStatus = when (this)
 private fun SubAgentRunSheet(
     step: ThinkingStep.SubAgentTaskStep,
     displayName: String,
+    avatarIdentity: String = step.runId,
     onDismiss: () -> Unit,
 ) {
+    DisposableEffect(step.runId) {
+        SubAgentEphemeralRetention.setTranscriptVisible(step.runId, visible = true)
+        onDispose {
+            SubAgentEphemeralRetention.setTranscriptVisible(step.runId, visible = false)
+        }
+    }
     val manager: SubAgentManager = koinInject()
     val context = LocalContext.current
     val workspace = workspaceColors()
@@ -447,7 +517,6 @@ private fun SubAgentRunSheet(
 
     val anchor = step.anchor
     val arguments = remember(anchor.input) { MessageRenderCache.toolInputJson(anchor.input) }
-    val subagentId = arguments.getStringContent("subagent_id") ?: "subagent"
     val taskObjective = remember(arguments) {
         runCatching {
             arguments.jsonObject["task"]?.jsonObject?.get("objective")?.jsonPrimitive?.contentOrNull
@@ -483,7 +552,7 @@ private fun SubAgentRunSheet(
         timelineStatus == SubAgentRunStatus.RUNNING &&
         persistedStatus != null
     ) {
-        persistedStatus!!
+        persistedStatus
     } else {
         timelineStatus
     }
@@ -506,29 +575,31 @@ private fun SubAgentRunSheet(
     val searchPresentation = rememberSearchPresentation(liveParts)
     val searchSources = searchPresentation.sources.takeIf { it.isNotEmpty }
     val snapshotRun = manager.snapshot(step.runId)
-    val snapshotText = snapshotRun?.displayText.orEmpty()
+    val snapshotText = remember(snapshotRun?.displayText) {
+        cleanSubAgentReportText(snapshotRun?.displayText.orEmpty())
+    }
+    val liveDisplayText = remember(liveText) { cleanSubAgentReportText(liveText) }
     var transcriptText by remember(step.runId) { mutableStateOf("") }
     // P4-02: child final answer from the persisted thread graph — shown after
     // a restart when neither the live flow nor the transcript is available.
-    var persistedAnswer by remember(step.runId) { mutableStateOf("") }
-    val finalText = extractFinalSubAgentText(step.tools)
-    LaunchedEffect(step.runId, effectiveStatus, liveText, snapshotText) {
+    val finalText = remember(step.tools) { extractFinalSubAgentText(step.tools) }
+    val persistedAnswer = persistedState
+        ?.takeIf { persistedIsCurrentTurn || cardState.latestUpdatedAtMs == null }
+        ?.let { it.finalAnswer.ifBlank { it.reportSummary } }.orEmpty()
+    LaunchedEffect(step.runId, effectiveStatus, snapshotText.isBlank(), persistedAnswer.isBlank()) {
         val mayBeStaleRunningAfterRestart = isRunning && snapshotRun == null
         if ((!isRunning || mayBeStaleRunningAfterRestart) &&
-            liveText.isBlank() &&
             snapshotText.isBlank() &&
-            transcriptText.isBlank()
+            transcriptText.isBlank() && persistedAnswer.isBlank()
         ) {
-            transcriptText = extractSubAgentDisplayTextFromTranscript(
+            transcriptText = cleanSubAgentReportText(extractSubAgentDisplayTextFromTranscript(
                 tools = step.tools,
                 runRoot = File(context.filesDir, "amberagent/subagents/runs"),
-            )
-        }
-        if (mayBeStaleRunningAfterRestart) {
-            persistedAnswer = manager.persistedState(step.runId)?.finalAnswer.orEmpty()
+            ))
         }
     }
-    val displayText = liveText.ifBlank { snapshotText.ifBlank { transcriptText.ifBlank { finalText.ifBlank { persistedAnswer } } } }
+    val fullReport = snapshotText.ifBlank { persistedAnswer.ifBlank { transcriptText.ifBlank { finalText } } }
+    val displayText = if (isRunning) liveDisplayText.ifBlank { fullReport } else fullReport.ifBlank { liveDisplayText }
 
     val scrollState = rememberScrollState()
     var followBottom by remember(step.runId) { mutableStateOf(true) }
@@ -581,13 +652,14 @@ private fun SubAgentRunSheet(
                 modifier = Modifier.fillMaxWidth(),
             ) {
                 SubAgentAvatar(
-                    id = subagentId,
+                    id = avatarIdentity,
                     name = displayName,
-                    avatarSize = 22.dp,
+                    avatarSize = 24.dp,
                     status = effectiveStatus,
+                    showBadgeBackground = true,
                 )
                 Text(
-                    text = "@$displayName",
+                    text = displayName,
                     style = MaterialTheme.typography.titleMedium,
                     color = workspace.ink,
                 )
@@ -660,3 +732,294 @@ private fun SubAgentRunSheet(
         }
     }
 }
+
+/**
+ * Collapses `>= 2` consecutively returned subagent tasks into one lightweight
+ * stacked pixel-avatar capsule matching the Personal Agent design language.
+ * Tapping expands in place with selectable pixel helper chips and full report preview.
+ */
+@Composable
+fun SubAgentReturnStackCapsule(
+    steps: List<ThinkingStep.SubAgentTaskStep>,
+    modifier: Modifier = Modifier,
+) {
+    if (steps.isEmpty()) return
+    val workspace = workspaceColors()
+    val tokens = LocalAmberTokens.current
+    val context = LocalContext.current
+    val localeTag = context.resources.configuration.locales.toLanguageTags()
+    val displayLocalizer = remember(localeTag) { AppSubAgentDisplayLocalizer(context) }
+    val manager = remember { org.koin.core.context.GlobalContext.getOrNull()?.getOrNull<SubAgentManager>() }
+
+    val entries = steps.map { step ->
+        val snapshot = manager?.snapshot(step.runId)
+        val identity = resolveSubAgentStepIdentity(step, snapshot, displayLocalizer)
+        val cardState = deriveSubAgentCardState(step.tools)
+        val finalText = extractFinalSubAgentText(step.tools)
+            .ifBlank { cleanSubAgentReportText(snapshot?.displayText.orEmpty()) }
+        ReturnedSubAgentEntry(
+            step = step,
+            identity = identity,
+            status = cardState.status,
+            displayText = finalText,
+        )
+    }
+
+    var expanded by remember(steps.first().runId, steps.size) { mutableStateOf(false) }
+    var selectedRunId by remember(steps.first().runId) { mutableStateOf(entries.first().step.runId) }
+    var detailSheetEntry by remember { mutableStateOf<ReturnedSubAgentEntry?>(null) }
+    val selectedEntry = entries.firstOrNull { it.step.runId == selectedRunId } ?: entries.first()
+
+    val displayNames = entries.map { it.identity.displayName }
+    val headlineText = if (expanded) {
+        SubAgentReturnBatchFormatter.expandedTitle(displayNames)
+    } else {
+        SubAgentReturnBatchFormatter.headline(displayNames)
+    }
+    val stackedIdentities = SubAgentReturnBatchFormatter.stackedAvatarIdentities(
+        entries.map { it.identity.avatarIdentity },
+        limit = 4,
+    )
+    val overflowCount = (entries.size - stackedIdentities.size).coerceAtLeast(0)
+
+    Surface(
+        modifier = modifier
+            .fillMaxWidth()
+            .testTag("subagent-return-stack-capsule"),
+        shape = RoundedCornerShape(if (expanded) 16.dp else 22.dp),
+        color = workspace.paper,
+        contentColor = workspace.ink,
+        border = BorderStroke(1.dp, workspace.hairline.copy(alpha = 0.55f)),
+    ) {
+        Column(modifier = Modifier.fillMaxWidth()) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 44.dp)
+                    .clickable(role = Role.Button) { expanded = !expanded }
+                    .padding(horizontal = 11.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                // Overlapping pixel avatar stack (up to 4 + overflow count)
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    val stackWidth = (22 + (stackedIdentities.size - 1).coerceAtLeast(0) * 15).dp
+                    Box(
+                        modifier = Modifier
+                            .width(stackWidth)
+                            .height(22.dp),
+                    ) {
+                        stackedIdentities.forEachIndexed { idx, avatarId ->
+                            val matchingName = entries.getOrNull(idx)?.identity?.displayName.orEmpty()
+                            Box(
+                                modifier = Modifier
+                                    .offset(x = (idx * 15).dp)
+                                    .zIndex((stackedIdentities.size - idx).toFloat())
+                                    .size(22.dp)
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .border(1.5.dp, workspace.paper, RoundedCornerShape(6.dp)),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                SubAgentAvatar(
+                                    id = avatarId,
+                                    name = matchingName,
+                                    avatarSize = 20.dp,
+                                    showBadgeBackground = true,
+                                )
+                            }
+                        }
+                    }
+                    if (overflowCount > 0) {
+                        Spacer(Modifier.width(4.dp))
+                        Surface(
+                            shape = CircleShape,
+                            color = workspace.row,
+                            border = BorderStroke(1.dp, workspace.paper),
+                        ) {
+                            Text(
+                                text = "+$overflowCount",
+                                style = MaterialTheme.typography.labelSmall.copy(
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                ),
+                                color = workspace.muted,
+                                modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp),
+                            )
+                        }
+                    }
+                }
+
+                Text(
+                    text = headlineText,
+                    style = MaterialTheme.typography.labelMedium.copy(
+                        fontWeight = FontWeight.SemiBold,
+                        fontSize = 12.5.sp,
+                    ),
+                    color = workspace.ink,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+
+                Icon(
+                    imageVector = if (expanded) Lucide.ChevronUp else Lucide.ChevronDown,
+                    contentDescription = null,
+                    tint = workspace.muted,
+                    modifier = Modifier.size(16.dp),
+                )
+            }
+
+            AnimatedVisibility(
+                visible = expanded,
+                enter = expandVertically(tween(200)) + fadeIn(tween(180)),
+                exit = shrinkVertically(tween(160)) + fadeOut(tween(120)),
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(start = 11.dp, end = 11.dp, bottom = 12.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    HorizontalDivider(color = workspace.hairline.copy(alpha = 0.5f))
+
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        entries.forEach { entry ->
+                            val isSelected = entry.step.runId == selectedEntry.step.runId
+                            Surface(
+                                onClick = { selectedRunId = entry.step.runId },
+                                modifier = Modifier.semantics {
+                                    role = Role.Tab
+                                    selected = isSelected
+                                },
+                                shape = CircleShape,
+                                color = if (isSelected) {
+                                    tokens.accent.copy(alpha = 0.12f)
+                                } else {
+                                    workspace.row
+                                },
+                                border = BorderStroke(
+                                    width = 0.8.dp,
+                                    color = if (isSelected) {
+                                        tokens.accent.copy(alpha = 0.35f)
+                                    } else {
+                                        workspace.hairline.copy(alpha = 0.65f)
+                                    },
+                                ),
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                ) {
+                                    SubAgentAvatar(
+                                        id = entry.identity.avatarIdentity,
+                                        name = entry.identity.displayName,
+                                        avatarSize = 18.dp,
+                                        showBadgeBackground = true,
+                                    )
+                                    Text(
+                                        text = entry.identity.displayName,
+                                        style = MaterialTheme.typography.labelSmall.copy(
+                                            fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium,
+                                        ),
+                                        color = if (isSelected) tokens.accent else workspace.ink,
+                                        maxLines = 1,
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    Crossfade(
+                        targetState = selectedEntry.step.runId,
+                        modifier = Modifier.fillMaxWidth().height(168.dp).clipToBounds()
+                            .testTag("subagent-report-preview"),
+                        animationSpec = tween(durationMillis = 170),
+                        label = "subagent-report-tab",
+                    ) { runId ->
+                        val entry = entries.firstOrNull { it.step.runId == runId } ?: selectedEntry
+                        SubAgentReturnReportPreview(entry)
+                    }
+
+                    if (manager != null) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.End,
+                        ) {
+                            TextButton(onClick = { detailSheetEntry = selectedEntry }) {
+                                Text(
+                                    text = "查看完整",
+                                    style = MaterialTheme.typography.labelMedium,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    detailSheetEntry?.let { entry ->
+        SubAgentRunSheet(
+            step = entry.step,
+            displayName = entry.identity.displayName,
+            avatarIdentity = entry.identity.avatarIdentity,
+            onDismiss = { detailSheetEntry = null },
+        )
+    }
+}
+
+@Composable
+private fun SubAgentReturnReportPreview(entry: ReturnedSubAgentEntry) {
+    val workspace = workspaceColors()
+    val body = entry.displayText.trim()
+    var viewportHeight by remember { mutableIntStateOf(0) }
+    var textHeight by remember { mutableIntStateOf(0) }
+    Box(Modifier.fillMaxSize().onSizeChanged { viewportHeight = it.height }) {
+        Column(
+            modifier = Modifier.fillMaxWidth()
+                .wrapContentHeight(align = Alignment.Top, unbounded = true)
+                .onSizeChanged { textHeight = it.height },
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            if (entry.status != SubAgentRunStatus.COMPLETED) {
+                Text(
+                    text = SubAgentHumanStatus.phrase(status = entry.status),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = workspace.muted,
+                    maxLines = 1,
+                )
+            }
+            if (body.isBlank()) {
+                Text("暂无结果", style = MaterialTheme.typography.bodySmall, color = workspace.muted)
+            } else {
+                SelectionContainer {
+                    MarkdownBlock(
+                        content = body.take(1_600),
+                        modifier = Modifier.fillMaxWidth(),
+                        style = MaterialTheme.typography.bodySmall.copy(color = workspace.ink),
+                        streaming = false,
+                    )
+                }
+            }
+        }
+        if (viewportHeight > 0 && (textHeight > viewportHeight || body.length > 1_600)) {
+            Box(
+                Modifier.align(Alignment.BottomCenter).fillMaxWidth().height(28.dp)
+                    .background(Brush.verticalGradient(listOf(workspace.paper.copy(alpha = 0f), workspace.paper))),
+            )
+        }
+    }
+}
+
+private data class ReturnedSubAgentEntry(
+    val step: ThinkingStep.SubAgentTaskStep,
+    val identity: SubAgentResolvedIdentity,
+    val status: SubAgentRunStatus,
+    val displayText: String,
+)

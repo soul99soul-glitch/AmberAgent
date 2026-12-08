@@ -33,6 +33,7 @@ import com.composables.icons.lucide.X
 import com.composables.icons.lucide.Copy
 import com.composables.icons.lucide.Trash2
 import app.amber.agent.R
+import app.amber.core.ai.ProviderFailureClassifier
 import app.amber.core.service.ChatError
 import kotlin.uuid.Uuid
 
@@ -170,8 +171,9 @@ fun ErrorCard(
                         )
                     }
                 }
+                val displayMessage = ProviderFailureClassifier.userFacingErrorMessage(error.error)
                 Text(
-                    text = error.error.message ?: "Unknown error",
+                    text = displayMessage,
                     style = MaterialTheme.typography.bodySmall,
                     color = contentColor.copy(alpha = 0.8f),
                     overflow = TextOverflow.Ellipsis,
@@ -182,7 +184,10 @@ fun ErrorCard(
                     scope.launch {
                         clipboard.setClipEntry(
                             ClipEntry(
-                                clipData = ClipData.newPlainText("Error", error.error.message ?: "Unknown error")
+                                clipData = ClipData.newPlainText(
+                                    "Error",
+                                    ProviderFailureClassifier.collectErrorMessage(error.error),
+                                )
                             )
                         )
                     }

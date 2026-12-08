@@ -675,6 +675,18 @@ private fun ExportedChatMessage(
                         }
                     }
 
+                    is MessagePartBlock.SubAgentReturnStackBlock -> {
+                        val allTools = block.steps.flatMap { it.tools }
+                        if (allTools.isNotEmpty()) {
+                            ChainOfThought(
+                                steps = allTools,
+                                collapsedVisibleCount = allTools.size,
+                            ) { tool ->
+                                ExportedToolStep(tool = tool)
+                            }
+                        }
+                    }
+
                     is MessagePartBlock.CouncilBlock -> {
                         if (block.step.tools.isNotEmpty()) {
                             ChainOfThought(

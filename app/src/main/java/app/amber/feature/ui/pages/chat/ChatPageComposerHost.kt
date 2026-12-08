@@ -203,7 +203,6 @@ internal fun ChatPageComposerHost(
     onFillSuggestion: (String) -> Unit = {},
     onSendSuggestion: (String) -> Boolean = { false },
     onConfigureModel: () -> Unit,
-    onOpenConversation: (Uuid) -> Unit,
     onOpenWebMountSession: (sessionId: String, reopen: Boolean) -> Unit,
     onStop: () -> Unit,
     currentChatModel: Model?,
@@ -223,9 +222,7 @@ internal fun ChatPageComposerHost(
 ) {
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
-    val toaster = LocalToaster.current
     val filesManager: FilesManager = koinInject()
-    val conversationRepository: ConversationRepository = koinInject()
     val macGatewayRepository: MacGatewayRepository = koinInject()
     val localAsyncTaskCoordinator: app.amber.core.service.LocalAsyncTaskCoordinator = koinInject()
     val webMountSessionOwner: WebMountSessionOwner = koinInject()
@@ -245,17 +242,6 @@ internal fun ChatPageComposerHost(
         conversationWebMountSessions.filterNot {
             it.sessionId in dismissedWebMountSessionIds
         }
-    }
-
-    // Most history entries have no subagent dock. Keep the (class-heavy) dock
-    // out of the first composition until it has ever had a task; once shown it
-    // stays composed so its own exit animation is unchanged.
-    val subAgentDockState: SubAgentDockState = koinInject()
-    val subAgentDockUi by subAgentDockState.uiState.collectAsStateWithLifecycle()
-    val subAgentDockHasTasks = subAgentDockUi.enabled && subAgentDockUi.tasks.isNotEmpty()
-    var subAgentDockEverShown by remember(conversation.id) { mutableStateOf(false) }
-    LaunchedEffect(subAgentDockHasTasks) {
-        if (subAgentDockHasTasks) subAgentDockEverShown = true
     }
 
     val stage = checkNotNull(LocalPersonalAgentStage.current)
@@ -292,8 +278,7 @@ internal fun ChatPageComposerHost(
             recordAudioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
         }
     }
-    val showVoiceTalkBar = voiceCallState.phase.keepsCallSurfaceVisible &&
-        (voiceCallState.conversationId == null || voiceCallState.conversationId == conversation.id)
+    val showVoiceTalkBar = voiceCallState.showsChatTalkBar(conversation.id)
     val remoteFollowupTargetFlow = remember(macGatewayRepository, activeDialogueRole, conversation.id) {
         val convId = conversation.id.toString()
         if (activeDialogueRole != null) {
@@ -468,22 +453,6 @@ internal fun ChatPageComposerHost(
                         macGatewayRepository = macGatewayRepository,
                         localAsyncTaskCoordinator = localAsyncTaskCoordinator,
                     )
-                    if (subAgentDockEverShown || subAgentDockHasTasks) {
-                        SubAgentStatusDock(
-                            currentConversationId = conversation.id,
-                            onOpenConversation = { sourceId ->
-                                if (sourceId != conversation.id) {
-                                    scope.launch {
-                                        if (conversationRepository.existsConversationById(sourceId)) {
-                                            onOpenConversation(sourceId)
-                                        } else {
-                                            toaster.show(context.getString(R.string.workspace_source_unavailable), type = ToastType.Error)
-                                        }
-                                    }
-                                }
-                            },
-                        )
-                    }
                 },
                 state = inputState,
                 loading = loading,
@@ -540,6 +509,38 @@ internal fun ChatPageComposerHost(
             )
         }
     }
+}
+
+internal fun app.amber.feature.voice.VoiceCallUiState.showsChatTalkBar(conversationId: Uuid): Boolean =
+    phase.keepsCallSurfaceVisible && (this.conversationId == null || this.conversationId == conversationId)
+
+@Composable
+internal fun ChatSubAgentDockOverlay(conversationId: Uuid, onOpenConversation: (Uuid) -> Unit) {
+    val dockState: SubAgentDockState = koinInject()
+    val dockUi by dockState.uiState.collectAsStateWithLifecycle()
+    val hasTasks = dockUi.enabled && dockUi.tasks.isNotEmpty()
+    var hasShown by remember(conversationId) { mutableStateOf(false) }
+    LaunchedEffect(hasTasks) {
+        if (hasTasks) hasShown = true
+    }
+    // Keep the dock composed after its first appearance so it can animate out.
+    if (!hasTasks && !hasShown) return
+
+    val context = LocalContext.current
+    val toaster = LocalToaster.current
+    val scope = rememberCoroutineScope()
+    val conversationRepository: ConversationRepository = koinInject()
+    SubAgentStatusDock(currentConversationId = conversationId, onOpenConversation = { sourceId ->
+        if (sourceId != conversationId) {
+            scope.launch {
+                if (conversationRepository.existsConversationById(sourceId)) {
+                    onOpenConversation(sourceId)
+                } else {
+                    toaster.show(context.getString(R.string.workspace_source_unavailable), type = ToastType.Error)
+                }
+            }
+        }
+    })
 }
 
 /**

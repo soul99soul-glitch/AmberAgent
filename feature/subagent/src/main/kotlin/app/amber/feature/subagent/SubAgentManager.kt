@@ -165,6 +165,11 @@ class SubAgentManager(
         }.getOrElse {
             return@withContext errorPayload("invalid_subagent", it.message ?: it.toString())
         }
+        val executionMode = runCatching {
+            SubAgentValidator.parseExecutionMode(input, definition)
+        }.getOrElse {
+            return@withContext errorPayload("invalid_execution_mode", it.message ?: it.toString())
+        }
         val effectiveDefinition = if (definition.dynamic) {
             runCatching {
                 SubAgentValidator.validateToolAllowlist(definition.toolAllowlist, parentToolNames)
@@ -224,7 +229,7 @@ class SubAgentManager(
         val webMountScopeId = Uuid.random().toString()
         val scopedParentTools = parentToolsForRun?.invoke(webMountScopeId) ?: parentTools
         val allowedTools = scopedParentTools
-            .filterNot { it.name.startsWith("subagent_") }
+            .filterNot { it.name.startsWith("subagent_") || it.isMainPersonaTool() }
             .filter { it.name in effectiveDefinition.toolAllowlist }
             .map { tool ->
                 if (tool.name in HISTORY_FULL_READ_TOOLS && historyGrant != null) {
@@ -235,7 +240,7 @@ class SubAgentManager(
             }
 
         val transcript = File(runDir, "$runId.jsonl")
-        val run = SubAgentRun(
+        val draftRun = SubAgentRun(
             runId = runId,
             parentConversationId = parentConversationId,
             definition = effectiveDefinition,
@@ -243,6 +248,7 @@ class SubAgentManager(
             status = SubAgentRunStatus.RUNNING,
             transcriptPath = transcript.absolutePath,
             startedAtMs = now,
+            executionMode = executionMode,
         )
         val threadGraph = threadGraphEnabled()
         // Capture once before the write-ahead node and before the model job
@@ -254,7 +260,7 @@ class SubAgentManager(
             EmptyCoroutineContext
         }
         val runtimeRun = RuntimeRun(
-            snapshot = run,
+            snapshot = draftRun,
             writeContext = threadGraphWriteContext,
             webMountScopeId = webMountScopeId,
             onRunFinished = onRunFinished,
@@ -277,6 +283,12 @@ class SubAgentManager(
         }
         val admissionError = synchronized(admissionLock) {
             admissionErrorLocked(subAgentSetting, effectiveDefinition) ?: run {
+                val nickname = assignDqNicknameLocked(
+                    parentConversationId,
+                    effectiveDefinition,
+                    (input["nickname"] as? kotlinx.serialization.json.JsonPrimitive)?.contentOrNull,
+                )
+                runtimeRun.snapshot = draftRun.copy(definition = effectiveDefinition.copy(nickname = nickname))
                 runs[runId] = runtimeRun
                 null
             }
@@ -287,6 +299,10 @@ class SubAgentManager(
         // Initial publication, write-ahead and turn launch share the same owner as cancel /
         // interrupt / followup. A visible startup cannot be settled before its turn is registered.
         threadOperationLock(runId).withLock {
+            val run = runtimeRun.snapshot
+            if (executionMode == SubAgentExecutionMode.EPHEMERAL) {
+                SubAgentEphemeralRetention.markEphemeral(runId)
+            }
             try {
                 runStateFlows[runId] = MutableStateFlow(run)
 
@@ -325,6 +341,7 @@ class SubAgentManager(
                         parentRunId = parentRunId,
                         followup = false,
                         parentPolicy = parentPolicy,
+                        pauseForDecision = SubAgentValidator.pausesForDecision(input),
                     )
                 ) {
                     finishLocked(
@@ -528,6 +545,7 @@ class SubAgentManager(
                 withContext(threadGraphWriteContext) {
                     threadGraphManager.enqueueFollowup(threadId, mergedTask)
                 }
+                SubAgentEphemeralRetention.clearEphemeral(threadId)
                 launchFollowupGeneration(
                     parentConversationId = parentConversationId,
                     threadId = threadId,
@@ -578,6 +596,7 @@ class SubAgentManager(
             val record = withContext(threadGraphWriteContext) {
                 threadGraphManager.enqueueMessage(threadId, safeMessage)
             }
+            SubAgentEphemeralRetention.clearEphemeral(threadId)
             val runtimeRun = runs[threadId]
             val delivered = runtimeRun?.snapshot?.status == SubAgentRunStatus.RUNNING &&
                 runtimeRun.mailbox.trySend(record).isSuccess
@@ -635,7 +654,7 @@ class SubAgentManager(
                     // Interrupt is a terminal generation outcome too: use the
                     // same durable result, task snapshot, finished event and
                     // WebMount cleanup path as a normal runner return.
-                    persistTerminal(runtimeRun, next, result, partialText)
+                    persistTerminal(runtimeRun, next)
                 }
                 runToPayload(next)
             } else {
@@ -855,17 +874,18 @@ class SubAgentManager(
         }
         val next = writeTerminalSnapshot(runtimeRun, effectiveResult.status, effectiveResult, displayText)
             ?: return
-        persistTerminal(runtimeRun, next, effectiveResult, displayText)
+        persistTerminal(runtimeRun, next)
     }
 
     /** Persist and close every terminal generation through one lifecycle path. */
     private suspend fun persistTerminal(
         runtimeRun: RuntimeRun,
         next: SubAgentRun,
-        result: SubAgentResult,
-        displayText: String,
     ) {
-        val persistedDisplayText = terminalDisplayText(runtimeRun, displayText)
+        val result = checkNotNull(next.result)
+        var durableReportPersisted = false
+        var hasQueuedFollowupOrMessage = false
+        var hasChildDescendants = false
         try {
             if (threadGraphEnabled()) {
                 if (next.status != SubAgentRunStatus.RUNNING && next.status != SubAgentRunStatus.APPROVAL_REQUIRED) {
@@ -876,13 +896,25 @@ class SubAgentManager(
                         takeMailboxMessages(runtimeRun).map { it.messageId },
                     )
                 }
-                threadGraphManager.finishNode(
+                durableReportPersisted = threadGraphManager.finishNode(
                     runId = next.runId,
                     status = result.status,
                     result = result,
-                    displayText = persistedDisplayText.ifBlank { next.displayText },
+                    displayText = next.displayText,
                 )
+                if (durableReportPersisted && next.status == SubAgentRunStatus.COMPLETED &&
+                    next.executionMode == SubAgentExecutionMode.EPHEMERAL
+                ) {
+                    val (queued, descendants) = threadGraphManager.retentionSignals(next.runId)
+                    hasQueuedFollowupOrMessage = queued
+                    hasChildDescendants = descendants
+                }
             }
+        } catch (error: Throwable) {
+            if (next.status != SubAgentRunStatus.APPROVAL_REQUIRED) {
+                SubAgentEphemeralRetention.clearEphemeral(next.runId)
+            }
+            throw error
         } finally {
             // The host scope belongs to this generation even when a restore
             // epoch rejects its durable write. Close it by identity before the
@@ -904,7 +936,30 @@ class SubAgentManager(
             clearError = result.error.isBlank(),
             clearLastErrorCode = true,
         )
-        appendEvent(runtimeRun, "finished", runToPayload(next, includeDisplayText = true))
+        val shouldCleanEphemeralTranscript = durableReportPersisted &&
+            next.status == SubAgentRunStatus.COMPLETED &&
+            next.executionMode == SubAgentExecutionMode.EPHEMERAL &&
+            SubAgentEphemeralRetention.canSafelyCleanUpAfterDelivery(
+                runId = next.runId,
+                executionMode = next.executionMode,
+                status = next.status,
+                displayTextLength = maxOf(
+                    next.displayText.length,
+                    result.summary.length + (result.findings + result.evidence + result.risks +
+                        result.recommendedNextSteps).sumOf { it.length },
+                ),
+                hasQueuedOrPendingFollowup = hasQueuedFollowupOrMessage,
+                hasChildDescendants = hasChildDescendants,
+                requiresDecision = SubAgentEphemeralRetention.needsDecisionOrFollowup(next.displayText, result),
+            )
+        val cleaned = shouldCleanEphemeralTranscript &&
+            runCatching { File(next.transcriptPath).delete() }.getOrDefault(false)
+        if (next.status != SubAgentRunStatus.APPROVAL_REQUIRED) {
+            SubAgentEphemeralRetention.clearEphemeral(next.runId)
+        }
+        if (!cleaned) {
+            appendEvent(runtimeRun, "finished", runToPayload(next, includeDisplayText = true))
+        }
     }
 
     /**
@@ -926,11 +981,11 @@ class SubAgentManager(
             current.status == SubAgentRunStatus.APPROVAL_REQUIRED && status == SubAgentRunStatus.CANCELLED
         if (!current.status.running && !cancellingApproval) return@synchronized null
         val effectiveDisplayText = terminalDisplayText(runtimeRun, displayText)
+            .ifBlank { current.displayText.takeUnless { it == runtimeRun.previousAnswer }.orEmpty() }
         current.copy(
             status = status,
-            result = result,
-            displayText = effectiveDisplayText
-                .ifBlank { current.displayText.takeUnless { it == runtimeRun.previousAnswer }.orEmpty() },
+            result = result.withCleanReportFields(),
+            displayText = cleanSubAgentReportText(effectiveDisplayText),
             updatedAtMs = Instant.now().toEpochMilli(),
         ).also { runtimeRun.snapshot = it }
             .also { next -> runStateFlows[runtimeRun.snapshot.runId]?.value = next }
@@ -1018,7 +1073,7 @@ class SubAgentManager(
             return FollowupRestore(
                 definition = live.definition,
                 task = live.task,
-                previousAnswer = live.displayText,
+                previousAnswer = cleanSubAgentReportText(live.displayText),
             )
         }
         if (node != null) {
@@ -1053,9 +1108,9 @@ class SubAgentManager(
         val settings = settingsStore.settingsFlow.value
         val now = Instant.now().toEpochMilli()
         val allowedTools = parentTools
-            .filterNot { it.name.startsWith("subagent_") }
+            .filterNot { it.name.startsWith("subagent_") || it.isMainPersonaTool() }
             .filter { it.name in definition.toolAllowlist }
-        val run = SubAgentRun(
+        val draftRun = SubAgentRun(
             runId = threadId,
             parentConversationId = parentConversationId,
             definition = definition,
@@ -1067,9 +1122,10 @@ class SubAgentManager(
                 threadGraphManager.getState(threadId)?.startedAtMs
             } ?: now,
             updatedAtMs = now,
+            executionMode = SubAgentExecutionMode.DURABLE,
         )
         val runtimeRun = RuntimeRun(
-            snapshot = run,
+            snapshot = draftRun,
             previousAnswer = previousAnswer,
             writeContext = writeContext,
             webMountScopeId = webMountScopeId,
@@ -1080,11 +1136,16 @@ class SubAgentManager(
             if (pendingAdmissions.remove(threadId) == null) {
                 false
             } else {
+                if (definition.nickname.isBlank()) {
+                    val nickname = assignDqNicknameLocked(parentConversationId, definition)
+                    runtimeRun.snapshot = draftRun.copy(definition = definition.copy(nickname = nickname))
+                }
                 runs[threadId] = runtimeRun
                 true
             }
         }
         check(admitted) { "Followup admission was lost for thread $threadId" }
+        val run = runtimeRun.snapshot
 
         // Create all process-local streams before publishing the replacement task snapshot. The
         // dock may open the new generation between register() and the first model chunk.
@@ -1154,6 +1215,7 @@ class SubAgentManager(
         parentRunId: String?,
         followup: Boolean,
         parentPolicy: ExecutionPolicy?,
+        pauseForDecision: Boolean = false,
     ): Boolean {
         val threadId = runtimeRun.snapshot.runId
         val turnRunId = AgentRunId.new()
@@ -1166,7 +1228,12 @@ class SubAgentManager(
             threadId = threadId,
             settings = settings,
             definition = runtimeRun.snapshot.definition,
-            task = runtimeRun.snapshot.task,
+            task = runtimeRun.snapshot.task.let { task ->
+                if (!pauseForDecision) task else task.copy(
+                    boundaries = task.boundaries + "\n完成前期调查或筛选后停在需要决定的节点。" +
+                        "回报关键发现、可选方案及待确认事项，等待用户拍板后再继续深入。",
+                )
+            },
             tools = tools,
             liveText = liveText,
             liveParts = liveParts,
@@ -1347,6 +1414,31 @@ class SubAgentManager(
         val webMountScopeId: String = Uuid.random().toString(),
         val onRunFinished: ((String, String, Boolean) -> Unit)? = null,
     )
+
+    /** Called under [admissionLock] immediately before publishing the runtime run. */
+    private fun assignDqNicknameLocked(
+        parentConversationId: Uuid,
+        definition: SubAgentDefinition,
+        explicitNickname: String? = null,
+    ): String {
+        val siblings = runs.values.map { it.snapshot }.filter { it.parentConversationId == parentConversationId }
+        val names = siblings.mapNotNull { it.definition.nickname.takeIf(String::isNotBlank) }.toSet()
+        val claimed = if (names.size < SubAgentPixelSpriteCatalog.spriteCount) names else siblings
+            .filter { it.status.running || it.status == SubAgentRunStatus.APPROVAL_REQUIRED }
+            .map { it.definition.nickname }
+            .toSet()
+        val explicitDq = listOf(explicitNickname, definition.nickname, definition.name)
+            .firstNotNullOfOrNull { candidate ->
+                SubAgentPixelSpriteCatalog.spriteIndexForName(candidate)?.let {
+                    SubAgentPixelSpriteCatalog.spriteNames[it]
+                }
+            }
+        return if (explicitDq != null && explicitDq !in claimed) {
+            explicitDq
+        } else {
+            SubAgentPixelSpriteCatalog.pickRandomNickname(excluding = claimed)
+        }
+    }
 
     private fun SubAgentDefinition.isHistoryReader(): Boolean =
         id == "historian" ||

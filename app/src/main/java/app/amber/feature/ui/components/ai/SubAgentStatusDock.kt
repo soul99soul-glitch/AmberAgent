@@ -53,6 +53,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -96,6 +97,8 @@ import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.rememberTextMeasurer
+import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.contentDescription
@@ -266,7 +269,7 @@ internal fun SubAgentDockRail(
             shrinkVertically(tween(180, easing = FastOutSlowInEasing), shrinkTowards = Alignment.Bottom),
     ) {
         Column(
-            modifier = Modifier.fillMaxWidth().background(LocalAmberTokens.current.bg).padding(bottom = 7.dp),
+            modifier = Modifier.fillMaxWidth().padding(bottom = 7.dp),
         ) {
             AnimatedVisibility(
                 visible = expanded,
@@ -452,19 +455,13 @@ private fun SubAgentDockPill(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            Box(
-                modifier = Modifier
-                    .size(28.dp)
-                    .background(workspace.row, CircleShape),
-                contentAlignment = Alignment.Center,
-            ) {
-                SubAgentAvatar(
-                    id = task.key.taskId,
-                    name = task.title,
-                    avatarSize = 28.dp,
-                    status = task.status.toAvatarStatus(),
-                )
-            }
+            SubAgentAvatar(
+                id = task.avatarIdentity,
+                name = task.title,
+                avatarSize = 28.dp,
+                status = task.status.toAvatarStatus(),
+                showBadgeBackground = true,
+            )
             Column(
                 modifier = Modifier.weight(1f),
                 verticalArrangement = Arrangement.spacedBy(1.dp),
@@ -480,6 +477,16 @@ private fun SubAgentDockPill(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
+                val humanPhrase = SubAgentHumanStatus.phrase(
+                    status = task.status,
+                    latestToolOrStep = task.latestToolOrStep,
+                    identity = task.avatarIdentity,
+                )
+                val statusWithElapsed = if (task.status == SubAgentDockStatus.COMPLETED) {
+                    humanPhrase
+                } else {
+                    "$humanPhrase · ${formatSubAgentDockElapsed(task.elapsedAt(nowMs))}"
+                }
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(5.dp),
@@ -489,16 +496,27 @@ private fun SubAgentDockPill(
                             .size(5.dp)
                             .background(task.status.dotColor(), CircleShape),
                     )
-                    Text(
-                        text = "${task.status.label()} · ${formatSubAgentDockElapsed(task.elapsedAt(nowMs))}",
-                        style = MaterialTheme.typography.labelMedium.copy(
+                    BoxWithConstraints(Modifier.weight(1f)) {
+                        val style = MaterialTheme.typography.labelMedium.copy(
                             fontSize = 11.sp,
                             lineHeight = 16.sp,
-                        ),
-                        color = workspace.muted,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
+                        )
+                        val measurer = rememberTextMeasurer()
+                        val fits = statusWithElapsed == humanPhrase || !measurer.measure(
+                            text = statusWithElapsed,
+                            style = style,
+                            softWrap = false,
+                            maxLines = 1,
+                            constraints = Constraints(maxWidth = constraints.maxWidth),
+                        ).hasVisualOverflow
+                        Text(
+                            text = if (fits) statusWithElapsed else humanPhrase,
+                            style = style,
+                            color = workspace.muted,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
                 }
             }
         }
@@ -599,10 +617,11 @@ private fun SubAgentDockDetailsSheet(
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 SubAgentAvatar(
-                    id = task.key.taskId,
+                    id = task.avatarIdentity,
                     name = task.title,
                     avatarSize = 32.dp,
                     status = task.status.toAvatarStatus(),
+                    showBadgeBackground = true,
                 )
                 Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
                     Text(
@@ -612,8 +631,13 @@ private fun SubAgentDockDetailsSheet(
                         maxLines = 2,
                         overflow = TextOverflow.Ellipsis,
                     )
+                    val detailPhrase = SubAgentHumanStatus.phrase(
+                        status = task.status,
+                        latestToolOrStep = task.latestToolOrStep,
+                        identity = task.avatarIdentity,
+                    )
                     Text(
-                        text = "${task.status.label()} · ${formatSubAgentDockElapsed(task.elapsedAt(nowMs))}",
+                        text = "$detailPhrase · ${formatSubAgentDockElapsed(task.elapsedAt(nowMs))}",
                         style = LocalAmberType.current.secondary,
                         color = workspace.muted,
                     )

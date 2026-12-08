@@ -83,6 +83,12 @@ sealed interface MessagePartBlock {
      */
     data class SubAgentBlock(val step: ThinkingStep.SubAgentTaskStep) : MessagePartBlock
 
+    /**
+     * Two or more consecutive returned/terminal subagent tasks folded into a single
+     * stacked pixel-avatar capsule so the main chat flow stays light and uncluttered.
+     */
+    data class SubAgentReturnStackBlock(val steps: List<ThinkingStep.SubAgentTaskStep>) : MessagePartBlock
+
     /** Same as [SubAgentBlock] but for Model Council runs. */
     data class CouncilBlock(val step: ThinkingStep.CouncilTaskStep) : MessagePartBlock
 
@@ -294,7 +300,50 @@ fun List<UIMessagePart>.groupMessageParts(
     }
     flushText()
     flushThinkingSteps()
-    return result.mergeDuplicateRunBlocks()
+    return result.mergeDuplicateRunBlocks().collapseReturnedSubAgentBlocks()
+}
+
+/**
+ * Folds consecutive `>= 2` returned/terminal [MessagePartBlock.SubAgentBlock]s into a
+ * single [MessagePartBlock.SubAgentReturnStackBlock] with stacked pixel avatars.
+ * Running or approval-waiting tasks remain standalone capsules.
+ */
+internal fun List<MessagePartBlock>.collapseReturnedSubAgentBlocks(): List<MessagePartBlock> {
+    if (size < 2) return this
+    val out = ArrayList<MessagePartBlock>(size)
+    var index = 0
+    while (index < size) {
+        val current = this[index]
+        if (current is MessagePartBlock.SubAgentBlock && current.step.isReturnedForStackBatch()) {
+            var end = index + 1
+            while (end < size) {
+                val next = this[end]
+                if (next is MessagePartBlock.SubAgentBlock && next.step.isReturnedForStackBatch()) {
+                    end++
+                } else {
+                    break
+                }
+            }
+            if (end - index >= 2) {
+                val batch = subList(index, end).map { (it as MessagePartBlock.SubAgentBlock).step }
+                out.add(MessagePartBlock.SubAgentReturnStackBlock(batch))
+            } else {
+                out.add(current)
+            }
+            index = end
+        } else {
+            out.add(current)
+            index++
+        }
+    }
+    return out
+}
+
+private fun ThinkingStep.SubAgentTaskStep.isReturnedForStackBatch(): Boolean {
+    val state = deriveSubAgentCardState(tools)
+    if (state.isPendingReceipt) return false
+    return state.status != app.amber.feature.subagent.SubAgentRunStatus.RUNNING &&
+        state.status != app.amber.feature.subagent.SubAgentRunStatus.APPROVAL_REQUIRED
 }
 
 /**

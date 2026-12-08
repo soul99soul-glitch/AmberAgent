@@ -214,9 +214,21 @@ val agentRuntimeModule = module {
 
     single<app.amber.feature.chat.impl.ChatSessionResolver> { get<ChatSessionResolverImpl>() }
 
+    single { app.amber.feature.subagent.SubAgentModelPool() }
+    single {
+        app.amber.feature.proactive.ProactivePixelHelperStore(
+            context = get(),
+            appScope = get(),
+        )
+    }
+
     single {
         GenerationSubAgentRunner(
             kernel = get(),
+            modelPool = get(),
+            mainAgentNameProvider = {
+                get<app.amber.feature.prompts.AgentSoulStore>().state.value.displayName
+            },
         )
     }
     single<app.amber.feature.subagent.SubAgentRunner> { get<GenerationSubAgentRunner>() }

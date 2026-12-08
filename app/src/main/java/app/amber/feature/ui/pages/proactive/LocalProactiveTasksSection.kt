@@ -50,6 +50,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
@@ -104,8 +105,10 @@ import app.amber.feature.proactive.heartbeat.formatMinutesAsHHmm
 import app.amber.feature.proactive.heartbeat.parseHHmmToMinutes
 import app.amber.feature.ui.components.ai.pickerModelsByProvider
 import app.amber.feature.ui.components.ui.CardGroup
+import app.amber.feature.ui.components.ui.SubAgentAvatar
 import app.amber.feature.ui.components.ui.Switch
 import app.amber.feature.ui.components.ui.workspaceColors
+import app.amber.feature.subagent.SubAgentRunStatus
 import app.amber.feature.ui.context.LocalNavController
 import app.amber.feature.ui.pages.setting.SettingCardGroup
 import app.amber.feature.ui.pages.setting.SettingSegmentedChoice
@@ -235,10 +238,29 @@ internal fun LocalScheduledTasksSection(
                     }
                     val hasError = !task.lastError.isNullOrBlank()
                     val summaryText = task.lastResultSummary?.takeIf { it.isNotBlank() }
+                    val pixelHelper = task.resolvedPixelHelperName()
+                    LaunchedEffect(task.id, task.pixelHelperName) {
+                        if (task.pixelHelperName.isNullOrBlank()) {
+                            cronManager.ensurePixelHelperAssigned(task.id)
+                        }
+                    }
 
                     item(
                         onClick = { detailTaskId = task.id },
                         modifier = Modifier.settingTwoLine(),
+                        leadingContent = {
+                            SubAgentAvatar(
+                                id = "dq:$pixelHelper|cron:${task.id}",
+                                name = pixelHelper,
+                                avatarSize = 26.dp,
+                                status = if (task.lastStatus == AgentCronTaskStatus.Running) {
+                                    SubAgentRunStatus.RUNNING
+                                } else {
+                                    null
+                                },
+                                showBadgeBackground = true,
+                            )
+                        },
                         headlineContent = {
                             Text(
                                 text = task.title,
@@ -254,6 +276,8 @@ internal fun LocalScheduledTasksSection(
                                     text = buildString {
                                         if (boundBot != null) {
                                             append("${boundBot.avatarEmoji} ${boundBot.name} · ")
+                                        } else {
+                                            append("$pixelHelper · ")
                                         }
                                         append(humanSchedule)
                                         if (statusSuffix != null) {

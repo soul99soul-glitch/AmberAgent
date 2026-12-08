@@ -21,6 +21,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import app.amber.feature.ui.components.ui.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -67,6 +68,7 @@ import app.amber.feature.ui.subagent.AppSubAgentDisplayLocalizer
 import app.amber.core.utils.plus
 import org.koin.androidx.compose.koinViewModel
 import org.koin.compose.koinInject
+import kotlin.uuid.Uuid
 
 @Composable
 fun SettingExperimentalSubAgentPage(
@@ -98,6 +100,15 @@ fun SettingExperimentalSubAgentPage(
     // null sentinel = "follow main assistant"; otherwise pick a specific reasoning level.
     val reasoningOptions: List<ReasoningLevel?> = listOf(null) + ReasoningLevel.entries
     val scope = rememberCoroutineScope()
+
+    fun updateModelPool(transform: (List<Uuid>) -> List<Uuid>) {
+        vm.updateSettings { current ->
+            val runtime = current.agentRuntime
+            current.copy(agentRuntime = runtime.copy(
+                subAgent = runtime.subAgent.copy(modelPool = transform(runtime.subAgent.modelPool)),
+            ))
+        }
+    }
 
     fun update(block: (SubAgentRuntimeSetting) -> SubAgentRuntimeSetting) {
         val nextSubAgent = block(subAgent)
@@ -209,6 +220,38 @@ fun SettingExperimentalSubAgentPage(
                             enabled = subAgent.mode != SubAgentMode.SMART_DYNAMIC,
                         )
                     }
+                }
+            }
+
+            item {
+                ExperimentSectionCard(title = stringResource(R.string.setting_subagent_model_pool_title)) {
+                    ExperimentNote(text = stringResource(R.string.setting_subagent_model_pool_description))
+                    subAgent.modelPool.distinct().forEach { modelId ->
+                        val model = settings.findModelById(modelId)
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                text = model?.let { it.displayName.ifBlank { it.modelId } }
+                                    ?: stringResource(R.string.setting_subagent_model_pool_unavailable),
+                                modifier = Modifier.weight(1f),
+                                style = MaterialTheme.typography.bodyMedium,
+                            )
+                            TextButton(onClick = { updateModelPool { it - modelId } }) {
+                                Text(stringResource(R.string.delete))
+                            }
+                        }
+                    }
+                    ModelSelector(
+                        modelId = null,
+                        providers = settings.providers.filter { it.enabled },
+                        type = ModelType.CHAT,
+                        compact = true,
+                        modifier = Modifier.fillMaxWidth(),
+                        emptyLabel = stringResource(R.string.setting_subagent_model_pool_add),
+                        onSelect = { model -> updateModelPool { (it + model.id).distinct() } },
+                    )
                 }
             }
 

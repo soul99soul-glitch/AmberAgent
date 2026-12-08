@@ -4,17 +4,20 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
 import app.amber.ai.core.MessageRole
 import app.amber.ai.core.Tool
+import app.amber.ai.provider.Model
 import app.amber.ai.ui.ToolApprovalState
 import app.amber.ai.ui.UIMessage
 import app.amber.ai.ui.UIMessagePart
 import app.amber.core.ai.GenerationChunk
 import app.amber.core.ai.GenerationTerminal
 import app.amber.core.ai.GenerationRunSession
+import app.amber.core.ai.ProviderFailureClassifier
 import app.amber.core.ai.toGenerationSettings
 import app.amber.core.ai.RunKernel
 import app.amber.feature.runtime.ToolInvocationContext
 import app.amber.core.settings.Settings
 import app.amber.core.settings.findModelById
+import app.amber.core.settings.findProvider
 import app.amber.core.settings.getCurrentChatModel
 
 interface SubAgentRunner {
@@ -63,6 +66,8 @@ interface SubAgentRunner {
 
 class GenerationSubAgentRunner(
     private val kernel: RunKernel,
+    private val modelPool: SubAgentModelPool = SubAgentModelPool(),
+    private val mainAgentNameProvider: () -> String? = { null },
 ) : SubAgentRunner {
     override suspend fun run(
         settings: Settings,
@@ -85,149 +90,228 @@ class GenerationSubAgentRunner(
         val sessionPolicy = parentPolicy.narrow(
             childPolicy ?: app.amber.feature.runtime.ExecutionPolicy.permissive()
         )
+        val effectiveSystemPrompt = buildChildSystemPrompt(
+            definition = definition,
+            mainAgentName = mainAgentNameProvider(),
+        )
         val isolatedSettings = settings.toIsolatedSubAgentSettings().copy(
-            systemPrompt = definition.systemPrompt,
+            systemPrompt = effectiveSystemPrompt,
             temperature = definition.temperature ?: settings.temperature,
             reasoningLevel = definition.reasoningLevel ?: settings.reasoningLevel,
         )
-        // Per-role model: explicit override → fallback to current chat model.
-        // If the user removed/renamed the configured model after saving the override,
-        // fall through silently rather than failing the run.
-        val model = definition.modelId?.let { settings.findModelById(it) }
+        val poolCandidates = modelPool.candidates(settings)
+        val explicitModelId = definition.modelId
+        val selection = if (explicitModelId == null) modelPool.selectAndReserve(poolCandidates) else null
+        var activeModel = selection?.first?.model
+            ?: explicitModelId?.let(settings::findModelById)
             ?: settings.getCurrentChatModel()
             ?: error("Current chat model is not configured")
-        val generationSettings = isolatedSettings.toGenerationSettings(model)
-        val messages = listOf(UIMessage.user(buildTaskPrompt(definition, task, previousAnswer)))
-        val reportCapture = SubAgentReportCapture()
-        var latest = messages
-        var supervisorDisplayText = ""
-        var generationError: Throwable? = null
+        var activeReservation = selection?.second ?: activeModel.findProvider(settings.providers)?.let { provider ->
+            modelPool.reserve(SubAgentModelPool.Candidate(activeModel.id.toString(), provider.id.toString(), activeModel, provider))
+        }
+        var poolFallbackReason: ProviderFailureClassifier.PoolFallbackReason? = null
+        var poolFallbackFromModel: String? = null
+        var poolFallbackToModel: String? = null
+        var poolFallbackToProvider: String? = null
 
         try {
-            kernel.run(
-                GenerationRunSession(
-                    settings = generationSettings,
-                model = model,
-                messages = messages,
-                memories = emptyList(),
-                tools = tools + reportCapture.tool(),
-                maxSteps = definition.maxTurns,
-                processingStatus = MutableStateFlow("SubAgent ${definition.id}"),
-                autoApproveTools = settings.agentRuntime.autoApproveAllToolCalls,
-                autoApproveHighRiskTools = settings.agentRuntime.autoApproveHighRiskToolCalls,
-                smartRiskReviewEnabled = settings.agentRuntime.smartRiskReviewEnabled,
-                invocationContext = ToolInvocationContext.SubAgent,
-                conversation = null,
-                consumeSteerMessages = consumeSteerMessages,
-                runId = runId,
-                onTerminal = onTerminal,
-                toolLifecycleEvents = events,
-                executionPolicy = sessionPolicy,
-                ),
-            ).collect { chunk ->
-                if (chunk is GenerationChunk.Messages) {
-                    latest = chunk.messages
-                    latest.toLiveParts().also { parts ->
-                        if (parts != liveParts.value) liveParts.value = parts
-                    }
-                    // Stream the assistant's accumulated content to subscribers (UI live view).
-                    // Include reasoning so the user has something to watch during the (often long)
-                    // thinking phase — UIMessage.toText() skips Reasoning parts entirely, which would
-                    // leave the sheet blank for reasoning-heavy models like deepseek-v4-pro.
-                    val assistantContent = latest.lastOrNull { it.role == MessageRole.ASSISTANT }
-                        ?.let(::renderAssistantContentForLive)
-                        .orEmpty()
-                    if (assistantContent != liveText.value) liveText.value = assistantContent
-                }
-            }
-        } catch (error: CancellationException) {
-            throw error
-        } catch (error: Throwable) {
-            generationError = error
-        }
-
-        supervisorDisplayText = renderAssistantTranscriptForDisplay(latest)
-            .ifBlank { liveText.value }
-            .take(definition.outputBudgetChars)
-        if (supervisorDisplayText.isNotBlank()) liveText.value = supervisorDisplayText
-        if (generationError != null) {
-            if (
-                supervisorDisplayText.isBlank() ||
-                !generationError.isRecoverableReportToolArgumentFailure(definition)
-            ) {
-                return SubAgentResult(
-                    status = SubAgentRunStatus.FAILED,
-                    error = generationError.subAgentErrorMessage(),
-                )
-            }
-        }
-
-        latest.pendingApprovalResult()?.let { return it }
-
-        var reportRetryError: Throwable? = null
-        if (!reportCapture.hasReport && generationError == null) {
-            latest = latest + UIMessage.user(
-                """
-                Internal supervisor reminder: call `${SUBAGENT_REPORT_TOOL_NAME}` now with the compact structured result.
-                The report tool is injected directly into this subagent run and may not appear in tools_list/catalog output.
-                Do not repeat the full visible answer; keep any final text short.
-                """.trimIndent()
+            var generationSettings = isolatedSettings.toGenerationSettings(
+                model = activeModel,
+                isolateAgentPersona = true,
             )
-            try {
-                kernel.run(
-                    GenerationRunSession(
-                        settings = generationSettings,
-                    model = model,
-                    messages = latest,
-                    memories = emptyList(),
-                    tools = tools + reportCapture.tool(),
-                    maxSteps = SUBAGENT_REPORT_RETRY_STEPS,
-                    processingStatus = MutableStateFlow("SubAgent ${definition.id} report"),
-                    autoApproveTools = settings.agentRuntime.autoApproveAllToolCalls,
-                    autoApproveHighRiskTools = settings.agentRuntime.autoApproveHighRiskToolCalls,
-                    smartRiskReviewEnabled = settings.agentRuntime.smartRiskReviewEnabled,
-                    invocationContext = ToolInvocationContext.SubAgent,
-                    conversation = null,
-                    consumeSteerMessages = consumeSteerMessages,
-                    runId = runId,
-                    onTerminal = onTerminal,
-                    toolLifecycleEvents = events,
-                    executionPolicy = sessionPolicy,
-                    ),
-                ).collect { chunk ->
-                    if (chunk is GenerationChunk.Messages) {
-                        latest = chunk.messages
-                        latest.toLiveParts().also { parts ->
-                            if (parts != liveParts.value) liveParts.value = parts
+            val messages = listOf(UIMessage.user(buildTaskPrompt(definition, task, previousAnswer)))
+            val reportCapture = SubAgentReportCapture()
+            val childTools = tools.filterNot { it.isMainPersonaTool() } + reportCapture.tool()
+            var latest = messages
+            var workStarted = false
+
+            suspend fun executeAttempt(attemptModel: Model, attemptSettings: app.amber.core.ai.GenerationSettings): Throwable? {
+                return try {
+                    kernel.run(
+                        GenerationRunSession(
+                            settings = attemptSettings,
+                            model = attemptModel,
+                            messages = messages,
+                            memories = emptyList(),
+                            tools = childTools,
+                            maxSteps = definition.maxTurns,
+                            processingStatus = MutableStateFlow("SubAgent ${definition.id}"),
+                            autoApproveTools = settings.agentRuntime.autoApproveAllToolCalls,
+                            autoApproveHighRiskTools = settings.agentRuntime.autoApproveHighRiskToolCalls,
+                            smartRiskReviewEnabled = settings.agentRuntime.smartRiskReviewEnabled,
+                            invocationContext = ToolInvocationContext.SubAgent,
+                            conversation = null,
+                            consumeSteerMessages = {
+                                consumeSteerMessages().also { if (it.isNotEmpty()) workStarted = true }
+                            },
+                            runId = runId,
+                            onTerminal = onTerminal,
+                            toolLifecycleEvents = events,
+                            executionPolicy = sessionPolicy,
+                        ),
+                    ).collect { chunk ->
+                        if (chunk is GenerationChunk.Messages) {
+                            latest = chunk.messages
+                            if (!workStarted) {
+                                workStarted = hasProducedEffectiveAssistantText(latest, messages.size) ||
+                                    latest.drop(messages.size).any { message ->
+                                        message.role == MessageRole.ASSISTANT && message.getTools().isNotEmpty()
+                                    }
+                            }
+                            latest.toLiveParts().also { parts ->
+                                if (parts != liveParts.value) liveParts.value = parts
+                            }
+                            val assistantContent = latest.lastOrNull { it.role == MessageRole.ASSISTANT }
+                                ?.let(::renderAssistantContentForLive)
+                                .orEmpty()
+                            if (assistantContent != liveText.value) liveText.value = assistantContent
                         }
                     }
+                    null
+                } catch (error: CancellationException) {
+                    throw error
+                } catch (error: Throwable) {
+                    error
                 }
-            } catch (error: CancellationException) {
-                throw error
-            } catch (error: Throwable) {
-                reportRetryError = error
             }
-        }
 
-        latest.pendingApprovalResult()?.let { return it }
+            var generationError = executeAttempt(activeModel, generationSettings)
 
-        val finalDisplayText = supervisorDisplayText
-            .ifBlank { renderAssistantTranscriptForDisplay(latest).take(definition.outputBudgetChars) }
-        // Final write to liveText so a sheet opened/refreshed AFTER completion still shows the
-        // human-facing answer. A report-only retry is intentionally not allowed to replace the
-        // user's visible transcript with internal reminder chatter.
-        if (finalDisplayText.isNotBlank()) liveText.value = finalDisplayText
-        latest.toLiveParts().also { parts ->
-            if (parts != liveParts.value) liveParts.value = parts
-        }
-        val result = reportCapture.resultOrFallback(finalDisplayText)
-        val reportError = generationError ?: reportRetryError
-        return if (!reportCapture.hasReport && reportError != null && finalDisplayText.isNotBlank()) {
-            result.copy(
-                risks = result.risks + "Structured subagent report failed; summary was derived from visible text. ${reportError.subAgentErrorMessage()}"
+            // A fresh attempt is safe only before any visible output, tool calls or mailbox input.
+            val reason = ProviderFailureClassifier.fallbackReason(generationError)
+            if (
+                generationError != null &&
+                reason != null &&
+                !workStarted &&
+                !reportCapture.hasReport &&
+                poolCandidates.isNotEmpty()
+            ) {
+                val failedProviderId = activeReservation?.providerId
+                    ?: activeModel.findProvider(settings.providers)?.id?.toString()
+                    ?: ""
+                val swapped = modelPool.selectFallbackAndSwapReservation(
+                    candidates = poolCandidates,
+                    failedModelId = activeModel.id.toString(),
+                    failedApiModelId = activeModel.modelId,
+                    failedProviderId = failedProviderId,
+                    previousReservation = activeReservation,
+                )
+                if (swapped != null) {
+                    poolFallbackReason = reason
+                    poolFallbackFromModel = activeModel.modelId.ifBlank { activeModel.id.toString() }
+                    activeModel = swapped.first.model
+                    activeReservation = swapped.second
+                    poolFallbackToModel = activeModel.modelId.ifBlank { activeModel.id.toString() }
+                    poolFallbackToProvider = swapped.first.providerId
+                    generationSettings = isolatedSettings.toGenerationSettings(
+                        model = activeModel,
+                        isolateAgentPersona = true,
+                    )
+                    latest = messages
+                    liveText.value = ""
+                    liveParts.value = emptyList()
+                    generationError = executeAttempt(activeModel, generationSettings)
+                }
+            }
+
+            var displayReport = decodeSubAgentReportText(renderAssistantTranscriptForDisplay(latest))
+            reportCapture.recoverFromText(displayReport)
+            val supervisorDisplayText = displayReport.displayText
+                .ifBlank { liveText.value }
+                .take(definition.outputBudgetChars)
+            if (supervisorDisplayText.isNotBlank()) liveText.value = supervisorDisplayText
+            if (generationError != null) {
+                if (
+                    supervisorDisplayText.isBlank() ||
+                    !generationError.isRecoverableReportToolArgumentFailure(definition)
+                ) {
+                    return SubAgentResult(
+                        status = SubAgentRunStatus.FAILED,
+                        error = generationError.subAgentErrorMessage(),
+                        poolFallbackReason = poolFallbackReason?.wireValue,
+                        poolFallbackFromModel = poolFallbackFromModel,
+                        poolFallbackToModel = poolFallbackToModel,
+                        poolFallbackToProvider = poolFallbackToProvider,
+                    )
+                }
+            }
+
+            latest.pendingApprovalResult()?.let { return it }
+
+            var reportRetryError: Throwable? = null
+            if (!reportCapture.hasReport && generationError == null) {
+                latest = latest + UIMessage.user(
+                    """
+                    Internal supervisor reminder: call `${SUBAGENT_REPORT_TOOL_NAME}` now with the compact structured result.
+                    The report tool is injected directly into this subagent run and may not appear in tools_list/catalog output.
+                    Do not repeat the full visible answer; keep any final text short.
+                    """.trimIndent()
+                )
+                try {
+                    kernel.run(
+                        GenerationRunSession(
+                            settings = generationSettings,
+                            model = activeModel,
+                            messages = latest,
+                            memories = emptyList(),
+                            tools = childTools,
+                            maxSteps = SUBAGENT_REPORT_RETRY_STEPS,
+                            processingStatus = MutableStateFlow("SubAgent ${definition.id} report"),
+                            autoApproveTools = settings.agentRuntime.autoApproveAllToolCalls,
+                            autoApproveHighRiskTools = settings.agentRuntime.autoApproveHighRiskToolCalls,
+                            smartRiskReviewEnabled = settings.agentRuntime.smartRiskReviewEnabled,
+                            invocationContext = ToolInvocationContext.SubAgent,
+                            conversation = null,
+                            consumeSteerMessages = consumeSteerMessages,
+                            runId = runId,
+                            onTerminal = onTerminal,
+                            toolLifecycleEvents = events,
+                            executionPolicy = sessionPolicy,
+                        ),
+                    ).collect { chunk ->
+                        if (chunk is GenerationChunk.Messages) {
+                            latest = chunk.messages
+                            latest.toLiveParts().also { parts ->
+                                if (parts != liveParts.value) liveParts.value = parts
+                            }
+                        }
+                    }
+                } catch (error: CancellationException) {
+                    throw error
+                } catch (error: Throwable) {
+                    reportRetryError = error
+                }
+                displayReport = decodeSubAgentReportText(renderAssistantTranscriptForDisplay(latest))
+                reportCapture.recoverFromText(displayReport)
+            }
+
+            latest.pendingApprovalResult()?.let { return it }
+
+            val finalDisplayText = if (displayReport.hasReport) {
+                displayReport.displayText.take(definition.outputBudgetChars)
+            } else {
+                supervisorDisplayText.ifBlank { displayReport.displayText.take(definition.outputBudgetChars) }
+            }
+            if (finalDisplayText.isNotBlank()) liveText.value = finalDisplayText
+            latest.toLiveParts().also { parts ->
+                if (parts != liveParts.value) liveParts.value = parts
+            }
+            val baseResult = reportCapture.resultOrFallback(finalDisplayText).copy(
+                poolFallbackReason = poolFallbackReason?.wireValue,
+                poolFallbackFromModel = poolFallbackFromModel,
+                poolFallbackToModel = poolFallbackToModel,
+                poolFallbackToProvider = poolFallbackToProvider,
             )
-        } else {
-            result
+            val reportError = generationError ?: reportRetryError
+            return if (!reportCapture.hasReport && reportError != null && finalDisplayText.isNotBlank()) {
+                baseResult.copy(
+                    risks = baseResult.risks + "Structured subagent report failed; summary was derived from visible text. ${reportError.subAgentErrorMessage()}"
+                )
+            } else {
+                baseResult
+            }
+        } finally {
+            modelPool.release(activeReservation)
         }
     }
 
@@ -250,12 +334,12 @@ class GenerationSubAgentRunner(
      * seconds before producing any visible text).
      */
     private fun renderAssistantContentForLive(message: UIMessage): String {
-        val reasoning = message.parts.filterIsInstance<UIMessagePart.Reasoning>()
+        val reasoning = cleanSubAgentReportText(message.parts.filterIsInstance<UIMessagePart.Reasoning>()
             .joinToString("\n") { it.reasoning }
-            .trim()
-        val text = message.parts.filterIsInstance<UIMessagePart.Text>()
+        ).trim()
+        val text = cleanSubAgentReportText(message.parts.filterIsInstance<UIMessagePart.Text>()
             .joinToString("\n") { it.text }
-            .trim()
+        ).trim()
         if (reasoning.isBlank() && text.isBlank()) return ""
         return buildString {
             if (reasoning.isNotBlank()) {
@@ -286,7 +370,43 @@ class GenerationSubAgentRunner(
     }
 
     private fun Throwable.subAgentErrorMessage(): String =
-        (message ?: javaClass.simpleName).take(300)
+        if (ProviderFailureClassifier.isContentSafetyRejection(this)) {
+            ProviderFailureClassifier.FRIENDLY_CONTENT_SAFETY_MESSAGE
+        } else {
+            cleanSubAgentReportText(message ?: javaClass.simpleName).take(300)
+        }
+
+    companion object {
+        fun buildChildSystemPrompt(
+            definition: SubAgentDefinition,
+            mainAgentName: String? = null,
+        ): String {
+            val assignedNickname = definition.nickname.trim()
+            if (assignedNickname.isEmpty()) {
+                return definition.systemPrompt
+            }
+            val personaPrompt = SubAgentPixelPersonaCatalog.personaPrompt(
+                nickname = assignedNickname,
+                mainAgentName = mainAgentName,
+            )
+            return listOf(personaPrompt, definition.systemPrompt.trim())
+                .filter { it.isNotBlank() }
+                .joinToString("\n\n")
+        }
+
+        internal fun hasProducedEffectiveAssistantText(
+            messages: List<UIMessage>,
+            afterPrefixCount: Int,
+        ): Boolean {
+            val generated = messages.drop(afterPrefixCount.coerceAtMost(messages.size))
+            return generated.any { msg ->
+                msg.role == MessageRole.ASSISTANT && msg.parts.any { part ->
+                    part is UIMessagePart.Text &&
+                        part.text.trim().let { it.isNotEmpty() && !it.startsWith("[engine] provider error:") }
+                }
+            }
+        }
+    }
 
     private fun buildTaskPrompt(definition: SubAgentDefinition, task: SubAgentTaskSpec, previousAnswer: String = ""): String = """
         You are running as subagent `${definition.id}`.
@@ -335,6 +455,9 @@ class GenerationSubAgentRunner(
         """.trimIndent()
     }
 }
+
+internal fun Tool.isMainPersonaTool(): Boolean = name.startsWith("agent_soul_") ||
+    name == "soul_preview" || name == "soul_import" || name == "soul_rollback"
 
 fun Settings.toIsolatedSubAgentSettings(): Settings = copy(
     // Keep the subagent on the same provider/model catalog, but remove every

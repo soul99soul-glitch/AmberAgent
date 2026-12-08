@@ -36,10 +36,16 @@ data class GenerationSettings(
     val memory: MemoryRecallSettings,
     val context: ContextGenerationSettings,
     val specialistBotPrompt: String? = null,
+    /** Structural barrier: subagent turns must never inherit the main agent's intimate AgentSoul persona. */
+    val isolateAgentPersona: Boolean = false,
 )
 
 /** Map only after the caller chooses its model and applies its existing domain overrides. */
-fun Settings.toGenerationSettings(model: Model, specialistBotPrompt: String? = null) = GenerationSettings(
+fun Settings.toGenerationSettings(
+    model: Model,
+    specialistBotPrompt: String? = null,
+    isolateAgentPersona: Boolean = false,
+) = GenerationSettings(
     provider = model.findProvider(providers),
     defaults = resolveSessionDefaults(model),
     temperature = temperature,
@@ -48,8 +54,9 @@ fun Settings.toGenerationSettings(model: Model, specialistBotPrompt: String? = n
     customBodies = customBodies,
     systemPrompt = systemPrompt,
     specialistBotPrompt = specialistBotPrompt,
-    agentSoulMarkdown = agentRuntime.agentSoulMarkdown,
-    enableRecentChatsReference = agentRuntime.enableRecentChatsReference,
+    isolateAgentPersona = isolateAgentPersona,
+    agentSoulMarkdown = if (isolateAgentPersona) "" else agentRuntime.agentSoulMarkdown,
+    enableRecentChatsReference = !isolateAgentPersona && agentRuntime.enableRecentChatsReference,
     generativeUi = agentRuntime.generativeUi,
     streamOutput = streamOutput,
     speculativeToolExecution = agentRuntime.speculativeToolExecution,

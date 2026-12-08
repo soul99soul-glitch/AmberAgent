@@ -1094,6 +1094,10 @@
   <string name="setting_subagent_smart_roles_hidden">Smart mode hides ordinary built-in roles from the main Agent. User-saved custom roles and Council remain available.</string>
   <string name="setting_subagent_section_custom">Custom roles</string>
   <string name="setting_subagent_role_model">Model</string>
+  <string name="setting_subagent_model_pool_title">Subagent model pool</string>
+  <string name="setting_subagent_model_pool_description">Choose models for parallel subagents. Leave empty to use the current chat model.</string>
+  <string name="setting_subagent_model_pool_add">Add model</string>
+  <string name="setting_subagent_model_pool_unavailable">Unavailable model</string>
   <string name="setting_subagent_role_reasoning">Reasoning</string>
   <string name="setting_subagent_role_routing">When to use</string>
   <string name="setting_subagent_role_reset">Reset to defaults</string>

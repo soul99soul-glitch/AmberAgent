@@ -80,6 +80,15 @@ data class ThreadArtifacts(
     val recommendedNextSteps: List<String> = emptyList(),
     val confidence: String = "",
     val error: String = "",
+    val summary: String? = null,
+    @kotlinx.serialization.SerialName("pool_fallback_reason")
+    val poolFallbackReason: String? = null,
+    @kotlinx.serialization.SerialName("pool_fallback_from_model")
+    val poolFallbackFromModel: String? = null,
+    @kotlinx.serialization.SerialName("pool_fallback_to_model")
+    val poolFallbackToModel: String? = null,
+    @kotlinx.serialization.SerialName("pool_fallback_to_provider")
+    val poolFallbackToProvider: String? = null,
 )
 
 /**

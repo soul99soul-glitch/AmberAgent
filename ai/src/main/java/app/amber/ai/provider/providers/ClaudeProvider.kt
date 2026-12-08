@@ -29,6 +29,7 @@ import app.amber.ai.util.json
 import app.amber.ai.util.parseErrorDetail
 import app.amber.ai.util.stringSafe
 import app.amber.ai.util.toHeaders
+import app.amber.ai.util.toProviderHttpException
 import app.amber.ai.provider.providers.openai.withCancellableCall
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -185,6 +186,10 @@ class ClaudeProvider(
             }
 
             override fun onFailure(eventSource: EventSource, t: Throwable?, response: Response?) {
+                if (response != null && !response.isSuccessful) {
+                    close(response.toProviderHttpException(t))
+                    return
+                }
                 var exception = t
 
                 t?.printStackTrace()

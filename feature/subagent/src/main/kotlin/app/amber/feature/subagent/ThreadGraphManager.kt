@@ -60,6 +60,7 @@ class ThreadGraphManager(
         val updatedAtMs: Long,
         val finalAnswer: String = "",
         val resultFinishedAtMs: Long? = null,
+        val reportSummary: String = "",
     )
 
     /** Definition + task restored from a persisted node (followup_task). */
@@ -110,7 +111,7 @@ class ThreadGraphManager(
                 rootRunId = effectiveRootRunId,
                 conversationId = run.parentConversationId.toString(),
                 status = SubAgentRunStatus.RUNNING.name,
-                task = encodeTaskPayload(run.definition, run.task),
+                task = encodeTaskPayload(run),
                 startedAtMs = run.startedAtMs,
                 updatedAtMs = run.updatedAtMs,
             )
@@ -127,38 +128,40 @@ class ThreadGraphManager(
         status: SubAgentRunStatus,
         result: SubAgentResult,
         displayText: String,
-    ) {
-        val node = store.getNode(runId) ?: return // flag flipped mid-run; nothing to persist
+    ): Boolean {
+        val node = store.getNode(runId) ?: return false // flag flipped mid-run; nothing to persist
         val nowMs = Instant.now().toEpochMilli()
-        store.upsertNode(
-            node.copy(
-                status = status.name,
-                updatedAtMs = nowMs,
-            )
-        )
-        if (status.isTerminalThreadStatus()) {
+        val terminal = status.isTerminalThreadStatus()
+        if (terminal) {
             store.upsertResult(
                 ThreadResultRecord(
                     threadId = runId,
                     finalAnswer = displayText,
                     artifactsJson = json.encodeToString(
                         ThreadArtifacts(
+                            summary = result.summary,
                             findings = result.findings,
                             evidence = result.evidence,
                             risks = result.risks,
                             recommendedNextSteps = result.recommendedNextSteps,
                             confidence = result.confidence,
                             error = result.error,
+                            poolFallbackReason = result.poolFallbackReason,
+                            poolFallbackFromModel = result.poolFallbackFromModel,
+                            poolFallbackToModel = result.poolFallbackToModel,
+                            poolFallbackToProvider = result.poolFallbackToProvider,
                         )
                     ),
                     terminalReason = status.name.lowercase(),
                     finishedAtMs = nowMs,
                 )
             )
-            // The consuming turn's result landed: delivered messages are now
-            // durable with the answer that reflects them.
+        }
+        store.upsertNode(node.copy(status = status.name, updatedAtMs = nowMs))
+        if (terminal) {
             store.markDeliveredMessagesPersisted(runId)
         }
+        return terminal
     }
 
     /** Pause (approval wait): persist the node as APPROVAL_REQUIRED, no result. */
@@ -314,17 +317,36 @@ class ThreadGraphManager(
     suspend fun listByRootRun(rootRunId: String): List<ThreadNodeRecord> =
         store.listNodesByRootRun(rootRunId)
 
+    /** Checks queued followups/messages and child descendants before ephemeral transcript cleanup. */
+    suspend fun retentionSignals(threadId: String): Pair<Boolean, Boolean> {
+        val hasQueued = store.listQueuedMessages(threadId).isNotEmpty()
+        val node = store.getNode(threadId)
+        val hasDescendants = node != null && store.listNodesByRootRun(node.rootRunId)
+            .any { it.parentThreadId == threadId }
+        return hasQueued to hasDescendants
+    }
+
     suspend fun getState(threadId: String): ThreadGraphState? {
         val node = store.getNode(threadId) ?: return null
         val status = runCatching { SubAgentRunStatus.valueOf(node.status) }
             .getOrDefault(SubAgentRunStatus.INTERRUPTED)
         val result = store.getResult(threadId)
+        val finalAnswer = cleanSubAgentReportText(result?.finalAnswer.orEmpty())
         return ThreadGraphState(
             status = status,
             startedAtMs = node.startedAtMs,
             updatedAtMs = node.updatedAtMs,
-            finalAnswer = result?.finalAnswer.orEmpty(),
+            finalAnswer = finalAnswer,
             resultFinishedAtMs = result?.finishedAtMs,
+            reportSummary = if (result != null && finalAnswer.isBlank()) {
+                val artifacts = decodeThreadArtifacts(result)
+                formatSubAgentReport(
+                    summary = cleanSubAgentReportText(artifacts.summary.orEmpty()),
+                    findings = artifacts.findings.map(::cleanSubAgentReportText),
+                )
+            } else {
+                ""
+            },
         )
     }
 
@@ -339,41 +361,60 @@ class ThreadGraphManager(
         node: ThreadNodeRecord,
         status: SubAgentRunStatus,
     ): JsonObject? {
-        val (definition, task) = decodeTaskPayload(node.task) ?: (null to null)
+        val payload = decodeTaskPayload(node.task)
+        val definition = payload?.definition
+        val task = payload?.task
         val result = store.getResult(node.threadId)
         return buildJsonObject {
             put("status", status.name.lowercase())
             put("run_id", node.threadId)
             put("subagent_id", definition?.id ?: "unknown")
             put("subagent_name", definition?.name ?: "unknown")
+            definition?.nickname?.takeIf { it.isNotBlank() }?.let {
+                put("nickname", it)
+                put("pixel_nickname", it)
+            }
+            put("execution_mode", (payload?.executionMode ?: SubAgentExecutionMode.DURABLE).name.lowercase())
             put("dynamic", definition?.dynamic == true)
             put("task_objective", task?.objective.orEmpty().take(1_000))
             put("started_at_ms", node.startedAtMs)
             put("updated_at_ms", node.updatedAtMs)
             if (result != null && status.isTerminalThreadStatus()) {
-                val artifacts = runCatching {
-                    json.decodeFromString<ThreadArtifacts>(result.artifactsJson)
-                }.getOrDefault(ThreadArtifacts())
+                val artifacts = decodeThreadArtifacts(result)
                 put(
                     "result",
                     json.encodeToString(
                         SubAgentResult(
                             status = status,
-                            summary = result.finalAnswer,
+                            summary = result.finalAnswer.ifBlank { artifacts.summary.orEmpty() },
                             findings = artifacts.findings,
                             evidence = artifacts.evidence,
                             risks = artifacts.risks,
                             confidence = artifacts.confidence,
                             recommendedNextSteps = artifacts.recommendedNextSteps,
                             error = artifacts.error,
-                        )
+                            poolFallbackReason = artifacts.poolFallbackReason,
+                            poolFallbackFromModel = artifacts.poolFallbackFromModel,
+                            poolFallbackToModel = artifacts.poolFallbackToModel,
+                            poolFallbackToProvider = artifacts.poolFallbackToProvider,
+                        ).withCleanReportFields()
                     )
                 )
             }
         }
     }
 
-    private fun decodeTaskPayload(taskJson: String): Pair<SubAgentDefinition?, SubAgentTaskSpec?>? {
+    private fun decodeThreadArtifacts(result: ThreadResultRecord): ThreadArtifacts =
+        runCatching { json.decodeFromString<ThreadArtifacts>(result.artifactsJson) }
+            .getOrDefault(ThreadArtifacts())
+
+    private data class StoredTaskPayload(
+        val definition: SubAgentDefinition?,
+        val task: SubAgentTaskSpec?,
+        val executionMode: SubAgentExecutionMode?,
+    )
+
+    private fun decodeTaskPayload(taskJson: String): StoredTaskPayload? {
         val taskPayload = runCatching {
             json.parseToJsonElement(taskJson) as? kotlinx.serialization.json.JsonObject
         }.getOrNull() ?: return null
@@ -381,7 +422,10 @@ class ThreadGraphManager(
             ?.let { runCatching { json.decodeFromString<SubAgentDefinition>(it.toString()) }.getOrNull() }
         val task = taskPayload["task"]
             ?.let { runCatching { json.decodeFromString<SubAgentTaskSpec>(it.toString()) }.getOrNull() }
-        return definition to task
+        val mode = runCatching {
+            taskPayload["execution_mode"]?.let { json.decodeFromJsonElement(SubAgentExecutionMode.serializer(), it) }
+        }.getOrNull()
+        return StoredTaskPayload(definition, task, mode)
     }
 
     private suspend fun markInterrupted(threadId: String, node: ThreadNodeRecord): SubAgentRunStatus {
@@ -415,10 +459,11 @@ class ThreadGraphManager(
         }
     }
 
-    private fun encodeTaskPayload(definition: SubAgentDefinition, task: SubAgentTaskSpec): String =
+    private fun encodeTaskPayload(run: SubAgentRun): String =
         buildJsonObject {
-            put("definition", json.encodeToJsonElement(SubAgentDefinition.serializer(), definition))
-            put("task", json.encodeToJsonElement(SubAgentTaskSpec.serializer(), task))
+            put("definition", json.encodeToJsonElement(SubAgentDefinition.serializer(), run.definition))
+            put("task", json.encodeToJsonElement(SubAgentTaskSpec.serializer(), run.task))
+            put("execution_mode", json.encodeToJsonElement(SubAgentExecutionMode.serializer(), run.executionMode))
         }.toString()
 
     private fun SubAgentRunStatus.isTerminalThreadStatus(): Boolean = when (this) {

@@ -93,6 +93,7 @@ internal fun List<UIMessagePart>.hasVisibleChatMessageContent(
         when (block) {
             is MessagePartBlock.ThinkingBlock -> block.steps.any { it !is ThinkingStep.ReasoningStep }
             is MessagePartBlock.SubAgentBlock,
+            is MessagePartBlock.SubAgentReturnStackBlock,
             is MessagePartBlock.CouncilBlock,
             is MessagePartBlock.ProcessScreenshotsBlock -> true
             is MessagePartBlock.ContentBlock -> when (val part = block.part) {

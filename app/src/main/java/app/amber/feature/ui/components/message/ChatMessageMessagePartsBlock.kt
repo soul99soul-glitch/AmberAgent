@@ -1053,6 +1053,14 @@ internal fun MessagePartsBlock(
                 )
             }
 
+            is MessagePartBlock.SubAgentReturnStackBlock -> key(
+                "subagent-stack-${block.steps.joinToString("-") { it.runId }}"
+            ) {
+                SubAgentReturnStackCapsule(
+                    steps = block.steps,
+                )
+            }
+
             is MessagePartBlock.CouncilBlock -> key("council-${block.step.runId}") {
                 CouncilTaskStepView(
                     step = block.step,

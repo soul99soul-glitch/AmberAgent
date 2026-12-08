@@ -49,7 +49,7 @@ class SubAgentReportCapture {
         needsApproval = false,
         allowsAutoApproval = true,
         execute = execute@{ input ->
-            val result = input.toSubAgentResult()
+            val result = input.toSubAgentResult().withCleanReportFields()
             if (result.summary.isBlank() && result.findings.isEmpty()) {
                 return@execute listOf(
                     UIMessagePart.Text(
@@ -76,6 +76,15 @@ class SubAgentReportCapture {
             )
         }
     )
+
+    internal fun recoverFromText(report: DecodedSubAgentReportText) {
+        if (hasReport || !report.hasReport) return
+        latest = SubAgentResult(
+            status = SubAgentRunStatus.COMPLETED,
+            summary = report.summary.bounded(SUMMARY_MAX_CHARS),
+            findings = report.findings.take(LIST_MAX_ITEMS).map { it.bounded(LIST_ITEM_MAX_CHARS) },
+        )
+    }
 
     fun resultOrFallback(displayText: String): SubAgentResult =
         latest ?: SubAgentResult(

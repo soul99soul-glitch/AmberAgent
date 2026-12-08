@@ -101,6 +101,11 @@ class SubAgentTools(
                 } else {
                     appendLine("You can delegate bounded subtasks to specialist subagents. Each subagent runs depth-1, with its own tool allowlist (and possibly its own model). Use them when a task is complex, clearly bounded, and benefits from isolation, a different model, or parallel viewpoints. Simple linear tasks must stay in the main agent.")
                     appendLine()
+                    appendLine("Personal Agent 子代理派发护栏：")
+                    appendLine("- 日常寒暄、单步查询或简单任务直接在前台完成，不要拆子代理。")
+                    appendLine("- 并发扇出默认控制在 2–4 个精兵；短平快只读调研/核查优先使用 execution_mode=\"ephemeral\"（完成后自动收口临时记录），需多轮互动、长报告或用户拍板时使用 execution_mode=\"durable\"。")
+                    appendLine("- 收到全部子代理回报后，由主 Agent 用自身人设口吻融合成一段自然、连贯的总结汇报给用户，避免机械复述内部路径或原始元数据。")
+                    appendLine()
                     appendLine("To delegate: call subagent_start(subagent_id, task={objective, output_format, tools_and_sources, boundaries, context}). Run multiple in parallel by issuing back-to-back subagent_start calls before any subagent_wait. The user can watch the subagent's live Markdown panel; subagent_wait/read returns a compact structured result for you to synthesize.")
                     appendLine("To dynamically create a temporary role: call subagent_start(custom_subagent={name, description, system_prompt, tool_profile}, task={...}) and omit subagent_id entirely. custom_subagent.name may be Chinese or English; if omitted, the app assigns a stable display name. Broad names are rejected outside smart dynamic mode. Do not use placeholder ids like \"custom\" or \"dynamic\". For pure creative/internal tasks, set tool_profile=\"none\".")
                     appendLine("display_title is only the tool chip title; do not use it as the subagent name. Put a wanted role display name in custom_subagent.name.")
@@ -156,6 +161,22 @@ class SubAgentTools(
             InputSchema.Obj(
                 properties = buildJsonObject {
                     put("subagent_id", stringProp("Roster subagent id. Omit this when using custom_subagent; passing both is invalid. In smart dynamic mode ordinary built-ins are disabled; use custom_subagent instead. Do not pass placeholder ids like \"custom\" or \"dynamic\". For terminal scenarios, call the underlying tools directly instead of dispatching a subagent."))
+                    put("execution_mode", buildJsonObject {
+                        put("type", "string")
+                        put("enum", buildJsonArray {
+                            add("ephemeral")
+                            add("durable")
+                        })
+                        put("description", "Use \"ephemeral\" for a one-shot read-only check so temporary transcripts clean up safely after durable reporting, or \"durable\" when the user may need the full transcript, decision checkpoint, or follow-up turns.")
+                    })
+                    put("checkpoint_policy", buildJsonObject {
+                        put("type", "string")
+                        put("enum", buildJsonArray {
+                            add("none")
+                            add("pause_for_decision")
+                        })
+                        put("description", "Optional. \"none\" runs end-to-end; \"pause_for_decision\" pauses at a decision boundary and always forces durable mode.")
+                    })
                     put("custom_subagent", buildJsonObject {
                         put("type", "object")
                         put("description", "Narrow dynamic subagent definition. name, description, and system_prompt are recommended, not strict: missing/generic names are replaced, and missing boundaries/report instructions are appended.")

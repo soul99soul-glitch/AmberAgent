@@ -63,6 +63,8 @@ import com.composables.icons.lucide.WandSparkles
 import app.amber.feature.modelcouncil.ModelCouncilManager
 import app.amber.feature.modelcouncil.ModelCouncilRolePresets
 import app.amber.feature.subagent.SubAgentManager
+import app.amber.feature.subagent.cleanSubAgentReportText
+import app.amber.feature.subagent.formatSubAgentReport
 import app.amber.feature.subagent.readSubAgentDisplayTextFromTranscript
 import app.amber.feature.ui.components.richtext.MarkdownBlock
 import app.amber.feature.ui.components.ui.workspaceColors
@@ -817,16 +819,22 @@ internal fun readCouncilTranscriptPayloads(
 internal fun extractFinalSubAgentText(tools: List<UIMessagePart.Tool>): String {
     for (tool in tools.asReversed()) {
         val parsed = tool.cachedOutputJsonObject() ?: continue
-        val resultStr = (parsed["result"] as? JsonPrimitive)?.contentOrNull
-        val nestedSummary = resultStr?.let { rs ->
-            runCatching {
-                ((JsonInstant.parseToJsonElement(rs) as? JsonObject)?.get("summary")
-                    as? JsonPrimitive)?.contentOrNull
-            }.getOrNull()
+        val displayText = (parsed["display_text"] as? JsonPrimitive)?.contentOrNull
+            ?.let(::cleanSubAgentReportText)
+        if (!displayText.isNullOrBlank()) return displayText
+
+        val resultField = parsed["result"]
+        val result = resultField as? JsonObject ?: (resultField as? JsonPrimitive)?.contentOrNull?.let {
+            runCatching { JsonInstant.parseToJsonElement(it) as? JsonObject }.getOrNull()
         }
-        val summary = nestedSummary
-            ?: (parsed["summary"] as? JsonPrimitive)?.contentOrNull
-        if (!summary.isNullOrBlank()) return summary
+        val report = result ?: parsed
+        val summary = (report["summary"] as? JsonPrimitive)?.contentOrNull
+            ?: (parsed["summary"] as? JsonPrimitive)?.contentOrNull.orEmpty()
+        val findings = (report["findings"] as? JsonArray).orEmpty().mapNotNull {
+            (it as? JsonPrimitive)?.contentOrNull?.let(::cleanSubAgentReportText)
+        }
+        val text = formatSubAgentReport(cleanSubAgentReportText(summary), findings)
+        if (text.isNotBlank()) return text
     }
     return ""
 }

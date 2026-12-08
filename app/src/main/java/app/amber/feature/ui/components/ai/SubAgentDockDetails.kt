@@ -17,6 +17,7 @@ import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.mapLatest
+import app.amber.feature.subagent.cleanSubAgentReportText
 import kotlinx.coroutines.flow.sample
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -208,15 +209,12 @@ internal fun buildDockDetails(
         ?.finalAnswer.orEmpty()
     val structuredOutput = result?.toStructuredOutput().orEmpty()
     val output = if (active) {
-        liveText
+        cleanSubAgentReportText(liveText)
     } else {
         // A terminal run's displayText is the full assistant transcript, while liveText is only
         // the latest streaming assistant message. Prefer the terminal/full sources first.
-        liveRun?.displayText.orEmpty()
-            .ifBlank { transcript.currentOutput }
-            .ifBlank { liveText }
-            .ifBlank { structuredOutput }
-            .ifBlank { persistedFinalAnswer }
+        sequenceOf(liveRun?.displayText.orEmpty(), transcript.currentOutput, liveText, structuredOutput, persistedFinalAnswer)
+            .map(::cleanSubAgentReportText).firstOrNull { it.isNotBlank() }.orEmpty()
     }
     val resultStages = result?.let(::resultStages)
         ?: summary?.let { listOf(SubAgentDockStage(SubAgentDockStageKind.RESULT, text = boundedStageText(it))) }
@@ -236,7 +234,9 @@ internal fun buildDockDetails(
     val stages = limitDockStages(
         (transcript.previousStages + liveStages + resultStages + errorStages)
             // Raw tool/reasoning entries must not evict readable progress from the recent window.
-            .filter { it.kind != SubAgentDockStageKind.TOOL && it.kind != SubAgentDockStageKind.REASONING }
+            .filter {
+                it.text.isNotBlank() && it.kind != SubAgentDockStageKind.TOOL && it.kind != SubAgentDockStageKind.REASONING
+            }
             .deduplicateStages(),
     )
     return SubAgentDockDetails(
@@ -244,7 +244,7 @@ internal fun buildDockDetails(
         summary = summary,
         stages = stages,
         output = output,
-        previousOutput = followupSeed ?: transcript.previousOutput,
+        previousOutput = (followupSeed ?: transcript.previousOutput)?.let(::cleanSubAgentReportText),
         available = true,
     )
 }
@@ -362,7 +362,7 @@ private fun limitDockStages(stages: List<SubAgentDockStage>): List<SubAgentDockS
 }
 
 private fun boundedStageText(value: String): String {
-    val trimmed = value.trim()
+    val trimmed = cleanSubAgentReportText(value).trim()
     val prefix = trimmed.take(MAX_STAGE_TEXT_CHARS * 3)
     val normalized = prefix.replace(Regex("\\s+"), " ")
     return if (normalized.length <= MAX_STAGE_TEXT_CHARS && trimmed.length <= prefix.length) {
@@ -374,7 +374,7 @@ private fun boundedStageText(value: String): String {
 
 private fun boundedObjective(value: String): String = value.trim().take(MAX_OBJECTIVE_CHARS)
 
-private fun boundedSummary(value: String): String = value.trim().take(MAX_SUMMARY_CHARS)
+private fun boundedSummary(value: String): String = cleanSubAgentReportText(value).trim().take(MAX_SUMMARY_CHARS)
 
 internal fun AgentTaskSnapshot.matchesDockRunKey(key: SubAgentDockRunKey): Boolean =
     type == "subagent" && taskId == key.taskId && createdAtMs == key.createdAtMs

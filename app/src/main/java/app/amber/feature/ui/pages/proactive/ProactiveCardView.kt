@@ -24,6 +24,8 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -46,6 +48,9 @@ import app.amber.feature.macgateway.CloudProactiveRepository
 import app.amber.feature.macgateway.ProactiveCard
 import app.amber.feature.macgateway.ProactiveDetailRequest
 import app.amber.feature.macgateway.ProactiveFeedbackAction
+import app.amber.feature.proactive.ProactivePixelHelperStore
+import app.amber.feature.subagent.SubAgentPixelSpriteCatalog
+import app.amber.feature.ui.components.ui.SubAgentAvatar
 import app.amber.feature.ui.pages.chat.LocalChatTheme
 import app.amber.feature.ui.theme.LocalAmberTokens
 import com.composables.icons.lucide.CircleAlert
@@ -278,6 +283,22 @@ fun ProactiveCardView(
     val tokens = LocalAmberTokens.current
     val scheme = MaterialTheme.colorScheme
     val scope = rememberCoroutineScope()
+    val helperStore = remember {
+        GlobalContext.getOrNull()?.getOrNull<ProactivePixelHelperStore>()
+    }
+    val helperBindingKey = remember(card.meta.topicKey, card.meta.category, card.meta.title, card.signalId) {
+        ProactivePixelHelperStore.bindingKeyForCard(card)
+    }
+    val helperBindings by (helperStore?.bindings?.collectAsState() ?: remember { mutableStateOf(emptyMap()) })
+    LaunchedEffect(helperStore, helperBindingKey) {
+        if (helperStore != null && helperStore.existingBinding(helperBindingKey) == null) {
+            helperStore.ensureBinding(helperBindingKey)
+        }
+    }
+    val pixelHelperName = remember(helperBindings, helperBindingKey) {
+        helperBindings[helperBindingKey.trim().lowercase()]?.takeIf { it.isNotBlank() }
+            ?: SubAgentPixelSpriteCatalog.spriteName("proactive:$helperBindingKey")
+    }
 
     var pendingAction by remember(card.eventId) { mutableStateOf<ProactiveCardActionKind?>(null) }
     var lastOutcome by remember(card.eventId) { mutableStateOf<ProactiveCardActionOutcome?>(null) }
@@ -383,13 +404,13 @@ fun ProactiveCardView(
                             horizontalArrangement = Arrangement.spacedBy(4.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            Icon(
-                                imageVector = Lucide.Sparkles,
-                                contentDescription = null,
-                                modifier = Modifier.size(12.dp),
+                            SubAgentAvatar(
+                                id = "dq:$pixelHelperName|$helperBindingKey",
+                                name = pixelHelperName,
+                                avatarSize = 16.dp,
                             )
                             Text(
-                                text = sourceBadgeText,
+                                text = "$pixelHelperName · $sourceBadgeText",
                                 style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Medium),
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
