@@ -87,6 +87,10 @@ internal object PersonaAvatarFrame0Cache {
         entries[AvatarFrame0CacheKey(filePath, updatedAtEpochMs, targetPx)] = bitmap
     }
 
+    fun trimMemory() = synchronized(lock) {
+        entries.clear()
+    }
+
     fun clearForTest() = synchronized(lock) {
         entries.clear()
     }
@@ -173,7 +177,7 @@ internal fun PersonaSlotMediaView(
 }
 
 @Composable
-private fun isAvatarPlaybackAllowed(): Boolean {
+internal fun isAvatarPlaybackAllowed(): Boolean {
     val context = LocalContext.current
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     val windowFocused = LocalWindowInfo.current.isWindowFocused

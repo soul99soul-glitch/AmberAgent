@@ -293,6 +293,7 @@ class ChatGenerationRoundEngine(
             }
             val chunks = attempts.stream(providerMessages, attemptParams, kind)
             val accumulator = MessageStreamAccumulator(attemptBaseMessages, model)
+            val toolsByName = if (speculativeRunner != null) tools.associateBy { it.name } else emptyMap()
             var lastFlushAt = 0L
             chunks.collect { chunk ->
                 accumulator.append(chunk)
@@ -301,7 +302,7 @@ class ChatGenerationRoundEngine(
                     messages = accumulator.snapshot()
                     speculativeRunner?.observe(
                         messages.lastOrNull()?.getTools().orEmpty(),
-                        tools.associateBy { it.name }
+                        toolsByName,
                     )
                     onUpdateMessages(GenerationUpdate.streamingTail(messages))
                     lastFlushAt = now
@@ -310,7 +311,7 @@ class ChatGenerationRoundEngine(
             messages = accumulator.snapshot()
             speculativeRunner?.observe(
                 messages.lastOrNull()?.getTools().orEmpty(),
-                tools.associateBy { it.name }
+                toolsByName,
             )
         }
 

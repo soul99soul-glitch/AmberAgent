@@ -288,6 +288,9 @@ class FilesManager(
 
     @OptIn(ExperimentalEncodingApi::class)
     suspend fun convertBase64ImagePartToLocalFile(message: UIMessage): UIMessage {
+        if (message.parts.none { it is UIMessagePart.Image && it.url.startsWith("data:image") }) {
+            return message
+        }
         val expectedRestoreEpoch = currentCoroutineContext()[SyncRestoreWriteEpoch]?.value
         return withContext(Dispatchers.IO) {
             message.copy(
@@ -295,7 +298,7 @@ class FilesManager(
                     when (part) {
                         is UIMessagePart.Image -> {
                             if (part.url.startsWith("data:image")) {
-                                val sourceByteArray = Base64.decode(part.url.substringAfter("base64,").toByteArray())
+                                val sourceByteArray = Base64.decode(part.url.substringAfter("base64,"))
                                 val bitmap = BitmapFactory.decodeByteArray(sourceByteArray, 0, sourceByteArray.size)
                                 if (bitmap == null) {
                                     Log.w(
@@ -304,7 +307,11 @@ class FilesManager(
                                     )
                                     return@map part
                                 }
-                                val byteArray = bitmap.compressToPng()
+                                val byteArray = try {
+                                    bitmap.compressToPng()
+                                } finally {
+                                    bitmap.recycle()
+                                }
                                 val urls = createChatFilesByByteArrays(
                                     byteArrays = listOf(byteArray),
                                     expectedRestoreEpoch = expectedRestoreEpoch,

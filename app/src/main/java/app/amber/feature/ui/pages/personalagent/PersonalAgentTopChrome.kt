@@ -61,7 +61,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
@@ -655,27 +655,34 @@ private fun TopRightDynamicGlassButton(
             .size(TopBarCircleButtonSize)
             .testTag("personal-agent-dynamic-slot")
             .amberGlass(CircleShape, AmberGlassRole.Control, highlighted = slot.showBreathingRing)
-            .drawWithContent {
-                drawContent()
-                if (breathingAlpha != null) {
-                    val strokePx = 1.5.dp.toPx()
-                    drawCircle(
-                        color = ringAccent.copy(alpha = breathingAlpha.value),
-                        radius = (size.minDimension - strokePx) * 0.5f,
-                        style = Stroke(width = strokePx),
-                    )
-                } else if (remoteSweepAngle != null) {
-                    val strokePx = 1.5.dp.toPx()
-                    val inset = strokePx * 0.5f
-                    drawArc(
-                        color = ringAccent.copy(alpha = 0.82f),
-                        startAngle = remoteSweepAngle.value - 90f,
-                        sweepAngle = 110f,
-                        useCenter = false,
-                        topLeft = Offset(inset, inset),
-                        size = Size(size.width - strokePx, size.height - strokePx),
-                        style = Stroke(width = strokePx, cap = StrokeCap.Round),
-                    )
+            .drawWithCache {
+                val strokePx = 1.5.dp.toPx()
+                val inset = strokePx * 0.5f
+                val circleRadius = (size.minDimension - strokePx) * 0.5f
+                val circleStroke = Stroke(width = strokePx)
+                val arcStroke = Stroke(width = strokePx, cap = StrokeCap.Round)
+                val arcTopLeft = Offset(inset, inset)
+                val arcSize = Size(size.width - strokePx, size.height - strokePx)
+                val arcColor = ringAccent.copy(alpha = 0.82f)
+                onDrawWithContent {
+                    drawContent()
+                    if (breathingAlpha != null) {
+                        drawCircle(
+                            color = ringAccent.copy(alpha = breathingAlpha.value),
+                            radius = circleRadius,
+                            style = circleStroke,
+                        )
+                    } else if (remoteSweepAngle != null) {
+                        drawArc(
+                            color = arcColor,
+                            startAngle = remoteSweepAngle.value - 90f,
+                            sweepAngle = 110f,
+                            useCenter = false,
+                            topLeft = arcTopLeft,
+                            size = arcSize,
+                            style = arcStroke,
+                        )
+                    }
                 }
             }
             .then(
@@ -745,14 +752,18 @@ private fun SpecialistBotTopMedallion(
             .then(
                 if (pulseAlphaState != null) {
                     val ringAccent = tokens.accent
-                    Modifier.drawWithContent {
-                        drawContent()
+                    Modifier.drawWithCache {
                         val strokePx = 2.dp.toPx()
-                        drawCircle(
-                            color = ringAccent.copy(alpha = pulseAlphaState.value),
-                            radius = (size.minDimension - strokePx) * 0.5f,
-                            style = Stroke(width = strokePx),
-                        )
+                        val radius = (size.minDimension - strokePx) * 0.5f
+                        val ringStroke = Stroke(width = strokePx)
+                        onDrawWithContent {
+                            drawContent()
+                            drawCircle(
+                                color = ringAccent.copy(alpha = pulseAlphaState.value),
+                                radius = radius,
+                                style = ringStroke,
+                            )
+                        }
                     }
                 } else {
                     Modifier

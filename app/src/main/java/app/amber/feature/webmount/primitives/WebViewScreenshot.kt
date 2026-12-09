@@ -45,15 +45,19 @@ object WebViewScreenshot {
             if (fullPage) captureFullPage(handle) else captureViewport(handle)
         } ?: return Result.Failed("screenshot timed out after ${timeoutMs}ms")
 
-        val bytes = encode(bitmap, format, quality)
-        val base64 = Base64.encodeToString(bytes, Base64.NO_WRAP)
-        return Result.Success(
-            base64 = base64,
-            width = bitmap.width,
-            height = bitmap.height,
-            format = format.wireName,
-            sizeBytes = bytes.size,
-        ).also { bitmap.recycle() }
+        return try {
+            val bytes = encode(bitmap, format, quality)
+            val base64 = Base64.encodeToString(bytes, Base64.NO_WRAP)
+            Result.Success(
+                base64 = base64,
+                width = bitmap.width,
+                height = bitmap.height,
+                format = format.wireName,
+                sizeBytes = bytes.size,
+            )
+        } finally {
+            if (!bitmap.isRecycled) bitmap.recycle()
+        }
     }
 
     suspend fun captureRegion(
@@ -74,15 +78,19 @@ object WebViewScreenshot {
             return Result.Failed(error.message ?: "region screenshot failed")
         }
 
-        val bytes = encode(bitmap, format, quality)
-        val base64 = Base64.encodeToString(bytes, Base64.NO_WRAP)
-        return Result.Success(
-            base64 = base64,
-            width = bitmap.width,
-            height = bitmap.height,
-            format = format.wireName,
-            sizeBytes = bytes.size,
-        ).also { bitmap.recycle() }
+        return try {
+            val bytes = encode(bitmap, format, quality)
+            val base64 = Base64.encodeToString(bytes, Base64.NO_WRAP)
+            Result.Success(
+                base64 = base64,
+                width = bitmap.width,
+                height = bitmap.height,
+                format = format.wireName,
+                sizeBytes = bytes.size,
+            )
+        } finally {
+            if (!bitmap.isRecycled) bitmap.recycle()
+        }
     }
 
     // ----------------------------------------------------------- viewport
@@ -108,15 +116,25 @@ object WebViewScreenshot {
         val captureBounds = captureBounds(region, viewportWidth, viewportHeight, paddingPx)
             ?: error("region is outside the visible viewport; scroll the target into view or pass a visible region")
         val viewport = drawViewportBitmap(webView, viewportWidth, viewportHeight)
-        val cropped = Bitmap.createBitmap(
-            viewport,
-            captureBounds.x,
-            captureBounds.y,
-            captureBounds.width,
-            captureBounds.height,
-        )
-        viewport.recycle()
-        scaleDown(cropped, maxEdge.coerceAtLeast(64))
+        val cropped = try {
+            Bitmap.createBitmap(
+                viewport,
+                captureBounds.x,
+                captureBounds.y,
+                captureBounds.width,
+                captureBounds.height,
+            )
+        } catch (error: Throwable) {
+            viewport.recycle()
+            throw error
+        }
+        if (cropped !== viewport) viewport.recycle()
+        try {
+            scaleDown(cropped, maxEdge.coerceAtLeast(64))
+        } catch (error: Throwable) {
+            if (!cropped.isRecycled) cropped.recycle()
+            throw error
+        }
     }
 
     // ---------------------------------------------------------- full page
@@ -146,17 +164,23 @@ object WebViewScreenshot {
                 // headers, intersection observers).
                 awaitFrameSettle(webView)
                 val sliceBitmap = drawViewportBitmap(webView, viewportW, viewportH)
-                canvas.save()
-                canvas.translate(0f, offset.toFloat())
-                canvas.drawBitmap(sliceBitmap, 0f, 0f, null)
-                canvas.restore()
-                sliceBitmap.recycle()
+                try {
+                    canvas.save()
+                    canvas.translate(0f, offset.toFloat())
+                    canvas.drawBitmap(sliceBitmap, 0f, 0f, null)
+                    canvas.restore()
+                } finally {
+                    if (!sliceBitmap.isRecycled) sliceBitmap.recycle()
+                }
                 offset += sliceHeight
             }
+            target
+        } catch (error: Throwable) {
+            if (!target.isRecycled) target.recycle()
+            throw error
         } finally {
             webView.scrollTo(0, originalScrollY)
         }
-        target
     }
 
     private fun drawViewportBitmap(webView: WebView, w: Int, h: Int): Bitmap {
@@ -229,7 +253,9 @@ object WebViewScreenshot {
         val targetW = (bitmap.width * scale).toInt().coerceAtLeast(1)
         val targetH = (bitmap.height * scale).toInt().coerceAtLeast(1)
         val scaled = Bitmap.createScaledBitmap(bitmap, targetW, targetH, true)
-        bitmap.recycle()
+        if (scaled !== bitmap && !bitmap.isRecycled) {
+            bitmap.recycle()
+        }
         return scaled
     }
 

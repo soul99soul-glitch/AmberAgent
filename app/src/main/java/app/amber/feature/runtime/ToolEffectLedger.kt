@@ -212,54 +212,64 @@ class RoomToolEffectLedger(
     ): ToolEffect = withDurableWrite {
         val argsDigest = argsDigest(input)
         val rows = dao.getByToolCallId(toolCallId)
-        // Protocol-mismatch fail-closed check: any row already bound to this
-        // (runId, toolCallId) with a DIFFERENT toolName or args digest means
-        // the provider re-emitted a callId with different contents. Never
-        // reuse the old binding and never mint a sibling row — two effects
-        // for one call would make the approval binding and the duplicate
-        // guard ambiguous. The kernel answers the call with a structured
-        // failure output instead of executing it.
-        rows.firstOrNull {
-            it.runId == runId && (it.toolName != toolName || it.argsDigest != argsDigest)
-        }?.let { throw protocolMismatch(runId, toolCallId, toolName, argsDigest, it) }
-        // Same run, already FINISHED with the same tool + args (the model
-        // re-emitted a call whose execution is already on the ledger): return
-        // the finished effect instead of minting a second PREPARED row. The
-        // digest match is what the duplicate-tool-call guard keys on, so the
-        // re-emission is skipped by signature and the effect is never
-        // re-executed; markStarted also refuses to rewrite a FINISHED row.
-        rows.firstOrNull {
-            it.runId == runId &&
-                it.status == ToolEffectStatus.FINISHED.name &&
-                it.toolName == toolName &&
-                it.argsDigest == argsDigest
-        }?.let { return@withDurableWrite ToolEffect.from(it) }
-        // Same run: the previous prepare (approval round) is reused.
-        rows.filter { it.isReusable() }
-            .firstOrNull {
-                it.runId == runId && it.toolName == toolName && it.argsDigest == argsDigest
-            }
-            ?.let { return@withDurableWrite ToolEffect.from(it) }
-        // Same conversation, earlier run (crash then resume with a new runId):
-        // rebind the effect to the current run instead of duplicating it.
-        val conversationId = runTerminalDao.getByRunId(runId)?.conversationId
-        if (conversationId != null) {
-            val sameConversation = dao.listByConversation(conversationId)
-                .filter { it.toolCallId == toolCallId && it.isReusable() }
-            // A reusable row bound to different contents is the same protocol
-            // violation as above: a crash resume must not execute new args
-            // against the old approval binding.
-            sameConversation.firstOrNull { it.toolName != toolName || it.argsDigest != argsDigest }
-                ?.let { throw protocolMismatch(runId, toolCallId, toolName, argsDigest, it) }
-            sameConversation.firstOrNull()?.let {
-                val rebound = it.copy(
-                    runId = runId,
-                    turnId = turnId,
-                    messagePersistenceCursor = messagePersistenceCursor,
-                    updatedAtMs = now(),
-                )
-                dao.upsert(rebound)
-                return@withDurableWrite ToolEffect.from(rebound)
+        if (rows.isNotEmpty()) {
+            // Protocol-mismatch fail-closed check: any row already bound to this
+            // (runId, toolCallId) with a DIFFERENT toolName or args digest means
+            // the provider re-emitted a callId with different contents. Never
+            // reuse the old binding and never mint a sibling row — two effects
+            // for one call would make the approval binding and the duplicate
+            // guard ambiguous. The kernel answers the call with a structured
+            // failure output instead of executing it.
+            rows.firstOrNull {
+                it.runId == runId && (it.toolName != toolName || it.argsDigest != argsDigest)
+            }?.let { throw protocolMismatch(runId, toolCallId, toolName, argsDigest, it) }
+            // Same run, already FINISHED with the same tool + args (the model
+            // re-emitted a call whose execution is already on the ledger): return
+            // the finished effect instead of minting a second PREPARED row. The
+            // digest match is what the duplicate-tool-call guard keys on, so the
+            // re-emission is skipped by signature and the effect is never
+            // re-executed; markStarted also refuses to rewrite a FINISHED row.
+            rows.firstOrNull {
+                it.runId == runId &&
+                    it.status == ToolEffectStatus.FINISHED.name &&
+                    it.toolName == toolName &&
+                    it.argsDigest == argsDigest
+            }?.let { return@withDurableWrite ToolEffect.from(it) }
+            // Same run: the previous prepare (approval round) is reused.
+            rows.firstOrNull {
+                it.isReusable() && it.runId == runId && it.toolName == toolName && it.argsDigest == argsDigest
+            }?.let { return@withDurableWrite ToolEffect.from(it) }
+            // Same conversation, earlier run (crash then resume with a new runId):
+            // filter the already-fetched rows for this toolCallId instead of scanning
+            // the entire conversation ledger via listByConversation().
+            val reusableOtherRuns = rows.filter { it.runId != runId && it.isReusable() }
+            if (reusableOtherRuns.isNotEmpty()) {
+                val conversationId = runTerminalDao.getByRunId(runId)?.conversationId
+                if (conversationId != null) {
+                    val runConversationCache = HashMap<String, String?>(reusableOtherRuns.size)
+                    val sameConversation = reusableOtherRuns.filter { candidate ->
+                        val candidateRunId = candidate.runId ?: return@filter false
+                        val candidateConvId = runConversationCache.getOrPut(candidateRunId) {
+                            runTerminalDao.getByRunId(candidateRunId)?.conversationId
+                        }
+                        candidateConvId == conversationId
+                    }
+                    // A reusable row bound to different contents is the same protocol
+                    // violation as above: a crash resume must not execute new args
+                    // against the old approval binding.
+                    sameConversation.firstOrNull { it.toolName != toolName || it.argsDigest != argsDigest }
+                        ?.let { throw protocolMismatch(runId, toolCallId, toolName, argsDigest, it) }
+                    sameConversation.firstOrNull()?.let {
+                        val rebound = it.copy(
+                            runId = runId,
+                            turnId = turnId,
+                            messagePersistenceCursor = messagePersistenceCursor,
+                            updatedAtMs = now(),
+                        )
+                        dao.upsert(rebound)
+                        return@withDurableWrite ToolEffect.from(rebound)
+                    }
+                }
             }
         }
         val nowMs = now()

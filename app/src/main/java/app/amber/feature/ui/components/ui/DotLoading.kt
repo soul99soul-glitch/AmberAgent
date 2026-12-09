@@ -11,10 +11,9 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -28,7 +27,7 @@ fun DotLoading(
     size: Dp = 16.dp,
 ) {
     val infiniteTransition = rememberInfiniteTransition(label = "dot_loading")
-    val alpha by infiniteTransition.animateFloat(
+    val alphaState = infiniteTransition.animateFloat(
         initialValue = 0.3f,
         targetValue = 1f,
         animationSpec = infiniteRepeatable(
@@ -42,7 +41,7 @@ fun DotLoading(
         modifier = Modifier
             .size(size)
             .then(modifier)
-            .alpha(alpha)
+            .graphicsLayer { alpha = alphaState.value }
             .background(color = color, shape = CircleShape)
     )
 }

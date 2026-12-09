@@ -82,11 +82,12 @@ internal fun List<UIMessagePart>.hasVisibleChatMessageContent(
     replyDeliveryMode: ReplyDeliveryMode,
     regexes: List<AssistantRegex> = emptyList(),
     processScreenshotPolicy: MessageProcessScreenshotPolicy? = null,
+    precomputedGroupedParts: List<MessagePartBlock>? = null,
 ): Boolean {
     if (role != MessageRole.ASSISTANT || replyDeliveryMode != ReplyDeliveryMode.SEGMENTED_BLOCKS) {
         return hasRenderableChatMessageContent()
     }
-    val grouped = groupMessageParts(processScreenshotPolicy)
+    val grouped = precomputedGroupedParts ?: groupMessageParts(processScreenshotPolicy)
     if (grouped.isEmpty()) return false
     val lastIdx = grouped.lastIndex
     return grouped.withIndex().any { (idx, block) ->
@@ -156,6 +157,8 @@ fun ChatMessage(
     onStreamingVisualActiveChange: ((Boolean) -> Unit)? = null,
     deferStreamingParse: Boolean = false,
     processScreenshotPolicy: MessageProcessScreenshotPolicy? = null,
+    precomputedGroupedParts: List<MessagePartBlock>? = null,
+    precomputedHasVisibleContent: Boolean? = null,
 ) {
     val message = node.messages[node.selectIndex]
     val voiceCallSummary = message.voiceCallSummary
@@ -179,13 +182,27 @@ fun ChatMessage(
     val searchPresentation = rememberSearchPresentation(message.parts)
     val searchSources = searchPresentation.sources.takeIf { it.isNotEmpty }
     val searchImageUrls = searchPresentation.imageUrls
-    val hasVisibleContent = message.parts.hasVisibleChatMessageContent(
-        role = message.role,
-        loading = loading,
-        replyDeliveryMode = settings.replyDeliveryMode,
-        regexes = regexes,
-        processScreenshotPolicy = processScreenshotPolicy,
-    )
+    val groupedParts = precomputedGroupedParts ?: remember(message.parts, processScreenshotPolicy) {
+        message.parts.groupMessageParts(processScreenshotPolicy)
+    }
+    val hasVisibleContent = precomputedHasVisibleContent ?: remember(
+        message.parts,
+        message.role,
+        loading,
+        settings.replyDeliveryMode,
+        regexes,
+        processScreenshotPolicy,
+        groupedParts,
+    ) {
+        message.parts.hasVisibleChatMessageContent(
+            role = message.role,
+            loading = loading,
+            replyDeliveryMode = settings.replyDeliveryMode,
+            regexes = regexes,
+            processScreenshotPolicy = processScreenshotPolicy,
+            precomputedGroupedParts = groupedParts,
+        )
+    }
     Column(
         modifier = modifier
             .fillMaxWidth()
@@ -272,6 +289,7 @@ fun ChatMessage(
                     onStreamingVisualActiveChange = onStreamingVisualActiveChange,
                     deferStreamingParse = deferStreamingParse,
                     processScreenshotPolicy = processScreenshotPolicy,
+                    precomputedGroupedParts = groupedParts,
                 )
             }
         }

@@ -35,6 +35,7 @@ import androidx.compose.animation.scaleOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -65,16 +66,23 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import app.amber.feature.ui.components.ds.AmberGlassRole
+import kotlinx.coroutines.flow.StateFlow
+import kotlin.math.roundToInt
 import app.amber.feature.ui.components.ds.amberGlass
 import app.amber.feature.ui.theme.LocalAmberTokens
 import com.composables.icons.lucide.AudioLines
@@ -112,6 +120,7 @@ fun VoiceCallTalkBar(
     onDismissFailed: () -> Unit,
     onCapturePhoto: (() -> Unit)? = null,
     onPickPhoto: (() -> Unit)? = null,
+    audioLevelsFlow: StateFlow<VoiceAudioLevels>? = null,
     modifier: Modifier = Modifier,
 ) {
     val tokens = LocalAmberTokens.current
@@ -215,6 +224,7 @@ fun VoiceCallTalkBar(
         } else {
             ActiveTalkBarRow(
                 uiState = uiState,
+                audioLevelsFlow = audioLevelsFlow,
                 accentColor = accentColor,
                 photoMenuExpanded = photoMenuExpanded,
                 showVisualButton = hasVisualActions,
@@ -314,6 +324,7 @@ private fun VoiceVisualShareStrip(
 @Composable
 private fun ActiveTalkBarRow(
     uiState: VoiceCallUiState,
+    audioLevelsFlow: StateFlow<VoiceAudioLevels>?,
     accentColor: Color,
     photoMenuExpanded: Boolean,
     showVisualButton: Boolean,
@@ -368,8 +379,9 @@ private fun ActiveTalkBarRow(
                 VoiceTalkBarFiveBars(
                     phase = uiState.phase,
                     isMuted = uiState.isMuted,
-                    inputLevel = uiState.inputLevel,
-                    outputLevel = uiState.outputLevel,
+                    fallbackInputLevel = uiState.inputLevel,
+                    fallbackOutputLevel = uiState.outputLevel,
+                    audioLevelsFlow = audioLevelsFlow,
                     tint = accentColor,
                 )
                 Text(
@@ -684,27 +696,12 @@ fun VoiceCallImmersiveOrbOverlay(
     onEndCall: () -> Unit,
     onCapturePhoto: (() -> Unit)? = null,
     onPickPhoto: (() -> Unit)? = null,
+    audioLevelsFlow: StateFlow<VoiceAudioLevels>? = null,
 ) {
     val tokens = LocalAmberTokens.current
     var photoMenuExpanded by remember(uiState.conversationId) { mutableStateOf(false) }
     val hasVisualActions = onCapturePhoto != null || onPickPhoto != null
     val accent = phaseAccentColor(uiState.phase, uiState.isMuted, tokens.accent, tokens.ink3)
-    val activeEnergy = when (uiState.phase) {
-        VoiceCallPhase.SPEAKING -> uiState.outputLevel
-        VoiceCallPhase.HEARING, VoiceCallPhase.LISTENING -> uiState.inputLevel
-        else -> 0.18f
-    }.coerceIn(0f, 1f)
-    val infinite = rememberInfiniteTransition(label = "orbBreath")
-    val breath by infinite.animateFloat(
-        initialValue = 0.96f,
-        targetValue = 1.06f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(1_600, easing = FastOutSlowInEasing),
-            repeatMode = RepeatMode.Reverse,
-        ),
-        label = "orbBreathScale",
-    )
-    val orbScale = breath + activeEnergy * 0.18f
 
     Box(
         modifier = Modifier
@@ -768,33 +765,15 @@ fun VoiceCallImmersiveOrbOverlay(
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(22.dp),
         ) {
-            Box(
-                modifier = Modifier
-                    .size(164.dp)
-                    .graphicsLayer {
-                        scaleX = orbScale
-                        scaleY = orbScale
-                    }
-                    .clip(CircleShape)
-                    .background(
-                        Brush.radialGradient(
-                            colors = listOf(
-                                accent.copy(alpha = 0.95f),
-                                accent.copy(alpha = 0.55f),
-                                accent.copy(alpha = 0.16f),
-                            )
-                        )
-                    )
-                    .clickable(enabled = uiState.phase == VoiceCallPhase.SPEAKING, onClick = onInterrupt),
-                contentAlignment = Alignment.Center,
-            ) {
-                Icon(
-                    imageVector = phaseBrandIcon(uiState.phase, uiState.isMuted),
-                    contentDescription = null,
-                    tint = Color.White,
-                    modifier = Modifier.size(44.dp),
-                )
-            }
+            VoiceCallImmersiveOrbCircle(
+                phase = uiState.phase,
+                isMuted = uiState.isMuted,
+                accent = accent,
+                fallbackInputLevel = uiState.inputLevel,
+                fallbackOutputLevel = uiState.outputLevel,
+                audioLevelsFlow = audioLevelsFlow,
+                onInterrupt = onInterrupt,
+            )
 
             Text(
                 text = if (uiState.isMuted) "已静音" else uiState.phase.displayTitle,
@@ -929,15 +908,77 @@ private fun OrbActionCircle(
 }
 
 @Composable
+private fun VoiceCallImmersiveOrbCircle(
+    phase: VoiceCallPhase,
+    isMuted: Boolean,
+    accent: Color,
+    fallbackInputLevel: Float,
+    fallbackOutputLevel: Float,
+    audioLevelsFlow: StateFlow<VoiceAudioLevels>?,
+    onInterrupt: () -> Unit,
+) {
+    val infinite = rememberInfiniteTransition(label = "orbBreath")
+    val breathState = infinite.animateFloat(
+        initialValue = 0.96f,
+        targetValue = 1.06f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(1_600, easing = FastOutSlowInEasing),
+            repeatMode = RepeatMode.Reverse,
+        ),
+        label = "orbBreathScale",
+    )
+    val liveLevelsState = audioLevelsFlow?.collectAsStateWithLifecycle()
+    val orbBrush = remember(accent) {
+        Brush.radialGradient(
+            colors = listOf(
+                accent.copy(alpha = 0.95f),
+                accent.copy(alpha = 0.55f),
+                accent.copy(alpha = 0.16f),
+            ),
+        )
+    }
+
+    Box(
+        modifier = Modifier
+            .size(164.dp)
+            .graphicsLayer {
+                val levels = liveLevelsState?.value
+                val activeEnergy = when (phase) {
+                    VoiceCallPhase.SPEAKING -> levels?.outputLevel ?: fallbackOutputLevel
+                    VoiceCallPhase.HEARING, VoiceCallPhase.LISTENING -> levels?.inputLevel ?: fallbackInputLevel
+                    else -> 0.18f
+                }.coerceIn(0f, 1f)
+                val orbScale = breathState.value + activeEnergy * 0.18f
+                scaleX = orbScale
+                scaleY = orbScale
+            }
+            .clip(CircleShape)
+            .background(orbBrush)
+            .clickable(enabled = phase == VoiceCallPhase.SPEAKING, onClick = onInterrupt),
+        contentAlignment = Alignment.Center,
+    ) {
+        Icon(
+            imageVector = phaseBrandIcon(phase, isMuted),
+            contentDescription = null,
+            tint = Color.White,
+            modifier = Modifier.size(44.dp),
+        )
+    }
+}
+
+private val FIVE_BAR_WEIGHTS = floatArrayOf(0.55f, 0.85f, 1.0f, 0.80f, 0.50f)
+
+@Composable
 private fun VoiceTalkBarFiveBars(
     phase: VoiceCallPhase,
     isMuted: Boolean,
-    inputLevel: Float,
-    outputLevel: Float,
+    fallbackInputLevel: Float,
+    fallbackOutputLevel: Float,
+    audioLevelsFlow: StateFlow<VoiceAudioLevels>?,
     tint: Color,
 ) {
     val infinite = rememberInfiniteTransition(label = "fiveBars")
-    val pulse by infinite.animateFloat(
+    val pulseState = infinite.animateFloat(
         initialValue = 0f,
         targetValue = 1f,
         animationSpec = infiniteRepeatable(
@@ -946,29 +987,38 @@ private fun VoiceTalkBarFiveBars(
         ),
         label = "fiveBarsPulse",
     )
-    val level = when {
-        isMuted -> 0.08f
-        phase == VoiceCallPhase.SPEAKING -> outputLevel.coerceAtLeast(0.28f)
-        phase == VoiceCallPhase.HEARING -> inputLevel.coerceAtLeast(0.32f)
-        phase == VoiceCallPhase.LISTENING -> inputLevel.coerceAtLeast(0.14f)
-        phase == VoiceCallPhase.THINKING || phase == VoiceCallPhase.ACTING -> 0.24f + pulse * 0.25f
-        else -> 0.12f
+    val liveLevelsState = audioLevelsFlow?.collectAsStateWithLifecycle()
+    val barsWidth = with(LocalDensity.current) {
+        (5 * 2.5.dp.roundToPx() + 4 * 2.dp.roundToPx()).toDp()
     }
-    val weights = listOf(0.55f, 0.85f, 1.0f, 0.80f, 0.50f)
-    Row(
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(2.dp),
-        modifier = Modifier.height(16.dp),
-    ) {
-        weights.forEachIndexed { idx, weight ->
+    Canvas(Modifier.width(barsWidth).height(16.dp)) {
+        val pulse = pulseState.value
+        val levels = liveLevelsState?.value
+        val inputLevel = levels?.inputLevel ?: fallbackInputLevel
+        val outputLevel = levels?.outputLevel ?: fallbackOutputLevel
+        val level = when {
+            isMuted -> 0.08f
+            phase == VoiceCallPhase.SPEAKING -> outputLevel.coerceAtLeast(0.28f)
+            phase == VoiceCallPhase.HEARING -> inputLevel.coerceAtLeast(0.32f)
+            phase == VoiceCallPhase.LISTENING -> inputLevel.coerceAtLeast(0.14f)
+            phase == VoiceCallPhase.THINKING || phase == VoiceCallPhase.ACTING -> 0.24f + pulse * 0.25f
+            else -> 0.12f
+        }
+        val barWidthPx = 2.5.dp.roundToPx().toFloat()
+        val gapPx = 2.dp.roundToPx().toFloat()
+        val cornerRadius = CornerRadius(barWidthPx * 0.5f, barWidthPx * 0.5f)
+        val centerY = size.height * 0.5f
+        for (idx in FIVE_BAR_WEIGHTS.indices) {
+            val weight = FIVE_BAR_WEIGHTS[idx]
             val phaseWave = if (idx % 2 == 0) pulse else (1f - pulse)
             val fraction = (level * weight * (0.72f + 0.28f * phaseWave)).coerceIn(0.2f, 1f)
-            Box(
-                modifier = Modifier
-                    .width(2.5.dp)
-                    .height((4f + 12f * fraction).dp)
-                    .clip(CircleShape)
-                    .background(tint),
+            val barHeightPx = (4f + 12f * fraction).dp.roundToPx().toFloat()
+            val left = idx * (barWidthPx + gapPx)
+            drawRoundRect(
+                color = tint,
+                topLeft = Offset(left, (centerY - barHeightPx * 0.5f).roundToInt().toFloat()),
+                size = Size(barWidthPx, barHeightPx),
+                cornerRadius = cornerRadius,
             )
         }
     }

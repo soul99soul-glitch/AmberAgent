@@ -110,7 +110,9 @@ internal fun VirtualizedAssistantText(
                 val bubbleSegments = if (isPersonalAgentStage) {
                     remember(visualText) { splitConversationalAssistantBubbles(visualText) }
                 } else {
-                    listOf(app.amber.core.ai.stripAssistantBubbleSplitMarkers(visualText))
+                    remember(visualText) {
+                        listOf(app.amber.core.ai.stripAssistantBubbleSplitMarkers(visualText))
+                    }
                 }
                 Column(
                     verticalArrangement = Arrangement.spacedBy(7.dp),
@@ -138,14 +140,17 @@ internal fun VirtualizedAssistantText(
                     }
                 }
             } else {
-                AssistantMarkdownBlockOrWidgets(
-                    content = app.amber.core.ai.stripAssistantBubbleSplitMarkers(
+                val strippedContent = remember(part.text, regexes) {
+                    app.amber.core.ai.stripAssistantBubbleSplitMarkers(
                         MessageRenderCache.visualRegexText(
                             text = part.text,
                             regexes = regexes,
                             scope = AssistantAffectScope.ASSISTANT,
                         ),
-                    ),
+                    )
+                }
+                AssistantMarkdownBlockOrWidgets(
+                    content = strippedContent,
                     streaming = false,
                     onClickCitation = handleClickCitation,
                     onGenerativeWidgetAction = onGenerativeWidgetAction,
@@ -191,14 +196,22 @@ internal fun AssistantMarkdownBlockOrWidgets(
     val context = LocalContext.current
     val generativeWidgetCopy = remember(context) { GenerativeWidgetCopy.from(context) }
     val generativeUiEnabled = LocalSettings.current.agentRuntime.generativeUi.enabled
-    val canRenderWidget = remember(generativeUiEnabled, content, generativeWidgetCopy) {
-        generativeUiEnabled &&
-            (GenerativeWidgetParser.containsWidgetFence(content) ||
-                GenerativeWidgetParser.containsFullHtmlDeckPayload(
-                    content,
-                    copy = generativeWidgetCopy,
-                ))
+    val parsedWidgetSegments = remember(generativeUiEnabled, content, streaming, generativeWidgetCopy) {
+        if (!generativeUiEnabled || !GenerativeWidgetParser.mightContainWidgetOrStandalonePayload(content)) {
+            null
+        } else {
+            val segments = GenerativeWidgetParser.parse(
+                content,
+                streaming = streaming,
+                copy = generativeWidgetCopy,
+            )
+            val isPlainUnchangedText = segments.size == 1 &&
+                segments[0] is GenerativeWidgetSegment.Text &&
+                (segments[0] as GenerativeWidgetSegment.Text).content == content
+            if (isPlainUnchangedText) null else segments
+        }
     }
+    val canRenderWidget = parsedWidgetSegments != null
 
     if (!canRenderWidget && content.looksLikeMiniAppJsonPayload()) {
         val miniAppKey = "miniapp-card"
@@ -243,13 +256,7 @@ internal fun AssistantMarkdownBlockOrWidgets(
         return
     }
 
-    val segments = remember(content, streaming, generativeWidgetCopy) {
-        GenerativeWidgetParser.parse(
-            content,
-            streaming = streaming,
-            copy = generativeWidgetCopy,
-        )
-    }
+    val segments = parsedWidgetSegments ?: return
     Column(
         modifier = modifier,
         verticalArrangement = Arrangement.spacedBy(8.dp),

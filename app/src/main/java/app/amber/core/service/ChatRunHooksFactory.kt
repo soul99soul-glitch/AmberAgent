@@ -109,6 +109,7 @@ class ChatRunHooksFactory(
         var reportedTerminal: app.amber.core.ai.GenerationTerminal? = null
         var responseRequest: app.amber.ai.provider.ResponsesResumeRequest? = null
         val streamedMessageIds = ConcurrentHashMap.newKeySet<Uuid>()
+        val clearedTools = ConcurrentHashMap<String, UIMessagePart.Tool>()
         var runReply: UIMessage? = null
         val managedTask = localAsyncTaskCoordinator?.findTaskForRun(runIdHint, anchorNodeId)
         return app.amber.feature.chat.impl.ChatRunHooks(
@@ -198,7 +199,7 @@ class ChatRunHooksFactory(
                 // conversation now — the ledger replay payload is no longer
                 // read, so drop it (bounded retention).
                 if (conversationStore.checkpointConversation(conversationId, conversationStore.getConversationFlow(conversationId).value)) {
-                    clearPersistedToolPayloads(durable, messages)
+                    clearPersistedToolPayloads(durable, messages, clearedTools)
                 }
             },
             onRunFinished = { runId, cause ->
@@ -525,13 +526,18 @@ class ChatRunHooksFactory(
         errorStore.addError(surfacedError, conversationId, title = errorTitle)
     }
 
-    private suspend fun clearPersistedToolPayloads(durablePath: Boolean, messages: List<UIMessage>) {
+    private suspend fun clearPersistedToolPayloads(
+        durablePath: Boolean,
+        messages: List<UIMessage>,
+        clearedTools: MutableMap<String, UIMessagePart.Tool>,
+    ) {
         if (!durablePath) return
         val ledger = toolEffectLedger ?: return
         for (message in messages) {
             for (part in message.parts) {
                 if (part !is UIMessagePart.Tool || !part.isExecuted) continue
-                runCatching {
+                if (clearedTools[part.toolCallId] === part) continue
+                val cleared = runCatching {
                     // A callId can have several ledger rows (retries, older
                     // attempts); sweep them all — markResultPersisted only
                     // touches FINISHED/FAILED rows with a payload, so this
@@ -540,7 +546,11 @@ class ChatRunHooksFactory(
                         ledger.markResultPersisted(effect.effectId)
                     }
                 }.onFailure { error ->
+                    if (error is CancellationException) throw error
                     Log.w(TAG, "clearPersistedToolPayloads failed for ${part.toolCallId}", error)
+                }.isSuccess
+                if (cleared) {
+                    clearedTools[part.toolCallId] = part
                 }
             }
         }

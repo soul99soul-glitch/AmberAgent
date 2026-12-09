@@ -796,6 +796,7 @@ class DefaultRunKernel(
                         ledger = toolEffectLedger!!,
                         messagePersistenceCursor = messages.lastOrNull()?.id?.toString(),
                         events = session.toolLifecycleEvents,
+                        preparedEffects = preparedEffects,
                     )
                 } else {
                     null

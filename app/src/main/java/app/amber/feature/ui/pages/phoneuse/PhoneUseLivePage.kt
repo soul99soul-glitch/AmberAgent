@@ -39,7 +39,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
-import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
@@ -64,13 +63,9 @@ import app.amber.feature.ui.components.ds.amberCanvas
 import app.amber.feature.ui.components.nav.BackButton
 import app.amber.feature.ui.components.ui.WorkspaceTopBar
 import app.amber.feature.ui.components.ui.workspaceColors
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
-import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 
 /** Minimum interval between preview frame refreshes (200ms = max 5fps per R3 L9). */
 private const val PREVIEW_FRAME_INTERVAL_MS = 200L
@@ -103,26 +98,13 @@ fun PhoneUseLivePage(runId: String) {
         blankFrames?.collectAsStateWithLifecycle(initialValue = false)?.value == true
 
     LaunchedEffect(lifecycle, frameSource, isUnobservable) {
-        if (frameSource == null || isUnobservable) return@LaunchedEffect
+        if (frameSource == null || isUnobservable) {
+            previewImage = null
+            return@LaunchedEffect
+        }
         lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
-            var lastSequence = -1L
-            try {
-                while (isActive && !frameSource.isClosed) {
-                    val stats = frameSource.latestStats.value
-                    if (stats?.unobservable == true) {
-                        previewImage = null
-                    } else if (stats != null && stats.sequence != lastSequence) {
-                        previewImage = withContext(Dispatchers.Default) {
-                            frameSource.copyLatestBitmap()?.asImageBitmap()
-                        }
-                        lastSequence = stats.sequence
-                    }
-                    delay(PREVIEW_FRAME_INTERVAL_MS)
-                }
-            } finally {
-                // Compose may still draw the previous frame. Release the reference and let the
-                // renderer determine when the bitmap's backing storage is no longer in use.
-                previewImage = null
+            frameSource.collectPreviewBitmaps(PREVIEW_FRAME_INTERVAL_MS) {
+                previewImage = it
             }
         }
     }

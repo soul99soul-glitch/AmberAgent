@@ -1,6 +1,9 @@
 package app.amber.ai.ui
 
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.intOrNull
+import kotlinx.serialization.json.jsonPrimitive
 import app.amber.ai.core.MessageRole
 import app.amber.ai.core.TokenUsage
 import app.amber.ai.core.merge
@@ -192,14 +195,31 @@ class MessageStreamAccumulator(
         }
 
         private fun appendTool(deltaPart: UIMessagePart.Tool) {
-            val toolParts = parts.filterIsInstance<MutablePart.Tool>()
-            val target = deltaPart.findToolMergeTarget(toolParts.map { it.tool })
-            if (target != null) {
-                val wrapper = toolParts.first { it.tool === target }
-                val merged = target.merge(deltaPart)
-                parts.replaceAll { part ->
-                    if (part === wrapper) MutablePart.Tool(merged) else part
+            val deltaStreamIndex = deltaPart.streamToolIndex()
+            val deltaCallId = deltaPart.toolCallId
+            var firstByIdIndex = -1
+            var firstByStreamIndex = -1
+            var lastCandidateIndex = -1
+            for (i in parts.indices) {
+                val candidate = parts[i] as? MutablePart.Tool ?: continue
+                if (candidate.isExecuted) continue
+                lastCandidateIndex = i
+                if (firstByStreamIndex < 0 && deltaStreamIndex != null && candidate.streamToolIndex() == deltaStreamIndex) {
+                    firstByStreamIndex = i
                 }
+                if (firstByIdIndex < 0 && deltaCallId.isNotBlank() && candidate.toolCallId == deltaCallId) {
+                    firstByIdIndex = i
+                }
+            }
+            val targetIdx = if (deltaCallId.isBlank()) {
+                if (firstByStreamIndex >= 0) firstByStreamIndex
+                else if (deltaStreamIndex == null) lastCandidateIndex
+                else -1
+            } else {
+                if (firstByIdIndex >= 0) firstByIdIndex else firstByStreamIndex
+            }
+            if (targetIdx >= 0) {
+                (parts[targetIdx] as MutablePart.Tool).mergeDelta(deltaPart)
                 return
             }
             parts += MutablePart.Tool(deltaPart.withoutStreamArgsReplace())
@@ -222,6 +242,11 @@ private class StreamingPartString(initial: String) {
         val builder = buffer ?: StringBuilder(checkNotNull(snapshot)).also { buffer = it }
         builder.append(fragment)
         snapshot = null
+    }
+
+    fun replace(value: String) {
+        snapshot = value
+        buffer = null
     }
 
     fun snapshot(): String {
@@ -275,10 +300,66 @@ private sealed interface MutablePart {
         )
     }
 
-    data class Tool(
-        val tool: UIMessagePart.Tool,
-    ) : MutablePart {
-        override fun snapshot(): UIMessagePart = tool
+    class Tool(initial: UIMessagePart.Tool) : MutablePart {
+        var toolCallId: String = initial.toolCallId
+        val toolName: StreamingPartString = StreamingPartString(initial.toolName)
+        val input: StreamingPartString = StreamingPartString(initial.input)
+        private val output: MutableList<UIMessagePart> = initial.output.toMutableList()
+        val approvalState: ToolApprovalState = initial.approvalState
+        var streamIndex: Int? = initial.streamIndex
+        var metadata: JsonObject? = initial.metadata
+        private var cachedSnapshot: UIMessagePart.Tool? = initial
+
+        val isExecuted: Boolean get() = output.isNotEmpty()
+
+        fun streamToolIndex(): Int? =
+            streamIndex ?: metadata?.get(STREAM_TOOL_INDEX_METADATA_KEY)?.jsonPrimitive?.intOrNull
+
+        fun hasStreamFallbackId(): Boolean =
+            metadata?.get(STREAM_TOOL_FALLBACK_ID_METADATA_KEY)?.jsonPrimitive?.booleanOrNull == true
+
+        fun mergeDelta(deltaPart: UIMessagePart.Tool) {
+            val replaceArgs = deltaPart.isStreamArgsReplace()
+            val incoming = if (replaceArgs) deltaPart.withoutStreamArgsReplace() else deltaPart
+            val currentUsesFallbackId = hasStreamFallbackId()
+            val incomingUsesFallbackId = incoming.hasStreamFallbackId()
+            toolCallId = when {
+                currentUsesFallbackId && !incomingUsesFallbackId && incoming.toolCallId.isNotBlank() -> {
+                    incoming.toolCallId
+                }
+                else -> toolCallId.ifBlank { incoming.toolCallId }
+            }
+            if (replaceArgs) {
+                if (incoming.toolName.isNotBlank()) toolName.replace(incoming.toolName)
+                if (incoming.input.isNotBlank()) input.replace(incoming.input)
+            } else {
+                toolName.append(incoming.toolName)
+                input.append(incoming.input)
+            }
+            if (incoming.output.isNotEmpty()) {
+                output.addAll(incoming.output)
+            }
+            streamIndex = incoming.streamIndex ?: streamIndex
+            metadata = when {
+                incomingUsesFallbackId && !currentUsesFallbackId -> metadata
+                incoming.metadata != null -> incoming.metadata
+                else -> metadata
+            }
+            cachedSnapshot = null
+        }
+
+        override fun snapshot(): UIMessagePart.Tool {
+            cachedSnapshot?.let { return it }
+            return UIMessagePart.Tool(
+                toolCallId = toolCallId,
+                toolName = toolName.snapshot(),
+                input = input.snapshot(),
+                output = if (output.isEmpty()) emptyList() else output.toList(),
+                approvalState = approvalState,
+                streamIndex = streamIndex,
+                metadata = metadata,
+            ).also { cachedSnapshot = it }
+        }
     }
 
     data class Static(

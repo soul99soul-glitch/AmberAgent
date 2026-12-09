@@ -376,6 +376,33 @@ class AmberAgentApp : Application() {
         }
     }
 
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        // Android ComponentCallbacks2 levels:
+        // RUNNING_LOW(10) / RUNNING_CRITICAL(15) < UI_HIDDEN(20) < BACKGROUND(40)..COMPLETE(80).
+        val isForegroundLowMemory = level in TRIM_MEMORY_RUNNING_LOW until TRIM_MEMORY_UI_HIDDEN
+        val isBackgroundPressure = level >= TRIM_MEMORY_BACKGROUND
+        if (level >= TRIM_MEMORY_UI_HIDDEN || isForegroundLowMemory) {
+            app.amber.feature.ui.pages.personalagent.PersonaAvatarFrame0Cache.trimMemory()
+            app.amber.ai.util.FileEncoderCache.trimMemory()
+            runCatching {
+                coil3.SingletonImageLoader.get(this).memoryCache?.clear()
+            }
+            val koin = org.koin.core.context.GlobalContext.getOrNull()
+            runCatching { koin?.getOrNull<app.amber.core.ai.AILoggingManager>()?.trimMemory() }
+        }
+        if (isForegroundLowMemory || isBackgroundPressure) {
+            val koin = org.koin.core.context.GlobalContext.getOrNull()
+            koin?.getOrNull<AppScope>()?.launch(Dispatchers.Default) {
+                runCatching {
+                    app.amber.feature.webmount.primitives.WebViewPool.trimAllActiveIdleSessions(
+                        reason = "onTrimMemory($level)",
+                    )
+                }
+            }
+        }
+    }
+
     override fun onTerminate() {
         cleanupChatService()
         super.onTerminate()

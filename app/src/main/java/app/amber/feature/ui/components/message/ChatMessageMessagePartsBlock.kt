@@ -152,6 +152,7 @@ internal fun MessagePartsBlock(
     deferStreamingParse: Boolean = false,
     messageId: String? = null,
     processScreenshotPolicy: MessageProcessScreenshotPolicy? = null,
+    precomputedGroupedParts: List<MessagePartBlock>? = null,
 ) {
     val appearedDuringLiveTurn = remember(messageId) {
         val consumedLiveArrival = messageId != null &&
@@ -181,13 +182,17 @@ internal fun MessagePartsBlock(
     }
 
     // Render parts in original order (group thinking/tool as chain-of-thought)
-    val groupedParts = remember(parts, processScreenshotPolicy) {
+    val groupedParts = precomputedGroupedParts ?: remember(parts, processScreenshotPolicy) {
         parts.groupMessageParts(processScreenshotPolicy)
     }
     val contentBlockKeys = remember(groupedParts) { groupedParts.stableContentBlockKeys() }
-    val hasVisibleWidgetContent = remember(parts, generativeWidgetCopy) {
-        parts.filterIsInstance<UIMessagePart.Text>().any { part ->
-            GenerativeWidgetParser.hasRenderableWidget(part.text, copy = generativeWidgetCopy)
+    val hasThinkingBlock = remember(groupedParts) {
+        groupedParts.any { it is MessagePartBlock.ThinkingBlock }
+    }
+    val hasVisibleWidgetContent = remember(hasThinkingBlock, parts, generativeWidgetCopy) {
+        hasThinkingBlock && parts.any { part ->
+            part is UIMessagePart.Text &&
+                GenerativeWidgetParser.hasRenderableWidget(part.text, copy = generativeWidgetCopy)
         }
     }
     // A Text block is "the streaming tail" (still being appended to) if and ONLY
@@ -791,10 +796,12 @@ internal fun MessagePartsBlock(
                                                         }
                                                     }
                                                 } else {
-                                                    val cleanVisibleText = app.amber.core.ai.stripAssistantBubbleSplitMarkers(
-                                                        visibleAssistantText,
-                                                        stripIncompleteStreamingTail = true,
-                                                    )
+                                                    val cleanVisibleText = remember(visibleAssistantText) {
+                                                        app.amber.core.ai.stripAssistantBubbleSplitMarkers(
+                                                            visibleAssistantText,
+                                                            stripIncompleteStreamingTail = true,
+                                                        )
+                                                    }
                                                     Surface(
                                                         modifier = Modifier
                                                             .chatBubbleWidth(assistantWidthFraction)
@@ -832,10 +839,12 @@ internal fun MessagePartsBlock(
                                                 SideEffect {
                                                     liveStreamingSurfaceMounted[0] = true
                                                 }
-                                                val cleanVisibleText = app.amber.core.ai.stripAssistantBubbleSplitMarkers(
-                                                    visibleAssistantText,
-                                                    stripIncompleteStreamingTail = effectiveStreaming,
-                                                )
+                                                val cleanVisibleText = remember(visibleAssistantText, effectiveStreaming) {
+                                                    app.amber.core.ai.stripAssistantBubbleSplitMarkers(
+                                                        visibleAssistantText,
+                                                        stripIncompleteStreamingTail = effectiveStreaming,
+                                                    )
+                                                }
                                                 Surface(
                                                     modifier = Modifier
                                                         .chatBubbleWidth(assistantWidthFraction)
@@ -870,11 +879,14 @@ internal fun MessagePartsBlock(
                                                 }
                                             }
                                         } else {
-                                            AssistantMarkdownBlockOrWidgets(
-                                                content = app.amber.core.ai.stripAssistantBubbleSplitMarkers(
+                                            val cleanVisibleText = remember(visibleAssistantText, effectiveStreaming) {
+                                                app.amber.core.ai.stripAssistantBubbleSplitMarkers(
                                                     visibleAssistantText,
                                                     stripIncompleteStreamingTail = effectiveStreaming,
-                                                ),
+                                                )
+                                            }
+                                            AssistantMarkdownBlockOrWidgets(
+                                                content = cleanVisibleText,
                                                 onClickCitation = handleClickCitation,
                                                 streaming = effectiveStreaming,
                                                 deferStreamingParse = deferStreamingParse && effectiveStreaming,

@@ -3,8 +3,12 @@ package app.amber.feature.jscell
 import android.util.Log
 import app.amber.ai.core.Tool
 import app.amber.ai.ui.UIMessagePart
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
@@ -13,6 +17,7 @@ import kotlinx.serialization.json.put
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
 private const val TAG = "JsCellRuntime"
@@ -48,6 +53,7 @@ class JsCellRuntime(
     private val json: Json = Json { ignoreUnknownKeys = true },
 ) {
     private val live = ConcurrentHashMap<String, LiveCell>()
+    private val hydrationMutex = Mutex()
     private val cellCounter = AtomicInteger(0)
 
     /** Cold-start: persisted non-terminal cells are marked TERMINATED(process_restart). */
@@ -67,8 +73,8 @@ class JsCellRuntime(
             createdAtMs = now,
             initialStatus = JsCellStatus.WAITING,
         )
-        live[cellId] = cell
         cell.persist()
+        live[cellId] = cell
         return buildJsonObject {
             put("status", JsCellStatus.WAITING.name.lowercase())
             put("cell_id", cellId)
@@ -102,15 +108,25 @@ class JsCellRuntime(
                 }
             }
         }
-        cell.persist() // RUNNING is metadata, not an in-flight stack
-        cell.submitRun(code)
+        withContext(NonCancellable) {
+            cell.persist()
+            synchronized(cell.lock) {
+                if (!cell.terminated) cell.submitRun(code)
+            }
+        }
         val deadline = System.currentTimeMillis() + limits.quickReturnMs.coerceAtMost(limits.maxRunTimeMs)
         while (true) {
+            var timedOutSnapshot: JsonObject? = null
             synchronized(cell.lock) {
-                if (enforceTimeLimitLocked(cell)) return cell.snapshot(cursor = 0, lastState = "terminated")
-                if (cell.status !in setOf(JsCellStatus.RUNNING, JsCellStatus.WAITING)) {
+                if (markTimeLimitExceededLocked(cell)) {
+                    timedOutSnapshot = cell.snapshot(cursor = 0, lastState = "terminated")
+                } else if (cell.status !in setOf(JsCellStatus.RUNNING, JsCellStatus.WAITING)) {
                     return cell.snapshot(cursor = 0, lastState = cell.status.name.lowercase())
                 }
+            }
+            if (timedOutSnapshot != null) {
+                finishTermination(cell)
+                return timedOutSnapshot
             }
             if (System.currentTimeMillis() >= deadline) break
             delay(POLL_MS)
@@ -129,14 +145,20 @@ class JsCellRuntime(
         } ?: return cellNotFound(cellId)
         val deadline = System.currentTimeMillis() + timeoutMs.coerceAtLeast(0)
         while (true) {
+            var timedOutSnapshot: JsonObject? = null
             synchronized(cell.lock) {
                 if (cell.status != JsCellStatus.RUNNING) {
                     return cell.snapshot(cursor = cursor, lastState = cell.status.name.lowercase())
                 }
-                if (enforceTimeLimitLocked(cell)) return cell.snapshot(cursor = cursor, lastState = "terminated")
-                if (cell.output.size > cursor) {
+                if (markTimeLimitExceededLocked(cell)) {
+                    timedOutSnapshot = cell.snapshot(cursor = cursor, lastState = "terminated")
+                } else if (cell.output.size > cursor) {
                     return cell.snapshot(cursor = cursor, lastState = JsCellStatus.RUNNING.name.lowercase())
                 }
+            }
+            if (timedOutSnapshot != null) {
+                finishTermination(cell)
+                return timedOutSnapshot
             }
             if (System.currentTimeMillis() >= deadline) {
                 return cell.snapshot(cursor = cursor, lastState = JsCellStatus.RUNNING.name.lowercase())
@@ -146,16 +168,20 @@ class JsCellRuntime(
     }
 
     suspend fun terminateCell(cellId: String, reason: String = JsCellTerminationReasons.USER): JsonObject {
-        val cell = live[cellId] ?: return cellNotFound(cellId)
-        synchronized(cell.lock) {
-            if (cell.status == JsCellStatus.TERMINATED) return terminated(cellId, cell.error)
-            cell.status = JsCellStatus.TERMINATED
-            cell.error = reason
-            cell.updatedAtMs = System.currentTimeMillis()
-            cell.terminated = true
+        val cell = requireLive(cellId) ?: return cellNotFound(cellId)
+        val terminatedNow = synchronized(cell.lock) {
+            if (cell.status == JsCellStatus.TERMINATED) {
+                false
+            } else {
+                cell.status = JsCellStatus.TERMINATED
+                cell.error = reason
+                cell.updatedAtMs = System.currentTimeMillis()
+                cell.terminated = true
+                true
+            }
         }
-        cell.persist()
-        cell.closeSessionAndShutdown()
+        if (live[cellId] === cell) finishTermination(cell)
+        if (!terminatedNow) return terminated(cellId, cell.error)
         return buildJsonObject {
             put("status", JsCellStatus.TERMINATED.name.lowercase())
             put("cell_id", cellId)
@@ -165,7 +191,7 @@ class JsCellRuntime(
 
     /** Persist small serializable state (size-capped). */
     suspend fun storeCell(cellId: String, value: String): JsonObject {
-        val cell = live[cellId] ?: return cellNotFound(cellId)
+        val cell = requireLive(cellId) ?: return cellNotFound(cellId)
         if (value.length > limits.storeBytes) {
             return buildJsonObject {
                 put("status", "failed")
@@ -210,16 +236,14 @@ class JsCellRuntime(
         live.clear()
     }
 
-    // ------------------------------------------------------------------
-
-    private suspend fun requireLive(cellId: String): LiveCell? =
-        live[cellId] ?: store.get(cellId)?.let { record ->
-            // Hydrate a cell persisted by an earlier round of this process.
-            // An in-process record can never be RUNNING without a live worker
-            // (the singleton runtime owns all live cells), so a stale RUNNING
-            // record is treated as idle WAITING.
+    private suspend fun requireLive(cellId: String): LiveCell? {
+        live[cellId]?.let { return it }
+        return hydrationMutex.withLock {
+            live[cellId]?.let { return@withLock it }
+            val record = store.get(cellId) ?: return@withLock null
+            // A persisted RUNNING record without a worker has no execution to resume.
             val status = if (record.statusEnum == JsCellStatus.RUNNING) JsCellStatus.WAITING else record.statusEnum
-            val cell = LiveCell(
+            LiveCell(
                 cellId = record.cellId,
                 ownerRunId = record.ownerRunId,
                 limits = limits,
@@ -232,26 +256,36 @@ class JsCellRuntime(
                 initialStatus = status,
                 storeJson = record.storeJson,
                 lastOutput = record.lastOutput,
-            )
-            live[cellId] = cell
-            cell
+            ).also { cell ->
+                cell.error = record.error
+                cell.terminalResult = record.terminalResult
+                if (status != JsCellStatus.TERMINATED) live[cellId] = cell
+            }
         }
+    }
 
     /**
-     * Enforced under the cell lock: a RUNNING evaluation past
-     * [JsCellLimits.maxRunTimeMs] is TERMINATED(time_limit). Returns true when
-     * the limit just fired so the caller returns the terminal snapshot.
+     * Enforced under the cell lock: marks a RUNNING evaluation past
+     * [JsCellLimits.maxRunTimeMs] as TERMINATED(time_limit). Persistence and
+     * executor shutdown happen outside the lock via [finishTermination].
      */
-    private fun enforceTimeLimitLocked(cell: LiveCell): Boolean {
+    private fun markTimeLimitExceededLocked(cell: LiveCell): Boolean {
         if (cell.status != JsCellStatus.RUNNING) return false
         if (System.currentTimeMillis() - cell.runStartedAtMs <= limits.maxRunTimeMs) return false
         cell.status = JsCellStatus.TERMINATED
         cell.error = JsCellTerminationReasons.TIME_LIMIT
         cell.updatedAtMs = System.currentTimeMillis()
         cell.terminated = true
-        cell.persistBlocking()
-        cell.closeSessionAndShutdown()
         return true
+    }
+
+    private suspend fun finishTermination(cell: LiveCell) = withContext(NonCancellable) {
+        try {
+            cell.persist()
+            live.remove(cell.cellId, cell)
+        } finally {
+            cell.closeSessionAndShutdown()
+        }
     }
 
     private fun terminalSnapshotFrom(record: JsCellRecord, cursor: Int): JsonObject = buildJsonObject {
@@ -313,10 +347,12 @@ class JsCellRuntime(
         var terminalResult: String? = null
         var error: String? = null
         var runStartedAtMs: Long = 0L
-        var terminated: Boolean = false
+        var terminated: Boolean = initialStatus == JsCellStatus.TERMINATED
         var lastOutput: String = lastOutput
 
         private var session: JsCellSession? = null
+        private val persistMutex = Mutex()
+        private val closing = AtomicBoolean(false)
         private val worker = Executors.newSingleThreadExecutor { r -> Thread(r, "js-cell-$cellId") }
 
         /** Append one console line, hard-capped at [JsCellLimits.outputChars] (exact joined length). */
@@ -392,19 +428,14 @@ class JsCellRuntime(
             }
         }
 
-        fun persist() {
-            val record = record()
-            runBlocking { store.upsert(record) }
-        }
+        suspend fun persist() = persistMutex.withLock { store.upsert(record()) }
 
         /** Persist from the worker thread (suspend boundary). */
-        fun persistBlocking() {
-            val record = record()
-            runBlocking { store.upsert(record) }
-        }
+        fun persistBlocking() = runBlocking { persist() }
 
         /** Queue the session close on the worker (FIFO after any in-flight evaluate), then stop the executor. */
         fun closeSessionAndShutdown() {
+            if (!closing.compareAndSet(false, true)) return
             runCatching {
                 worker.execute {
                     synchronized(lock) { closeSessionLocked() }
@@ -460,4 +491,5 @@ class JsCellRuntime(
             }
         }
     }
+
 }

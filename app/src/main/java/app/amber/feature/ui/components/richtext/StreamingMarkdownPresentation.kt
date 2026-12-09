@@ -14,7 +14,9 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.withFrameNanos
+import kotlinx.coroutines.flow.first
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
@@ -212,8 +214,16 @@ internal fun rememberStreamingMarkdownPresentation(
                     nowNanos = nowNanos,
                 )
             }
-            snapshot = next
+            if (next != snapshot) snapshot = next
             if (!updatedInputActive && !next.motionActive) break
+            if (!next.motionActive) {
+                // Stream active but no pending reveal commits: suspend instead of spinning
+                // 120Hz withFrameNanos until new content arrives or inputActive ends.
+                val observedContent = updatedContent
+                snapshotFlow {
+                    updatedContent != observedContent || !updatedInputActive
+                }.first { it }
+            }
         }
     }
 

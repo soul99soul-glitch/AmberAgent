@@ -23,6 +23,7 @@ import app.amber.feature.ui.components.webview.WebViewWarmUp
 import app.amber.feature.webmount.core.WebMountWebViewCompat
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -80,6 +81,7 @@ class WebViewPool(
             }
         }
         registerProcessLifecycleObserver()
+        registerActivePool(this)
     }
 
     private fun registerProcessLifecycleObserver() {
@@ -106,6 +108,33 @@ class WebViewPool(
             }
         }
         idleHandles.forEach { it.pauseIfActive() }
+    }
+
+    /** Retire only paused sessions with no owner or pending acquire. */
+    suspend fun trimIdleSessions(reason: String = "memory trim"): Int = createLock.withLock {
+        withContext(Dispatchers.Main + NonCancellable) {
+            val toDestroy = synchronized(lruLock) {
+                sessions.values.filter { handle ->
+                    handle.paused && handle.sessionId !in pinnedSessions &&
+                        handle.sessionId !in reservationTokens
+                }.onEach { handle ->
+                    val id = handle.sessionId
+                    lru.remove(id)
+                    sessions.remove(id)
+                    retiringSessions += id
+                }
+            }
+            toDestroy.forEach { handle ->
+                val id = handle.sessionId
+                try {
+                    runCatching { onSessionDestroyed(id) }
+                    handle.destroy(reason)
+                } finally {
+                    synchronized(lruLock) { retiringSessions.remove(id) }
+                }
+            }
+            toDestroy.size
+        }
     }
 
     /**
@@ -742,5 +771,22 @@ class WebViewPool(
         const val DEFAULT_USER_AGENT =
             "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 " +
                 "(KHTML, like Gecko) Chrome/138.0.0.0 Mobile Safari/537.36"
+
+        private val activePools =
+            java.util.concurrent.CopyOnWriteArrayList<java.lang.ref.WeakReference<WebViewPool>>()
+
+        private fun registerActivePool(pool: WebViewPool) {
+            activePools.removeAll { it.get() == null }
+            activePools.add(java.lang.ref.WeakReference(pool))
+        }
+
+        suspend fun trimAllActiveIdleSessions(reason: String = "memory trim"): Int {
+            var count = 0
+            for (ref in activePools) {
+                val pool = ref.get() ?: continue
+                count += pool.trimIdleSessions(reason)
+            }
+            return count
+        }
     }
 }

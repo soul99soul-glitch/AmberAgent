@@ -50,6 +50,21 @@ object TokenBudgetFitter {
     private const val TILE_VISION_IMAGE_WEIGHTED_CHARS = 2_400 // tile-based vision ≈ 600 tokens
 
     private const val MAX_RECEIPTS = 20
+    private const val MAX_TOOL_SCHEMA_CACHE = 256
+
+    private data class ToolSchemaCacheKey(
+        val name: String,
+        val description: String,
+        val schema: InputSchema?,
+    )
+
+    private val toolSchemaCacheLock = Any()
+    private val toolSchemaWeightedCharsCache =
+        object : LinkedHashMap<ToolSchemaCacheKey, Int>(64, 0.75f, true) {
+            override fun removeEldestEntry(
+                eldest: MutableMap.MutableEntry<ToolSchemaCacheKey, Int>?,
+            ): Boolean = size > MAX_TOOL_SCHEMA_CACHE
+        }
 
     /** Ring buffer of fit outcomes, surfaced on the debug page. */
     private val _receipts = MutableStateFlow<List<TokenFitReceipt>>(emptyList())
@@ -209,12 +224,21 @@ object TokenBudgetFitter {
     fun estimateToolSchemaTokens(tools: List<Tool>, json: Json): Int {
         if (tools.isEmpty()) return 0
         val weighted = tools.sumOf { tool ->
-            val schemaText = tool.parameters().let { schema ->
-                if (schema == null) "" else runCatching {
+            val schema = tool.parameters()
+            val key = ToolSchemaCacheKey(tool.name, tool.description, schema)
+            val cached = synchronized(toolSchemaCacheLock) { toolSchemaWeightedCharsCache[key] }
+            if (cached != null) {
+                cached
+            } else {
+                val schemaText = if (schema == null) "" else runCatching {
                     json.encodeToString(InputSchema.serializer(), schema)
                 }.getOrDefault("")
+                val computed = (tool.name + " " + tool.description + " " + schemaText).weightedTokenChars()
+                synchronized(toolSchemaCacheLock) {
+                    toolSchemaWeightedCharsCache[key] = computed
+                }
+                computed
             }
-            (tool.name + " " + tool.description + " " + schemaText).weightedTokenChars()
         }
         return (weighted / 4).coerceAtLeast(tools.size * 4)
     }

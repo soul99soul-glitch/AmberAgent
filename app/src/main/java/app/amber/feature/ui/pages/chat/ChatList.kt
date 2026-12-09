@@ -11,7 +11,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.drawscope.Stroke
@@ -55,16 +55,20 @@ internal val TimelineMessageInnerSpacing = 4.dp
 internal val TimelineSelectionToolbarOffset = 56.dp
 
 internal fun Modifier.dashedRoundedBorder(color: Color, radius: androidx.compose.ui.unit.Dp): Modifier {
-    return drawBehind {
-        drawRoundRect(
-            color = color,
-            size = size,
-            cornerRadius = androidx.compose.ui.geometry.CornerRadius(radius.toPx(), radius.toPx()),
-            style = Stroke(
-                width = 1.dp.toPx(),
-                pathEffect = PathEffect.dashPathEffect(floatArrayOf(9.dp.toPx(), 7.dp.toPx())),
-            ),
+    return drawWithCache {
+        val cornerRadius = androidx.compose.ui.geometry.CornerRadius(radius.toPx(), radius.toPx())
+        val stroke = Stroke(
+            width = 1.dp.toPx(),
+            pathEffect = PathEffect.dashPathEffect(floatArrayOf(9.dp.toPx(), 7.dp.toPx())),
         )
+        onDrawBehind {
+            drawRoundRect(
+                color = color,
+                size = size,
+                cornerRadius = cornerRadius,
+                style = stroke,
+            )
+        }
     }
 }
 

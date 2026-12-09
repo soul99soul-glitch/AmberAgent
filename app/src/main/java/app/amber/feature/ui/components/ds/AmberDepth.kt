@@ -129,18 +129,26 @@ fun Modifier.amberRim(
             startY = 0f,
             endY = size.height,
         )
+        val sheenBrush = if (surfaceSheen) {
+            Brush.verticalGradient(
+                colors = listOf(
+                    Color.White.copy(alpha = if (tokens.isDark) .02f else .015f),
+                    Color.Black.copy(alpha = .015f),
+                ),
+                startY = 0f,
+                endY = size.height,
+            )
+        } else {
+            null
+        }
+        val hairlineStroke = Stroke(hairline)
+        val rimStroke = Stroke(stroke)
         onDrawWithContent {
             drawContent()
-            if (surfaceSheen) {
+            if (sheenBrush != null) {
                 drawContext.canvas.save()
                 drawContext.canvas.translate(stroke / 2f, stroke / 2f)
-                drawOutline(
-                    outline,
-                    brush = Brush.verticalGradient(colors = listOf(
-                        Color.White.copy(alpha = if (tokens.isDark) .02f else .015f),
-                        Color.Black.copy(alpha = .015f),
-                    )),
-                )
+                drawOutline(outline, brush = sheenBrush)
                 drawContext.canvas.restore()
             }
             fun paintRim(
@@ -155,11 +163,11 @@ fun Modifier.amberRim(
                 if (topLight) {
                     drawContext.canvas.save()
                     drawContext.canvas.translate(innerInset, innerInset)
-                    drawOutline(innerOutline, brush = highlight, style = Stroke(hairline))
+                    drawOutline(innerOutline, brush = highlight, style = hairlineStroke)
                     drawContext.canvas.restore()
                 }
                 drawContext.canvas.translate(stroke / 2f, stroke / 2f)
-                drawOutline(outline, color = base, style = Stroke(stroke))
+                drawOutline(outline, color = base, style = rimStroke)
                 drawContext.canvas.restore()
             }
             if (drawTop && drawBottom) {

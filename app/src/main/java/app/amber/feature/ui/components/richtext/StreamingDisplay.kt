@@ -11,7 +11,9 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.withFrameNanos
+import kotlinx.coroutines.flow.first
 import kotlin.math.exp
 
 /**
@@ -154,10 +156,17 @@ fun rememberStreamingDisplayText(
             val backlog = target.length - visible.length
             StreamingRenderProbe.displayBacklog = backlog
             if (backlog <= 0) {
-                lastFrameNanos = frameNanos
+                lastFrameNanos = 0L
                 // Starved: drop accumulated credit so the next arrival shows
-                // promptly instead of dumping saved-up units at once.
+                // promptly instead of dumping saved-up units at once, and suspend
+                // until new content arrives or streaming finishes instead of spinning 120Hz.
                 budgetUnits = 0f
+                snapshotFlow {
+                    val latestTarget = updatedContent
+                    !updatedStreaming ||
+                        latestTarget.length > visible.length ||
+                        !latestTarget.startsWith(visible)
+                }.first { it }
                 continue
             }
             val frameMs = if (lastFrameNanos == 0L) {

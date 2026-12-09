@@ -343,7 +343,9 @@ class GoogleProvider(
                 type: String?,
                 data: String
             ) {
-                Log.d(TAG, "onEvent: type=$type chars=${data.length}")
+                if (Log.isLoggable(TAG, Log.VERBOSE)) {
+                    Log.d(TAG, "onEvent: type=$type chars=${data.length}")
+                }
 
                 try {
                     when (val signal = streamDecoder.decode(data)) {

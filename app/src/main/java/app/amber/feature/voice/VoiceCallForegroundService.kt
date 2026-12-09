@@ -12,7 +12,9 @@ import android.content.pm.ServiceInfo
 import android.net.Uri
 import android.net.wifi.WifiManager
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import android.os.PowerManager
 import android.util.Log
 import androidx.core.app.NotificationCompat
@@ -160,8 +162,16 @@ class AndroidVoiceCallKeepAliveController(
  * - Exposes quiet ongoing `CATEGORY_CALL` notification with Mute/Unmute and Hang Up actions
  */
 class VoiceCallForegroundService : Service() {
+    private val mainHandler = Handler(Looper.getMainLooper())
     private var wakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
+    private val wakeLockRenewRunnable = object : Runnable {
+        override fun run() {
+            if (activeInstance !== this@VoiceCallForegroundService || desiredState == null) return
+            renewWakeLockSlice()
+            mainHandler.postDelayed(this, WAKE_LOCK_RENEW_INTERVAL_MS)
+        }
+    }
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -271,22 +281,10 @@ class VoiceCallForegroundService : Service() {
         }
     }
 
-    @SuppressLint("WakelockTimeout")
     private fun acquireLocks() {
-        runCatching {
-            val existing = wakeLock
-            if (existing == null) {
-                val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
-                wakeLock = pm?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, WAKE_LOCK_TAG)?.apply {
-                    setReferenceCounted(false)
-                    acquire()
-                }
-            } else if (!existing.isHeld) {
-                existing.acquire()
-            }
-        }.onFailure { error ->
-            Log.w(TAG, "Unable to acquire partial WakeLock for voice call", error)
-        }
+        renewWakeLockSlice()
+        mainHandler.removeCallbacks(wakeLockRenewRunnable)
+        mainHandler.postDelayed(wakeLockRenewRunnable, WAKE_LOCK_RENEW_INTERVAL_MS)
 
         runCatching {
             val existingWifi = wifiLock
@@ -311,7 +309,26 @@ class VoiceCallForegroundService : Service() {
         }
     }
 
+    private fun renewWakeLockSlice() {
+        runCatching {
+            val existing = wakeLock
+            if (existing == null) {
+                val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
+                wakeLock = pm?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, WAKE_LOCK_TAG)?.apply {
+                    setReferenceCounted(false)
+                    acquire(WAKE_LOCK_SLICE_TIMEOUT_MS)
+                }
+            } else {
+                // Re-acquire with a bounded timeout so an unexpected process/service stall never holds CPU awake indefinitely.
+                existing.acquire(WAKE_LOCK_SLICE_TIMEOUT_MS)
+            }
+        }.onFailure { error ->
+            Log.w(TAG, "Unable to acquire bounded partial WakeLock for voice call", error)
+        }
+    }
+
     private fun releaseLocks() {
+        mainHandler.removeCallbacks(wakeLockRenewRunnable)
         val wl = wakeLock
         wakeLock = null
         if (wl != null) {
@@ -437,6 +454,8 @@ class VoiceCallForegroundService : Service() {
         private const val REQ_RETURN_TO_CALL = 41080
         private const val REQ_TOGGLE_MUTE = 41081
         private const val REQ_END_CALL = 41082
+        internal const val WAKE_LOCK_SLICE_TIMEOUT_MS = 10L * 60L * 1_000L
+        internal const val WAKE_LOCK_RENEW_INTERVAL_MS = 8L * 60L * 1_000L
 
         internal const val ACTION_START = "app.amber.agent.action.VOICE_CALL_KEEPALIVE_START"
         private const val ACTION_MUTE = "app.amber.agent.action.VOICE_CALL_MUTE"

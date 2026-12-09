@@ -277,11 +277,12 @@ class AgentTaskStore(
     }
 
     private fun loadSnapshots() {
+        val now = System.currentTimeMillis()
         taskDir.listFiles { file -> file.extension == "json" }.orEmpty().forEach { file ->
             val snapshot = runCatching {
                 json.decodeFromString(AgentTaskSnapshot.serializer(), file.readText())
             }.getOrNull() ?: return@forEach
-            val restored = recoveryManager.recoverOnStartup(snapshot, System.currentTimeMillis())
+            val restored = recoveryManager.recoverOnStartup(snapshot, now)
             if (restored != snapshot) persist(restored)
             tasks[restored.taskId] = restored
         }

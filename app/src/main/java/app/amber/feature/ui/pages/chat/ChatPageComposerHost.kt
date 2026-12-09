@@ -227,7 +227,19 @@ internal fun ChatPageComposerHost(
     val localAsyncTaskCoordinator: app.amber.core.service.LocalAsyncTaskCoordinator = koinInject()
     val webMountSessionOwner: WebMountSessionOwner = koinInject()
     val voiceCallManager: app.amber.feature.voice.VoiceCallSessionManager = koinInject()
-    val voiceCallState by voiceCallManager.uiState.collectAsStateWithLifecycle()
+    val voiceComposerSliceFlow = remember(voiceCallManager, conversation.id) {
+        voiceCallManager.uiState
+            .map { state ->
+                state.showsChatTalkBar(conversation.id) to state.phase.isActive
+            }
+            .distinctUntilChanged()
+    }
+    val initialVoiceState = voiceCallManager.uiState.value
+    val voiceComposerSlice by voiceComposerSliceFlow.collectAsStateWithLifecycle(
+        initialValue = initialVoiceState.showsChatTalkBar(conversation.id) to initialVoiceState.phase.isActive,
+    )
+    val showVoiceTalkBar = voiceComposerSlice.first
+    val isVoiceCallActive = voiceComposerSlice.second
     val webMountSessions by webMountSessionOwner.sessions.collectAsStateWithLifecycle()
     val conversationIdString = conversation.id.toString()
     val conversationWebMountSessions = remember(webMountSessions, conversationIdString) {
@@ -278,7 +290,6 @@ internal fun ChatPageComposerHost(
             recordAudioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
         }
     }
-    val showVoiceTalkBar = voiceCallState.showsChatTalkBar(conversation.id)
     val remoteFollowupTargetFlow = remember(macGatewayRepository, activeDialogueRole, conversation.id) {
         val convId = conversation.id.toString()
         if (activeDialogueRole != null) {
@@ -316,7 +327,7 @@ internal fun ChatPageComposerHost(
         !loading && (inputState.isEditing() || !inputActions.canSendWithoutChatModel())
     }
     val visibleSandboxActivity = sandboxActivity?.takeUnless {
-        voiceCallState.phase.isActive ||
+        isVoiceCallActive ||
         (it.toolName == "agent_idle") ||
             (it.runtime == "WebMount" && conversationWebMountSessions.isNotEmpty())
     }
@@ -406,7 +417,7 @@ internal fun ChatPageComposerHost(
                     .padding(horizontal = 16.dp, vertical = 6.dp),
                 verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                if (visibleSandboxActivity != null && !voiceCallState.phase.isActive) {
+                if (visibleSandboxActivity != null && !isVoiceCallActive) {
                     app.amber.feature.ui.components.ai.SandboxPeekBar(
                         activity = visibleSandboxActivity,
                         onOpen = onOpenSandbox,
@@ -417,29 +428,9 @@ internal fun ChatPageComposerHost(
                         onOpenVirtualDisplayLive = onOpenVirtualDisplayLive,
                     )
                 }
-                app.amber.feature.voice.VoiceCallTalkBar(
-                    uiState = voiceCallState,
-                    onExpandOrb = {
-                        voiceCallManager.setPresentationMode(
-                            app.amber.feature.voice.VoiceCallPresentationMode.IMMERSIVE_ORB
-                        )
-                    },
-                    onInterrupt = voiceCallManager::interruptAndListen,
-                    onToggleMute = voiceCallManager::toggleMute,
-                    onToggleSpeaker = voiceCallManager::toggleSpeakerRoute,
-                    onTogglePushToTalk = voiceCallManager::togglePushToTalk,
-                    onEndCall = voiceCallManager::endCall,
-                    onRetry = voiceCallManager::retryLastCall,
-                    onOpenSettings = {
-                        val intent = Intent(
-                            AndroidSettings.ACTION_APPLICATION_DETAILS_SETTINGS,
-                            Uri.fromParts("package", context.packageName, null),
-                        ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                        runCatching { context.startActivity(intent) }
-                    },
-                    onDismissFailed = voiceCallManager::dismissFailedState,
-                    onCapturePhoto = voiceVisualLaunchers.capturePhoto,
-                    onPickPhoto = voiceVisualLaunchers.pickPhoto,
+                ChatComposerVoiceTalkBarHost(
+                    voiceCallManager = voiceCallManager,
+                    voiceVisualLaunchers = voiceVisualLaunchers,
                 )
                 stage.bottomChrome()
             }
@@ -804,4 +795,38 @@ private fun PersonalAgentSuggestionStrip(
             }
         }
     }
+}
+
+@Composable
+private fun ChatComposerVoiceTalkBarHost(
+    voiceCallManager: app.amber.feature.voice.VoiceCallSessionManager,
+    voiceVisualLaunchers: app.amber.feature.voice.VoiceCallVisualLaunchers,
+) {
+    val context = LocalContext.current
+    val voiceCallState by voiceCallManager.uiState.collectAsStateWithLifecycle()
+    app.amber.feature.voice.VoiceCallTalkBar(
+        uiState = voiceCallState,
+        onExpandOrb = {
+            voiceCallManager.setPresentationMode(
+                app.amber.feature.voice.VoiceCallPresentationMode.IMMERSIVE_ORB,
+            )
+        },
+        onInterrupt = voiceCallManager::interruptAndListen,
+        onToggleMute = voiceCallManager::toggleMute,
+        onToggleSpeaker = voiceCallManager::toggleSpeakerRoute,
+        onTogglePushToTalk = voiceCallManager::togglePushToTalk,
+        onEndCall = voiceCallManager::endCall,
+        onRetry = voiceCallManager::retryLastCall,
+        onOpenSettings = {
+            val intent = Intent(
+                AndroidSettings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                Uri.fromParts("package", context.packageName, null),
+            ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            runCatching { context.startActivity(intent) }
+        },
+        onDismissFailed = voiceCallManager::dismissFailedState,
+        onCapturePhoto = voiceVisualLaunchers.capturePhoto,
+        onPickPhoto = voiceVisualLaunchers.pickPhoto,
+        audioLevelsFlow = voiceCallManager.audioLevels,
+    )
 }

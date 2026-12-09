@@ -198,6 +198,12 @@ val appModule = module {
     }
 
     single {
+        app.amber.core.service.ThermalPowerAdvisor(
+            context = get<Context>(),
+        )
+    }
+
+    single {
         AmberTtsPlayer(
             context = get<Context>(),
             cloudTtsClient = get<CloudTtsSynthesizer>(),

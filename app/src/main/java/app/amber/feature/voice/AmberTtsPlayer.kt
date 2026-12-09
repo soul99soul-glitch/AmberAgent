@@ -57,6 +57,10 @@ class AmberTtsPlayer(
     private val _state = MutableStateFlow(TtsPlaybackState())
     val state: StateFlow<TtsPlaybackState> = _state.asStateFlow()
 
+    /** High-frequency audio output meter isolated from [state] to avoid full-tree recompositions. */
+    private val _outputLevel = MutableStateFlow(0f)
+    val outputLevelFlow: StateFlow<Float> = _outputLevel.asStateFlow()
+
     private val sessionSeq = AtomicLong(0L)
     private val utteranceSeq = AtomicInteger(0)
     private val prefetchSemaphore = Semaphore(PREFETCH_CONCURRENCY)
@@ -266,6 +270,7 @@ class AmberTtsPlayer(
         mainHandler.post {
             runCatching { systemTts?.stop() }
         }
+        _outputLevel.value = 0f
         _state.value = if (clearNotices) {
             TtsPlaybackState()
         } else {
@@ -323,7 +328,7 @@ class AmberTtsPlayer(
                 while (isActive && !completion.isCompleted && sessionSeq.get() == mySession) {
                     phase += 0.45f
                     val level = (0.35f + 0.45f * kotlin.math.abs(kotlin.math.sin(phase.toDouble())).toFloat())
-                    _state.value = _state.value.copy(outputLevel = level)
+                    _outputLevel.value = level
                     delay(65L)
                 }
             }
@@ -339,7 +344,7 @@ class AmberTtsPlayer(
                     if (player.isPlaying) player.stop()
                     player.release()
                 }
-                _state.value = _state.value.copy(outputLevel = 0f)
+                if (sessionSeq.get() == mySession) _outputLevel.value = 0f
             }
         } catch (e: CancellationException) {
             throw e
@@ -392,7 +397,7 @@ class AmberTtsPlayer(
             while (isActive && !done.isCompleted && sessionSeq.get() == mySession) {
                 phase += 0.4f
                 val level = (0.30f + 0.40f * kotlin.math.abs(kotlin.math.sin(phase.toDouble())).toFloat())
-                _state.value = _state.value.copy(outputLevel = level)
+                _outputLevel.value = level
                 delay(75L)
             }
         }
@@ -400,7 +405,7 @@ class AmberTtsPlayer(
             done.await()
         } finally {
             meterJob.cancel()
-            _state.value = _state.value.copy(outputLevel = 0f)
+            if (sessionSeq.get() == mySession) _outputLevel.value = 0f
         }
     }
 

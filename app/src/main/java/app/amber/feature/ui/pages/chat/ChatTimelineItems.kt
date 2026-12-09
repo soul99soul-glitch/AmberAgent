@@ -39,6 +39,7 @@ import app.amber.core.service.PendingUserMessage
 import app.amber.feature.ui.components.message.ChatMessage
 import app.amber.feature.ui.components.message.ChatMessageVirtualItemContent
 import app.amber.feature.ui.components.message.ProcessScreenshotCard
+import app.amber.feature.ui.components.message.groupMessageParts
 import app.amber.feature.ui.components.message.hasVisibleChatMessageContent
 import app.amber.feature.ui.components.ui.ListSelectableItem
 import app.amber.feature.ui.utils.AmberTraceSection
@@ -200,20 +201,35 @@ internal fun LazyListScope.chatTimelineItems(
                 val isLastMessage = index == lastMessageIndex
                 val isLoadingMessage = timelineLoading && isLastMessage
                 val nextMessageRole = conversation.messageNodes.getOrNull(index + 1)?.currentMessage?.role
+                val groupedParts = remember(node.currentMessage.parts, entry.processScreenshotPolicy) {
+                    node.currentMessage.parts.groupMessageParts(entry.processScreenshotPolicy)
+                }
                 val isPendingEmptyAssistantShell = isLastMessage &&
                     node.currentMessage.role == MessageRole.ASSISTANT &&
                     postSendState.waitingForAssistantContent
+                val effectiveVisibilityLoading = isLoadingMessage || isPendingEmptyAssistantShell
                 val hasVisibleMessageContent = if (node.currentMessage.role == MessageRole.ASSISTANT &&
-                    (isLoadingMessage || isPendingEmptyAssistantShell ||
+                    (effectiveVisibilityLoading ||
                         settings.displaySetting.replyDeliveryMode == ReplyDeliveryMode.SEGMENTED_BLOCKS)
                 ) {
-                    node.currentMessage.parts.hasVisibleChatMessageContent(
-                        role = node.currentMessage.role,
-                        loading = isLoadingMessage || isPendingEmptyAssistantShell,
-                        replyDeliveryMode = settings.displaySetting.replyDeliveryMode,
-                        regexes = chatRegexes,
-                        processScreenshotPolicy = entry.processScreenshotPolicy,
-                    )
+                    remember(
+                        node.currentMessage.parts,
+                        node.currentMessage.role,
+                        effectiveVisibilityLoading,
+                        settings.displaySetting.replyDeliveryMode,
+                        chatRegexes,
+                        entry.processScreenshotPolicy,
+                        groupedParts,
+                    ) {
+                        node.currentMessage.parts.hasVisibleChatMessageContent(
+                            role = node.currentMessage.role,
+                            loading = effectiveVisibilityLoading,
+                            replyDeliveryMode = settings.displaySetting.replyDeliveryMode,
+                            regexes = chatRegexes,
+                            processScreenshotPolicy = entry.processScreenshotPolicy,
+                            precomputedGroupedParts = groupedParts,
+                        )
+                    }
                 } else {
                     true
                 }
@@ -347,6 +363,15 @@ internal fun LazyListScope.chatTimelineItems(
                             onMiniAppModify = onMiniAppModify,
                             lastMessage = isLastMessage,
                             processScreenshotPolicy = entry.processScreenshotPolicy,
+                            precomputedGroupedParts = groupedParts,
+                            precomputedHasVisibleContent = if (node.currentMessage.role == MessageRole.ASSISTANT &&
+                                (!isPendingEmptyAssistantShell || isLoadingMessage) &&
+                                (isLoadingMessage || settings.displaySetting.replyDeliveryMode == ReplyDeliveryMode.SEGMENTED_BLOCKS)
+                            ) {
+                                hasVisibleMessageContent
+                            } else {
+                                null
+                            },
                         )
                         }
                         }
@@ -431,6 +456,9 @@ internal fun LazyListScope.chatTimelineItems(
                             modifier = Modifier.padding(bottom = TimelineItemSpacing),
                         )
                     }
+                    val onSelectChangeForVirtualNode: (Any) -> Unit = remember(selection, node.id) {
+                        { selection.toggle(node.id) }
+                    }
                     TimelineSelectableMessageItem(
                         modifier = (if (compaction.visualCompactedTimelineEndIndex?.let { index <= it } == true) {
                             Modifier.alpha(0.4f)
@@ -438,7 +466,7 @@ internal fun LazyListScope.chatTimelineItems(
                             Modifier
                         }).timelineHighlight(node.id, slice = true),
                         key = node.id,
-                        onSelectChange = { selection.toggle(node.id) },
+                        onSelectChange = onSelectChangeForVirtualNode,
                         selectedKeys = selection.selectedItems,
                         enabled = selection.selecting,
                         showCheckbox = entry.virtualIndex == 0,
@@ -457,33 +485,29 @@ internal fun LazyListScope.chatTimelineItems(
                                     null
                                 }
                         }
+                        val onRegenerateVirtualRow = remember(node, onRegenerate) { { onRegenerate(node.currentMessage) } }
+                        val onEditVirtualRow = remember(node, onEdit) { { onEdit(node.currentMessage) } }
+                        val onForkVirtualRow = remember(node, onForkMessage) { { onForkMessage(node.currentMessage) } }
+                        val onDeleteVirtualRow = remember(node, onDelete) { { onDelete(node.currentMessage) } }
+                        val onShareVirtualRow = remember(index, onShareThrough) { { onShareThrough(index) } }
+                        val onToggleFavoriteVirtualRow = remember(node, onToggleFavorite) {
+                            { onToggleFavorite?.invoke(node); Unit }
+                        }
                         ChatMessageVirtualItemContent(
                             node = node,
                             item = virtualItem,
                             model = messageModel,
                             regexes = chatRegexes,
                             loading = isLoadingMessage,
-                            onRegenerate = {
-                                onRegenerate(node.currentMessage)
-                            },
-                            onEdit = {
-                                onEdit(node.currentMessage)
-                            },
+                            onRegenerate = onRegenerateVirtualRow,
+                            onEdit = onEditVirtualRow,
                             onQuote = onQuote,
-                            onFork = {
-                                onForkMessage(node.currentMessage)
-                            },
-                            onDelete = {
-                                onDelete(node.currentMessage)
-                            },
-                            onShare = { onShareThrough(index) },
-                            onUpdate = {
-                                onUpdateMessage(it)
-                            },
+                            onFork = onForkVirtualRow,
+                            onDelete = onDeleteVirtualRow,
+                            onShare = onShareVirtualRow,
+                            onUpdate = onUpdateMessage,
                             isFavorite = node.isFavorite,
-                            onToggleFavorite = {
-                                onToggleFavorite?.invoke(node)
-                            },
+                            onToggleFavorite = onToggleFavoriteVirtualRow,
                             onSaveToWorkspace = onSaveToWorkspace,
                             onToolApproval = onToolApproval,
                             onToolAnswer = onToolAnswer,

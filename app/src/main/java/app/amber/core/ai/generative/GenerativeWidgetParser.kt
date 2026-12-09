@@ -72,7 +72,23 @@ object GenerativeWidgetParser {
         closingFence.findAll(content, opening.range.last + 1)
             .firstOrNull { it.groupValues[1].length >= opening.groupValues[1].length }
 
+    /**
+     * Zero-allocation regex-free pre-filter: returns false immediately for ordinary markdown/plain
+     * text that has no triple-backtick fence and does not begin with `{` or `<`.
+     */
+    internal fun mightContainWidgetOrStandalonePayload(content: String): Boolean {
+        if (content.contains("```")) return true
+        for (i in content.indices) {
+            val ch = content[i]
+            if (!ch.isWhitespace()) {
+                return ch == '{' || ch == '<'
+            }
+        }
+        return false
+    }
+
     private fun nextWidgetFence(content: String, start: Int): MatchResult? {
+        if (content.indexOf("```", startIndex = start) < 0) return null
         var cursor = start
         while (cursor < content.length) {
             val opening = fenceLine.find(content, cursor) ?: return null
@@ -90,7 +106,8 @@ object GenerativeWidgetParser {
             "\"quiz\"" in sample
     }
 
-    fun containsWidgetFence(content: String): Boolean = nextWidgetFence(content, 0) != null
+    fun containsWidgetFence(content: String): Boolean =
+        content.contains("```") && nextWidgetFence(content, 0) != null
 
     fun textOutsideWidgetFences(content: String): String = buildString {
         var cursor = 0
@@ -105,17 +122,23 @@ object GenerativeWidgetParser {
     fun containsFullHtmlDeckPayload(
         content: String,
         copy: GenerativeWidgetCopy = GenerativeWidgetCopy.DEFAULT,
-    ): Boolean = if (containsWidgetFence(content)) {
-        parse(content, streaming = false, copy = copy).any {
-            it is GenerativeWidgetSegment.Widget && it.renderer == GuizangHtmlDeckValidator.RENDERER
-        }
-    } else parseStandaloneFullHtmlWidget(content, copy) != null
+    ): Boolean {
+        if (!mightContainWidgetOrStandalonePayload(content)) return false
+        return if (containsWidgetFence(content)) {
+            parse(content, streaming = false, copy = copy).any {
+                it is GenerativeWidgetSegment.Widget && it.renderer == GuizangHtmlDeckValidator.RENDERER
+            }
+        } else parseStandaloneFullHtmlWidget(content, copy) != null
+    }
 
     fun hasRenderableWidget(
         content: String,
         copy: GenerativeWidgetCopy = GenerativeWidgetCopy.DEFAULT,
-    ): Boolean = parse(content, streaming = false, copy = copy)
-        .any { it is GenerativeWidgetSegment.Widget || it is GenerativeWidgetSegment.TaskUi }
+    ): Boolean {
+        if (!mightContainWidgetOrStandalonePayload(content)) return false
+        return parse(content, streaming = false, copy = copy)
+            .any { it is GenerativeWidgetSegment.Widget || it is GenerativeWidgetSegment.TaskUi }
+    }
 
     fun widgetQualityIssue(
         content: String,
@@ -166,6 +189,9 @@ object GenerativeWidgetParser {
         copy: GenerativeWidgetCopy,
         onDocumentIssue: (String) -> Unit = {},
     ): List<GenerativeWidgetSegment> {
+        if (!mightContainWidgetOrStandalonePayload(content)) {
+            return listOf(GenerativeWidgetSegment.Text(content))
+        }
         val segments = mutableListOf<GenerativeWidgetSegment>()
         var cursor = 0
         var foundWidgetMarker = false
@@ -486,6 +512,7 @@ object GenerativeWidgetParser {
         content: String,
         copy: GenerativeWidgetCopy,
     ): GenerativeWidgetSegment.Widget? {
+        if (!mightContainWidgetOrStandalonePayload(content)) return null
         val body = content.trim().singleFenceBodyOrSelf()
         if (body.isBlank()) return null
         if (body.startsWith("{")) {

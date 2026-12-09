@@ -22,13 +22,12 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shape
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -257,7 +256,7 @@ private fun MessageBubble(
 @Composable
 private fun StreamingPlaceholder() {
     val transition = rememberInfiniteTransition(label = "council-streaming")
-    val alpha by transition.animateFloat(
+    val alphaState = transition.animateFloat(
         initialValue = 0.3f,
         targetValue = 1f,
         animationSpec = infiniteRepeatable(animation = tween(600), repeatMode = RepeatMode.Reverse),
@@ -266,7 +265,7 @@ private fun StreamingPlaceholder() {
     Box(
         modifier = Modifier
             .size(8.dp)
-            .alpha(alpha)
+            .graphicsLayer { alpha = alphaState.value }
             .background(workspaceColors().muted, RoundedCornerShape(50)),
     )
 }

@@ -36,6 +36,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
@@ -754,16 +755,19 @@ internal fun TimelineTailWorkingIndicator(
         // Crossfade instead of popping: below 0.01 alpha the dot leaves
         // composition entirely so the retained (visible=false) reserve doesn't
         // keep an infinite pulse transition running.
-        val dotAlpha by animateFloatAsState(
+        val dotAlphaState = animateFloatAsState(
             targetValue = if (visible) 1f else 0f,
             animationSpec = tween(durationMillis = TailIndicatorHandoffFadeMs),
             label = "tail_indicator_handoff",
         )
-        if (dotAlpha > 0.01f) {
+        val dotVisible by remember(dotAlphaState) {
+            derivedStateOf { dotAlphaState.value > 0.01f }
+        }
+        if (dotVisible) {
             AgentWorkingIndicator(
                 processingStatus = processingStatus,
                 agentDisplayName = agentDisplayName,
-                modifier = Modifier.alpha(dotAlpha),
+                modifier = Modifier.graphicsLayer { alpha = dotAlphaState.value },
             )
         }
     }
@@ -812,43 +816,6 @@ internal fun ContextCompactInProgressMarker(
 ) {
     val workspace = workspaceColors()
     val compactingSubtitle = stringResource(R.string.chat_context_auto_compacting_subtitle)
-    val transition = rememberInfiniteTransition(label = "compactShimmer")
-    val phase by transition.animateFloat(
-        // Sweep range is wider than [0, 1] so the highlight band travels off both
-        // ends — gives a brief "pause" at the edges before the next pass, which
-        // reads as a deliberate rhythm rather than a frantic strobe. 1400ms is
-        // the sweet spot the reviewer flagged: 1800ms felt sluggish, 1000ms
-        // felt frantic. Restart (not Reverse) means the highlight always goes
-        // left→right, matching Codex's reading direction.
-        initialValue = -0.3f,
-        targetValue = 1.3f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 1_400, easing = LinearEasing),
-            repeatMode = RepeatMode.Restart,
-        ),
-        label = "shimmerPhase",
-    )
-    val baseColor = workspace.muted
-    // Highlight tone: same hue as the base muted, but brighter so the band reads
-    // as a glint rather than a different color (Codex behaviour, not a rainbow).
-    val highlightColor = workspace.ink
-    // No `remember` wrap here — `phase` changes every frame so caching is a
-    // no-op. Build the brush directly per recomposition; the cost is 5
-    // ColorStop allocations, which is negligible vs the canvas redraw the
-    // gradient triggers anyway.
-    // 5-stop linear gradient: muted → muted → bright → muted → muted, with
-    // the bright stop anchored at `phase`. Width of the bright band is
-    // ~0.15 of the total in each direction = 30% of width feels lit at any
-    // given moment. Wider would wash the text, narrower would feel laser-y.
-    val brush = Brush.horizontalGradient(
-        colorStops = arrayOf(
-            0f to baseColor,
-            (phase - 0.15f).coerceIn(0f, 1f) to baseColor,
-            phase.coerceIn(0f, 1f) to highlightColor,
-            (phase + 0.15f).coerceIn(0f, 1f) to baseColor,
-            1f to baseColor,
-        ),
-    )
     Column(
         modifier = modifier
             .fillMaxWidth()
@@ -875,10 +842,7 @@ internal fun ContextCompactInProgressMarker(
                     modifier = Modifier.size(16.dp),
                     tint = workspace.muted,
                 )
-                Text(
-                    text = stringResource(R.string.chat_context_auto_compacting),
-                    style = MaterialTheme.typography.labelLarge.copy(brush = brush),
-                )
+                ContextCompactingShimmerTitle(workspace.muted, workspace.ink)
             }
             HorizontalDivider(
                 modifier = Modifier.weight(1f),
@@ -958,4 +922,47 @@ internal fun ContextCompactMarker(
             )
         }
     }
+}
+
+@Composable
+private fun ContextCompactingShimmerTitle(baseColor: Color, highlightColor: Color) {
+    val transition = rememberInfiniteTransition(label = "compactShimmer")
+    val phase by transition.animateFloat(
+        // Sweep range is wider than [0, 1] so the highlight band travels off both
+        // ends — gives a brief "pause" at the edges before the next pass, which
+        // reads as a deliberate rhythm rather than a frantic strobe. 1400ms is
+        // the sweet spot the reviewer flagged: 1800ms felt sluggish, 1000ms
+        // felt frantic. Restart (not Reverse) means the highlight always goes
+        // left→right, matching Codex's reading direction.
+        initialValue = -0.3f,
+        targetValue = 1.3f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 1_400, easing = LinearEasing),
+            repeatMode = RepeatMode.Restart,
+        ),
+        label = "shimmerPhase",
+    )
+    // Highlight tone: same hue as the base muted, but brighter so the band reads
+    // as a glint rather than a different color (Codex behaviour, not a rainbow).
+    // No `remember` wrap here — `phase` changes every frame so caching is a
+    // no-op. Build the brush directly per recomposition; the cost is 5
+    // ColorStop allocations, which is negligible vs the canvas redraw the
+    // gradient triggers anyway.
+    // 5-stop linear gradient: muted → muted → bright → muted → muted, with
+    // the bright stop anchored at `phase`. Width of the bright band is
+    // ~0.15 of the total in each direction = 30% of width feels lit at any
+    // given moment. Wider would wash the text, narrower would feel laser-y.
+    val brush = Brush.horizontalGradient(
+        colorStops = arrayOf(
+            0f to baseColor,
+            (phase - 0.15f).coerceIn(0f, 1f) to baseColor,
+            phase.coerceIn(0f, 1f) to highlightColor,
+            (phase + 0.15f).coerceIn(0f, 1f) to baseColor,
+            1f to baseColor,
+        ),
+    )
+    Text(
+        text = stringResource(R.string.chat_context_auto_compacting),
+        style = MaterialTheme.typography.labelLarge.copy(brush = brush),
+    )
 }

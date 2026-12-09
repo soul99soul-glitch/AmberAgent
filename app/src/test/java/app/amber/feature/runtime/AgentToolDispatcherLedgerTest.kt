@@ -215,7 +215,7 @@ class AgentToolDispatcherLedgerTest : DurableRuntimeTestBase() {
                 listOf(UIMessagePart.Text("""{"status":"ok"}"""))
             },
             autoApproveTools = false,
-            ledgerContext = context(),
+            ledgerContext = context().copy(preparedEffects = mapOf(effect.toolCallId to effect)),
         )!!
 
         // The non-idempotent tool must NOT run again without user confirmation.

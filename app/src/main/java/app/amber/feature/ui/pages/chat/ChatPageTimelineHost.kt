@@ -386,7 +386,111 @@ internal fun ChatPageTimelineHost(
                     }
             ) {
             Box(Modifier.fillMaxSize().graphicsLayer { alpha = timelineFade.value }) {
-                CompositionLocalProvider(LocalOpenVoiceCallDetail provides { selectedCall = it }) {
+                val latestConfigurationIssue by rememberUpdatedState(configurationIssue)
+                val latestLoading by rememberUpdatedState(loading)
+                val latestChatTimelinePlan by rememberUpdatedState(chatTimelinePlan)
+                val latestOnExitPreview by rememberUpdatedState(onExitPreview)
+                val latestOnPreviewWorkspaceFile by rememberUpdatedState(onPreviewWorkspaceFile)
+                val onOpenVoiceCallDetailStable: (UIMessageAnnotation.VoiceCallSummary) -> Unit = remember {
+                    { selectedCall = it }
+                }
+                val onRegenerateStable: (UIMessage) -> Unit = remember(vm, toaster, context) {
+                    { msg ->
+                        val issue = latestConfigurationIssue
+                        if (issue != null) {
+                            toaster.show(context.getString(issue.messageRes), type = ToastType.Error)
+                        } else {
+                            vm.regenerateAtMessage(msg)
+                        }
+                    }
+                }
+                val onEditStable: (UIMessage) -> Unit = remember(inputState, vm) {
+                    { msg ->
+                        inputState.replyDraft = null
+                        inputState.editingMessage = msg.id
+                        vm.replaceInputContents(msg.parts)
+                    }
+                }
+                val onQuoteStable: (String) -> Unit = remember(inputState) {
+                    { quote ->
+                        if (quote.isNotEmpty()) {
+                            val current = inputState.textContent.text.toString()
+                            if (current.isBlank()) {
+                                inputState.setMessageText(quote)
+                            } else {
+                                inputState.appendText("\n\n$quote")
+                            }
+                        }
+                    }
+                }
+                val onForkMessageStable: (UIMessage) -> Unit = remember(scope, vm, navController, toaster, resourceContext) {
+                    { msg ->
+                        scope.launch {
+                            try {
+                                val fork = vm.forkMessage(message = msg)
+                                navigateToChatPage(navController, chatId = fork.id)
+                            } catch (error: kotlinx.coroutines.CancellationException) {
+                                throw error
+                            } catch (error: Exception) {
+                                toaster.show(
+                                    error.message ?: resourceContext.getString(R.string.error_title_operation),
+                                    type = ToastType.Error,
+                                )
+                            }
+                        }
+                    }
+                }
+                val onDeleteStable: (UIMessage) -> Unit = remember(vm) {
+                    { msg ->
+                        if (latestLoading) {
+                            vm.showDeleteBlockedWhileGeneratingError()
+                        } else {
+                            vm.deleteMessage(msg)
+                        }
+                    }
+                }
+                val onUpdateMessageStable: (MessageNode) -> Unit = remember(vm) {
+                    { newNode -> vm.selectMessageNode(newNode.id, newNode.selectIndex) }
+                }
+                val onJumpToMessageStable: (Int) -> Unit = remember(scope, chatListState) {
+                    { index ->
+                        latestOnExitPreview()
+                        scope.launch {
+                            val listIndex = latestChatTimelinePlan.lazyIndexForMessage(index)
+                                ?: return@launch
+                            chatListState.animateScrollToItem(listIndex)
+                        }
+                    }
+                }
+                val onToolApprovalStable: (String, Boolean, String) -> Unit = remember(vm) {
+                    { toolCallId, approved, reason ->
+                        vm.handleToolApproval(toolCallId, approved, reason)
+                    }
+                }
+                val onToolAnswerStable: (String, String) -> Unit = remember(vm) {
+                    { toolCallId, answer ->
+                        vm.handleToolAnswer(toolCallId, answer)
+                    }
+                }
+                val onOpenWorkspaceFileStable: (String) -> Unit = remember {
+                    { path -> latestOnPreviewWorkspaceFile(path) }
+                }
+                val onToggleFavoriteStable: (MessageNode) -> Unit = remember(vm) {
+                    { node -> vm.toggleMessageFavorite(node) }
+                }
+                val onGenerativeWidgetActionStable: (String) -> Unit = remember(inputActions) {
+                    { instruction -> inputActions.sendWidgetAction(instruction) }
+                }
+                val onMiniAppModifyStable: (String) -> Boolean = remember(inputActions) {
+                    inputActions::sendSuggestion
+                }
+                val onLoadOlderTimelineStable: suspend () -> Unit = remember(vm) {
+                    { vm.loadOlderTimelinePage() }
+                }
+                val onEnsureTimelineLoadedStable: suspend () -> Conversation = remember(vm) {
+                    { vm.ensureTimelineLoaded() }
+                }
+                CompositionLocalProvider(LocalOpenVoiceCallDetail provides onOpenVoiceCallDetailStable) {
                 ChatList(
                     innerPadding = innerPadding,
                     imeController = imeController,
@@ -408,84 +512,22 @@ internal fun ChatPageTimelineHost(
                     globalErrors = globalErrors,
                     onDismissError = onDismissError,
                     onClearAllErrors = onClearAllErrors,
-                    onRegenerate = {
-                        if (configurationIssue != null) {
-                            toaster.show(context.getString(configurationIssue.messageRes), type = ToastType.Error)
-                        } else {
-                            vm.regenerateAtMessage(it)
-                        }
-                    },
-                    onEdit = {
-                        inputState.replyDraft = null
-                        inputState.editingMessage = it.id
-                        vm.replaceInputContents(it.parts)
-                    },
-                    onQuote = { quote ->
-                        if (quote.isNotEmpty()) {
-                            val current = inputState.textContent.text.toString()
-                            if (current.isBlank()) {
-                                inputState.setMessageText(quote)
-                            } else {
-                                inputState.appendText("\n\n$quote")
-                            }
-                        }
-                    },
-                    onForkMessage = {
-                        scope.launch {
-                            try {
-                                val fork = vm.forkMessage(message = it)
-                                navigateToChatPage(navController, chatId = fork.id)
-                            } catch (error: kotlinx.coroutines.CancellationException) {
-                                throw error
-                            } catch (error: Exception) {
-                                toaster.show(
-                                    error.message ?: resourceContext.getString(R.string.error_title_operation),
-                                    type = ToastType.Error,
-                                )
-                            }
-                        }
-                    },
-                    onDelete = {
-                        if (loading) {
-                            vm.showDeleteBlockedWhileGeneratingError()
-                        } else {
-                            vm.deleteMessage(it)
-                        }
-                    },
-                    onUpdateMessage = { newNode ->
-                        vm.selectMessageNode(newNode.id, newNode.selectIndex)
-                    },
-                    onJumpToMessage = { index ->
-                        onExitPreview()
-                        scope.launch {
-                            val listIndex = chatTimelinePlan.lazyIndexForMessage(index)
-                                ?: return@launch
-                            chatListState.animateScrollToItem(listIndex)
-                        }
-                    },
-                    onToolApproval = { toolCallId, approved, reason ->
-                        vm.handleToolApproval(toolCallId, approved, reason)
-                    },
-                    onToolAnswer = { toolCallId, answer ->
-                        vm.handleToolAnswer(toolCallId, answer)
-                    },
-                    onOpenWorkspaceFile = { path ->
-                        onPreviewWorkspaceFile(path)
-                    },
+                    onRegenerate = onRegenerateStable,
+                    onEdit = onEditStable,
+                    onQuote = onQuoteStable,
+                    onForkMessage = onForkMessageStable,
+                    onDelete = onDeleteStable,
+                    onUpdateMessage = onUpdateMessageStable,
+                    onJumpToMessage = onJumpToMessageStable,
+                    onToolApproval = onToolApprovalStable,
+                    onToolAnswer = onToolAnswerStable,
+                    onOpenWorkspaceFile = onOpenWorkspaceFileStable,
                     onSaveToWorkspace = onSaveToWorkspace,
-                    onToggleFavorite = { node ->
-                        vm.toggleMessageFavorite(node)
-                    },
-                    onGenerativeWidgetAction = { instruction ->
-                        inputActions.sendWidgetAction(instruction)
-                    },
-                    onMiniAppModify = inputActions::sendSuggestion,
-                    onLoadOlderTimeline = {
-                        vm.loadOlderTimelinePage()
-                    },
-                    onEnsureTimelineLoaded = {
-                        vm.ensureTimelineLoaded()
-                    },
+                    onToggleFavorite = onToggleFavoriteStable,
+                    onGenerativeWidgetAction = onGenerativeWidgetActionStable,
+                    onMiniAppModify = onMiniAppModifyStable,
+                    onLoadOlderTimeline = onLoadOlderTimelineStable,
+                    onEnsureTimelineLoaded = onEnsureTimelineLoadedStable,
                     chatTimelinePlan = chatTimelinePlan,
                 )
                 }

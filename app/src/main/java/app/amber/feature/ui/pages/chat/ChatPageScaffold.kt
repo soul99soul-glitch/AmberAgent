@@ -185,8 +185,34 @@ internal fun ChatPageScaffold(
     val voiceSettingsStore: app.amber.feature.voice.VoiceSettingsStore = koinInject()
     val ttsPlayer: app.amber.feature.voice.AmberTtsPlayer = koinInject()
     val voiceCallManager: app.amber.feature.voice.VoiceCallSessionManager = koinInject()
-    val ttsPlaybackState by ttsPlayer.state.collectAsStateWithLifecycle()
-    val voiceCallState by voiceCallManager.uiState.collectAsStateWithLifecycle()
+    val ttsActiveMessageId by remember(ttsPlayer) {
+        ttsPlayer.state.map { it.activeMessageId }.distinctUntilChanged()
+    }.collectAsStateWithLifecycle(initialValue = ttsPlayer.state.value.activeMessageId)
+    val voiceCallSlice by remember(voiceCallManager, conversation.id) {
+        voiceCallManager.uiState
+            .map { state ->
+                ChatScaffoldVoiceSlice(
+                    phase = state.phase,
+                    presentationMode = state.presentationMode,
+                    conversationId = state.conversationId,
+                    realtimeCallId = state.realtimeCallId,
+                    isMuted = state.isMuted,
+                    showsChatTalkBar = state.showsChatTalkBar(conversation.id),
+                )
+            }
+            .distinctUntilChanged()
+    }.collectAsStateWithLifecycle(
+        initialValue = voiceCallManager.uiState.value.let { state ->
+            ChatScaffoldVoiceSlice(
+                phase = state.phase,
+                presentationMode = state.presentationMode,
+                conversationId = state.conversationId,
+                realtimeCallId = state.realtimeCallId,
+                isMuted = state.isMuted,
+                showsChatTalkBar = state.showsChatTalkBar(conversation.id),
+            )
+        },
+    )
     val voiceVisualLaunchers = app.amber.feature.voice.rememberVoiceCallVisualLaunchers(
         conversationId = conversation.id,
         filesManager = koinInject(),
@@ -278,7 +304,7 @@ internal fun ChatPageScaffold(
         localeTag = localeTag,
         screenOwners = localScreenRuns,
         isInlineSplitPane = app.amber.feature.ui.adaptive.isInlineSplitPaneLayout(stage.shellLayout),
-        forceFloating = voiceCallState.phase.isActive,
+        forceFloating = voiceCallSlice.phase.isActive,
     )
     val sandboxTimeline = sandboxProjection.timeline
     val scopedLiveSandboxActivity = sandboxProjection.scopedLiveActivity
@@ -323,9 +349,21 @@ internal fun ChatPageScaffold(
         requestDismissKeyboard()
         vm.stopGeneration()
     }
-    val inputActions = ChatPageInputActions(
-        input = inputState,
-        submission = inputSubmissionOwner,
+    val inputActions = remember(inputState, inputSubmissionOwner) {
+        ChatPageInputActions(
+            input = inputState,
+            submission = inputSubmissionOwner,
+            configurationIssue = configurationIssue,
+            generating = loadingJob != null,
+            cloudDialogueMode = isCloudDialogueActive,
+            conversationId = conversationIdString,
+            sendStage = sendStage,
+            showError = {},
+            sendMessage = { _, _, _, _, _ -> null },
+            editMessage = vm::handleMessageEdit,
+        )
+    }
+    inputActions.update(
         configurationIssue = configurationIssue,
         generating = loadingJob != null,
         cloudDialogueMode = isCloudDialogueActive,
@@ -558,19 +596,24 @@ internal fun ChatPageScaffold(
     var returnDewTextBaseline by remember(conversation.id) { mutableStateOf("") }
     var userTypedSinceDew by remember(conversation.id) { mutableStateOf(false) }
     var recentVoiceCallDurationSec by remember(conversation.id) { mutableStateOf<Int?>(null) }
-    var wasVoiceCallActive by remember(conversation.id) { mutableStateOf(false) }
-    var peakVoiceCallDurationSec by remember(conversation.id) { mutableStateOf(0) }
-    LaunchedEffect(voiceCallState.phase, voiceCallState.durationSeconds) {
-        if (voiceCallState.phase.isActive) {
-            wasVoiceCallActive = true
-            peakVoiceCallDurationSec = maxOf(peakVoiceCallDurationSec, voiceCallState.durationSeconds)
-        } else if (wasVoiceCallActive) {
-            wasVoiceCallActive = false
-            if (peakVoiceCallDurationSec > ChatTopRightDynamicSlotResolver.VOICE_CALL_SUMMARY_MIN_SEC) {
-                recentVoiceCallDurationSec = peakVoiceCallDurationSec
+    LaunchedEffect(voiceCallManager, conversation.id) {
+        var wasVoiceCallActive = false
+        var peakVoiceCallDurationSec = 0
+        voiceCallManager.uiState
+            .map { it.phase.isActive to it.durationSeconds }
+            .distinctUntilChanged()
+            .collect { (isActive, durationSeconds) ->
+                if (isActive) {
+                    wasVoiceCallActive = true
+                    peakVoiceCallDurationSec = maxOf(peakVoiceCallDurationSec, durationSeconds)
+                } else if (wasVoiceCallActive) {
+                    wasVoiceCallActive = false
+                    if (peakVoiceCallDurationSec > ChatTopRightDynamicSlotResolver.VOICE_CALL_SUMMARY_MIN_SEC) {
+                        recentVoiceCallDurationSec = peakVoiceCallDurationSec
+                    }
+                    peakVoiceCallDurationSec = 0
+                }
             }
-            peakVoiceCallDurationSec = 0
-        }
     }
     val isCloudHostSelected = dialogueRole == app.amber.feature.macgateway.GatewayEndpointRole.CLOUD
     val isMacHostSelected = dialogueRole == app.amber.feature.macgateway.GatewayEndpointRole.MAC
@@ -1192,7 +1235,7 @@ internal fun ChatPageScaffold(
         remoteSupportsReplyRef,
         remoteSupportsReaction,
         animatedReactionKeys,
-        ttsPlaybackState.activeMessageId,
+        ttsActiveMessageId,
         setting.providers,
     ) {
         app.amber.feature.ui.components.message.ChatMessageInteractionCallbacks(
@@ -1256,10 +1299,11 @@ internal fun ChatPageScaffold(
                 }
             },
             animatedReactionKeys = animatedReactionKeys,
-            speakingMessageId = ttsPlaybackState.activeMessageId,
+            speakingMessageId = ttsActiveMessageId,
             onToggleReadAloud = { msg ->
                 val msgId = msg.id.toString()
-                if (ttsPlaybackState.isSpeaking && ttsPlaybackState.activeMessageId == msgId) {
+                val currentTts = ttsPlayer.state.value
+                if (currentTts.isSpeaking && currentTts.activeMessageId == msgId) {
                     ttsPlayer.stop()
                 } else {
                     val rawText = msg.parts
@@ -1616,8 +1660,8 @@ internal fun ChatPageScaffold(
                     override fun calculateBottomPadding() = innerPadding.calculateBottomPadding()
                 }
             }
-            val voiceCallActiveOnConversation = voiceCallState.phase.keepsCallSurfaceVisible &&
-                (voiceCallState.conversationId == null || voiceCallState.conversationId == conversation.id)
+            val voiceCallActiveOnConversation = voiceCallSlice.phase.keepsCallSurfaceVisible &&
+                (voiceCallSlice.conversationId == null || voiceCallSlice.conversationId == conversation.id)
             val pendingLocalApprovalNode = remember(conversation.messageNodes) {
                 conversation.messageNodes.lastOrNull { node ->
                     node.currentMessage.getTools().any { it.isPending }
@@ -1878,8 +1922,8 @@ internal fun ChatPageScaffold(
                 quickExportOpen ||
                 continuityPreviewCandidate != null ||
                 whisperPanelCandidate != null ||
-                (voiceCallState.phase.isActive &&
-                    voiceCallState.presentationMode == app.amber.feature.voice.VoiceCallPresentationMode.IMMERSIVE_ORB)
+                (voiceCallSlice.phase.isActive &&
+                    voiceCallSlice.presentationMode == app.amber.feature.voice.VoiceCallPresentationMode.IMMERSIVE_ORB)
             val topMedallionOccluded = stageHeroOccluded ||
                 (isWideStage && shellLayout.stageMode == app.amber.feature.ui.adaptive.StageMode.OVERLAY && stageState.isOpen)
 
@@ -1889,7 +1933,7 @@ internal fun ChatPageScaffold(
                     backdropColor = composerBackdropColor,
                     modifier = stageModifier,
                     bottomOverlay = {
-                        if (!voiceCallState.showsChatTalkBar(conversation.id)) {
+                        if (!voiceCallSlice.showsChatTalkBar) {
                             ChatSubAgentDockOverlay(conversation.id) { sourceId ->
                                 navController.navigate(Screen.Chat(id = sourceId.toString()))
                             }
@@ -2028,7 +2072,7 @@ internal fun ChatPageScaffold(
                             timelinePrepared = timelinePrepared,
                             conversationId = conversation.id,
                             hasMessages = conversation.messageNodes.isNotEmpty(),
-                            activeCallId = voiceCallState.realtimeCallId.takeIf { voiceCallState.phase.isActive },
+                            activeCallId = voiceCallSlice.realtimeCallId.takeIf { voiceCallSlice.phase.isActive },
                             agentDisplayName = soulState.displayName,
                             inputState = inputState,
                             inputActions = inputActions,
@@ -2064,8 +2108,8 @@ internal fun ChatPageScaffold(
                         )
                         if (voiceCallActiveOnConversation) {
                             app.amber.feature.voice.VoiceCallTimelineBottomGlow(
-                                phase = voiceCallState.phase,
-                                isMuted = voiceCallState.isMuted,
+                                phase = voiceCallSlice.phase,
+                                isMuted = voiceCallSlice.isMuted,
                                 modifier = Modifier.align(Alignment.BottomCenter),
                             )
                         }
@@ -3020,23 +3064,13 @@ internal fun ChatPageScaffold(
                 )
             }
 
-            if (voiceCallState.phase.isActive &&
-                voiceCallState.presentationMode == app.amber.feature.voice.VoiceCallPresentationMode.IMMERSIVE_ORB &&
-                (voiceCallState.conversationId == null || voiceCallState.conversationId == conversation.id)
+            if (voiceCallSlice.phase.isActive &&
+                voiceCallSlice.presentationMode == app.amber.feature.voice.VoiceCallPresentationMode.IMMERSIVE_ORB &&
+                (voiceCallSlice.conversationId == null || voiceCallSlice.conversationId == conversation.id)
             ) {
-                app.amber.feature.voice.VoiceCallImmersiveOrbOverlay(
-                    uiState = voiceCallState,
-                    onCollapseToBar = {
-                        voiceCallManager.setPresentationMode(
-                            app.amber.feature.voice.VoiceCallPresentationMode.INLINE_TALK_BAR
-                        )
-                    },
-                    onInterrupt = voiceCallManager::interruptAndListen,
-                    onToggleMute = voiceCallManager::toggleMute,
-                    onToggleSpeaker = voiceCallManager::toggleSpeakerRoute,
-                    onEndCall = voiceCallManager::endCall,
-                    onCapturePhoto = voiceVisualLaunchers.capturePhoto,
-                    onPickPhoto = voiceVisualLaunchers.pickPhoto,
+                ChatScaffoldVoiceOrbHost(
+                    voiceCallManager = voiceCallManager,
+                    voiceVisualLaunchers = voiceVisualLaunchers,
                 )
             }
         }
@@ -3122,3 +3156,35 @@ private data class PersonaAvatarExternalSignals(
     val isHandoffActive: Boolean,
     val needsInput: Boolean,
 )
+
+private data class ChatScaffoldVoiceSlice(
+    val phase: app.amber.feature.voice.VoiceCallPhase = app.amber.feature.voice.VoiceCallPhase.IDLE,
+    val presentationMode: app.amber.feature.voice.VoiceCallPresentationMode = app.amber.feature.voice.VoiceCallPresentationMode.INLINE_TALK_BAR,
+    val conversationId: Uuid? = null,
+    val realtimeCallId: String? = null,
+    val isMuted: Boolean = false,
+    val showsChatTalkBar: Boolean = false,
+)
+
+@Composable
+private fun ChatScaffoldVoiceOrbHost(
+    voiceCallManager: app.amber.feature.voice.VoiceCallSessionManager,
+    voiceVisualLaunchers: app.amber.feature.voice.VoiceCallVisualLaunchers,
+) {
+    val voiceCallState by voiceCallManager.uiState.collectAsStateWithLifecycle()
+    app.amber.feature.voice.VoiceCallImmersiveOrbOverlay(
+        uiState = voiceCallState,
+        onCollapseToBar = {
+            voiceCallManager.setPresentationMode(
+                app.amber.feature.voice.VoiceCallPresentationMode.INLINE_TALK_BAR,
+            )
+        },
+        onInterrupt = voiceCallManager::interruptAndListen,
+        onToggleMute = voiceCallManager::toggleMute,
+        onToggleSpeaker = voiceCallManager::toggleSpeakerRoute,
+        onEndCall = voiceCallManager::endCall,
+        onCapturePhoto = voiceVisualLaunchers.capturePhoto,
+        onPickPhoto = voiceVisualLaunchers.pickPhoto,
+        audioLevelsFlow = voiceCallManager.audioLevels,
+    )
+}

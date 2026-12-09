@@ -72,6 +72,12 @@ data class ToolLedgerContext(
      * writers are); an event failure must never break tool execution.
      */
     val events: AgentEventWriter? = null,
+    /**
+     * Kernel write-ahead effects already prepared in this turn keyed by `toolCallId`.
+     * When a matching PREPARED effect is present for `(runId, toolName, argsDigest)`,
+     * [AgentToolDispatcher] can skip preparing it again after checking the persisted state.
+     */
+    val preparedEffects: Map<String, ToolEffect> = emptyMap(),
 ) {
     suspend fun emitLifecycle(event: ToolLifecycleEvent) {
         events?.commit(event)
@@ -725,30 +731,40 @@ class AgentToolDispatcher(
                 else -> Unit
             }
         }
-        val effect = ctx.ledger.prepare(
-            runId = ctx.runId,
-            turnId = ctx.turnId,
-            toolCallId = tool.toolCallId,
-            toolName = tool.toolName,
-            input = tool.input,
-            effectClass = toolDef.effectClass(tool.input),
-            messagePersistenceCursor = ctx.messagePersistenceCursor,
-        )
-        if (preExistingEffect == null) {
-            // No kernel write-ahead announced this effect (nested recipe
-            // steps, direct dispatches): emit the Prepared the kernel would
-            // have emitted, so every durable execution still leaves the full
-            // lifecycle trail. Kernel-driven tools already have their Prepared
-            // (the pre-existing PREPARED row proves it) — never double-emit.
-            ctx.emitLifecycle(
-                ToolLifecycleEvent.Prepared(
-                    effectId = effect.effectId,
-                    toolCallId = effect.toolCallId,
-                    toolName = effect.toolName,
-                    effectClass = effect.effectClass.name,
-                    argsDigest = effect.argsDigest,
-                ),
+        val kernelPrepared = preExistingEffect?.takeIf { current ->
+            current.effectId == ctx.preparedEffects[tool.toolCallId]?.effectId &&
+                current.runId == ctx.runId &&
+                current.status == ToolEffectStatus.PREPARED &&
+                current.toolName == tool.toolName &&
+                current.argsDigest == argsDigest(tool.input)
+        }
+        val effect = kernelPrepared ?: run {
+            val prepared = ctx.ledger.prepare(
+                runId = ctx.runId,
+                turnId = ctx.turnId,
+                toolCallId = tool.toolCallId,
+                toolName = tool.toolName,
+                input = tool.input,
+                effectClass = toolDef.effectClass(tool.input),
+                messagePersistenceCursor = ctx.messagePersistenceCursor,
             )
+            if (preExistingEffect == null) {
+                // No kernel write-ahead announced this effect (nested recipe
+                // steps, direct dispatches): emit the Prepared the kernel would
+                // have emitted, so every durable execution still leaves the full
+                // lifecycle trail. Kernel-driven tools already have their Prepared
+                // (the pre-existing PREPARED row proves it) — never double-emit.
+                ctx.emitLifecycle(
+                    ToolLifecycleEvent.Prepared(
+                        effectId = prepared.effectId,
+                        toolCallId = prepared.toolCallId,
+                        toolName = prepared.toolName,
+                        effectClass = prepared.effectClass.name,
+                        argsDigest = prepared.argsDigest,
+                    ),
+                )
+            }
+            prepared
         }
         // P2-01: a user-approved call may only execute when the approval still
         // matches the args about to be executed. If the model re-issued the

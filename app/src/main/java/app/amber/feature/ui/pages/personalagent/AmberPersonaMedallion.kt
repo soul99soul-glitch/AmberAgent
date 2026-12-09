@@ -156,7 +156,7 @@ fun AmberPersonaMedallion(
     val consumedPreviewKey = remember { androidx.compose.runtime.mutableIntStateOf(0) }
 
     val isBuiltInFox = renderTarget is MedallionAvatarRenderTarget.BuiltInFox
-    val shouldAnimateHaloOrFox = animated && !occluded && (showStatusRing || isBuiltInFox)
+    val shouldAnimateHaloOrFox = animated && !occluded && (showStatusRing || isBuiltInFox) && isAvatarPlaybackAllowed()
     val haloPulseState: State<Float>?
     val idleTiltState: State<Float>?
     if (shouldAnimateHaloOrFox) {

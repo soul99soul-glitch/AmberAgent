@@ -47,8 +47,8 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -137,7 +137,7 @@ fun SubAgentTaskStepView(
     // persisted thread graph knows a terminal status, prefer it.
     val manager: SubAgentManager = koinInject()
     val observedRunFlow = remember(step.runId) { manager.runStateFlow(step.runId) }
-    val observedRunState = observedRunFlow.collectAsState(initial = null)
+    val observedRunState = observedRunFlow.collectAsStateWithLifecycle(initialValue = null)
     val observedRun = observedRunState.value
     val resolvedIdentity = resolveSubAgentStepIdentity(
         step = step,
@@ -173,7 +173,7 @@ fun SubAgentTaskStepView(
         val activeToolFlow = remember(parts) {
             parts?.map(SubAgentHumanStatus::latestRunningToolName)?.distinctUntilChanged()
         }
-        val activeTool = activeToolFlow?.collectAsState(initial = null)?.value
+        val activeTool = activeToolFlow?.collectAsStateWithLifecycle(initialValue = null)?.value
         SubAgentHumanStatus.phrase(effectiveStatus, latestToolOrStep = activeTool, identity = step.runId)
     } else {
         cardState.localizedStatusVerb(effectiveStatus)
@@ -528,7 +528,7 @@ private fun SubAgentRunSheet(
     val cardState = deriveSubAgentCardState(step.tools)
     val parsedStatus = cardState.status
     val observedRunFlow = remember(step.runId) { manager.runStateFlow(step.runId) }
-    val observedRunState = observedRunFlow.collectAsState(initial = null)
+    val observedRunState = observedRunFlow.collectAsStateWithLifecycle(initialValue = null)
     val observedRun = observedRunState.value
     var persistedState by remember(step.runId) {
         mutableStateOf<app.amber.feature.subagent.ThreadGraphManager.ThreadGraphState?>(null)
@@ -569,8 +569,8 @@ private fun SubAgentRunSheet(
     val livePartsFlow = remember(step.runId, observedRun?.updatedAtMs) {
         manager.livePartsFlow(step.runId) ?: MutableStateFlow<List<UIMessagePart>>(emptyList())
     }
-    val liveText by liveFlow.collectAsState()
-    val liveParts by livePartsFlow.collectAsState()
+    val liveText by liveFlow.collectAsStateWithLifecycle()
+    val liveParts by livePartsFlow.collectAsStateWithLifecycle()
     val handleClickCitation = rememberClickCitationHandler(liveParts)
     val searchPresentation = rememberSearchPresentation(liveParts)
     val searchSources = searchPresentation.sources.takeIf { it.isNotEmpty }

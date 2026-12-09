@@ -17,24 +17,33 @@ package app.amber.feature.chat.impl
 class StreamCheckpointCoalescer(
     private val minIntervalMs: Long = DEFAULT_MIN_INTERVAL_MS,
     private val charThreshold: Long = DEFAULT_CHAR_THRESHOLD,
+    private val minCharDeltaIntervalMs: Long = 0L,
 ) {
     private var lastEmitAt = Long.MIN_VALUE
     private var lastEmittedHash: String? = null
     private var emittedChars = 0L
     private var tailMessageId: String? = null
 
-    fun offer(nowMs: Long, messageId: String, charCount: Long, partsHash: () -> String): Boolean {
+    fun offer(
+        nowMs: Long,
+        messageId: String,
+        charCount: Long,
+        forceEmit: Boolean = false,
+        partsHash: () -> String,
+    ): Boolean {
         if (lastEmitAt == Long.MIN_VALUE) {
             lastEmitAt = nowMs
         }
         if (messageId != tailMessageId) {
             // New streaming tail: char baseline restarts, but the global
-            // 1s pace cap carries over so message switches can't burst.
+            // pace cap carries over so message switches can't burst.
             tailMessageId = messageId
             emittedChars = 0L
         }
-        val due = nowMs - lastEmitAt >= minIntervalMs ||
-            charCount - emittedChars >= charThreshold
+        val elapsedMs = nowMs - lastEmitAt
+        val charDue = charCount - emittedChars >= charThreshold &&
+            (minCharDeltaIntervalMs <= 0L || elapsedMs >= minCharDeltaIntervalMs)
+        val due = forceEmit || elapsedMs >= minIntervalMs || charDue
         if (!due) return false
         val hash = partsHash()
         if (hash == lastEmittedHash) return false
@@ -45,7 +54,8 @@ class StreamCheckpointCoalescer(
     }
 
     companion object {
-        const val DEFAULT_MIN_INTERVAL_MS = 1_000L
+        const val DEFAULT_MIN_INTERVAL_MS = 1_500L
         const val DEFAULT_CHAR_THRESHOLD = 512L
+        const val DEFAULT_CHAR_DELTA_MIN_INTERVAL_MS = 1_500L
     }
 }

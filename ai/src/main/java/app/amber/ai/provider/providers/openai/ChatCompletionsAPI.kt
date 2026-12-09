@@ -238,7 +238,9 @@ class ChatCompletionsAPI(
                     close()
                     return
                 }
-                Log.d(TAG, "onEvent: type=$type chars=${data.length}")
+                if (Log.isLoggable(TAG, Log.VERBOSE)) {
+                    Log.d(TAG, "onEvent: type=$type chars=${data.length}")
+                }
                 // parse 异常/error payload 必须主动 cancel + close, 不依赖在 OkHttp
                 // callback 中抛异常的隐式传播, 否则 flow 可能不可靠关闭或吞错
                 runCatching {

@@ -1,5 +1,7 @@
 package app.amber.feature.chat.impl
 
+import app.amber.ai.ui.UIMessage
+import java.security.MessageDigest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -8,6 +10,17 @@ import org.junit.Test
 class StreamCheckpointCoalescerTest {
 
     private fun coalescer() = StreamCheckpointCoalescer(minIntervalMs = 1_000, charThreshold = 512)
+
+    @Test
+    fun `stream checkpoint hash preserves the previous UTF-8 wire format`() {
+        val text = "A".repeat(4_095) + "🦊 中文 \uD800"
+        val expected = MessageDigest.getInstance("SHA-256")
+            .digest(("t|" + text + '\u0000').toByteArray(Charsets.UTF_8))
+            .take(16)
+            .joinToString("") { "%02x".format(it.toInt() and 0xff) }
+
+        assertEquals(expected, UIMessage.user(text).streamPartsHash())
+    }
 
     @Test
     fun `parts hash is lazy and unchanged due check does not reset the window`() {

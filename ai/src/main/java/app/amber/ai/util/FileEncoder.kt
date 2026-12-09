@@ -102,6 +102,64 @@ private suspend fun Call.awaitRemoteImage(read: (Response) -> UIMessagePart.Imag
 
 private const val MAX_REMOTE_IMAGE_BYTES = 5 * 1024 * 1024
 
+/**
+ * Byte-weighted LRU cache for compressed base64 image payloads so multi-round
+ * multimodal conversations avoid re-decoding and re-encoding the same local
+ * images on every turn.
+ */
+object FileEncoderCache {
+    private const val MAX_CACHE_BYTES = 12L * 1024L * 1024L
+    private const val MAX_SINGLE_ENTRY_BYTES = MAX_CACHE_BYTES / 2L
+
+    internal data class Key(
+        val path: String,
+        val lastModified: Long,
+        val fileLength: Long,
+        val mimeType: String,
+        val maxDimension: Int,
+        val quality: Int,
+    )
+
+    private class Entry(
+        val value: Pair<String, String>,
+        val bytes: Long,
+    )
+
+    private val lock = Any()
+    private val map = LinkedHashMap<Key, Entry>(16, 0.75f, true)
+    private var totalBytes: Long = 0L
+
+    internal fun get(key: Key): Pair<String, String>? = synchronized(lock) {
+        map[key]?.value
+    }
+
+    internal fun put(key: Key, value: Pair<String, String>) {
+        // UTF-16 String heap footprint (~2 bytes per char) + small fixed metadata overhead.
+        val entryBytes = value.first.length.toLong() * 2L + 128L
+        if (entryBytes > MAX_SINGLE_ENTRY_BYTES) return
+        synchronized(lock) {
+            map.remove(key)?.let { prev -> totalBytes -= prev.bytes }
+            map[key] = Entry(value, entryBytes)
+            totalBytes += entryBytes
+            val iterator = map.entries.iterator()
+            while (totalBytes > MAX_CACHE_BYTES && iterator.hasNext()) {
+                val eldest = iterator.next()
+                totalBytes -= eldest.value.bytes
+                iterator.remove()
+            }
+        }
+    }
+
+    fun clearCache() {
+        synchronized(lock) {
+            map.clear()
+            totalBytes = 0L
+        }
+    }
+
+    fun trimMemory() = clearCache()
+}
+
 internal enum class ExifTransformType {
     NONE,
     FLIP_HORIZONTAL,
@@ -203,9 +261,21 @@ private fun File.compressAndEncode(
     maxDimension: Int = 2048,
     quality: Int = 85
 ): Pair<String, String> {
+    val cacheKey = FileEncoderCache.Key(
+        path = absolutePath,
+        lastModified = lastModified(),
+        fileLength = length(),
+        mimeType = mimeType,
+        maxDimension = maxDimension,
+        quality = quality,
+    )
+    FileEncoderCache.get(cacheKey)?.let { return it }
+
     // GIF 保持原样（可能是动图）
     if (mimeType == "image/gif") {
-        return Pair(encodeToBase64Streaming(), mimeType)
+        val result = Pair(encodeToBase64Streaming(), mimeType)
+        FileEncoderCache.put(cacheKey, result)
+        return result
     }
 
     // 读取图片尺寸
@@ -234,7 +304,7 @@ private fun File.compressAndEncode(
         )
     val normalizedBitmap = normalizeByExif(bitmap)
 
-    return try {
+    val result = try {
         val byteArrayOutputStream = ByteArrayOutputStream()
         // 强制使用 JPEG 格式，因为很多提供商不支持 webp
         Base64OutputStream(byteArrayOutputStream, Base64.NO_WRAP).use { base64Stream ->
@@ -247,6 +317,8 @@ private fun File.compressAndEncode(
         }
         bitmap.recycle()
     }
+    FileEncoderCache.put(cacheKey, result)
+    return result
 }
 
 private fun File.normalizeByExif(bitmap: Bitmap): Bitmap {

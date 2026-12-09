@@ -32,11 +32,11 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.Icon
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
@@ -149,23 +149,6 @@ internal fun HomeHeader(
         Modifier.homeGlassChrome(hazeState, hazeSourceActive, tokens, CircleShape, themePack.glassChrome)
     }
 
-    // 终端光标：1.05s steps 闪烁（前半段不透明，后半段隐藏）
-    val transition = rememberInfiniteTransition(label = "home-cursor")
-    val cursorAlpha by transition.animateFloat(
-        initialValue = 1f,
-        targetValue = 1f,
-        animationSpec = infiniteRepeatable(
-            animation = keyframes {
-                durationMillis = 1050
-                1f at 0
-                1f at 520
-                0f at 525
-            },
-            repeatMode = RepeatMode.Restart,
-        ),
-        label = "home-cursor-alpha",
-    )
-
     Column(
         modifier = Modifier
             .fillMaxWidth()
@@ -189,12 +172,7 @@ internal fun HomeHeader(
                         tint = tokens.ink,
                     )
                     Spacer(Modifier.width(5.dp))
-                    Box(
-                        modifier = Modifier
-                            .width(6.dp)
-                            .height(15.dp)
-                            .background(tokens.accent.copy(alpha = cursorAlpha)),
-                    )
+                    HomeBlinkingCursor(color = tokens.accent)
                 } else {
                     HomeThemedBrandMark(
                         pack = themePack,
@@ -401,5 +379,30 @@ private fun todayLabel(): String {
         now.monthValue,
         now.dayOfMonth,
         weekday,
+    )
+}
+
+@Composable
+private fun HomeBlinkingCursor(color: Color) {
+    val transition = rememberInfiniteTransition(label = "home-cursor")
+    val cursorAlpha = transition.animateFloat(
+        initialValue = 1f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(
+            animation = keyframes {
+                durationMillis = 1050
+                1f at 0
+                1f at 520
+                0f at 525
+            },
+            repeatMode = RepeatMode.Restart,
+        ),
+        label = "home-cursor-alpha",
+    )
+    Box(
+        modifier = Modifier
+            .width(6.dp)
+            .height(15.dp)
+            .drawBehind { drawRect(color.copy(alpha = cursorAlpha.value)) },
     )
 }

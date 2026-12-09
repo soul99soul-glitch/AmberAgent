@@ -13,6 +13,18 @@ private val HeadingLineRegex = Regex("""^#{1,6}\s+\S""")
 private val RuleLineRegex = Regex("""^(?:-{3,}|\*{3,}|_{3,})$""")
 private const val SplitTagLower = "<amber-split/>"
 private const val SplitTagAltLower = "<amber-split>"
+private const val SplitTagPrefixLower = "<amber-split"
+private const val IncompleteTailScanWindow = 16
+
+private fun mightContainAssistantSplitTagOrTail(
+    text: String,
+    stripIncompleteStreamingTail: Boolean,
+): Boolean {
+    if (text.contains(SplitTagPrefixLower, ignoreCase = true)) return true
+    if (!stripIncompleteStreamingTail) return false
+    val tailStart = (text.length - IncompleteTailScanWindow).coerceAtLeast(0)
+    return text.indexOf('<', startIndex = tailStart) >= 0
+}
 
 /**
  * Splits an assistant reply into multiple chat bubbles **only** at explicit `<amber-split/>`
@@ -26,6 +38,10 @@ internal fun splitExplicitAssistantBubbles(
     stripIncompleteStreamingTail: Boolean = false,
 ): List<String> {
     if (text.isBlank()) return emptyList()
+    if (!mightContainAssistantSplitTagOrTail(text, stripIncompleteStreamingTail) && !text.contains('\r')) {
+        val trimmed = text.trim()
+        return if (trimmed.isEmpty()) emptyList() else listOf(trimmed)
+    }
     val rawSegments = scanExplicitSegments(text, stripIncompleteStreamingTail = stripIncompleteStreamingTail)
     if (rawSegments.isEmpty()) return emptyList()
     if (rawSegments.size == 1) return rawSegments
@@ -66,7 +82,7 @@ internal fun stripAssistantBubbleSplitMarkers(
     stripIncompleteStreamingTail: Boolean = false,
 ): String {
     if (text.isEmpty()) return text
-    if (!text.contains('<')) return text
+    if (!mightContainAssistantSplitTagOrTail(text, stripIncompleteStreamingTail)) return text
     val segments = scanExplicitSegments(
         text = text,
         stripIncompleteStreamingTail = stripIncompleteStreamingTail,

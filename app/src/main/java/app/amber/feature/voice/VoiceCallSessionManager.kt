@@ -59,6 +59,11 @@ import okhttp3.OkHttpClient
 import kotlin.time.Clock
 import kotlin.uuid.Uuid
 
+data class VoiceAudioLevels(
+    val inputLevel: Float = 0f,
+    val outputLevel: Float = 0f,
+)
+
 data class VoiceCallUiState(
     val conversationId: Uuid? = null,
     val phase: VoiceCallPhase = VoiceCallPhase.IDLE,
@@ -544,6 +549,10 @@ class VoiceCallSessionManager(
 
     private val _uiState = MutableStateFlow(VoiceCallUiState())
     val uiState: StateFlow<VoiceCallUiState> = _uiState.asStateFlow()
+
+    /** High-frequency input/output audio levels isolated from [uiState] to prevent full-page recomposition. */
+    private val _audioLevels = MutableStateFlow(VoiceAudioLevels())
+    val audioLevels: StateFlow<VoiceAudioLevels> = _audioLevels.asStateFlow()
     private val keepAliveSync = VoiceCallKeepAliveStateSync(keepAliveController)
     private val controls = VoiceCallControls(
         scope = scope,
@@ -596,6 +605,7 @@ class VoiceCallSessionManager(
     private var interruptedBannerJob: Job? = null
     private var fallbackNoticeJob: Job? = null
     private var ttsStateMirrorJob: Job? = null
+    private var ttsLevelMirrorJob: Job? = null
     private var activeConversationId: Uuid? = null
     private var lastStartParams: StartCallParams? = null
     private var speechStartTimestampMs: Long = 0L
@@ -762,6 +772,9 @@ class VoiceCallSessionManager(
     fun toggleMute() {
         val nextMuted = !_uiState.value.isMuted
         _uiState.update { it.copy(isMuted = nextMuted) }
+        if (nextMuted) {
+            _audioLevels.update { it.copy(inputLevel = 0f) }
+        }
         val transport = activeTransport
         if (transport?.handlesFullDuplexAudio == true) {
             transport.setInputMuted(nextMuted)
@@ -997,10 +1010,16 @@ class VoiceCallSessionManager(
         ttsStateMirrorJob = scope.launch {
             var lastNotice: String? = null
             ttsPlayer.state.collect { ttsState ->
-                _uiState.update { it.copy(outputLevel = ttsState.outputLevel) }
                 val notice = ttsState.fallbackNotice
                 if (notice != null && lastNotice != notice) showTransientFallbackNotice(notice)
                 lastNotice = notice
+            }
+        }
+        ttsLevelMirrorJob = scope.launch {
+            ttsPlayer.outputLevelFlow.collect { level ->
+                _audioLevels.update { current ->
+                    if (current.outputLevel == level) current else current.copy(outputLevel = level)
+                }
             }
         }
 
@@ -1009,7 +1028,10 @@ class VoiceCallSessionManager(
             onPartialResult = { partial -> handleCascadedPartialTranscript(partial) },
             onFinalResult = { finalText -> handleCascadedFinalTranscript(finalText) },
             onAudioLevelChanged = { level ->
-                _uiState.update { it.copy(inputLevel = if (it.isMuted) 0f else level) }
+                val effectiveLevel = if (_uiState.value.isMuted) 0f else level
+                _audioLevels.update { current ->
+                    if (current.inputLevel == effectiveLevel) current else current.copy(inputLevel = effectiveLevel)
+                }
                 handleAutomaticBargeInAudioLevel(level)
             },
             onError = { message, fatal ->
@@ -1284,21 +1306,26 @@ class VoiceCallSessionManager(
                 onAudioLevelsChanged = { inputLevel, outputLevel ->
                     if (activeTransport !== transport || callGeneration != generation) return@VoiceCallTransportCallbacks
                     controls.onRealtimeAudioLevel(outputLevel)
-                    _uiState.update {
-                        val derivedPhase = when {
-                            it.phase == VoiceCallPhase.ACTING ||
-                                it.phase == VoiceCallPhase.CONNECTING ||
-                                it.phase == VoiceCallPhase.RECONNECTING -> it.phase
-                            outputLevel > 0.14f -> VoiceCallPhase.SPEAKING
-                            !it.isMuted && inputLevel > 0.18f -> VoiceCallPhase.HEARING
-                            it.phase == VoiceCallPhase.SPEAKING && outputLevel < 0.04f -> VoiceCallPhase.LISTENING
-                            else -> it.phase
+                    val current = _uiState.value
+                    val effectiveInput = if (current.isMuted) 0f else inputLevel
+                    _audioLevels.update { levels ->
+                        if (levels.inputLevel == effectiveInput && levels.outputLevel == outputLevel) {
+                            levels
+                        } else {
+                            VoiceAudioLevels(inputLevel = effectiveInput, outputLevel = outputLevel)
                         }
-                        it.copy(
-                            phase = derivedPhase,
-                            inputLevel = if (it.isMuted) 0f else inputLevel,
-                            outputLevel = outputLevel,
-                        )
+                    }
+                    _uiState.update { state ->
+                        val nextPhase = when {
+                            state.phase == VoiceCallPhase.ACTING ||
+                                state.phase == VoiceCallPhase.CONNECTING ||
+                                state.phase == VoiceCallPhase.RECONNECTING -> state.phase
+                            outputLevel > 0.14f -> VoiceCallPhase.SPEAKING
+                            !state.isMuted && inputLevel > 0.18f -> VoiceCallPhase.HEARING
+                            state.phase == VoiceCallPhase.SPEAKING && outputLevel < 0.04f -> VoiceCallPhase.LISTENING
+                            else -> state.phase
+                        }
+                        if (nextPhase == state.phase) state else state.copy(phase = nextPhase)
                     }
                 },
                 onAudioRouteChanged = { route ->
@@ -1379,6 +1406,7 @@ class VoiceCallSessionManager(
         timerJob?.cancel()
         timerJob = null
 
+        _audioLevels.value = VoiceAudioLevels()
         _uiState.update {
             it.copy(
                 phase = VoiceCallPhase.RECONNECTING,
@@ -1681,6 +1709,9 @@ class VoiceCallSessionManager(
         fallbackNoticeJob = null
         ttsStateMirrorJob?.cancel()
         ttsStateMirrorJob = null
+        ttsLevelMirrorJob?.cancel()
+        ttsLevelMirrorJob = null
+        _audioLevels.value = VoiceAudioLevels()
         speechStartTimestampMs = 0L
         currentPendingTool = null
         announcedPendingTool = null
@@ -1839,7 +1870,7 @@ class VoiceCallSessionManager(
     private fun capturePendingSpeechTarget() {
         if (speechTargetCaptured) return
         speechTargetCaptured = true
-        val quietOutput = _uiState.value.outputLevel <= 0.04f
+        val quietOutput = _audioLevels.value.outputLevel <= 0.04f
         pendingToolAtSpeechStart = announcedPendingTool.takeIf { quietOutput }
         crossDeviceApprovalAtSpeechStart = announcedCrossDeviceApproval.takeIf { quietOutput && pendingToolAtSpeechStart == null }
         crossDeviceConfirmationAtSpeechStart = crossDeviceApprovalAtSpeechStart != null &&
@@ -1847,10 +1878,11 @@ class VoiceCallSessionManager(
     }
 
     private fun tryHandleVoicePendingInteraction(conversationId: Uuid, utterance: String): Boolean {
+        val quietOutput = _audioLevels.value.outputLevel <= 0.04f
         val expectedLocal = if (speechTargetCaptured) pendingToolAtSpeechStart
-            else announcedPendingTool.takeIf { _uiState.value.outputLevel <= 0.04f }
+            else announcedPendingTool.takeIf { quietOutput }
         val expectedRemote = if (speechTargetCaptured) crossDeviceApprovalAtSpeechStart
-            else announcedCrossDeviceApproval.takeIf { _uiState.value.outputLevel <= 0.04f }
+            else announcedCrossDeviceApproval.takeIf { quietOutput }
         val crossDeviceConfirmation = speechTargetCaptured && crossDeviceConfirmationAtSpeechStart
         speechTargetCaptured = false
         pendingToolAtSpeechStart = null

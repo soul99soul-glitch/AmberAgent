@@ -92,14 +92,28 @@ class AgentLiveStatusNotifier(
         launchIntent: () -> PendingIntent?,
         runId: String? = null,
     ) {
+        val now = System.currentTimeMillis()
+        val existingSession = sessions[conversationId]
+        val fastFingerprint = computeStreamingTextFingerprint(messages, activity, hideSensitive)
+        if (existingSession != null &&
+            fastFingerprint != 0L &&
+            existingSession.fastFingerprint == fastFingerprint &&
+            now - existingSession.updatedAt < MIN_UPDATE_INTERVAL_MS
+        ) {
+            return
+        }
+
         val status = buildStatus(messages, activity, hideSensitive)
         if (status.kind == AgentLiveStatusKind.IDLE) return
 
-        val now = System.currentTimeMillis()
-        val session = sessions.getOrPut(conversationId) { Session(startedAt = now) }
+        val session = existingSession ?: sessions.getOrPut(conversationId) { Session(startedAt = now) }
         val signature = "${status.kind}:${status.title}:${status.content}:${status.stepsDone}"
-        if (session.signature == signature && now - session.updatedAt < MIN_UPDATE_INTERVAL_MS) return
+        if (session.signature == signature && now - session.updatedAt < MIN_UPDATE_INTERVAL_MS) {
+            session.fastFingerprint = fastFingerprint
+            return
+        }
         session.signature = signature
+        session.fastFingerprint = fastFingerprint
         session.updatedAt = now
         session.phase = status.kind.phaseIndex()
         val waiting = status.kind.isWaiting()
@@ -339,6 +353,51 @@ class AgentLiveStatusNotifier(
     }
 
     // ---- 状态归纳 ----
+
+    /**
+     * Zero-allocation fast-path fingerprint for steady-state streaming PLANNING / WRITING phases.
+     * Returns 0L whenever any tool is pending/running or a live sandbox activity is active,
+     * forcing full [buildStatus] evaluation for all state transitions.
+     */
+    private fun computeStreamingTextFingerprint(
+        messages: List<UIMessage>,
+        activity: SandboxActivityUiState?,
+        hideSensitive: Boolean,
+    ): Long {
+        if (activity != null &&
+            activity.status != ToolActivityStatus.WAITING_FOR_PERMISSION &&
+            activity.status != ToolActivityStatus.SUCCEEDED
+        ) {
+            return 0L
+        }
+        var assistantParts: List<UIMessagePart>? = null
+        for (i in messages.lastIndex downTo 0) {
+            if (messages[i].role == MessageRole.ASSISTANT) {
+                assistantParts = messages[i].parts
+                break
+            }
+        }
+        val parts = assistantParts ?: return 0L
+        var stepsDone = 0
+        var lastTool: UIMessagePart.Tool? = null
+        var lastReasoning: UIMessagePart.Reasoning? = null
+        var hasText = false
+        for (i in parts.indices) {
+            when (val part = parts[i]) {
+                is UIMessagePart.Tool -> {
+                    if (part.approvalState is ToolApprovalState.Pending) return 0L
+                    if (part.isExecuted) stepsDone++
+                    lastTool = part
+                }
+                is UIMessagePart.Reasoning -> lastReasoning = part
+                is UIMessagePart.Text -> hasText = true
+                else -> Unit
+            }
+        }
+        if (lastTool != null && !lastTool.isExecuted) return 0L
+        val kindTag = if (!hasText || (lastReasoning != null && lastReasoning.finishedAt == null)) 1L else 2L
+        return (kindTag shl 33) or ((if (hideSensitive) 1L else 0L) shl 32) or (stepsDone.toLong() and 0xFFFF_FFFFL)
+    }
 
     private fun buildStatus(
         messages: List<UIMessage>,
@@ -768,6 +827,7 @@ class AgentLiveStatusNotifier(
     private class Session(val startedAt: Long) {
         var updatedAt: Long = 0
         var signature: String? = null
+        var fastFingerprint: Long = 0L
         var phase: Int = 0
         var waitingSince: Long? = null
     }

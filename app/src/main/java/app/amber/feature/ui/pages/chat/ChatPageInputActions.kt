@@ -1,5 +1,9 @@
 package app.amber.feature.ui.pages.chat
 
+import androidx.compose.runtime.Stable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import app.amber.agent.R
 import app.amber.ai.ui.UIMessagePart
 import app.amber.ai.ui.isEmptyInputMessage
@@ -23,22 +27,53 @@ internal fun shouldTriggerSendStage(
     !followupTargetActive
 
 /** Page-level admission and edit actions; the composer retains its one submission owner. */
+@Stable
 internal class ChatPageInputActions(
     private val input: ChatInputState,
     private val submission: ChatInputSubmissionOwner,
-    private val configurationIssue: ChatConfigurationIssue?,
-    private val generating: Boolean,
-    private val cloudDialogueMode: Boolean = false,
-    private val conversationId: String = "",
-    private val sendStage: ChatSendStageState? = null,
-    private val isFollowupTargetActive: () -> Boolean = { false },
-    private val nextSendRevision: () -> Long = { 1L },
-    private val hideKeyboard: () -> Unit = {},
-    private val showError: (messageRes: Int) -> Unit,
-    private val sendMessage: (parts: List<UIMessagePart>, answer: Boolean, queueMode: PendingUserMessageMode, messageId: Uuid, replyDraft: ChatReplyDraft?) -> Deferred<Boolean>?,
-    private val editMessage: (parts: List<UIMessagePart>, messageId: Uuid, regenerate: Boolean) -> Boolean,
+    private var configurationIssue: ChatConfigurationIssue?,
+    private var generating: Boolean,
+    cloudDialogueMode: Boolean = false,
+    private var conversationId: String = "",
+    private var sendStage: ChatSendStageState? = null,
+    private var isFollowupTargetActive: () -> Boolean = { false },
+    private var nextSendRevision: () -> Long = { 1L },
+    private var hideKeyboard: () -> Unit = {},
+    private var showError: (messageRes: Int) -> Unit,
+    private var sendMessage: (parts: List<UIMessagePart>, answer: Boolean, queueMode: PendingUserMessageMode, messageId: Uuid, replyDraft: ChatReplyDraft?) -> Deferred<Boolean>?,
+    private var editMessage: (parts: List<UIMessagePart>, messageId: Uuid, regenerate: Boolean) -> Boolean,
 ) {
-    fun canSendWithoutChatModel(): Boolean = cloudDialogueMode
+    private var cloudDialogueModeState by mutableStateOf(cloudDialogueMode)
+
+    fun update(
+        configurationIssue: ChatConfigurationIssue?,
+        generating: Boolean,
+        cloudDialogueMode: Boolean,
+        conversationId: String,
+        sendStage: ChatSendStageState?,
+        isFollowupTargetActive: () -> Boolean,
+        nextSendRevision: () -> Long,
+        hideKeyboard: () -> Unit,
+        showError: (messageRes: Int) -> Unit,
+        sendMessage: (parts: List<UIMessagePart>, answer: Boolean, queueMode: PendingUserMessageMode, messageId: Uuid, replyDraft: ChatReplyDraft?) -> Deferred<Boolean>?,
+        editMessage: (parts: List<UIMessagePart>, messageId: Uuid, regenerate: Boolean) -> Boolean,
+    ) {
+        this.configurationIssue = configurationIssue
+        this.generating = generating
+        if (this.cloudDialogueModeState != cloudDialogueMode) {
+            this.cloudDialogueModeState = cloudDialogueMode
+        }
+        this.conversationId = conversationId
+        this.sendStage = sendStage
+        this.isFollowupTargetActive = isFollowupTargetActive
+        this.nextSendRevision = nextSendRevision
+        this.hideKeyboard = hideKeyboard
+        this.showError = showError
+        this.sendMessage = sendMessage
+        this.editMessage = editMessage
+    }
+
+    fun canSendWithoutChatModel(): Boolean = cloudDialogueModeState
 
     fun confirmEdit(regenerate: Boolean) {
         val unresolved = input.attachmentImports.firstOrNull {
@@ -54,8 +89,9 @@ internal class ChatPageInputActions(
         }
         val parts = input.getContents()
         if (parts.isEmptyInputMessage()) return
-        if (regenerate && configurationIssue != null) {
-            showError(configurationIssue.messageRes)
+        val issue = configurationIssue
+        if (regenerate && issue != null) {
+            showError(issue.messageRes)
             return
         }
         submission.confirmEdit(regenerate, editMessage)
@@ -78,23 +114,28 @@ internal class ChatPageInputActions(
             followupTargetActive = isFollowupTargetActive(),
         )
         val messageId = Uuid.random()
-        if (armStage) sendStage?.beginLocalAdmission(messageId)
+        val activeSendStage = sendStage
+        val submittedConversation = conversationId
+        val submittedToCloud = cloudDialogueModeState
+        val submittedRevision = nextSendRevision
+        val dismissKeyboard = hideKeyboard
+        if (armStage) activeSendStage?.beginLocalAdmission(messageId)
         try {
             val accepted = sendMessage(parts, true, queueMode, messageId, replyDraft)?.await() == true
-            if (accepted && armStage && (sendStage == null || sendStage.admittingMessageId == messageId)) {
-                sendStage?.onSubmitAccepted(
+            if (accepted && armStage && (activeSendStage == null || activeSendStage.admittingMessageId == messageId)) {
+                activeSendStage?.onSubmitAccepted(
                     SendStageIntent(
-                        host = if (cloudDialogueMode) "cloud" else "local",
-                        conversationId = conversationId,
-                        sendRevision = nextSendRevision(),
+                        host = if (submittedToCloud) "cloud" else "local",
+                        conversationId = submittedConversation,
+                        sendRevision = submittedRevision(),
                         messageId = messageId,
                     ),
                 )
-                if (input.isCurrentConversation(conversationId) && input.getContents() == parts && input.replyDraft == replyDraft) hideKeyboard()
+                if (input.isCurrentConversation(submittedConversation) && input.getContents() == parts && input.replyDraft == replyDraft) dismissKeyboard()
             }
             return accepted
         } finally {
-            sendStage?.endLocalAdmission(messageId)
+            activeSendStage?.endLocalAdmission(messageId)
         }
     }
 
@@ -125,10 +166,15 @@ internal class ChatPageInputActions(
             followupTargetActive = isFollowupTargetActive(),
         )
         val messageId = Uuid.random()
-        if (armStage) sendStage?.beginLocalAdmission(messageId)
+        val activeSendStage = sendStage
+        val submittedConversation = conversationId
+        val submittedToCloud = cloudDialogueModeState
+        val submittedRevision = nextSendRevision
+        val dismissKeyboard = hideKeyboard
+        if (armStage) activeSendStage?.beginLocalAdmission(messageId)
         val deferred = sendMessage(parts, true, PendingUserMessageMode.FOLLOWUP, messageId, null)
         if (deferred == null) {
-            sendStage?.endLocalAdmission(messageId)
+            activeSendStage?.endLocalAdmission(messageId)
             return false
         }
         if (armStage) {
@@ -136,19 +182,19 @@ internal class ChatPageInputActions(
                 try {
                     val accepted = cause == null &&
                         runCatching { deferred.getCompleted() }.getOrDefault(false)
-                    if (accepted && (sendStage == null || sendStage.admittingMessageId == messageId)) {
-                        sendStage?.onSubmitAccepted(
+                    if (accepted && (activeSendStage == null || activeSendStage.admittingMessageId == messageId)) {
+                        activeSendStage?.onSubmitAccepted(
                             SendStageIntent(
-                                host = if (cloudDialogueMode) "cloud" else "local",
-                                conversationId = conversationId,
-                                sendRevision = nextSendRevision(),
+                                host = if (submittedToCloud) "cloud" else "local",
+                                conversationId = submittedConversation,
+                                sendRevision = submittedRevision(),
                                 messageId = messageId,
                             ),
                         )
-                        hideKeyboard()
+                        if (input.isCurrentConversation(submittedConversation)) dismissKeyboard()
                     }
                 } finally {
-                    sendStage?.endLocalAdmission(messageId)
+                    activeSendStage?.endLocalAdmission(messageId)
                 }
             }
         }
@@ -167,8 +213,9 @@ internal class ChatPageInputActions(
 
     private fun checkConfiguration(editingMessage: Uuid?): Boolean {
         val canRouteWithoutChatModel = editingMessage == null && canSendWithoutChatModel()
-        if (configurationIssue != null && !canRouteWithoutChatModel) {
-            showError(configurationIssue.messageRes)
+        val issue = configurationIssue
+        if (issue != null && !canRouteWithoutChatModel) {
+            showError(issue.messageRes)
             return false
         }
         return true

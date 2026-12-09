@@ -20,17 +20,26 @@ class LiveScreenshotter(private val context: Context) {
         val raw = service.takeScreenshotOfWindowBitmap(windowId)
             ?: service.takeScreenshotBitmap()
             ?: return null
-        val scaled = downscale(raw, MAX_LONG_EDGE)
-        return runCatching {
+        var scaled: Bitmap? = null
+        return try {
+            val target = downscale(raw, MAX_LONG_EDGE)
+            scaled = target
             val dir = File(context.cacheDir, "live").apply { mkdirs() }
             // 按次唯一文件名：与可能并发的上一次 run 的 cleanup 互不干涉（Phase 5 检查 #1）。
             val file = File(dir, "live_screenshot_${System.currentTimeMillis()}.jpg")
             FileOutputStream(file).use { out ->
-                scaled.compress(Bitmap.CompressFormat.JPEG, JPEG_QUALITY, out)
+                target.compress(Bitmap.CompressFormat.JPEG, JPEG_QUALITY, out)
             }
             "file://${file.absolutePath}"
-        }.getOrNull().also {
-            if (scaled !== raw) raw.recycle()
+        } catch (_: Throwable) {
+            null
+        } finally {
+            if (scaled != null && scaled !== raw && !scaled.isRecycled) {
+                runCatching { scaled.recycle() }
+            }
+            if (!raw.isRecycled) {
+                runCatching { raw.recycle() }
+            }
         }
     }
 

@@ -126,6 +126,7 @@ class GenerationSubAgentRunner(
             var workStarted = false
 
             suspend fun executeAttempt(attemptModel: Model, attemptSettings: app.amber.core.ai.GenerationSettings): Throwable? {
+                var lastLiveFlushNs = 0L
                 return try {
                     kernel.run(
                         GenerationRunSession(
@@ -158,15 +159,29 @@ class GenerationSubAgentRunner(
                                         message.role == MessageRole.ASSISTANT && message.getTools().isNotEmpty()
                                     }
                             }
-                            latest.toLiveParts().also { parts ->
-                                if (parts != liveParts.value) liveParts.value = parts
+                            val nowNs = System.nanoTime()
+                            val shouldFlushLive = lastLiveFlushNs == 0L ||
+                                !chunk.update.isStreamingTail ||
+                                (nowNs - lastLiveFlushNs >= SUBAGENT_LIVE_FLUSH_INTERVAL_NS)
+                            if (shouldFlushLive) {
+                                lastLiveFlushNs = nowNs
+                                latest.toLiveParts().also { parts ->
+                                    if (parts != liveParts.value) liveParts.value = parts
+                                }
+                                val assistantContent = latest.lastOrNull { it.role == MessageRole.ASSISTANT }
+                                    ?.let(::renderAssistantContentForLive)
+                                    .orEmpty()
+                                if (assistantContent != liveText.value) liveText.value = assistantContent
                             }
-                            val assistantContent = latest.lastOrNull { it.role == MessageRole.ASSISTANT }
-                                ?.let(::renderAssistantContentForLive)
-                                .orEmpty()
-                            if (assistantContent != liveText.value) liveText.value = assistantContent
                         }
                     }
+                    latest.toLiveParts().also { parts ->
+                        if (parts != liveParts.value) liveParts.value = parts
+                    }
+                    val finalAttemptContent = latest.lastOrNull { it.role == MessageRole.ASSISTANT }
+                        ?.let(::renderAssistantContentForLive)
+                        .orEmpty()
+                    if (finalAttemptContent != liveText.value) liveText.value = finalAttemptContent
                     null
                 } catch (error: CancellationException) {
                     throw error
@@ -248,6 +263,7 @@ class GenerationSubAgentRunner(
                     """.trimIndent()
                 )
                 try {
+                    var lastRetryLiveFlushNs = 0L
                     kernel.run(
                         GenerationRunSession(
                             settings = generationSettings,
@@ -271,8 +287,15 @@ class GenerationSubAgentRunner(
                     ).collect { chunk ->
                         if (chunk is GenerationChunk.Messages) {
                             latest = chunk.messages
-                            latest.toLiveParts().also { parts ->
-                                if (parts != liveParts.value) liveParts.value = parts
+                            val nowNs = System.nanoTime()
+                            if (lastRetryLiveFlushNs == 0L ||
+                                !chunk.update.isStreamingTail ||
+                                (nowNs - lastRetryLiveFlushNs >= SUBAGENT_LIVE_FLUSH_INTERVAL_NS)
+                            ) {
+                                lastRetryLiveFlushNs = nowNs
+                                latest.toLiveParts().also { parts ->
+                                    if (parts != liveParts.value) liveParts.value = parts
+                                }
                             }
                         }
                     }
@@ -377,6 +400,8 @@ class GenerationSubAgentRunner(
         }
 
     companion object {
+        private const val SUBAGENT_LIVE_FLUSH_INTERVAL_NS = 90_000_000L
+
         fun buildChildSystemPrompt(
             definition: SubAgentDefinition,
             mainAgentName: String? = null,

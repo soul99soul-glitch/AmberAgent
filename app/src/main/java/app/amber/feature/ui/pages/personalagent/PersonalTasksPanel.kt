@@ -59,6 +59,9 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
 import app.amber.agent.R
 import app.amber.core.service.sanitizeSingleLineStatusText
 import app.amber.feature.bot.SpecialistBot
@@ -726,16 +729,19 @@ internal fun alignToMinuteMs(timestampMs: Long): Long = (timestampMs / 60_000L) 
 
 @Composable
 internal fun rememberMinuteAlignedNowMs(): Long {
+    val lifecycleOwner = LocalLifecycleOwner.current
     var minuteEpochMs by remember { mutableLongStateOf(alignToMinuteMs(System.currentTimeMillis())) }
-    LaunchedEffect(Unit) {
-        while (true) {
-            val now = System.currentTimeMillis()
-            val aligned = alignToMinuteMs(now)
-            if (aligned != minuteEpochMs) {
-                minuteEpochMs = aligned
+    LaunchedEffect(lifecycleOwner) {
+        lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            while (true) {
+                val now = System.currentTimeMillis()
+                val aligned = alignToMinuteMs(now)
+                if (aligned != minuteEpochMs) {
+                    minuteEpochMs = aligned
+                }
+                val nextMinuteDelayMs = (60_000L - (now % 60_000L)).coerceAtLeast(1_000L)
+                delay(nextMinuteDelayMs)
             }
-            val nextMinuteDelayMs = (60_000L - (now % 60_000L)).coerceAtLeast(1_000L)
-            delay(nextMinuteDelayMs)
         }
     }
     return minuteEpochMs

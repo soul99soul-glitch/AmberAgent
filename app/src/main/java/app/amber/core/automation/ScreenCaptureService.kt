@@ -274,7 +274,7 @@ class ScreenCaptureService : Service() {
             withContext(Dispatchers.IO) {
                 val output = createOutputFile()
                 output.outputStream().use { stream ->
-                    bitmap.compress(Bitmap.CompressFormat.PNG, 100, stream)
+                    check(bitmap.compress(Bitmap.CompressFormat.PNG, 100, stream)) { "Could not encode screenshot" }
                 }
                 ScreenCaptureResult(
                     file = output,

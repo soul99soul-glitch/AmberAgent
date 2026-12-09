@@ -53,7 +53,6 @@ import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
-import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
@@ -91,13 +90,9 @@ import com.composables.icons.lucide.Pause
 import com.composables.icons.lucide.Play
 import com.composables.icons.lucide.Volume2
 import com.composables.icons.lucide.VolumeX
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
-import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 import kotlin.math.roundToInt
 
 /** Bounded preview refresh interval (200ms = max 5fps) matching [PhoneUseLivePage]. */
@@ -289,22 +284,8 @@ private fun VirtualDisplayMiniWindowFloatingHost(
             return@LaunchedEffect
         }
         lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
-            var lastSequence = -1L
-            try {
-                while (isActive && !frameSource.isClosed) {
-                    val stats = frameSource.latestStats.value
-                    if (stats?.unobservable == true) {
-                        previewImage = null
-                    } else if (stats != null && stats.sequence != lastSequence) {
-                        previewImage = withContext(Dispatchers.Default) {
-                            frameSource.copyLatestBitmap()?.asImageBitmap()
-                        }
-                        lastSequence = stats.sequence
-                    }
-                    delay(MINI_WINDOW_FRAME_INTERVAL_MS)
-                }
-            } finally {
-                previewImage = null
+            frameSource.collectPreviewBitmaps(MINI_WINDOW_FRAME_INTERVAL_MS) {
+                previewImage = it
             }
         }
     }

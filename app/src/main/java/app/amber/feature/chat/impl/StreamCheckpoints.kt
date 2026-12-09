@@ -5,6 +5,10 @@ import app.amber.ai.ui.UIMessagePart
 import app.amber.ai.ui.canResumeToolExecution
 import app.amber.feature.chat.api.StreamToolState
 import app.amber.feature.chat.api.ToolStateSnapshot
+import java.nio.ByteBuffer
+import java.nio.CharBuffer
+import java.nio.charset.CharsetEncoder
+import java.nio.charset.CodingErrorAction
 import java.security.MessageDigest
 
 /**
@@ -30,24 +34,43 @@ fun UIMessage.streamContentLength(): Long {
  * checkpoint and detect a stale (partially lost) tail.
  */
 fun UIMessage.streamPartsHash(): String {
-    val canonical = StringBuilder()
+    val md = MessageDigest.getInstance("SHA-256")
+    val scratch = ByteBuffer.allocate(STREAM_HASH_SCRATCH_BYTES)
+    val encoder = Charsets.UTF_8.newEncoder().onMalformedInput(CodingErrorAction.REPLACE)
     parts.forEach { part ->
         when (part) {
-            is UIMessagePart.Text -> canonical.append("t|").append(part.text)
-            is UIMessagePart.Reasoning -> canonical.append("r|").append(part.reasoning)
-            is UIMessagePart.Tool -> canonical
-                .append("c|").append(part.toolCallId)
-                .append('|').append(part.toolName)
-                .append('|').append(part.input)
-                .append('|').append(part.approvalState::class.simpleName)
-                .append('|').append(part.output.size)
-            is UIMessagePart.Image -> canonical.append("i|").append(part.url)
-            else -> canonical.append(part::class.simpleName).append('|')
+            is UIMessagePart.Text -> {
+                md.updateAscii("t|")
+                md.updateUtf8(part.text, encoder, scratch)
+            }
+            is UIMessagePart.Reasoning -> {
+                md.updateAscii("r|")
+                md.updateUtf8(part.reasoning, encoder, scratch)
+            }
+            is UIMessagePart.Tool -> {
+                md.updateAscii("c|")
+                md.updateUtf8(part.toolCallId, encoder, scratch)
+                md.update(PIPE_BYTE)
+                md.updateUtf8(part.toolName, encoder, scratch)
+                md.update(PIPE_BYTE)
+                md.updateUtf8(part.input, encoder, scratch)
+                md.update(PIPE_BYTE)
+                md.updateUtf8(part.approvalState::class.simpleName ?: "null", encoder, scratch)
+                md.update(PIPE_BYTE)
+                md.updateAscii(part.output.size.toString())
+            }
+            is UIMessagePart.Image -> {
+                md.updateAscii("i|")
+                md.updateUtf8(part.url, encoder, scratch)
+            }
+            else -> {
+                md.updateUtf8(part::class.simpleName ?: "null", encoder, scratch)
+                md.update(PIPE_BYTE)
+            }
         }
-        canonical.append('\u0000')
+        md.update(NUL_BYTE)
     }
-    val digest = MessageDigest.getInstance("SHA-256")
-        .digest(canonical.toString().toByteArray(Charsets.UTF_8))
+    val digest = md.digest()
     return buildString(32) {
         for (i in 0 until 16) {
             val b = digest[i].toInt() and 0xff
@@ -55,6 +78,28 @@ fun UIMessage.streamPartsHash(): String {
             append(b.toString(16))
         }
     }
+}
+
+private const val STREAM_HASH_SCRATCH_BYTES = 4_096
+private const val PIPE_BYTE: Byte = '|'.code.toByte()
+private const val NUL_BYTE: Byte = 0
+
+private fun MessageDigest.updateAscii(value: String) {
+    for (i in value.indices) {
+        update(value[i].code.toByte())
+    }
+}
+
+/** Use the platform UTF-8 replacement semantics for partially streamed surrogate pairs. */
+private fun MessageDigest.updateUtf8(value: String, encoder: CharsetEncoder, scratch: ByteBuffer) {
+    val chars = CharBuffer.wrap(value)
+    encoder.reset()
+    do {
+        val result = encoder.encode(chars, scratch, true)
+        scratch.flip()
+        update(scratch)
+        scratch.clear()
+    } while (result.isOverflow)
 }
 
 /** Snapshot of every tool call's lifecycle state on the streaming tail. */

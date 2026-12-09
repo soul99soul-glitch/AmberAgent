@@ -7,12 +7,16 @@ import android.os.Handler
 import android.os.HandlerThread
 import android.os.Process
 import android.view.Surface
+import app.amber.core.service.ThermalPowerAdvisor
+import app.amber.core.service.ThermalTier
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import org.koin.core.context.GlobalContext
 import java.io.Closeable
 import java.nio.ByteBuffer
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.abs
 
@@ -111,6 +115,9 @@ class VirtualDisplayFrameSource internal constructor(
     val height: Int,
     private val readerPort: FrameReaderPort,
     private val ownWorkerThread: Boolean,
+    private val throttleEnabled: Boolean = ownWorkerThread,
+    private val clockNanos: () -> Long = System::nanoTime,
+    private val thermalTierProvider: () -> ThermalTier = defaultThermalTierProvider,
 ) : Closeable {
 
     constructor(
@@ -121,6 +128,7 @@ class VirtualDisplayFrameSource internal constructor(
         height = height,
         readerPort = AndroidImageReaderPort(width, height, MAX_IMAGES),
         ownWorkerThread = true,
+        throttleEnabled = true,
     )
 
     init {
@@ -139,10 +147,21 @@ class VirtualDisplayFrameSource internal constructor(
     private val busy = AtomicBoolean(false)
     private val sequence = AtomicLong(0L)
     private val droppedCount = AtomicLong(0L)
+    private val activePreviewObservers = AtomicInteger(0)
+    private var lastAcceptedFrameNanos: Long = 0L
+    private var drainScheduled = false
+    private val drainPendingFrame = Runnable {
+        synchronized(this) {
+            drainScheduled = false
+            readFrame(force = true)
+        }
+    }
 
     private val bufferLock = Any()
     // Single reusable cropped ARGB_8888 pixel buffer — zero per-frame allocations.
     private val workingPixels = IntArray(width * height)
+    // Reusable single-row RGBA staging buffer for bulk ByteBuffer.get() copies.
+    private var scratchRowBytes = ByteArray(width * 4)
     private var hasFrame = false
 
     @Volatile
@@ -177,8 +196,27 @@ class VirtualDisplayFrameSource internal constructor(
         frameListener = if (closed.get()) null else listener
     }
 
+    /** Keep the reader current whenever a visible preview is consuming frames. */
+    fun registerPreviewObserver(): Closeable {
+        if (activePreviewObservers.incrementAndGet() == 1) {
+            workerHandler?.post(::onImageAvailable)
+        }
+        val released = AtomicBoolean(false)
+        return Closeable {
+            if (released.compareAndSet(false, true)) activePreviewObservers.decrementAndGet()
+        }
+    }
+
+    private fun idleFrameIntervalNanos(): Long = when (thermalTierProvider()) {
+        ThermalTier.NOMINAL -> IDLE_INTERVAL_NORMAL_NS
+        ThermalTier.ELEVATED -> IDLE_INTERVAL_ELEVATED_NS
+        ThermalTier.CRITICAL -> IDLE_INTERVAL_CRITICAL_NS
+    }
+
+    internal fun onImageAvailable() = readFrame(force = false)
+
     @Synchronized
-    internal fun onImageAvailable() {
+    private fun readFrame(force: Boolean) {
         if (closed.get()) return
         if (!busy.compareAndSet(false, true)) {
             droppedCount.incrementAndGet()
@@ -190,17 +228,39 @@ class VirtualDisplayFrameSource internal constructor(
                 readerPort.dropLatestFrame()
                 return
             }
+            if (!force && throttleEnabled && workerHandler != null &&
+                activePreviewObservers.get() == 0 && hasFrame
+            ) {
+                val elapsed = clockNanos() - lastAcceptedFrameNanos
+                val remaining = idleFrameIntervalNanos() - elapsed
+                if (elapsed >= 0 && remaining > 0) {
+                    // Keep the last queued frame. A static screen may not deliver another callback.
+                    if (!drainScheduled) {
+                        drainScheduled = workerHandler.postDelayed(drainPendingFrame, (remaining + 999_999L) / 1_000_000L)
+                    }
+                    if (drainScheduled) return
+                }
+            }
+            if (drainScheduled) {
+                workerHandler?.removeCallbacks(drainPendingFrame)
+                drainScheduled = false
+            }
             var capturedStats: VirtualDisplayFrameStats? = null
             readerPort.acquireLatestPlane { plane ->
                 if (closed.get()) return@acquireLatestPlane
                 val seq = sequence.incrementAndGet()
                 val stats = synchronized(bufferLock) {
                     if (closed.get()) return@synchronized null
+                    val neededRowBytes = plane.rowStride.coerceAtLeast(width * plane.pixelStride.coerceAtLeast(4))
+                    if (scratchRowBytes.size < neededRowBytes) {
+                        scratchRowBytes = ByteArray(neededRowBytes)
+                    }
                     cropRgbaPlaneIntoArgbBuffer(
                         plane = plane,
                         targetWidth = width,
                         targetHeight = height,
                         outArgb = workingPixels,
+                        scratchRow = scratchRowBytes,
                     )
                     hasFrame = true
                     analyzeFrame(
@@ -214,6 +274,7 @@ class VirtualDisplayFrameSource internal constructor(
                 capturedStats = stats
             }
             val stats = capturedStats ?: return
+            lastAcceptedFrameNanos = clockNanos()
             if (closed.get()) return
             _latestStats.value = stats
             val listener = frameListener
@@ -229,9 +290,12 @@ class VirtualDisplayFrameSource internal constructor(
      * Returns an immutable software [Bitmap] copy of the latest captured frame, or null when closed
      * or before the first frame arrives. Never encodes PNG.
      */
-    fun copyLatestBitmap(): Bitmap? = synchronized(bufferLock) {
-        if (closed.get() || !hasFrame) return null
-        Bitmap.createBitmap(workingPixels, width, height, Bitmap.Config.ARGB_8888)
+    fun copyLatestBitmap(): Bitmap? {
+        if (throttleEnabled && activePreviewObservers.get() == 0) readFrame(force = true)
+        return synchronized(bufferLock) {
+            if (closed.get() || !hasFrame) return null
+            Bitmap.createBitmap(workingPixels, width, height, Bitmap.Config.ARGB_8888)
+        }
     }
 
     /**
@@ -274,36 +338,78 @@ class VirtualDisplayFrameSource internal constructor(
         private const val BLACK_CHANNEL_THRESHOLD = 10
         private const val UNOBSERVABLE_NON_BLACK_RATIO = 0.005f
 
+        internal const val IDLE_INTERVAL_NORMAL_NS = 250_000_000L     // 4 fps
+        internal const val IDLE_INTERVAL_ELEVATED_NS = 400_000_000L   // 2.5 fps
+        internal const val IDLE_INTERVAL_CRITICAL_NS = 500_000_000L   // 2 fps
+
+        private val defaultThermalTierProvider: () -> ThermalTier = {
+            runCatching {
+                GlobalContext.getOrNull()?.getOrNull<ThermalPowerAdvisor>()?.state?.value?.tier
+            }.getOrNull() ?: ThermalTier.NOMINAL
+        }
+
         /**
          * Copies an RGBA_8888 [RawRgbaPlane] into [outArgb] (packed ARGB_8888 ints),
          * honoring arbitrary [RawRgbaPlane.rowStride] and [RawRgbaPlane.pixelStride] padding.
+         * Uses row-bulk [ByteBuffer.get] into a reusable scanline byte array to eliminate
+         * per-pixel JNI ByteBuffer reads (~10M JNI calls/frame at 1080p).
          */
         internal fun cropRgbaPlaneIntoArgbBuffer(
             plane: RawRgbaPlane,
             targetWidth: Int,
             targetHeight: Int,
             outArgb: IntArray,
+            scratchRow: ByteArray? = null,
         ) {
             val copyWidth = minOf(targetWidth, plane.width)
             val copyHeight = minOf(targetHeight, plane.height)
+            if (copyWidth <= 0 || copyHeight <= 0) return
             val buffer = plane.buffer
             val basePos = buffer.position()
             val rowStride = plane.rowStride
             val pixelStride = plane.pixelStride.coerceAtLeast(4)
             val limit = buffer.limit()
+            val rowBytesNeeded = (copyWidth - 1) * pixelStride + 4
+            val rowBuf = if (scratchRow != null && scratchRow.size >= rowBytesNeeded) {
+                scratchRow
+            } else {
+                ByteArray(rowBytesNeeded)
+            }
 
-            for (y in 0 until copyHeight) {
-                val rowStart = basePos + y * rowStride
-                val outRow = y * targetWidth
-                for (x in 0 until copyWidth) {
-                    val idx = rowStart + x * pixelStride
-                    if (idx + 3 >= limit) break
-                    val r = buffer.get(idx).toInt() and 0xFF
-                    val g = buffer.get(idx + 1).toInt() and 0xFF
-                    val b = buffer.get(idx + 2).toInt() and 0xFF
-                    val a = buffer.get(idx + 3).toInt() and 0xFF
-                    outArgb[outRow + x] = (a shl 24) or (r shl 16) or (g shl 8) or b
+            try {
+                for (y in 0 until copyHeight) {
+                    val rowStart = basePos + y * rowStride
+                    if (rowStart >= limit) break
+                    val readable = minOf(rowBytesNeeded, limit - rowStart)
+                    if (readable < 4) break
+                    buffer.position(rowStart)
+                    buffer.get(rowBuf, 0, readable)
+                    val outRow = y * targetWidth
+                    if (pixelStride == 4) {
+                        val pixelsInRow = minOf(copyWidth, readable / 4)
+                        var bi = 0
+                        for (x in 0 until pixelsInRow) {
+                            val r = rowBuf[bi].toInt() and 0xFF
+                            val g = rowBuf[bi + 1].toInt() and 0xFF
+                            val b = rowBuf[bi + 2].toInt() and 0xFF
+                            val a = rowBuf[bi + 3].toInt() and 0xFF
+                            outArgb[outRow + x] = (a shl 24) or (r shl 16) or (g shl 8) or b
+                            bi += 4
+                        }
+                    } else {
+                        for (x in 0 until copyWidth) {
+                            val bi = x * pixelStride
+                            if (bi + 3 >= readable) break
+                            val r = rowBuf[bi].toInt() and 0xFF
+                            val g = rowBuf[bi + 1].toInt() and 0xFF
+                            val b = rowBuf[bi + 2].toInt() and 0xFF
+                            val a = rowBuf[bi + 3].toInt() and 0xFF
+                            outArgb[outRow + x] = (a shl 24) or (r shl 16) or (g shl 8) or b
+                        }
+                    }
                 }
+            } finally {
+                buffer.position(basePos)
             }
         }
 

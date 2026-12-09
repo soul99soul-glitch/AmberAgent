@@ -9,10 +9,8 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -66,21 +64,21 @@ fun SubAgentAvatar(
     val intervalMs = remember(identity) { SubAgentPixelSpriteCatalog.frameIntervalMs(identity) }
     val lifecycle = LocalLifecycleOwner.current.lifecycle
 
-    var step by remember(identity, animating) { mutableIntStateOf(0) }
+    val step = remember(identity, animating) { mutableIntStateOf(0) }
     LaunchedEffect(animating, identity, intervalMs, lifecycle) {
         if (!animating) return@LaunchedEffect
         val motionScale = coroutineContext[MotionDurationScale]
         lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
             snapshotFlow { (motionScale?.scaleFactor ?: 1f) > 0f }.collectLatest { allowMotion ->
                 if (!allowMotion) return@collectLatest
-                step = phase
+                step.intValue = phase
                 try {
                     while (true) {
                         delay(intervalMs)
-                        step = (step + 1) % SubAgentPixelSpriteCatalog.ANIMATION_STEP_COUNT
+                        step.intValue = (step.intValue + 1) % SubAgentPixelSpriteCatalog.ANIMATION_STEP_COUNT
                     }
                 } finally {
-                    step = 0
+                    step.intValue = 0
                 }
             }
         }
@@ -98,7 +96,7 @@ fun SubAgentAvatar(
         Canvas(modifier = canvasModifier) {
             if (size.width <= 0f || size.height <= 0f) return@Canvas
             val sequence = art.motion.stepSequence
-            val frame = if (animating) sequence[step % sequence.size] else 0
+            val frame = if (animating) sequence[step.intValue % sequence.size] else 0
             val rowShift = when (frame) {
                 1 -> 1
                 2 -> -1

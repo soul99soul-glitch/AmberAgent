@@ -84,7 +84,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.State
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -99,6 +99,10 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.unit.Constraints
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.repeatOnLifecycle
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.contentDescription
@@ -136,7 +140,7 @@ fun SubAgentStatusDock(
     onOpenConversation: (Uuid) -> Unit,
 ) {
     val state: SubAgentDockState = koinInject()
-    val dockState by state.uiState.collectAsState()
+    val dockState by state.uiState.collectAsStateWithLifecycle()
     val tasks = if (dockState.enabled) dockState.tasks else emptyList()
 
     var expanded by rememberSaveable { mutableStateOf(false) }
@@ -162,11 +166,12 @@ fun SubAgentStatusDock(
     LaunchedEffect(selectedKey, selected == null) {
         if (selectedKey != null && selected == null) closeSelected()
     }
-    val nowMs = rememberSubAgentDockNow(tasks)
+    val nowMsState = rememberSubAgentDockNowState(tasks)
+    val nowMsProvider = remember(nowMsState) { { nowMsState.value } }
     SubAgentDockRail(
         tasks = tasks,
         currentConversationId = currentConversationId,
-        nowMs = nowMs,
+        nowMsProvider = nowMsProvider,
         expanded = dockExpanded,
         modifier = modifier,
         onToggle = {
@@ -189,11 +194,11 @@ fun SubAgentStatusDock(
         val detailsFlow = remember(state, task.key, context.filesDir) {
             state.detailsFlow(task.key, File(context.filesDir, "amberagent/subagents/runs"))
         }
-        val details by detailsFlow.collectAsState(initial = SubAgentDockDetails())
+        val details by detailsFlow.collectAsStateWithLifecycle(initialValue = SubAgentDockDetails())
         SubAgentDockDetailsSheet(
             task = task,
             details = details,
-            nowMs = nowMs,
+            nowMsProvider = nowMsProvider,
             onDismiss = { closeSelected() },
             onOpenSourceConversation = { sourceConversationId ->
                 closeSelected()
@@ -212,6 +217,30 @@ internal fun SubAgentDockRail(
     tasks: List<SubAgentDockTask>,
     currentConversationId: Uuid,
     nowMs: Long,
+    expanded: Boolean,
+    modifier: Modifier = Modifier,
+    onToggle: () -> Unit,
+    onSelect: (SubAgentDockTask) -> Unit,
+    onHideAll: () -> Unit = {},
+) {
+    val currentNowMs by rememberUpdatedState(nowMs)
+    SubAgentDockRail(
+        tasks = tasks,
+        currentConversationId = currentConversationId,
+        nowMsProvider = { currentNowMs },
+        expanded = expanded,
+        modifier = modifier,
+        onToggle = onToggle,
+        onSelect = onSelect,
+        onHideAll = onHideAll,
+    )
+}
+
+@Composable
+internal fun SubAgentDockRail(
+    tasks: List<SubAgentDockTask>,
+    currentConversationId: Uuid,
+    nowMsProvider: () -> Long,
     expanded: Boolean,
     modifier: Modifier = Modifier,
     onToggle: () -> Unit,
@@ -288,7 +317,7 @@ internal fun SubAgentDockRail(
                 ) {
                     gridItems(items = visibleTasks, key = { it.stableLazyKey() }) { task ->
                         SubAgentDockPill(
-                            task = task, nowMs = nowMs,
+                            task = task, nowMsProvider = nowMsProvider,
                             modifier = Modifier.fillMaxWidth().height(pillHeight).animateItem(
                                 fadeInSpec = tween(160), placementSpec = tween(220, easing = FastOutSlowInEasing), fadeOutSpec = tween(120),
                             ),
@@ -362,7 +391,7 @@ internal fun SubAgentDockRail(
                             }
                             rowItems(items = visibleTasks, key = { it.stableLazyKey() }) { task ->
                                 SubAgentDockPill(
-                                    task = task, nowMs = nowMs,
+                                    task = task, nowMsProvider = nowMsProvider,
                                     modifier = Modifier.width(166.dp).height(pillHeight).animateItem(
                                         fadeInSpec = tween(160), placementSpec = tween(220, easing = FastOutSlowInEasing), fadeOutSpec = tween(120),
                                     ),
@@ -426,7 +455,7 @@ private fun SubAgentDockControls(
 @Composable
 private fun SubAgentDockPill(
     task: SubAgentDockTask,
-    nowMs: Long,
+    nowMsProvider: () -> Long,
     modifier: Modifier,
     onClick: () -> Unit,
 ) {
@@ -482,11 +511,6 @@ private fun SubAgentDockPill(
                     latestToolOrStep = task.latestToolOrStep,
                     identity = task.avatarIdentity,
                 )
-                val statusWithElapsed = if (task.status == SubAgentDockStatus.COMPLETED) {
-                    humanPhrase
-                } else {
-                    "$humanPhrase · ${formatSubAgentDockElapsed(task.elapsedAt(nowMs))}"
-                }
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(5.dp),
@@ -496,30 +520,65 @@ private fun SubAgentDockPill(
                             .size(5.dp)
                             .background(task.status.dotColor(), CircleShape),
                     )
-                    BoxWithConstraints(Modifier.weight(1f)) {
-                        val style = MaterialTheme.typography.labelMedium.copy(
-                            fontSize = 11.sp,
-                            lineHeight = 16.sp,
-                        )
-                        val measurer = rememberTextMeasurer()
-                        val fits = statusWithElapsed == humanPhrase || !measurer.measure(
-                            text = statusWithElapsed,
-                            style = style,
-                            softWrap = false,
-                            maxLines = 1,
-                            constraints = Constraints(maxWidth = constraints.maxWidth),
-                        ).hasVisualOverflow
-                        Text(
-                            text = if (fits) statusWithElapsed else humanPhrase,
-                            style = style,
-                            color = workspace.muted,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
+                    SubAgentPillStatusText(
+                        task = task,
+                        humanPhrase = humanPhrase,
+                        nowMsProvider = nowMsProvider,
+                        color = workspace.muted,
+                        modifier = Modifier.weight(1f),
+                    )
                 }
             }
         }
+    }
+}
+
+/**
+ * Isolated status text slot for [SubAgentDockPill]:
+ * - Only running/non-completed pills read [nowMsProvider] so completed pills and [SubAgentAvatar]
+ *   never recompose on the 1Hz clock tick.
+ */
+@Composable
+private fun SubAgentPillStatusText(
+    task: SubAgentDockTask,
+    humanPhrase: String,
+    nowMsProvider: () -> Long,
+    color: Color,
+    modifier: Modifier = Modifier,
+) {
+    val style = MaterialTheme.typography.labelMedium.copy(
+        fontSize = 11.sp,
+        lineHeight = 16.sp,
+    )
+    if (task.status == SubAgentDockStatus.COMPLETED) {
+        Text(
+            text = humanPhrase,
+            style = style,
+            color = color,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = modifier,
+        )
+        return
+    }
+    val elapsedMs = task.finishedAtMs?.let { task.elapsedAt(it) } ?: task.elapsedAt(nowMsProvider())
+    val statusWithElapsed = "$humanPhrase · ${formatSubAgentDockElapsed(elapsedMs)}"
+    BoxWithConstraints(modifier) {
+        val measurer = rememberTextMeasurer()
+        val fits = !measurer.measure(
+            text = statusWithElapsed,
+            style = style,
+            softWrap = false,
+            maxLines = 1,
+            constraints = Constraints(maxWidth = constraints.maxWidth),
+        ).hasVisualOverflow
+        Text(
+            text = if (fits) statusWithElapsed else humanPhrase,
+            style = style,
+            color = color,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
     }
 }
 
@@ -583,7 +642,7 @@ private fun rememberDockOverview(
 private fun SubAgentDockDetailsSheet(
     task: SubAgentDockTask,
     details: SubAgentDockDetails,
-    nowMs: Long,
+    nowMsProvider: () -> Long,
     onDismiss: () -> Unit,
     onOpenSourceConversation: (Uuid) -> Unit,
     onDismissTask: () -> Unit,
@@ -636,9 +695,10 @@ private fun SubAgentDockDetailsSheet(
                         latestToolOrStep = task.latestToolOrStep,
                         identity = task.avatarIdentity,
                     )
-                    Text(
-                        text = "$detailPhrase · ${formatSubAgentDockElapsed(task.elapsedAt(nowMs))}",
-                        style = LocalAmberType.current.secondary,
+                    SubAgentDetailsElapsedLine(
+                        task = task,
+                        detailPhrase = detailPhrase,
+                        nowMsProvider = nowMsProvider,
                         color = workspace.muted,
                     )
                 }
@@ -925,19 +985,38 @@ private fun SubAgentDockTask.stableLazyKey(): String =
     "${key.taskId}:${key.createdAtMs}"
 
 @Composable
-private fun rememberSubAgentDockNow(tasks: List<SubAgentDockTask>): Long {
+private fun SubAgentDetailsElapsedLine(
+    task: SubAgentDockTask,
+    detailPhrase: String,
+    nowMsProvider: () -> Long,
+    color: Color,
+) {
+    val elapsedMs = if (task.finishedAtMs != null) task.elapsedAt(task.finishedAtMs) else task.elapsedAt(nowMsProvider())
+    Text(
+        text = "$detailPhrase · ${formatSubAgentDockElapsed(elapsedMs)}",
+        style = LocalAmberType.current.secondary,
+        color = color,
+    )
+}
+
+@Composable
+private fun rememberSubAgentDockNowState(tasks: List<SubAgentDockTask>): State<Long> {
+    val lifecycleOwner = LocalLifecycleOwner.current
     val liveKeys = remember(tasks) {
         tasks.filter { it.status.keepsDockVisible }.map { it.key to it.status }
     }
-    var nowMs by remember(liveKeys) { mutableLongStateOf(System.currentTimeMillis()) }
-    LaunchedEffect(liveKeys) {
+    val nowMsState = remember(liveKeys) { mutableLongStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(liveKeys, lifecycleOwner) {
         if (liveKeys.isEmpty()) return@LaunchedEffect
-        while (true) {
-            delay(1_000L)
-            nowMs = System.currentTimeMillis()
+        lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            nowMsState.longValue = System.currentTimeMillis()
+            while (true) {
+                delay(1_000L)
+                nowMsState.longValue = System.currentTimeMillis()
+            }
         }
     }
-    return nowMs
+    return nowMsState
 }
 
 internal fun formatSubAgentDockElapsed(elapsedMs: Long): String {

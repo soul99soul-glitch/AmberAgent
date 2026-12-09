@@ -38,7 +38,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
-import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
@@ -53,6 +52,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.repeatOnLifecycle
+import app.amber.feature.ui.pages.phoneuse.collectPreviewBitmaps
 import app.amber.agent.R
 import app.amber.core.automation.display.ActiveVirtualDisplayRun
 import app.amber.core.automation.display.VirtualDisplayRunControlState
@@ -70,12 +70,8 @@ import com.composables.icons.lucide.Clock
 import com.composables.icons.lucide.Lucide
 import com.composables.icons.lucide.X
 import java.util.concurrent.ConcurrentHashMap
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
-import kotlinx.coroutines.isActive
-import kotlinx.coroutines.withContext
 
 private const val DOCKED_VD_FRAME_INTERVAL_MS = 200L
 private val DOCKED_APP_LABEL_CACHE = ConcurrentHashMap<String, String>()
@@ -321,28 +317,14 @@ internal fun VirtualDisplayOperationPreviewThumbnail(
         blankFrames?.collectAsStateWithLifecycle(initialValue = false)?.value == true
 
     LaunchedEffect(lifecycle, frameSource, isUnobservable) {
-        if (isUnobservable) {
+        if (frameSource == null || isUnobservable) {
             previewImage = null
             return@LaunchedEffect
         }
-        if (frameSource == null) return@LaunchedEffect
         lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
-            var lastSequence = -1L
-            while (isActive && !frameSource.isClosed) {
-                val stats = frameSource.latestStats.value
-                if (stats?.unobservable == true) {
-                    previewImage = null
-                } else if (stats != null && stats.sequence != lastSequence) {
-                    val bitmap = withContext(Dispatchers.Default) {
-                        frameSource.copyLatestBitmap()?.asImageBitmap()
-                    }
-                    if (bitmap != null) {
-                        previewImage = bitmap
-                        onFrameBitmap?.invoke(bitmap)
-                    }
-                    lastSequence = stats.sequence
-                }
-                delay(DOCKED_VD_FRAME_INTERVAL_MS)
+            frameSource.collectPreviewBitmaps(DOCKED_VD_FRAME_INTERVAL_MS) {
+                previewImage = it
+                if (it != null) onFrameBitmap?.invoke(it)
             }
         }
     }

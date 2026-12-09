@@ -42,7 +42,12 @@ class ChatTurnAgent(
         var failure: Throwable? = null
         var reportedRunStatus: app.amber.core.agent.runtime.RunStatus? = null
         var hooks: ChatRunHooks? = null
-        val checkpointCoalescer = StreamCheckpointCoalescer()
+        val checkpointCoalescer = StreamCheckpointCoalescer(
+            minIntervalMs = StreamCheckpointCoalescer.DEFAULT_MIN_INTERVAL_MS,
+            charThreshold = StreamCheckpointCoalescer.DEFAULT_CHAR_THRESHOLD,
+            minCharDeltaIntervalMs = StreamCheckpointCoalescer.DEFAULT_CHAR_DELTA_MIN_INTERVAL_MS,
+        )
+        var lastCheckpointToolStates: List<app.amber.feature.chat.api.ToolStateSnapshot> = emptyList()
         val conversationUuid = Uuid.parse(input.conversationId.value)
         val preExistingAssistantIds = conversationAccess
             .getConversationFlow(conversationUuid)
@@ -122,8 +127,16 @@ class ChatTurnAgent(
             ).collect { chunk ->
                 when (chunk) {
                     is GenerationChunk.Messages -> {
+                        val screenRunId = hooks?.backgroundScreenId?.invoke()
+                        val streamingTailId = chunk.update.streamingTailMessageId?.takeIf { tailId ->
+                            screenRunId == null && chunk.retractedMessageIds.isEmpty() &&
+                                chunk.messages.lastOrNull()?.id == tailId &&
+                                lastMessages.size == chunk.messages.size &&
+                                (0 until chunk.messages.lastIndex).all { lastMessages[it] === chunk.messages[it] }
+                        }
                         lastMessages = chunk.messages
-                        chunk.messages.forEach { msg ->
+                        val arrivals = if (streamingTailId == null) chunk.messages else chunk.messages.takeLast(1)
+                        arrivals.forEach { msg ->
                             if (msg.role == app.amber.ai.core.MessageRole.ASSISTANT &&
                                 msg.id !in preExistingAssistantIds &&
                                 markedLiveAssistantIds.add(msg.id)
@@ -131,8 +144,6 @@ class ChatTurnAgent(
                                 ChatSendTransitionTracker.markLiveAssistantArrival(msg.id.toString())
                             }
                         }
-                        // Stream the latest message list to chat.db so UI updates
-                        // in real time (mirrors the legacy path's behavior).
                         val anchorNodeUuid = runCatching { Uuid.parse(input.messageNodeId.value) }.getOrNull()
                         conversationAccess.updateConversationState(conversationUuid) { current ->
                             mergeMessages(
@@ -141,7 +152,8 @@ class ChatTurnAgent(
                                 sourceStartIndex = input.messageRangeStart,
                                 anchorNodeId = anchorNodeUuid,
                                 retractedMessageIds = chunk.retractedMessageIds,
-                                screenRunId = hooks?.backgroundScreenId?.invoke(),
+                                screenRunId = screenRunId,
+                                streamingTailMessageId = streamingTailId,
                             )
                         }
                         hooks?.onStreamingMessages?.invoke(runId, chunk.messages)
@@ -165,19 +177,24 @@ class ChatTurnAgent(
                             val charCount = tail.streamContentLength()
                             val nowMs = System.currentTimeMillis()
                             val messageId = tail.id.toString()
+                            val hasToolParts = tail.parts.any { it is app.amber.ai.ui.UIMessagePart.Tool }
+                            val currentToolStates = if (hasToolParts) tail.toolStateSnapshots() else emptyList()
+                            val toolStatesChanged = currentToolStates != lastCheckpointToolStates
                             lateinit var partsHash: String
                             val due = checkpointCoalescer.offer(
                                 nowMs = nowMs,
                                 messageId = messageId,
                                 charCount = charCount,
+                                forceEmit = toolStatesChanged,
                             ) { tail.streamPartsHash().also { partsHash = it } }
                             if (due) {
+                                lastCheckpointToolStates = currentToolStates
                                 scope.events.commit(
                                     ChatEventPayload.StreamCheckpoint(
                                         conversationId = input.conversationId.value,
                                         messageId = messageId,
                                         partsHash = partsHash,
-                                        toolStates = tail.toolStateSnapshots(),
+                                        toolStates = currentToolStates,
                                         charCount = charCount,
                                     )
                                 )
@@ -255,8 +272,18 @@ private fun mergeMessages(
     anchorNodeId: Uuid? = null,
     retractedMessageIds: Set<Uuid> = emptySet(),
     screenRunId: String? = null,
+    streamingTailMessageId: Uuid? = null,
 ): Conversation {
     if (generatedMessages.isEmpty() && retractedMessageIds.isEmpty()) return conversation
+    // For a stable streaming prefix, replace the existing tail node with a shallow list copy.
+    if (streamingTailMessageId != null && retractedMessageIds.isEmpty()) {
+        tryMergeStreamingTailInPlace(
+            conversation = conversation,
+            generatedMessages = generatedMessages,
+            sourceStartIndex = sourceStartIndex,
+            streamingTailMessageId = streamingTailMessageId,
+        )?.let { return it }
+    }
     // Storage boundary: a credential that is still awaiting approval must not
     // land in the conversation — that persisted copy is what the mid-approval
     // checkpoint writes and what a restart resumes from. The live in-memory
@@ -270,6 +297,45 @@ private fun mergeMessages(
         anchorNodeId = anchorNodeId,
         retractedMessageIds = retractedMessageIds,
         screenRunId = screenRunId,
+    )
+}
+
+private fun tryMergeStreamingTailInPlace(
+    conversation: Conversation,
+    generatedMessages: List<UIMessage>,
+    sourceStartIndex: Int?,
+    streamingTailMessageId: Uuid,
+): Conversation? {
+    val tail = generatedMessages.lastOrNull()?.takeIf { it.id == streamingTailMessageId } ?: return null
+    val tailGeneratedIndex = generatedMessages.lastIndex
+    val nodes = conversation.messageNodes
+    val targetNodeIndex = if (sourceStartIndex != null) {
+        val idx = sourceStartIndex + tailGeneratedIndex
+        if (idx in nodes.indices && nodes[idx].currentMessage.id == streamingTailMessageId) idx else -1
+    } else {
+        val lastIdx = nodes.lastIndex
+        if (lastIdx >= 0 && nodes[lastIdx].currentMessage.id == streamingTailMessageId) lastIdx else -1
+    }
+    if (targetNodeIndex < 0) return null
+
+    val existingNode = nodes[targetNodeIndex]
+    val selected = existingNode.currentMessage
+    val sanitizedTail = listOf(tail).withUnapprovedCredentialsWithheld().first()
+    val replacement = if (sanitizedTail.reactions != selected.reactions) {
+        sanitizedTail.copy(reactions = selected.reactions)
+    } else {
+        sanitizedTail
+    }
+    if (replacement === selected || replacement == selected) {
+        return conversation
+    }
+    val updatedNodeMessages = existingNode.messages.toMutableList()
+    updatedNodeMessages[existingNode.selectIndex] = replacement
+    val updatedNodes = nodes.toMutableList()
+    updatedNodes[targetNodeIndex] = existingNode.copy(messages = updatedNodeMessages)
+    return conversation.copy(
+        messageNodes = updatedNodes,
+        updateAt = Instant.now(),
     )
 }
 

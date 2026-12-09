@@ -808,8 +808,9 @@ class SubAgentManager(
         val candidates = (liveTextFlows.keys + livePartsFlows.keys + runStateFlows.keys).mapNotNull { id ->
             val snap = runs[id]?.snapshot
             when {
-                snap == null -> id to 0L  // orphan: definitely evictable, sort earliest
-                snap.status.running -> null  // active: keep
+                (runStateFlows[id]?.subscriptionCount?.value ?: 0) > 0 -> null
+                snap == null -> id to 0L
+                snap.status.running || snap.status == SubAgentRunStatus.APPROVAL_REQUIRED -> null
                 else -> id to snap.updatedAtMs
             }
         }.distinctBy { it.first }.sortedBy { it.second }
@@ -819,6 +820,14 @@ class SubAgentManager(
             livePartsFlows.remove(id)
             runStateFlows.remove(id)
         }
+    }
+
+    private fun pruneRestorableTerminalRuns() {
+        val terminal = runs.entries.filter { it.value.hasPersistedTerminal }
+        if (terminal.size <= MAX_TERMINAL_RUNS) return
+        terminal.sortedBy { it.value.snapshot.updatedAtMs }
+            .take(terminal.size - MAX_TERMINAL_RUNS)
+            .forEach { (id, run) -> runs.remove(id, run) }
     }
 
     fun runtimeSummary(): JsonObject {
@@ -960,6 +969,11 @@ class SubAgentManager(
         if (!cleaned) {
             appendEvent(runtimeRun, "finished", runToPayload(next, includeDisplayText = true))
         }
+        if (durableReportPersisted && next.status != SubAgentRunStatus.APPROVAL_REQUIRED) {
+            runtimeRun.hasPersistedTerminal = true
+            pruneRestorableTerminalRuns()
+        }
+        capLiveTextFlows()
     }
 
     /**
@@ -1395,6 +1409,7 @@ class SubAgentManager(
 
     private class RuntimeRun(
         @Volatile var snapshot: SubAgentRun,
+        @Volatile var hasPersistedTerminal: Boolean = false,
         /** Process delivery belongs to this generation, not whichever turn now owns the thread ID. */
         val mailbox: Channel<ThreadMessageRecord> = Channel(Channel.UNLIMITED),
         val previousAnswer: String = "",
@@ -1449,6 +1464,9 @@ class SubAgentManager(
 
         /** Soft cap on how many run-text flows we keep around. Plenty for normal use. */
         const val LIVE_TEXT_CAP = 64
+
+        /** LRU cap on terminal in-memory runs; older persisted runs restore via ThreadGraphManager. */
+        const val MAX_TERMINAL_RUNS = 64
 
         /** send_message payload cap (per message). */
         const val MAX_SEND_MESSAGE_CHARS = 4_000
