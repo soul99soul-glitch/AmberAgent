@@ -255,6 +255,16 @@ interface VoiceCallTransport {
     fun stop(cancelMainBrainTurn: Boolean = true)
 }
 
+/**
+ * Shared contract for full-duplex realtime voice transports (Codex Realtime & Gemini Live)
+ * so [VoiceCallSessionManager] reuses approval guards and reconnect delegation carry-over uniformly.
+ */
+internal interface RealtimeDelegationTransport : VoiceCallTransport {
+    val isAssistantOutputActive: Boolean
+    fun takeDelegationForReconnect(): CodexRealtimeDelegationCarryOver?
+    fun adoptDelegationFromReconnect(carryOver: CodexRealtimeDelegationCarryOver)
+}
+
 object VoiceCallSummaryFormatter {
     fun formatDuration(seconds: Int): String {
         val safe = seconds.coerceAtLeast(0)

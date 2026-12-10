@@ -3,21 +3,26 @@ package app.amber.core.jev
 import app.amber.core.automation.AccessibilityController
 import app.amber.core.automation.PhoneAutomationTakeoverController
 import app.amber.core.automation.PhoneTakeoverPhase
+import app.amber.core.automation.RemoteScreenFastPathHints
 import app.amber.core.automation.ScreenAction
 import app.amber.core.automation.ScreenActionKind
 import app.amber.core.automation.ScreenActionReceipt
+import app.amber.core.automation.ScreenAccelerationPolicy
 import app.amber.core.automation.ScreenOcrEngine
 import app.amber.core.automation.ScreenOcrMode
 import app.amber.core.automation.ScreenOcrObservation
+import app.amber.core.automation.ScreenSettlePolicy
+import app.amber.core.automation.ScreenShortCircuitPolicy
+import app.amber.core.automation.ScreenVisionFrameSlimmer
 import app.amber.core.automation.ScreenSnapshot
 import app.amber.core.automation.ScreenSnapshotInvalidationRegistry
 import app.amber.core.automation.ScreenTreeCoverageAnalyzer
 import app.amber.core.automation.SensitiveScreenTextClassifier
+import app.amber.core.automation.display.VirtualDisplayAccessibilityController
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.withContext
@@ -32,7 +37,7 @@ import kotlinx.serialization.json.put
 class JevScreenGoalRunner(
     private val runtime: JevRuntime,
     private val mainDispatcher: CoroutineDispatcher = Dispatchers.Main.immediate,
-    private val settle: suspend () -> Unit = { delay(400) },
+    private val settle: suspend () -> Unit = ADAPTIVE_SETTLE_SENTINEL,
     /**
      * 惰性截图：只有用户单独授权了 [JevDataScope.SCREEN_SCREENSHOTS] 且宿主已有
      * MediaProjection 会话时才会被调用。[ScreenshotAttempt.Skipped] 会原样写进
@@ -79,6 +84,22 @@ class JevScreenGoalRunner(
             hostReturnReason = "not_completed_keep_foreground",
             ocrMode = ocrMode,
         )
+        val fastPath = currentCoroutineContext()[RemoteScreenFastPathHints]
+        fun captureSnapshot(): ScreenSnapshot? =
+            if (fastPath != null && controller is VirtualDisplayAccessibilityController) {
+                controller.captureScreenSnapshot(fastPath)
+            } else {
+                controller.captureScreenSnapshot()
+            }
+
+        fun settleId(snapshot: ScreenSnapshot): String =
+            if (fastPath?.reuseChangedSnapshot == true && controller is VirtualDisplayAccessibilityController) {
+                // Virtual snapshot IDs include a capture sequence before the content hash.
+                snapshot.id.substringAfterLast(':')
+            } else {
+                snapshot.id
+            }
+
         val boundedMaxSteps = maxSteps.coerceIn(1, 30)
         if (!dryRun) {
             takeoverController?.startSession(
@@ -102,6 +123,7 @@ class JevScreenGoalRunner(
         var allowHostReturn = true
         var experienceGuided = false
         var experienceWritten = false
+        var shortCircuited = false
         suspend fun finish(status: String, reason: String? = null): JsonObject {
             if (status == "completed" && dispatched > 0 && !dryRun && recordedSemanticSteps.isNotEmpty()) {
                 val path = PerAppSuccessPathSanitizer.buildPath(
@@ -178,6 +200,7 @@ class JevScreenGoalRunner(
                 ) + mapOf(
                     "experience_written" to JsonPrimitive(experienceWritten),
                     "experience_guided" to JsonPrimitive(experienceGuided),
+                    "short_circuited" to JsonPrimitive(shortCircuited),
                 ),
             )
         }
@@ -243,7 +266,7 @@ class JevScreenGoalRunner(
                     val usedPending = pending != null
                     val snapshot = pending
                         ?: withContext(mainDispatcher) {
-                            controller.captureScreenSnapshot()?.also { captured ->
+                            captureSnapshot()?.also { captured ->
                                 ScreenSnapshotInvalidationRegistry.markFreshCapture(captured.id)
                             }
                         }
@@ -332,11 +355,24 @@ class JevScreenGoalRunner(
                         scopeAllowed = wantsScreenshot,
                         attempt = attempt,
                     )
-                    val asset = (attempt as? ScreenshotAttempt.Attached)?.asset
+                    val asset = (attempt as? ScreenshotAttempt.Attached)?.asset?.let { original ->
+                        val slimmed = if (!dryRun && stepIndex > 0) {
+                            withContext(Dispatchers.Default) {
+                                ScreenVisionFrameSlimmer.compressLowResJpeg(original.data)
+                            }
+                        } else {
+                            null
+                        }
+                        if (slimmed != null && slimmed.size < original.data.size) {
+                            original.copy(format = "jpeg", data = slimmed, widthPx = null, heightPx = null)
+                        } else {
+                            original
+                        }
+                    }
                     if (asset != null) {
                         // MediaProjection capture suspends; the foreground app may have changed
                         // since the AX observation. Check its package before sending the frame.
-                        val foreground = withContext(mainDispatcher) { controller.captureScreenSnapshot() }
+                        val foreground = withContext(mainDispatcher) { captureSnapshot() }
                         if (foreground == null) {
                             imageReport = "skipped:screen_unavailable"
                             val fault = displayFaultProvider?.invoke()
@@ -405,7 +441,7 @@ class JevScreenGoalRunner(
                                 verifyOutcome.applicable
                             if (applyDone && verified >= runtime.policy.screenDoneVerifiedThreshold) {
                                 val fresh = withContext(mainDispatcher) {
-                                    controller.captureScreenSnapshot()?.also { captured ->
+                                    captureSnapshot()?.also { captured ->
                                         ScreenSnapshotInvalidationRegistry.markFreshCapture(captured.id)
                                     }
                                 }
@@ -525,6 +561,7 @@ class JevScreenGoalRunner(
                         }
                         return@withTimeoutOrNull finish("handback", "step_approval_required")
                     }
+                    val dispatchStartedAt = System.currentTimeMillis()
                     val receipt = withContext(mainDispatcher) {
                         currentCoroutineContext().ensureActive()
                         if (!phoneConfigsUnchanged()) return@withContext null
@@ -603,7 +640,10 @@ class JevScreenGoalRunner(
                     }
                     if (receipt.status != "ok") return@withTimeoutOrNull finish("handback", receipt.reason ?: receipt.status)
                     stepIndex++
-                    settle()
+                    val useAdaptiveSettle = settle === ADAPTIVE_SETTLE_SENTINEL
+                    if (!useAdaptiveSettle) {
+                        settle()
+                    }
                     if (!dryRun && takeoverController != null &&
                         (takeoverController.state.value.isPausedOrPausing ||
                             takeoverController.state.value.phase == PhoneTakeoverPhase.RESUMING)
@@ -618,9 +658,27 @@ class JevScreenGoalRunner(
                         pending = null
                         continue
                     }
-                    val after = withContext(mainDispatcher) {
-                        controller.captureScreenSnapshot()?.also { captured ->
-                            ScreenSnapshotInvalidationRegistry.markFreshCapture(captured.id)
+                    val after = if (useAdaptiveSettle) {
+                        ScreenSettlePolicy.settleAndCapture(
+                            tier = ScreenAccelerationPolicy.tierFor(candidate.action.kind),
+                            previousId = settleId(snapshot),
+                            initialWaitMs = fastPath?.actionWaitMs,
+                            sinceMs = dispatchStartedAt,
+                            packageName = packageName,
+                            capture = {
+                                withContext(mainDispatcher) {
+                                    captureSnapshot()?.also { captured ->
+                                        ScreenSnapshotInvalidationRegistry.markFreshCapture(captured.id)
+                                    }
+                                }
+                            },
+                            idOf = ::settleId,
+                        )
+                    } else {
+                        withContext(mainDispatcher) {
+                            captureSnapshot()?.also { captured ->
+                                ScreenSnapshotInvalidationRegistry.markFreshCapture(captured.id)
+                            }
                         }
                     } ?: run {
                         val fault = displayFaultProvider?.invoke()
@@ -632,8 +690,22 @@ class JevScreenGoalRunner(
                     }
                     if (after.packageName != packageName) return@withTimeoutOrNull finish("needs_user_action", "foreground_package_changed")
                     last = after
-                    pending = after
-                    noProgress = if (after.id == snapshot.id) noProgress + 1 else 0
+                    pending = after.takeUnless { fastPath?.reuseChangedSnapshot == false }
+                    if (!dryRun && !proposeNextAction && after.windowId == snapshot.windowId &&
+                        (takeoverController == null || takeoverController.state.value.let { it.isActive && !it.isPausedOrPausing }) &&
+                        ScreenShortCircuitPolicy.canShortCircuitJevStep(
+                            goal = goal,
+                            actionKind = candidate.action.kind,
+                            dispatchedCount = dispatched,
+                            beforeSnapshotId = settleId(snapshot),
+                            afterSnapshotId = settleId(after),
+                            samePackage = after.packageName == packageName,
+                        )
+                    ) {
+                        shortCircuited = true
+                        return@withTimeoutOrNull finish("completed", "deterministic_single_step_short_circuit")
+                    }
+                    noProgress = if (settleId(after) == settleId(snapshot)) noProgress + 1 else 0
                     if (noProgress >= 2) return@withTimeoutOrNull finish("handback", "no_progress")
                 }
                 finish("steps_exhausted")
@@ -726,6 +798,7 @@ class JevScreenGoalRunner(
 
     companion object {
         const val DEFAULT_HOST_PACKAGE_NAME = "app.amber.agent"
+        internal val ADAPTIVE_SETTLE_SENTINEL: suspend () -> Unit = {}
         private val VERIFY_SCOPES = JevPurpose.PHONE_VERIFICATION.requiredScopes
         private val ACTION_SCOPES = JevPurpose.PHONE_ACTIONS.requiredScopes
         // Noul is a classification score, not a security guarantee. Native identity checks,

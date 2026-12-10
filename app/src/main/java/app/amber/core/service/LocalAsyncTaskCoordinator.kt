@@ -459,8 +459,10 @@ class LocalAsyncTaskCoordinator(
         while (true) {
             val settled = task.settled
             settled.await()
-            if (settled !== task.settled) continue
-            val result = extractVoiceDelegationResult(task)
+            // The approval can be persisted before the next activation replaces settled.
+            val result = task.approvalMutex.withLock {
+                if (settled !== task.settled) null else extractVoiceDelegationResult(task)
+            } ?: continue
             if (!result.awaitingApproval) return result
             uiState.first { settled !== task.settled || task.status != LocalTaskStatus.PAUSED }
         }
@@ -1391,7 +1393,7 @@ class LocalAsyncTaskCoordinator(
     }
 
     private fun ManagedLocalTask.canStop(): Boolean =
-        status.isActiveOrQueued || (botCompletion != null && status == LocalTaskStatus.PAUSED)
+        status.isActiveOrQueued || ((botCompletion != null || isVoiceTask) && status == LocalTaskStatus.PAUSED)
 
     internal fun isBusyForBotDispatch(conversationId: Uuid): Boolean =
         tasksById.values.any { it.conversationId == conversationId && it.canStop() }

@@ -54,7 +54,9 @@ internal class VoiceCallControls(
                 put("in_call", call.phase.isActive)
                 put("mode", when (if (call.phase.isActive) call.callEngineMode else selectedMode()) {
                     VoiceCallEngineMode.CASCADED -> "standard"
-                    VoiceCallEngineMode.CODEX_REALTIME -> "realtime"
+                    VoiceCallEngineMode.CODEX_REALTIME,
+                    VoiceCallEngineMode.GEMINI_LIVE,
+                    -> "realtime"
                 })
                 put("state", call.phase.name.lowercase())
                 put("conversation_id", call.conversationId?.toString())

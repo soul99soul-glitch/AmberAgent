@@ -16,11 +16,13 @@ import app.amber.ai.core.InputSchema
 import app.amber.ai.core.Tool
 import app.amber.core.automation.AccessibilityController
 import app.amber.core.automation.DefaultScreenOcrEngine
+import app.amber.core.automation.ScreenActionTier
 import app.amber.core.automation.ScreenCaptureManager
 import app.amber.core.automation.ScreenOcrBlock
 import app.amber.core.automation.ScreenOcrEngine
 import app.amber.core.automation.ScreenOcrMode
 import app.amber.core.automation.ScreenOcrObservation
+import app.amber.core.automation.ScreenSettlePolicy
 
 /** Approved single actions, legacy reads and screenshot tools; no operation state. */
 internal class ScreenPrimitiveTools(
@@ -63,7 +65,7 @@ internal class ScreenPrimitiveTools(
                 )
                 val targetVisibleBefore = wasScreenAbsenceTargetVisible(service, input)
                 val ok = service.tap(point.x, point.y)
-                verifiedScreenActionResult(service, input, ok, targetVisibleBefore, ocrEngine)
+                verifiedScreenActionResult(service, input, ok, targetVisibleBefore, ocrEngine, actionTier = ScreenActionTier.CLICK)
             }
         }
     )
@@ -100,7 +102,7 @@ internal class ScreenPrimitiveTools(
                     y = point.y,
                     durationMillis = input.long("duration_ms") ?: 600L
                 )
-                verifiedScreenActionResult(service, input, ok, targetVisibleBefore)
+                verifiedScreenActionResult(service, input, ok, targetVisibleBefore, actionTier = ScreenActionTier.CLICK)
             }
         }
     )
@@ -150,7 +152,13 @@ internal class ScreenPrimitiveTools(
                     toY = to.y,
                     durationMillis = input.long("duration_ms") ?: 350L
                 )
-                verifiedScreenActionResult(service, input, ok, ocrEngine = ocrEngine)
+                verifiedScreenActionResult(
+                    service = service,
+                    input = input,
+                    success = ok,
+                    ocrEngine = ocrEngine,
+                    actionTier = ScreenActionTier.SCROLL,
+                )
             }
         }
     )
@@ -250,7 +258,11 @@ internal class ScreenPrimitiveTools(
                 val maxNodes = input.int("max_nodes") ?: 120
                 val uiTree = service.dumpUiTree(maxNodes)
                 val ocrMode = input.resolveOcrMode()
-                val snapshot = runCatching { service.captureScreenSnapshot() }.getOrNull()
+                val snapshot = if (ocrMode == ScreenOcrMode.OFF) {
+                    null
+                } else {
+                    runCatching { service.captureScreenSnapshot() }.getOrNull()
+                }
                 val ocrObservation = ocrEngine.observe(
                     snapshot = snapshot,
                     mode = ocrMode,
@@ -509,11 +521,26 @@ internal class ScreenPrimitiveTools(
                 var stalled = false
                 if (matches.isEmpty() && ocrMatches.isEmpty()) {
                     val before = service.dumpUiTree(maxNodes = 200)
+                    val swipeStartedAt = System.currentTimeMillis()
                     swipeByDirection(this, service, direction)
                     swipes = 1
-                    delay(450)
-                    val tree = service.dumpUiTree(maxNodes = 200)
-                    matches = service.findTextNodes(query, maxNodes = 200)
+                    // Action-tiered event-driven settle: reuse the first changed post-swipe tree
+                    // instead of sleeping a flat 450ms and traversing twice.
+                    val settledTree = ScreenSettlePolicy.settleAndCapture(
+                        tier = ScreenActionTier.SCROLL,
+                        previousId = before,
+                        sinceMs = swipeStartedAt,
+                        capture = { service.dumpUiTree(maxNodes = 200) },
+                        idOf = { it },
+                    ).orEmpty()
+                    val treeChanged = settledTree != before
+                    // Only traverse for structured match bounds if the settled tree contains the query
+                    // (or if tree dump was empty); avoids a redundant full walk when absent.
+                    matches = if (settledTree.isBlank() || settledTree.contains(query.trim(), ignoreCase = true) || '\n' in query) {
+                        service.findTextNodes(query, maxNodes = 200)
+                    } else {
+                        emptyList()
+                    }
                     if (matches.isEmpty() && ocrMode != ScreenOcrMode.OFF) {
                         val snapshot = runCatching { service.captureScreenSnapshot() }.getOrNull()
                         val obs = ocrEngine.observe(
@@ -524,7 +551,7 @@ internal class ScreenPrimitiveTools(
                         lastOcrObservation = obs
                         ocrMatches = obs.findMatches(query)
                     }
-                    stalled = tree == before && matches.isEmpty() && ocrMatches.isEmpty()
+                    stalled = !treeChanged && matches.isEmpty() && ocrMatches.isEmpty()
                 }
                 val found = matches.isNotEmpty() || ocrMatches.isNotEmpty()
                 textJson {

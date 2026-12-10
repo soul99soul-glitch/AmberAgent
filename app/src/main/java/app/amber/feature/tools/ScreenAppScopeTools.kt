@@ -1,7 +1,10 @@
 package app.amber.feature.tools
 
 import app.amber.feature.runtime.ApprovedScreenGoal
+import app.amber.core.automation.AmberAccessibilityService
+import app.amber.core.automation.ScreenActionTier
 import app.amber.core.automation.ScreenProcessCaptures
+import app.amber.core.automation.ScreenSettlePolicy
 import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
@@ -557,15 +560,38 @@ internal class ScreenAppScopeTools(
                 val service = requireScreenAccessibility()
                 // The approval UI can have brought Amber to the front. Restore only the explicitly named app.
                 val alreadyOpen = if (!dryRun && runner.canExecute()) withContext(Dispatchers.Main.immediate) {
-                    service.captureScreenSnapshot()?.packageName == packageName
+                    val foreground = if (service is AmberAccessibilityService) service.activePackageName()
+                    else service.captureScreenSnapshot()?.packageName
+                    foreground == packageName
                 } else false
                 if (!dryRun && runner.canExecute() && !alreadyOpen) {
                     val intent = context.packageManager.getLaunchIntentForPackage(packageName)
                         ?: error("No launch intent for package: $packageName")
+                    val launchAt = System.currentTimeMillis()
                     withContext(Dispatchers.Main.immediate) {
                         context.startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
                     }
-                    delay(600)
+                    // Adaptive event-driven app-switch wait instead of fixed 600ms sleep.
+                    val deadline = launchAt + ScreenActionTier.APP_SWITCH.maxSettleMs
+                    ScreenSettlePolicy.awaitEventOrDelay(
+                        maxWaitMs = ScreenActionTier.APP_SWITCH.initialSettleMs,
+                        sinceMs = launchAt,
+                        packageName = packageName,
+                    )
+                    while (System.currentTimeMillis() < deadline) {
+                        val fg = withContext(Dispatchers.Main.immediate) {
+                            if (service is AmberAccessibilityService) service.activePackageName()
+                            else service.captureScreenSnapshot()?.packageName
+                        }
+                        if (fg == packageName) break
+                        val remaining = (deadline - System.currentTimeMillis()).coerceAtLeast(0L)
+                        if (remaining == 0L) break
+                        ScreenSettlePolicy.awaitEventOrDelay(
+                            maxWaitMs = minOf(ScreenActionTier.APP_SWITCH.pollIntervalMs, remaining),
+                            sinceMs = System.currentTimeMillis(),
+                            packageName = packageName,
+                        )
+                    }
                 }
                 val outcome = runner.run(
                     controller = service,

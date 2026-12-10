@@ -6,6 +6,7 @@ import app.amber.ai.core.Tool
 import app.amber.ai.ui.UIMessagePart
 import app.amber.core.automation.AccessibilityController
 import app.amber.core.automation.AccessibilityTextMatch
+import app.amber.core.automation.RemoteScreenFastPathHints
 import app.amber.core.automation.ScreenOcrEngine
 import app.amber.core.automation.ScreenOcrMode
 import app.amber.core.automation.ScreenOcrObservation
@@ -22,6 +23,7 @@ import app.amber.feature.macgateway.AndroidDeviceToolExecutor
 import app.amber.feature.macgateway.DeviceToolContract
 import app.amber.feature.macgateway.DeviceToolSpec
 import app.amber.feature.macgateway.MacGatewayWireJson
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.json.JsonObject
@@ -231,6 +233,10 @@ class VirtualScreenRemoteBridgeTest {
             toolsProvider = { runId ->
                 listOf(
                     fakeTool("screen_run_goal") {
+                        assertEquals(
+                            RemoteScreenFastPathHints(300, 2000, true, 400, true),
+                            currentCoroutineContext()[RemoteScreenFastPathHints],
+                        )
                         val nextSession = FakePhoneDisplaySession(displayId = 8, controller = RecordingAccessibilityController())
                         registerSharedRun(
                             ActiveVirtualDisplayRun(runId, "com.coolapk.market", "搜小米 18", nextSession),
@@ -255,6 +261,11 @@ class VirtualScreenRemoteBridgeTest {
                 put("action", "run")
                 put("appPackage", "com.coolapk.market")
                 put("instruction", "搜小米 18 并读结果")
+                put("maxNodes", 300)
+                put("treeTimeoutMs", 2000)
+                put("lightweightTree", true)
+                put("actionWaitMs", 400)
+                put("reuseChangedSnapshot", true)
             },
             timeoutMs = 10_000L,
         ) as VirtualScreenRemoteResult.JsonOutcome

@@ -2,6 +2,7 @@ package app.amber.core.automation
 
 import android.accessibilityservice.AccessibilityService
 import android.graphics.Rect
+import android.os.Build
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
 import app.amber.feature.live.LiveScreenSnapshot
@@ -9,23 +10,76 @@ import app.amber.feature.live.LiveUiTreeProcessor
 import app.amber.feature.live.LiveWindowCandidate
 
 /** Live candidate selection and sanitized projection, separate from action validation. */
-internal class LiveAccessibilityWindowReader(private val service: AccessibilityService) {
+internal class LiveAccessibilityWindowReader(
+    private val service: AccessibilityService,
+    private val clockMs: () -> Long = { System.nanoTime() / 1_000_000L },
+    private val hardTimeoutMs: Long = ScreenAccelerationPolicy.TREE_READ_HARD_TIMEOUT_MS,
+) {
+    private val readTracker = ScreenTreeReadTracker(clockMs)
+
+    @Volatile
+    private var cachedSnapshot: CachedLiveSnapshot? = null
+
+    private data class CachedLiveSnapshot(
+        val ownPackageName: String,
+        val maxNodes: Int,
+        val capturedAtMs: Long,
+        val eventRevision: Long,
+        val foreground: Pair<String?, Int>?,
+        val snapshot: LiveScreenSnapshot,
+    )
+
+    val lastReadTelemetry: ScreenTreeReadTelemetry?
+        get() = readTracker.lastTelemetry
+
     fun captureLiveUiSnapshot(
         ownPackageName: String,
         maxNodes: Int = 180,
+        screenEventRevision: Long = 0L,
+        allowCachedSnapshot: Boolean = false,
     ): LiveScreenSnapshot? {
-        val windowSnapshots = service.windows.orEmpty().mapNotNull { window ->
-            if (window.type == AccessibilityWindowInfo.TYPE_SPLIT_SCREEN_DIVIDER) {
-                return@mapNotNull null
+        val startedAt = clockMs()
+        val foreground = (if (allowCachedSnapshot) service.rootInActiveWindow else null)?.let { root ->
+            try {
+                root.packageName?.toString() to root.windowId
+            } finally {
+                if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) root.recycle()
             }
-            val root = window.root ?: return@mapNotNull null
-            val bounds = window.boundsOrRootBounds(root)
-            val snapshot = captureRootWindow(
-                root = root,
-                windowTitle = window.title?.toString().orEmpty(),
-                maxNodes = maxNodes,
-                bounds = bounds,
-            )
+        }
+        val cached = cachedSnapshot
+        if (allowCachedSnapshot && cached != null &&
+            cached.ownPackageName == ownPackageName &&
+            cached.maxNodes == maxNodes &&
+            foreground != null && cached.foreground == foreground &&
+            startedAt - cached.capturedAtMs in 0..ScreenAccelerationPolicy.SNAPSHOT_REUSE_WINDOW_MS &&
+            cached.eventRevision == screenEventRevision
+        ) {
+            return cached.snapshot
+        }
+
+        val deadlineMs = startedAt + hardTimeoutMs
+        var timedOut = false
+        var bestWindow: CapturedWindow? = null
+        for (window in service.windows.orEmpty()) {
+            if (timedOut || clockMs() >= deadlineMs) {
+                timedOut = true
+                break
+            }
+            if (window.type == AccessibilityWindowInfo.TYPE_SPLIT_SCREEN_DIVIDER) continue
+            val root = window.root ?: continue
+            val snapshot = try {
+                val (budget, _) = readTracker.resolveBudget(root.packageName?.toString(), maxNodes)
+                captureRootWindow(
+                    root = root,
+                    windowTitle = window.title?.toString().orEmpty(),
+                    maxNodes = budget,
+                    bounds = window.boundsOrRootBounds(root),
+                    deadlineMs = deadlineMs,
+                    onTimeout = { timedOut = true },
+                )
+            } finally {
+                if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) root.recycle()
+            }
             val candidate = snapshot.toCandidate(
                 ownPackageName = ownPackageName,
                 type = window.type,
@@ -34,22 +88,30 @@ internal class LiveAccessibilityWindowReader(private val service: AccessibilityS
                 focused = window.isFocused,
                 splitDivider = false,
             )
-            snapshot.copy(candidate = candidate, windowId = window.id).takeIf { candidate.isEligible() }
+            if (candidate.isEligible() &&
+                (bestWindow == null || candidate.selectionScore() > bestWindow.candidate.selectionScore())
+            ) {
+                bestWindow = snapshot.copy(candidate = candidate, windowId = window.id)
+            }
         }
 
-        val bestWindow = windowSnapshots.maxByOrNull { it.candidate.selectionScore() }
-        if (bestWindow != null) return bestWindow.toSnapshot()
-
-        return service.rootInActiveWindow
+        val resolvedWindow = bestWindow ?: (if (timedOut || clockMs() >= deadlineMs) null else service.rootInActiveWindow)
             ?.let { root ->
-                val bounds = Rect()
-                root.getBoundsInScreen(bounds)
-                captureRootWindow(
-                    root = root,
-                    windowTitle = "",
-                    maxNodes = maxNodes,
-                    bounds = bounds,
-                )
+                try {
+                    val (budget, _) = readTracker.resolveBudget(root.packageName?.toString(), maxNodes)
+                    val bounds = Rect()
+                    root.getBoundsInScreen(bounds)
+                    captureRootWindow(
+                        root = root,
+                        windowTitle = "",
+                        maxNodes = budget,
+                        bounds = bounds,
+                        deadlineMs = deadlineMs,
+                        onTimeout = { timedOut = true },
+                    )
+                } finally {
+                    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) root.recycle()
+                }
             }
             ?.let { captured ->
                 val candidate = captured.toCandidate(
@@ -62,21 +124,53 @@ internal class LiveAccessibilityWindowReader(private val service: AccessibilityS
                 )
                 captured.copy(candidate = candidate).takeIf { candidate.isEligible() }
             }
-            ?.toSnapshot()
+
+        val elapsedMs = (clockMs() - startedAt).coerceAtLeast(0L)
+        timedOut = timedOut || elapsedMs >= hardTimeoutMs
+        val resolvedPackage = resolvedWindow?.packageName ?: foreground?.first.orEmpty()
+        val (resolvedBudget, lightweight) = readTracker.resolveBudget(resolvedPackage, maxNodes)
+        readTracker.recordRead(
+            packageName = resolvedPackage,
+            requestedMaxNodes = maxNodes,
+            effectiveMaxNodes = resolvedBudget,
+            nodeCount = resolvedWindow?.nodeCount ?: 0,
+            durationMs = elapsedMs,
+            lightweightApplied = lightweight,
+            timedOut = timedOut,
+        )
+        val liveSnapshot = resolvedWindow?.takeUnless { timedOut }?.toSnapshot()
+        cachedSnapshot = if (!allowCachedSnapshot || liveSnapshot == null) null else CachedLiveSnapshot(
+            ownPackageName = ownPackageName,
+            maxNodes = maxNodes,
+            capturedAtMs = startedAt,
+            eventRevision = screenEventRevision,
+            foreground = foreground,
+            snapshot = liveSnapshot,
+        )
+        return liveSnapshot
     }
+
     private fun captureRootWindow(
         root: AccessibilityNodeInfo,
         windowTitle: String,
         maxNodes: Int,
         bounds: Rect,
+        deadlineMs: Long,
+        onTimeout: () -> Unit,
     ): CapturedWindow {
         val lines = mutableListOf<String>()
         val visibleTexts = linkedSetOf<String>()
         var visited = 0
+        var expired = false
         var title = LiveUiTreeProcessor.sanitizeText(windowTitle)
 
         fun visit(node: AccessibilityNodeInfo, depth: Int) {
             if (visited >= maxNodes) return
+            if (clockMs() >= deadlineMs) {
+                expired = true
+                onTimeout()
+                return
+            }
             visited++
 
             val rect = Rect()
@@ -107,7 +201,19 @@ internal class LiveAccessibilityWindowReader(private val service: AccessibilityS
             lines += "${"  ".repeat(depth)}- ${parts.joinToString(" | ")}"
 
             repeat(node.childCount) { index ->
-                node.getChild(index)?.let { child -> visit(child, depth + 1) }
+                if (expired || visited >= maxNodes) return
+                if (clockMs() >= deadlineMs) {
+                    expired = true
+                    onTimeout()
+                    return
+                }
+                node.getChild(index)?.let { child ->
+                    try {
+                        visit(child, depth + 1)
+                    } finally {
+                        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) child.recycle()
+                    }
+                }
             }
         }
 

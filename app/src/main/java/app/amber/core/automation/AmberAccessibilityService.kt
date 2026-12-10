@@ -23,19 +23,27 @@ class AmberAccessibilityService : AccessibilityService(), AccessibilityControlle
     private val liveWindows = LiveAccessibilityWindowReader(this)
     private val editableText = AccessibilityEditableText(this)
     private val legacyTree = AccessibilityLegacyTreeReader(this)
+    @Volatile
+    private var screenEventRevision: Long = 0L
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         val e = event ?: return
         when (e.eventType) {
             AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED,
             AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED,
-            -> _screenEvents.tryEmit(
-                ScreenEvent(
-                    packageName = e.packageName?.toString().orEmpty(),
-                    eventType = e.eventType,
-                    atMillis = System.currentTimeMillis(),
+            AccessibilityEvent.TYPE_VIEW_SCROLLED,
+            AccessibilityEvent.TYPE_WINDOWS_CHANGED,
+            -> {
+                val now = System.currentTimeMillis()
+                screenEventRevision++
+                _screenEvents.tryEmit(
+                    ScreenEvent(
+                        packageName = e.packageName?.toString().orEmpty(),
+                        eventType = e.eventType,
+                        atMillis = now,
+                    )
                 )
-            )
+            }
         }
     }
 
@@ -107,8 +115,13 @@ class AmberAccessibilityService : AccessibilityService(), AccessibilityControlle
 
     fun activePackageName(): String? = legacyTree.activePackageName()
 
-    fun captureLiveUiSnapshot(ownPackageName: String, maxNodes: Int = 180): LiveScreenSnapshot? =
-        liveWindows.captureLiveUiSnapshot(ownPackageName, maxNodes)
+    fun captureLiveUiSnapshot(
+        ownPackageName: String,
+        maxNodes: Int = 180,
+        allowCachedSnapshot: Boolean = false,
+    ): LiveScreenSnapshot? = liveWindows.captureLiveUiSnapshot(
+        ownPackageName, maxNodes, screenEventRevision, allowCachedSnapshot,
+    )
 
     override fun dumpUiTree(maxNodes: Int): String = legacyTree.dumpUiTree(maxNodes)
 

@@ -1,6 +1,5 @@
 package app.amber.feature.tools
 
-import kotlinx.coroutines.delay
 import kotlinx.serialization.json.add
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.JsonElement
@@ -9,9 +8,11 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.put
 import app.amber.ai.ui.UIMessagePart
 import app.amber.core.automation.AccessibilityController
+import app.amber.core.automation.ScreenActionTier
 import app.amber.core.automation.ScreenOcrEngine
 import app.amber.core.automation.ScreenOcrMode
 import app.amber.core.automation.ScreenOcrObservation
+import app.amber.core.automation.ScreenSettlePolicy
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
@@ -19,32 +20,23 @@ internal fun screenActionResult(success: Boolean) = textJson {
     put("success", success)
 }
 
-/**
- * 动作后验证：手势注入 ≠ 目标生效。
- *
- * 两种入口共用一次「动作后重读」：
- * - `verify_text`（兼容既有调用）：文本出现即算看到；
- * - `expectation`：visible / enabled / absent / value_equals 四类条件，
- *   最多 4 次观察、继续观察预算 2 秒。**等待不会重放动作**——动作只发送一次，
- *   这里只读界面，条件不满足时如实报告 unmet，而不是再点一次。
- *
- * @param targetWasVisibleBefore 动作前目标是否可见；仅 `absent` 用它排除
- *   "目标从未出现过"的假通过。
- */
 internal suspend fun verifiedScreenActionResult(
     service: AccessibilityController,
     input: JsonElement,
     success: Boolean,
     targetWasVisibleBefore: Boolean = false,
     ocrEngine: ScreenOcrEngine? = null,
+    actionTier: ScreenActionTier = ScreenActionTier.CLICK,
 ): List<UIMessagePart> {
     val verifyText = input.string("verify_text")
     val expectation = (input.jsonObject["expectation"] as? kotlinx.serialization.json.JsonObject)
-    if (!success || (verifyText == null && expectation == null)) return screenActionResult(success)
+    if (!success || (verifyText == null && expectation == null)) {
+        return screenActionResult(success)
+    }
 
     if (expectation != null) {
         val probe = AccessibilityExpectationProbe(service)
-        val verdict = awaitScreenExpectation(probe, expectation, targetWasVisibleBefore)
+        val verdict = awaitScreenExpectation(probe, expectation, targetWasVisibleBefore, actionTier = actionTier)
         return textJson {
             put("success", success)
             put("verification", verdict.toJson())
@@ -52,11 +44,13 @@ internal suspend fun verifiedScreenActionResult(
     }
 
     val ocrMode = input.resolveOcrMode()
+    val defaultTimeout = 2_000L
     val deadline = System.currentTimeMillis() +
-        (input.long("verify_timeout_ms") ?: 2_000L).coerceIn(200L, 15_000L)
+        (input.long("verify_timeout_ms") ?: defaultTimeout).coerceIn(200L, 15_000L)
     var found = false
     var ocrObservation: ScreenOcrObservation? = null
     while (System.currentTimeMillis() < deadline) {
+        val iterStart = System.currentTimeMillis()
         if (service.findTextNodes(verifyText!!, maxNodes = 200).isNotEmpty()) {
             found = true
             break
@@ -73,7 +67,12 @@ internal suspend fun verifiedScreenActionResult(
                 break
             }
         }
-        delay(250)
+        val remaining = (deadline - System.currentTimeMillis()).coerceAtLeast(0L)
+        if (remaining == 0L) break
+        ScreenSettlePolicy.awaitEventOrDelay(
+            maxWaitMs = minOf(actionTier.pollIntervalMs, remaining),
+            sinceMs = iterStart,
+        )
     }
     return textJson {
         put("success", success)
@@ -90,23 +89,30 @@ internal suspend fun verifiedScreenActionResult(
     }
 }
 
-/** 最多 4 次观察、总预算 2 秒；条件一旦满足（或不唯一）立即返回，不做额外轮询。 */
+/** 最多 4 次观察、总预算 2 秒；事件驱动或分档间隔，条件一旦满足立即返回。 */
 internal suspend fun awaitScreenExpectation(
     probe: ScreenExpectationProbe,
     expectation: kotlinx.serialization.json.JsonObject,
     targetWasVisibleBefore: Boolean,
+    actionTier: ScreenActionTier = ScreenActionTier.CLICK,
 ): ExpectationVerdict {
     val deadline = System.currentTimeMillis() + EXPECTATION_BUDGET_MS
     val startedAt = System.currentTimeMillis()
     var verdict = ExpectationVerdict(kind = expectation.string("kind").orEmpty(), met = false, detail = "not_observed")
     var observations = 0
+    val pollInterval = maxOf(actionTier.pollIntervalMs, EXPECTATION_INTERVAL_MS)
     while (observations < EXPECTATION_MAX_OBSERVATIONS) {
+        val iterStart = System.currentTimeMillis()
         observations++
         verdict = evaluateExpectation(probe, expectation, targetWasVisibleBefore)
         if (verdict.met || verdict.ambiguous) break
         if (observations == EXPECTATION_MAX_OBSERVATIONS) break
-        if (System.currentTimeMillis() + EXPECTATION_INTERVAL_MS >= deadline) break
-        delay(EXPECTATION_INTERVAL_MS)
+        val remaining = deadline - System.currentTimeMillis()
+        if (remaining <= 0L) break
+        ScreenSettlePolicy.awaitEventOrDelay(
+            maxWaitMs = minOf(pollInterval, remaining),
+            sinceMs = iterStart,
+        )
     }
     return verdict.copy(
         observations = observations,

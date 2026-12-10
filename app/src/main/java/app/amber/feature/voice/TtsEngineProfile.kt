@@ -2,6 +2,7 @@ package app.amber.feature.voice
 
 import android.content.Context
 import android.content.SharedPreferences
+import app.amber.ai.provider.GoogleAuthMode
 import app.amber.ai.provider.OpenAIAuthMode
 import app.amber.ai.provider.ProviderSetting
 import app.amber.ai.provider.providers.openai.OpenAIChatGptSiwcAuthStore
@@ -193,6 +194,154 @@ enum class VoiceCallEngineMode(
         shortBadge = "极速",
         detail = "WebRTC 直连 ChatGPT 语音通道（gpt-live-1.1-codex），超低延迟全双工真人语音，遇工具自动委派给 Amber 主脑",
     ),
+
+    @SerialName("gemini_live")
+    GEMINI_LIVE(
+        title = "Gemini Live 极速语音",
+        shortBadge = "Gemini 极速",
+        detail = "WebSocket 直连 Gemini 3.8 Live 实时语音，支持原生双工打断、异步主脑委派与无缝续连",
+    );
+
+    val isRealtime: Boolean
+        get() = this == CODEX_REALTIME || this == GEMINI_LIVE
+}
+
+@Serializable
+enum class GeminiLiveModel(
+    val wireId: String,
+    val displayName: String,
+    val supportsThinkingLevel: Boolean,
+) {
+    @SerialName("gemini-3.8-live")
+    GEMINI_3_8_LIVE(
+        wireId = "gemini-3.8-live",
+        displayName = "Gemini 3.8 Live",
+        supportsThinkingLevel = false,
+    ),
+
+    @SerialName("gemini-3.8-live-extended-thinking")
+    GEMINI_3_8_LIVE_EXTENDED_THINKING(
+        wireId = "gemini-3.8-live-extended-thinking",
+        displayName = "Gemini 3.8 Live（深度思考）",
+        supportsThinkingLevel = true,
+    );
+
+    companion object {
+        val DEFAULT: GeminiLiveModel = GEMINI_3_8_LIVE
+    }
+}
+
+@Serializable
+enum class GeminiLiveVoice(val wireId: String, val displayName: String) {
+    @SerialName("Kore")
+    KORE("Kore", "Kore（坚定清晰）"),
+
+    @SerialName("Puck")
+    PUCK("Puck", "Puck（轻快活泼）"),
+
+    @SerialName("Charon")
+    CHARON("Charon", "Charon（沉稳知性）"),
+
+    @SerialName("Fenrir")
+    FENRIR("Fenrir", "Fenrir（饱满有力）"),
+
+    @SerialName("Aoede")
+    AOEDE("Aoede", "Aoede（柔和清亮）"),
+
+    @SerialName("Leda")
+    LEDA("Leda", "Leda（年轻明朗）"),
+
+    @SerialName("Zephyr")
+    ZEPHYR("Zephyr", "Zephyr（清澈自然）"),
+
+    @SerialName("Orus")
+    ORUS("Orus", "Orus（从容低沉）");
+
+    companion object {
+        val DEFAULT: GeminiLiveVoice = KORE
+    }
+}
+
+data class GeminiLiveProviderSummary(
+    val id: String,
+    val name: String,
+    val baseUrl: String,
+    val apiKey: String,
+    val enabled: Boolean,
+)
+
+/**
+ * Resolves a reusable Gemini API Key & Base URL from the user's configured [ProviderSetting.Google]
+ * providers (supporting official Google endpoint and custom proxies).
+ */
+object GeminiLiveCredentialResolver {
+    const val DEFAULT_BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
+
+    private fun apiKeyProviders(providers: List<ProviderSetting>): List<ProviderSetting.Google> =
+        providers.filterIsInstance<ProviderSetting.Google>()
+            .filter { it.authMode == GoogleAuthMode.API_KEY && !it.vertexAI }
+
+    fun availableProviders(providers: List<ProviderSetting>): List<GeminiLiveProviderSummary> =
+        apiKeyProviders(providers)
+            .mapNotNull { google ->
+                val resolvedKey = firstUsableApiKey(google.apiKey) ?: return@mapNotNull null
+                GeminiLiveProviderSummary(
+                    id = google.id.toString(),
+                    name = google.name.trim().ifEmpty { "Google" },
+                    baseUrl = google.baseUrl.trim().ifEmpty { DEFAULT_BASE_URL },
+                    apiKey = resolvedKey,
+                    enabled = google.enabled,
+                )
+            }
+            .sortedByDescending { it.enabled }
+
+    fun resolve(
+        providers: List<ProviderSetting>,
+        preferredProviderId: String? = null,
+    ): GeminiLiveProviderSummary? {
+        val candidates = availableProviders(providers)
+        if (candidates.isEmpty()) return null
+        val preferred = preferredProviderId?.trim()?.takeIf { it.isNotEmpty() }
+        if (preferred != null) {
+            candidates.firstOrNull { it.id.equals(preferred, ignoreCase = true) }?.let { return it }
+        }
+        return candidates.firstOrNull { it.enabled } ?: candidates.first()
+    }
+
+    internal fun editableProvider(
+        providers: List<ProviderSetting>,
+        preferredProviderId: String?,
+    ): ProviderSetting.Google? {
+        val eligible = apiKeyProviders(providers)
+        val id = preferredProviderId?.trim()
+        val usableId = resolve(providers, id)?.id
+        return eligible.firstOrNull { it.id.toString().equals(id, ignoreCase = true) }
+            ?: eligible.firstOrNull { it.id.toString() == usableId }
+            ?: eligible.firstOrNull { it.enabled }
+            ?: eligible.firstOrNull()
+    }
+
+    internal fun updateApiKey(
+        providers: List<ProviderSetting>,
+        target: ProviderSetting.Google,
+        input: String,
+        createIfMissing: Boolean,
+    ): List<ProviderSetting> {
+        val key = input.trim()
+        val existing = apiKeyProviders(providers).firstOrNull { it.id == target.id }
+        if (existing != null) {
+            return providers.map { if (it.id == existing.id) existing.copy(apiKey = key) else it }
+        }
+        if (createIfMissing && key.isNotEmpty() && providers.none { it.id == target.id }) {
+            return providers + target.copy(apiKey = key)
+        }
+        return providers
+    }
+
+    internal fun firstUsableApiKey(raw: String): String? =
+        raw.split(',', '\n', ';')
+            .map { it.trim() }
+            .firstOrNull { it.isNotEmpty() && !it.startsWith("••") && !it.startsWith("***") }
 }
 
 @Serializable
@@ -262,7 +411,11 @@ data class AndroidVoiceSettings(
     val systemSpeechSpeed: Double = 1.0,
     val profiles: List<TtsEngineProfile> = emptyList(),
     val callEngineMode: VoiceCallEngineMode = VoiceCallEngineMode.CASCADED,
+    val lastRealtimeEngineMode: VoiceCallEngineMode = VoiceCallEngineMode.CODEX_REALTIME,
     val codexRealtimeVoice: CodexRealtimeVoice = CodexRealtimeVoice.COVE,
+    val geminiLiveModel: GeminiLiveModel = GeminiLiveModel.DEFAULT,
+    val geminiLiveVoice: GeminiLiveVoice = GeminiLiveVoice.DEFAULT,
+    val geminiLiveLinkedProviderId: String? = null,
     val callInterruptMode: VoiceCallInterruptMode = VoiceCallInterruptMode.AUTO,
     val asrMode: VoiceAsrMode = VoiceAsrMode.ON_DEVICE_PREFERRED,
     val cloudAsrBaseUrl: String = "",

@@ -2,6 +2,7 @@ package app.amber.feature.voice
 
 import android.content.Context
 import android.media.AudioAttributes
+import android.util.Log
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -416,6 +417,37 @@ class AndroidWebRtcPeerEngine(
 }
 
 /**
+ * Holds an in-flight main-brain delegation across a recoverable Realtime disconnect/reconnect
+ * so the background task is neither orphaned nor lost and its outcome is delivered once reconnected.
+ */
+class CodexRealtimeDelegationCarryOver internal constructor(
+    val itemId: String,
+    internal val executor: CodexRealtimeDelegationExecutor,
+    internal val outcome: CompletableDeferred<Result<CodexRealtimeDelegationOutcome>>,
+) {
+    @Volatile
+    internal var executionJob: Job? = null
+
+    @Volatile
+    internal var onStatusUpdate: ((String?) -> Unit)? = null
+
+    @Volatile
+    internal var lastStatus: String? = null
+
+    fun cancel() {
+        onStatusUpdate = null
+        executor.cancelActiveDelegation()
+        executionJob?.cancel()
+    }
+
+    fun detach() {
+        onStatusUpdate = null
+        executor.detachActiveDelegation()
+        executionJob?.cancel()
+    }
+}
+
+/**
  * Scheme B full-duplex [VoiceCallTransport] connecting directly to ChatGPT subscription
  * Codex Realtime v3 (`gpt-live-1.1-codex`) over WebRTC + Sideband WebSocket, with automatic
  * direct-mode retry ignoring VPN/loopback adapters and live Amber main-brain delegation.
@@ -427,7 +459,9 @@ class CodexRealtimeVoiceTransport(
     private val instructions: String,
     private val initialItems: List<CodexRealtimeInitialItem> = emptyList(),
     private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate),
-) : VoiceCallTransport {
+    private val shouldSuppressDelegation: () -> Boolean = { false },
+    private val isAwaitingApproval: () -> Boolean = { false },
+) : RealtimeDelegationTransport {
     override val transportName: String = "codex-realtime-v3-webrtc"
     override val handlesFullDuplexAudio: Boolean = true
 
@@ -437,15 +471,17 @@ class CodexRealtimeVoiceTransport(
     private var connectionFailure: CodexRealtimeException.Disconnected? = null
     private val handledDelegationIds = mutableSetOf<String>()
     private val finishedTurnKeys = mutableSetOf<String>()
-    private var activeDelegationJob: Job? = null
-    private var activeDelegationItemId: String? = null
+    private var activeDelegation: CodexRealtimeDelegationCarryOver? = null
+    private var delegationDeliveryJob: Job? = null
+    private var delegationNeedsSessionContext = false
     private var audioLevelPollJob: Job? = null
     private var userTranscriptInProgress = false
     private var assistantTranscriptInProgress = false
     private var audioLevels = CodexRealtimeAudioLevels()
+    override val isAssistantOutputActive: Boolean
+        get() = assistantTranscriptInProgress || audioLevels.outputLevel > 0.04f
     private val busySpeaking: Boolean
-        get() = userTranscriptInProgress || assistantTranscriptInProgress ||
-            audioLevels.inputLevel > 0.18f || audioLevels.outputLevel > 0.04f
+        get() = userTranscriptInProgress || isAssistantOutputActive || audioLevels.inputLevel > 0.18f
     private val milestoneThrottler = VoiceMilestoneThrottler()
 
     override fun attach(callbacks: VoiceCallTransportCallbacks) {
@@ -525,32 +561,102 @@ class CodexRealtimeVoiceTransport(
     }
 
     override fun cancelCurrentTurn() {
-        val cancelledItemId = activeDelegationItemId
-        activeDelegationJob?.cancel()
-        activeDelegationJob = null
-        activeDelegationItemId = null
-        delegationExecutor.cancelActiveDelegation()
-        if (cancelledItemId != null) {
-            callbacks?.onDelegationFinished?.invoke(cancelledItemId, false)
+        val cancelled = activeDelegation
+        activeDelegation = null
+        delegationDeliveryJob?.cancel()
+        delegationDeliveryJob = null
+        delegationNeedsSessionContext = false
+        if (cancelled != null) {
+            cancelled.cancel()
+            callbacks?.onDelegationFinished?.invoke(cancelled.itemId, false)
+        } else {
+            delegationExecutor.cancelActiveDelegation()
         }
         callbacks?.onStatusChanged(null, false)
-        if (!isStopped && cancelledItemId != null) {
+        if (!isStopped && cancelled != null) {
             callbacks?.onRealtimePhaseChanged?.invoke(VoiceCallPhase.LISTENING)
         }
     }
 
+    /**
+     * Hands ownership of any in-flight delegation out of this disconnected transport so a freshly
+     * reconnected [CodexRealtimeVoiceTransport] can continue observing and delivering its result.
+     */
+    override fun takeDelegationForReconnect(): CodexRealtimeDelegationCarryOver? {
+        val carried = activeDelegation ?: return null
+        activeDelegation = null
+        delegationDeliveryJob?.cancel()
+        delegationDeliveryJob = null
+        delegationNeedsSessionContext = false
+        carried.onStatusUpdate = null
+        return carried
+    }
+
+    /**
+     * Adopts an in-flight or buffered delegation carried across a reconnect and delivers its
+     * outcome via `session.context.append(channel = speakable)` once ready.
+     */
+    override fun adoptDelegationFromReconnect(carryOver: CodexRealtimeDelegationCarryOver) {
+        if (isStopped) {
+            carryOver.cancel()
+            return
+        }
+        activeDelegation?.cancel()
+        delegationDeliveryJob?.cancel()
+        activeDelegation = carryOver
+        handledDelegationIds.add(carryOver.itemId)
+        delegationNeedsSessionContext = true
+        milestoneThrottler.reset()
+        bindDelegationStatusForwarding(carryOver)
+        Log.i(TAG, "Adopted carried-over delegation itemId=${carryOver.itemId} completed=${carryOver.outcome.isCompleted}")
+        callbacks?.onStatusChanged(carryOver.lastStatus ?: "正在由 Amber 主脑处理任务…", true)
+        callbacks?.onRealtimePhaseChanged?.invoke(VoiceCallPhase.ACTING)
+        startDelegationDelivery(carryOver)
+    }
+
     override fun stop(cancelMainBrainTurn: Boolean) {
-        if (isStopped) return
+        if (isStopped) {
+            // If suspended for reconnect and caller later aborts without adopting carry-over,
+            // clean up the preserved delegation so local slots never leak.
+            val leftover = activeDelegation
+            activeDelegation = null
+            delegationDeliveryJob?.cancel()
+            delegationDeliveryJob = null
+            delegationNeedsSessionContext = false
+            if (leftover != null) {
+                if (cancelMainBrainTurn) leftover.cancel() else leftover.detach()
+            }
+            return
+        }
         isStopped = true
         audioLevelPollJob?.cancel()
         audioLevelPollJob = null
         if (cancelMainBrainTurn) cancelCurrentTurn()
         else {
-            delegationExecutor.detachActiveDelegation()
-            activeDelegationJob?.cancel()
-            activeDelegationJob = null
-            activeDelegationItemId = null
+            val existing = activeDelegation
+            activeDelegation = null
+            delegationDeliveryJob?.cancel()
+            delegationDeliveryJob = null
+            delegationNeedsSessionContext = false
+            if (existing != null) existing.detach() else delegationExecutor.detachActiveDelegation()
         }
+        teardownTransportChannels()
+        callbacks = null
+    }
+
+    private fun suspendForReconnect() {
+        if (isStopped) return
+        isStopped = true
+        audioLevelPollJob?.cancel()
+        audioLevelPollJob = null
+        delegationDeliveryJob?.cancel()
+        delegationDeliveryJob = null
+        activeDelegation?.onStatusUpdate = null
+        teardownTransportChannels()
+        callbacks = null
+    }
+
+    private fun teardownTransportChannels() {
         peerEngine.onConnectionLost = null
         peerEngine.onRouteChanged = null
         peerEngine.close()
@@ -558,7 +664,6 @@ class CodexRealtimeVoiceTransport(
         CoroutineScope(Dispatchers.IO).launch {
             client.closeGracefully()
         }
-        callbacks = null
     }
 
     private suspend fun connectAttempt(direct: Boolean) {
@@ -588,6 +693,10 @@ class CodexRealtimeVoiceTransport(
             },
         )
         connectionFailure?.let { throw it }
+        if (isStopped) {
+            signalingClient.closeGracefully()
+            throw CancellationException()
+        }
     }
 
     private fun handleServerEvent(event: CodexRealtimeServerEvent) {
@@ -595,7 +704,7 @@ class CodexRealtimeVoiceTransport(
         when (event) {
             is CodexRealtimeServerEvent.SessionStarted,
             is CodexRealtimeServerEvent.SessionUpdated -> {
-                if (activeDelegationItemId == null) {
+                if (activeDelegation == null) {
                     callbacks?.onStatusChanged(null, false)
                     callbacks?.onRealtimePhaseChanged?.invoke(VoiceCallPhase.LISTENING)
                 }
@@ -683,17 +792,31 @@ class CodexRealtimeVoiceTransport(
             }
         }
 
-        val runningItemId = activeDelegationItemId
-        if (runningItemId == null || activeDelegationJob?.isActive != true || control != null) {
+        val awaiting = isAwaitingApproval()
+        if (awaiting || shouldSuppressDelegation()) {
+            Log.i(TAG, "Suppressed delegation itemId=$itemId awaitingApproval=$awaiting")
+            val reply = if (awaiting) {
+                "当前操作需要用户确认。客户端会负责提示和处理确认，请勿重复询问、执行或播报。"
+            } else {
+                "这句已由客户端处理，请勿重复执行或重复播报。"
+            }
+            scope.launch {
+                respondToDelegation(itemId, reply, channel = CodexRealtimeContextAppendChannel.COMMENTARY)
+            }
+            return
+        }
+
+        val currentDelegation = activeDelegation
+        if (currentDelegation == null || control != null) {
             launchPrimaryDelegation(itemId, trimmedPrompt)
             return
         }
 
         when (VoiceActiveDelegationRouter.classify(trimmedPrompt, hasActiveDelegation = true)) {
             ActiveDelegationIntent.CANCEL -> scope.launch {
-                val stopped = runCatching { delegationExecutor.confirmActiveDelegationStop() }.getOrDefault(false)
+                val stopped = runCatching { currentDelegation.executor.confirmActiveDelegationStop() }.getOrDefault(false)
                 if (isStopped) return@launch
-                if (stopped && activeDelegationItemId == runningItemId) {
+                if (stopped && activeDelegation === currentDelegation) {
                     cancelCurrentTurn()
                     respondToDelegation(itemId, "已提交停止后台任务的请求。")
                 } else {
@@ -705,15 +828,15 @@ class CodexRealtimeVoiceTransport(
             }
             ActiveDelegationIntent.STEER -> scope.launch {
                 if (isStopped) return@launch
-                val steered = activeDelegationItemId == runningItemId &&
-                    runCatching { delegationExecutor.steerActiveDelegation(trimmedPrompt) }.getOrDefault(false)
+                val steered = activeDelegation === currentDelegation &&
+                    runCatching { currentDelegation.executor.steerActiveDelegation(trimmedPrompt) }.getOrDefault(false)
                 if (isStopped) return@launch
                 if (steered) {
-                    if (activeDelegationItemId == runningItemId) {
+                    if (activeDelegation === currentDelegation) {
                         callbacks?.onStatusChanged("已向在途任务同步新要求…", true)
                     }
                     respondToDelegation(itemId, "已将新的纠偏或补充要求同步给正在执行的后台任务，会保留前序上下文继续处理。")
-                } else if (activeDelegationItemId == null) {
+                } else if (activeDelegation == null) {
                     launchPrimaryDelegation(itemId, trimmedPrompt)
                 } else {
                     respondToDelegation(itemId, "当前任务暂时收不到追加要求，会继续运行。请稍后再补充。")
@@ -722,10 +845,14 @@ class CodexRealtimeVoiceTransport(
         }
     }
 
-    private suspend fun respondToDelegation(itemId: String, text: String) {
+    private suspend fun respondToDelegation(
+        itemId: String,
+        text: String,
+        channel: CodexRealtimeContextAppendChannel? = null,
+    ) {
         if (isStopped) return
         try {
-            signalingClient.sendDelegationContextAppend(itemId, text)
+            signalingClient.sendDelegationContextAppend(itemId, text, channel = channel)
         } catch (e: CancellationException) {
             throw e
         } catch (_: Exception) {
@@ -734,71 +861,131 @@ class CodexRealtimeVoiceTransport(
     }
 
     private fun launchPrimaryDelegation(itemId: String, trimmedPrompt: String) {
-        val previousItemId = activeDelegationItemId
-        activeDelegationJob?.cancel()
-        delegationExecutor.cancelActiveDelegation()
-        if (previousItemId != null) {
-            callbacks?.onDelegationFinished?.invoke(previousItemId, false)
+        val previous = activeDelegation
+        delegationDeliveryJob?.cancel()
+        delegationDeliveryJob = null
+        activeDelegation = null
+        delegationNeedsSessionContext = false
+        if (previous != null) {
+            previous.cancel()
+            callbacks?.onDelegationFinished?.invoke(previous.itemId, false)
+        } else {
+            delegationExecutor.cancelActiveDelegation()
         }
-        activeDelegationItemId = itemId
         milestoneThrottler.reset()
 
+        Log.i(TAG, "Launching primary delegation itemId=$itemId")
         callbacks?.onDelegationStarted?.invoke(itemId)
         callbacks?.onStatusChanged("正在由 Amber 主脑处理任务…", true)
         callbacks?.onRealtimePhaseChanged?.invoke(VoiceCallPhase.ACTING)
 
-        activeDelegationJob = scope.launch {
+        val carryOver = CodexRealtimeDelegationCarryOver(
+            itemId = itemId,
+            executor = delegationExecutor,
+            outcome = CompletableDeferred(),
+        )
+        activeDelegation = carryOver
+        bindDelegationStatusForwarding(carryOver)
+        carryOver.executionJob = scope.launch {
             try {
                 val outcome = delegationExecutor.executeDelegationWithOutcome(itemId, trimmedPrompt) { status ->
-                    if (!isStopped && activeDelegationItemId == itemId) {
-                        callbacks?.onStatusChanged(status ?: "正在由 Amber 主脑处理任务…", true)
-                        val milestone = milestoneThrottler.offer(
-                            rawStatus = status,
-                            isUserOrAssistantBusySpeaking = busySpeaking,
-                        )
-                        if (milestone != null) {
-                            scope.launch milestone@{
-                                if (isStopped || activeDelegationItemId != itemId || busySpeaking) return@milestone
-                                runCatching {
-                                    signalingClient.sendSessionContextAppend(
-                                        text = "【后台进展轻播报】$milestone（请用极简一句自然轻声同步进度，不要打断用户）",
-                                        channel = CodexRealtimeContextAppendChannel.COMMENTARY,
-                                    )
-                                }
-                            }
-                        }
-                    }
+                    carryOver.lastStatus = status
+                    carryOver.onStatusUpdate?.invoke(status)
                 }
-                if (isStopped || activeDelegationItemId != itemId) return@launch
-                val payload = outcome.text.trim().ifEmpty { "主脑已完成执行，但没有返回额外文本。" }
-                finishDelegation(itemId, payload, outcome.producedVisibleTimelineReply)
+                carryOver.outcome.complete(Result.success(outcome))
             } catch (e: CancellationException) {
+                if (isActive) {
+                    carryOver.outcome.complete(Result.failure(e))
+                } else {
+                    carryOver.outcome.cancel(e)
+                }
                 throw e
             } catch (e: Exception) {
-                if (!isStopped && activeDelegationItemId == itemId) {
-                    val reason = CodexRealtimeErrorLocalizer.localizeServerError(null, e.message)
-                    finishDelegation(itemId, "后台任务未能完成：$reason", false)
+                Log.w(TAG, "Delegation execution failed itemId=$itemId error=${e::class.simpleName}")
+                carryOver.outcome.complete(Result.failure(e))
+            }
+        }
+        startDelegationDelivery(carryOver)
+    }
+
+    private fun bindDelegationStatusForwarding(carryOver: CodexRealtimeDelegationCarryOver) {
+        val itemId = carryOver.itemId
+        carryOver.onStatusUpdate = { status ->
+            if (!isStopped && activeDelegation === carryOver) {
+                callbacks?.onStatusChanged(status ?: "正在由 Amber 主脑处理任务…", true)
+                val milestone = milestoneThrottler.offer(
+                    rawStatus = status,
+                    isUserOrAssistantBusySpeaking = busySpeaking,
+                )
+                if (milestone != null) {
+                    scope.launch milestone@{
+                        if (isStopped || activeDelegation !== carryOver || busySpeaking) return@milestone
+                        runCatching {
+                            signalingClient.sendSessionContextAppend(
+                                text = "【后台进展轻播报】$milestone（请用极简一句自然轻声同步进度，不要打断用户）",
+                                channel = CodexRealtimeContextAppendChannel.COMMENTARY,
+                            )
+                        }
+                    }
                 }
             }
         }
     }
 
-    private suspend fun finishDelegation(itemId: String, text: String, visibleReply: Boolean) {
+    private fun startDelegationDelivery(carryOver: CodexRealtimeDelegationCarryOver) {
+        delegationDeliveryJob?.cancel()
+        delegationDeliveryJob = scope.launch {
+            val result = carryOver.outcome.await()
+            if (isStopped || activeDelegation !== carryOver) return@launch
+            finishDelegation(carryOver, result)
+        }
+    }
+
+    private suspend fun finishDelegation(
+        carryOver: CodexRealtimeDelegationCarryOver,
+        result: Result<CodexRealtimeDelegationOutcome>,
+    ) {
+        val itemId = carryOver.itemId
+        val (text, visibleReply) = result.fold(
+            onSuccess = { outcome ->
+                outcome.text.trim().ifEmpty { "主脑已完成执行，但没有返回额外文本。" } to outcome.producedVisibleTimelineReply
+            },
+            onFailure = { error ->
+                val reason = CodexRealtimeErrorLocalizer.localizeServerError(null, error.message)
+                "后台任务未能完成：$reason" to false
+            },
+        )
+
         // OkHttp enqueues WebSocket sends. Keep enqueue and callback ordering on the
         // event dispatcher so incoming summary audio cannot overtake local completion.
         val delivered = try {
-            signalingClient.sendDelegationContextAppend(itemId, text)
+            if (delegationNeedsSessionContext) {
+                signalingClient.sendSessionContextAppend(
+                    text = "【重连前的后台任务结果，请简短告知用户】\n$text",
+                    channel = CodexRealtimeContextAppendChannel.SPEAKABLE,
+                )
+            } else {
+                signalingClient.sendDelegationContextAppend(itemId, text)
+            }
             true
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            if (isStopped || activeDelegationItemId != itemId) return
+            if (isStopped || activeDelegation !== carryOver) return
+            if (VoiceCallReconnectPolicy.isRecoverable(e)) {
+                Log.w(TAG, "Recoverable send failure delivering delegation itemId=$itemId; triggering reconnect")
+                handleUnexpectedDisconnect("实时语音控制通道已断开。", recoverable = true)
+                return
+            }
             callbacks?.onAssistantTurnFailed?.invoke(CodexRealtimeErrorLocalizer.localizeServerError(null, e.message))
             false
         }
-        if (isStopped || activeDelegationItemId != itemId) return
-        activeDelegationItemId = null
-        activeDelegationJob = null
+        if (isStopped || activeDelegation !== carryOver) return
+        Log.i(TAG, "Finished delegation itemId=$itemId delivered=$delivered viaSessionContext=$delegationNeedsSessionContext")
+        carryOver.onStatusUpdate = null
+        activeDelegation = null
+        delegationDeliveryJob = null
+        delegationNeedsSessionContext = false
         callbacks?.onDelegationFinished?.invoke(itemId, delivered && visibleReply)
         callbacks?.onStatusChanged(null, false)
         callbacks?.onRealtimePhaseChanged?.invoke(VoiceCallPhase.LISTENING)
@@ -810,8 +997,16 @@ class CodexRealtimeVoiceTransport(
         connectionFailure = failure
         if (!started) return
         val cb = callbacks
-        stop(cancelMainBrainTurn = !recoverable)
+        if (recoverable) {
+            suspendForReconnect()
+        } else {
+            stop(cancelMainBrainTurn = true)
+        }
         cb?.onConnectionClosed?.invoke(failure)
+    }
+
+    companion object {
+        private const val TAG = "AmberVoiceTransport"
     }
 
     private fun startAudioLevelPolling() {

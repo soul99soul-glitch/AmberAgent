@@ -223,6 +223,10 @@ val appModule = module {
             memoryRepository = getOrNull(),
             memoryProfileStore = getOrNull(),
             todoStore = getOrNull(),
+            digestLlmClient = app.amber.feature.voice.ProviderVoiceCallDigestLlmClient(
+                settingsStore = get(),
+                providerCatalog = get(),
+            ),
         )
     }
 }

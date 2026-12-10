@@ -307,12 +307,48 @@ object VoiceInteractiveDecisionMatcher {
         }
     }
 
+    private val approvalFillerPrefixes = listOf(
+        "没问题", "嗯嗯", "好的", "行吧", "那就", "嗯", "好", "行", "那", "我",
+    )
+
+    private val approvalFillerSuffixes = listOf(
+        "吧", "啊", "呀", "哦", "咯", "了", "的",
+    )
+
+    private fun stripApprovalFillers(normalized: String): String {
+        var core = normalized
+        var changed = true
+        while (changed && core.isNotEmpty()) {
+            changed = false
+            val matchedPrefix = approvalFillerPrefixes.firstOrNull { prefix ->
+                core.startsWith(prefix) && core.length > prefix.length
+            }
+            if (matchedPrefix != null) {
+                core = core.removePrefix(matchedPrefix)
+                changed = true
+            }
+        }
+        changed = true
+        while (changed && core.isNotEmpty()) {
+            changed = false
+            val matchedSuffix = approvalFillerSuffixes.firstOrNull { suffix ->
+                core.endsWith(suffix) && core.length > suffix.length
+            }
+            if (matchedSuffix != null) {
+                core = core.removeSuffix(matchedSuffix)
+                changed = true
+            }
+        }
+        return core
+    }
+
     private fun matchToolApproval(
         normalized: String,
         pending: PendingVoiceInteraction.ToolApproval,
         highRiskPromptedIds: Set<String>,
     ): VoiceDecisionMatch {
-        if (normalized in denyExactWords) {
+        val stripped = stripApprovalFillers(normalized)
+        if (normalized in denyExactWords || (stripped.isNotEmpty() && stripped !in ambiguousWords && stripped in denyExactWords)) {
             return VoiceDecisionMatch.Deny(
                 toolCallId = pending.toolCallId,
                 reason = "用户通过语音取消了该操作",
@@ -320,8 +356,12 @@ object VoiceInteractiveDecisionMatcher {
             )
         }
 
-        val isExplicitHighRiskConfirm = normalized in explicitHighRiskConfirmPhrases
-        if (normalized !in approveExactWords && !isExplicitHighRiskConfirm) {
+        val highRiskCore = normalized.removeSuffix("吧").removeSuffix("了")
+        val isExplicitHighRiskConfirm = normalized in explicitHighRiskConfirmPhrases ||
+            highRiskCore in explicitHighRiskConfirmPhrases
+        val isStandardApprove = normalized in approveExactWords ||
+            (stripped.isNotEmpty() && stripped !in ambiguousWords && stripped in approveExactWords)
+        if (!isStandardApprove && !isExplicitHighRiskConfirm) {
             return VoiceDecisionMatch.Unmatched
         }
 

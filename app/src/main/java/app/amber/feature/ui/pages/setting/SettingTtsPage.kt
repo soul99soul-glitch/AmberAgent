@@ -2,6 +2,7 @@ package app.amber.feature.ui.pages.setting
 
 import androidx.annotation.StringRes
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -36,6 +37,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -46,14 +48,17 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.dropShadow
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.shadow.Shadow
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -65,16 +70,21 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.DpOffset
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import app.amber.agent.R
+import app.amber.ai.provider.ProviderSetting
 import app.amber.ai.provider.providers.openai.OpenAIChatGptSiwcAuthStore
 import app.amber.ai.provider.providers.openai.OpenAICodexAuthStore
 import app.amber.ai.provider.providers.openai.OpenAICodexOAuthClient
+import app.amber.core.infra.AppScope
 import app.amber.core.settings.prefs.SettingsAggregator
 import app.amber.core.utils.openUrl
 import app.amber.core.utils.plus
@@ -93,6 +103,9 @@ import app.amber.feature.voice.CODEX_VOICE_AUTH_SLOT_ID
 import app.amber.feature.voice.CodexRealtimeVoice
 import app.amber.feature.voice.CodexVoiceAccountResolver
 import app.amber.feature.voice.CodexVoiceAccountSummary
+import app.amber.feature.voice.GeminiLiveCredentialResolver
+import app.amber.feature.voice.GeminiLiveModel
+import app.amber.feature.voice.GeminiLiveVoice
 import app.amber.feature.voice.OpenAICompatibleProviderSummary
 import app.amber.feature.voice.TtsEngineProfile
 import app.amber.feature.voice.TtsProviderKind
@@ -110,6 +123,7 @@ import com.composables.icons.lucide.VolumeX
 import com.dokar.sonner.ToastType
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
@@ -121,7 +135,11 @@ import kotlin.math.abs
 private val SpeechSpeedOptions = listOf(0.5, 0.75, 1.0, 1.25, 1.5, 2.0)
 
 private enum class VoiceOptionSheetKind {
+    REALTIME_ENGINE,
     CODEX_VOICE,
+    GEMINI_MODEL,
+    GEMINI_VOICE,
+    GEMINI_PROVIDER,
     SPEECH_SPEED,
     INTERRUPT_MODE,
     ASR_MODE,
@@ -173,6 +191,16 @@ fun SettingTtsPage() {
     val openAIProviders = remember(appSettings.providers) {
         voiceSettingsStore.availableOpenAICompatibleProviders(appSettings.providers)
     }
+    val geminiProviders = remember(appSettings.providers) {
+        GeminiLiveCredentialResolver.availableProviders(appSettings.providers)
+    }
+    val resolvedGeminiProvider = remember(appSettings.providers, voiceSettings.geminiLiveLinkedProviderId) {
+        GeminiLiveCredentialResolver.resolve(appSettings.providers, voiceSettings.geminiLiveLinkedProviderId)
+    }
+    val editableGeminiProvider = remember(appSettings.providers, voiceSettings.geminiLiveLinkedProviderId) {
+        GeminiLiveCredentialResolver.editableProvider(appSettings.providers, voiceSettings.geminiLiveLinkedProviderId)
+    }
+    val newGeminiProvider = remember { ProviderSetting.Google(name = "Gemini") }
     val selectedSpeed = remember(voiceSettings.systemSpeechSpeed) {
         SpeechSpeedOptions.minByOrNull { abs(it - voiceSettings.systemSpeechSpeed) } ?: 1.0
     }
@@ -203,12 +231,20 @@ fun SettingTtsPage() {
         ) {
             // Section 1: 语音通话
             item(key = "voice_call") {
-                val isRealtime = voiceSettings.callEngineMode == VoiceCallEngineMode.CODEX_REALTIME
+                val isRealtime = voiceSettings.callEngineMode.isRealtime
+                val isGeminiLive = voiceSettings.callEngineMode == VoiceCallEngineMode.GEMINI_LIVE
                 val codexAccount = signedInCodexAccount
                 val accountValue = codexAccount?.shortAccountLabel()
                     ?: stringResource(R.string.voice_settings_account_sign_in)
                 val accountValueColor = if (codexAccount == null) {
                     MaterialTheme.colorScheme.primary
+                } else {
+                    colors.muted
+                }
+                val geminiProviderValue = editableGeminiProvider?.name
+                    ?: stringResource(R.string.voice_settings_gemini_provider_missing)
+                val geminiProviderColor = if (resolvedGeminiProvider == null) {
+                    colors.amber
                 } else {
                     colors.muted
                 }
@@ -220,7 +256,14 @@ fun SettingTtsPage() {
                             subtitle = stringResource(R.string.voice_settings_mode_realtime_subtitle),
                             selected = isRealtime,
                             onClick = {
-                                voiceSettingsStore.update { it.copy(callEngineMode = VoiceCallEngineMode.CODEX_REALTIME) }
+                                voiceSettingsStore.update { current ->
+                                    val target = if (current.lastRealtimeEngineMode.isRealtime) {
+                                        current.lastRealtimeEngineMode
+                                    } else {
+                                        VoiceCallEngineMode.CODEX_REALTIME
+                                    }
+                                    current.copy(callEngineMode = target)
+                                }
                             },
                         )
                         VoiceRowDivider()
@@ -237,17 +280,57 @@ fun SettingTtsPage() {
                     if (isRealtime) {
                         VoiceRowDivider()
                         VoiceValueRow(
-                            title = stringResource(R.string.voice_settings_voice_label),
-                            value = voiceSettings.codexRealtimeVoice.shortName(),
-                            onClick = { activePickerSheet = VoiceOptionSheetKind.CODEX_VOICE },
+                            title = stringResource(R.string.voice_settings_realtime_engine_label),
+                            value = stringResource(voiceSettings.callEngineMode.realtimeEngineLabelRes()),
+                            onClick = { activePickerSheet = VoiceOptionSheetKind.REALTIME_ENGINE },
                         )
-                        VoiceRowDivider()
-                        VoiceValueRow(
-                            title = stringResource(R.string.voice_settings_account_label),
-                            value = accountValue,
-                            valueColor = accountValueColor,
-                            onClick = { showCodexVoiceLoginSheet = true },
-                        )
+                        if (isGeminiLive) {
+                            VoiceRowDivider()
+                            VoiceValueRow(
+                                title = stringResource(R.string.voice_settings_gemini_model_label),
+                                value = stringResource(voiceSettings.geminiLiveModel.shortLabelRes()),
+                                onClick = { activePickerSheet = VoiceOptionSheetKind.GEMINI_MODEL },
+                            )
+                            VoiceRowDivider()
+                            VoiceValueRow(
+                                title = stringResource(R.string.voice_settings_voice_label),
+                                value = voiceSettings.geminiLiveVoice.wireId,
+                                onClick = { activePickerSheet = VoiceOptionSheetKind.GEMINI_VOICE },
+                            )
+                            if (geminiProviders.isNotEmpty()) {
+                                VoiceRowDivider()
+                                VoiceValueRow(
+                                    title = stringResource(R.string.voice_settings_gemini_provider_label),
+                                    value = geminiProviderValue,
+                                    valueColor = geminiProviderColor,
+                                    onClick = { activePickerSheet = VoiceOptionSheetKind.GEMINI_PROVIDER },
+                                )
+                            }
+                            if (!appSettings.init) {
+                                val provider = editableGeminiProvider ?: newGeminiProvider
+                                key(provider.id) {
+                                    GeminiApiKeyField(
+                                        provider = provider,
+                                        createIfMissing = editableGeminiProvider == null,
+                                        settingsStore = settingsStore,
+                                    )
+                                }
+                            }
+                        } else {
+                            VoiceRowDivider()
+                            VoiceValueRow(
+                                title = stringResource(R.string.voice_settings_voice_label),
+                                value = voiceSettings.codexRealtimeVoice.shortName(),
+                                onClick = { activePickerSheet = VoiceOptionSheetKind.CODEX_VOICE },
+                            )
+                            VoiceRowDivider()
+                            VoiceValueRow(
+                                title = stringResource(R.string.voice_settings_account_label),
+                                value = accountValue,
+                                valueColor = accountValueColor,
+                                onClick = { showCodexVoiceLoginSheet = true },
+                            )
+                        }
                     }
                 }
             }
@@ -414,6 +497,26 @@ fun SettingTtsPage() {
     }
 
     when (activePickerSheet) {
+        VoiceOptionSheetKind.REALTIME_ENGINE -> {
+            VoiceOptionPickerSheet(
+                title = stringResource(R.string.voice_settings_realtime_engine_picker_title),
+                options = listOf(VoiceCallEngineMode.CODEX_REALTIME, VoiceCallEngineMode.GEMINI_LIVE),
+                selected = voiceSettings.callEngineMode,
+                optionTitle = { stringResource(it.realtimeEngineLabelRes()) },
+                optionSubtitle = { stringResource(it.realtimeEngineDescRes()) },
+                onSelect = { engine ->
+                    voiceSettingsStore.update {
+                        it.copy(
+                            callEngineMode = engine,
+                            lastRealtimeEngineMode = engine,
+                        )
+                    }
+                    activePickerSheet = null
+                },
+                onDismiss = { activePickerSheet = null },
+            )
+        }
+
         VoiceOptionSheetKind.CODEX_VOICE -> {
             VoiceOptionPickerSheet(
                 title = stringResource(R.string.voice_settings_voice_picker_title),
@@ -423,6 +526,51 @@ fun SettingTtsPage() {
                 optionSubtitle = { stringResource(it.descriptionRes()) },
                 onSelect = { voice ->
                     voiceSettingsStore.update { it.copy(codexRealtimeVoice = voice) }
+                    activePickerSheet = null
+                },
+                onDismiss = { activePickerSheet = null },
+            )
+        }
+
+        VoiceOptionSheetKind.GEMINI_MODEL -> {
+            VoiceOptionPickerSheet(
+                title = stringResource(R.string.voice_settings_gemini_model_picker_title),
+                options = GeminiLiveModel.entries,
+                selected = voiceSettings.geminiLiveModel,
+                optionTitle = { stringResource(it.shortLabelRes()) },
+                optionSubtitle = { stringResource(it.descriptionRes()) },
+                onSelect = { model ->
+                    voiceSettingsStore.update { it.copy(geminiLiveModel = model) }
+                    activePickerSheet = null
+                },
+                onDismiss = { activePickerSheet = null },
+            )
+        }
+
+        VoiceOptionSheetKind.GEMINI_VOICE -> {
+            VoiceOptionPickerSheet(
+                title = stringResource(R.string.voice_settings_voice_picker_title),
+                options = GeminiLiveVoice.entries,
+                selected = voiceSettings.geminiLiveVoice,
+                optionTitle = { it.wireId },
+                optionSubtitle = { stringResource(it.descriptionRes()) },
+                onSelect = { voice ->
+                    voiceSettingsStore.update { it.copy(geminiLiveVoice = voice) }
+                    activePickerSheet = null
+                },
+                onDismiss = { activePickerSheet = null },
+            )
+        }
+
+        VoiceOptionSheetKind.GEMINI_PROVIDER -> if (geminiProviders.isNotEmpty()) {
+            VoiceOptionPickerSheet(
+                title = stringResource(R.string.voice_settings_gemini_provider_picker_title),
+                options = geminiProviders,
+                selected = resolvedGeminiProvider ?: geminiProviders.first(),
+                optionTitle = { it.name },
+                optionSubtitle = { it.baseUrl },
+                onSelect = { provider ->
+                    voiceSettingsStore.update { it.copy(geminiLiveLinkedProviderId = provider.id) }
                     activePickerSheet = null
                 },
                 onDismiss = { activePickerSheet = null },
@@ -655,6 +803,81 @@ private fun VoiceChoiceRow(
             }
         }
     }
+}
+
+@Composable
+private fun GeminiApiKeyField(
+    provider: ProviderSetting.Google,
+    createIfMissing: Boolean,
+    settingsStore: SettingsAggregator,
+) {
+    val appScope: AppScope = koinInject()
+    val toaster = LocalToaster.current
+    val context = LocalContext.current
+    val colors = workspaceColors()
+    val type = LocalAmberType.current
+    val latestProvider by rememberUpdatedState(provider)
+    val canCreateProvider by rememberUpdatedState(createIfMissing)
+    var draft by remember(provider.id) { mutableStateOf<String?>(null) }
+    var pendingWrite by remember(provider.id) { mutableStateOf<String?>(null) }
+    var focused by remember(provider.id) { mutableStateOf(false) }
+
+    fun save() {
+        val key = draft?.trim() ?: return
+        if (key == pendingWrite) return
+        val target = latestProvider
+        val create = canCreateProvider
+        if (pendingWrite == null && key == target.apiKey) {
+            draft = null
+            return
+        }
+        pendingWrite = key
+        appScope.launch {
+            try {
+                settingsStore.update { settings ->
+                    settings.copy(providers = GeminiLiveCredentialResolver.updateApiKey(
+                        settings.providers, target, key, create,
+                    ))
+                }
+                if (draft?.trim() == key) draft = null
+            } catch (error: CancellationException) {
+                throw error
+            } catch (_: Exception) {
+                toaster.show(context.getString(R.string.workspace_save_failed), type = ToastType.Error)
+            } finally {
+                if (pendingWrite == key) pendingWrite = null
+            }
+        }
+    }
+
+    LaunchedEffect(provider.id, draft) {
+        delay(350)
+        save()
+    }
+    LifecycleEventEffect(Lifecycle.Event.ON_STOP) { save() }
+    DisposableEffect(provider.id) { onDispose { save() } }
+
+    OutlinedTextField(
+        value = draft ?: provider.apiKey,
+        onValueChange = { draft = it },
+        label = { Text(stringResource(R.string.voice_settings_gemini_api_key)) },
+        singleLine = true,
+        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+        textStyle = type.body,
+        shape = RoundedCornerShape(12.dp),
+        colors = OutlinedTextFieldDefaults.colors(
+            focusedTextColor = colors.ink,
+            unfocusedTextColor = colors.ink,
+            unfocusedLabelColor = colors.muted,
+        ),
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 8.dp)
+            .onFocusChanged {
+                if (focused && !it.isFocused) save()
+                focused = it.isFocused
+            },
+    )
 }
 
 @Composable
@@ -1425,6 +1648,46 @@ private fun CodexRealtimeVoice.shortName(): String = when (this) {
     CodexRealtimeVoice.BREEZE -> "Breeze"
     CodexRealtimeVoice.ARBOR -> "Arbor"
     CodexRealtimeVoice.SOL -> "Sol"
+}
+
+@StringRes
+private fun VoiceCallEngineMode.realtimeEngineLabelRes(): Int = when (this) {
+    VoiceCallEngineMode.GEMINI_LIVE -> R.string.voice_settings_engine_gemini_live
+    VoiceCallEngineMode.CODEX_REALTIME,
+    VoiceCallEngineMode.CASCADED,
+    -> R.string.voice_settings_engine_codex_realtime
+}
+
+@StringRes
+private fun VoiceCallEngineMode.realtimeEngineDescRes(): Int = when (this) {
+    VoiceCallEngineMode.GEMINI_LIVE -> R.string.voice_settings_engine_gemini_live_desc
+    VoiceCallEngineMode.CODEX_REALTIME,
+    VoiceCallEngineMode.CASCADED,
+    -> R.string.voice_settings_engine_codex_realtime_desc
+}
+
+@StringRes
+private fun GeminiLiveModel.shortLabelRes(): Int = when (this) {
+    GeminiLiveModel.GEMINI_3_8_LIVE -> R.string.voice_settings_gemini_model_standard
+    GeminiLiveModel.GEMINI_3_8_LIVE_EXTENDED_THINKING -> R.string.voice_settings_gemini_model_thinking
+}
+
+@StringRes
+private fun GeminiLiveModel.descriptionRes(): Int = when (this) {
+    GeminiLiveModel.GEMINI_3_8_LIVE -> R.string.voice_settings_gemini_model_standard_desc
+    GeminiLiveModel.GEMINI_3_8_LIVE_EXTENDED_THINKING -> R.string.voice_settings_gemini_model_thinking_desc
+}
+
+@StringRes
+private fun GeminiLiveVoice.descriptionRes(): Int = when (this) {
+    GeminiLiveVoice.KORE -> R.string.voice_settings_gemini_voice_kore_desc
+    GeminiLiveVoice.PUCK -> R.string.voice_settings_gemini_voice_puck_desc
+    GeminiLiveVoice.CHARON -> R.string.voice_settings_gemini_voice_charon_desc
+    GeminiLiveVoice.FENRIR -> R.string.voice_settings_gemini_voice_fenrir_desc
+    GeminiLiveVoice.AOEDE -> R.string.voice_settings_gemini_voice_aoede_desc
+    GeminiLiveVoice.LEDA -> R.string.voice_settings_gemini_voice_leda_desc
+    GeminiLiveVoice.ZEPHYR -> R.string.voice_settings_gemini_voice_zephyr_desc
+    GeminiLiveVoice.ORUS -> R.string.voice_settings_gemini_voice_orus_desc
 }
 
 @StringRes

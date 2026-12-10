@@ -1,5 +1,6 @@
 package app.amber.core.automation.display
 
+import app.amber.core.automation.RemoteScreenFastPathHints
 import android.graphics.Rect
 import android.os.Bundle
 import android.os.SystemClock
@@ -221,11 +222,14 @@ class VirtualDisplayAccessibilityController(
         } ?: false
     }
 
-    override fun captureScreenSnapshot(): ScreenSnapshot? {
+    override fun captureScreenSnapshot(): ScreenSnapshot? = captureScreenSnapshot(null)
+
+    internal fun captureScreenSnapshot(hints: RemoteScreenFastPathHints?): ScreenSnapshot? {
         if (!canDispatch()) return null
+        val deadlineNanos = hints?.treeTimeoutMs?.let { System.nanoTime() + it * 1_000_000L }
         return withDisplayAppRoot { root, windowId, packageName ->
             val seq = snapshotSeq.incrementAndGet()
-            buildScreenSnapshot(root, windowId, packageName, seq)?.also { snapshot ->
+            buildScreenSnapshot(root, windowId, packageName, seq, hints, deadlineNanos)?.also { snapshot ->
                 lastSnapshotId = snapshot.id
                 if (!ScreenSnapshotInvalidationRegistry.isTakeoverPauseActive()) {
                     ScreenSnapshotInvalidationRegistry.markFreshCapture(snapshot.id)
@@ -520,14 +524,17 @@ class VirtualDisplayAccessibilityController(
         windowId: Int,
         packageName: String,
         seq: Long,
+        hints: RemoteScreenFastPathHints?,
+        deadlineNanos: Long?,
     ): ScreenSnapshot? {
         if (packageName.isBlank()) return null
         val displayBounds = displayBoundsProvider()
         if (displayBounds.width() <= 0 || displayBounds.height() <= 0) return null
 
-        val state = TraversalState()
+        val maxNodes = hints?.nodeBudget(MAX_SCREEN_NODES) ?: MAX_SCREEN_NODES
+        val state = TraversalState(maxNodes, deadlineNanos)
         val tree = captureNode(root, ROOT_REF, 0, displayBounds, state) ?: return null
-        if (state.failed || state.truncated) return null
+        if (state.failed || state.timedOut() || (state.truncated && maxNodes == MAX_SCREEN_NODES)) return null
 
         val records = buildList { flatten(tree, this) }
         if (records.isEmpty()) return null
@@ -549,7 +556,11 @@ class VirtualDisplayAccessibilityController(
         displayBounds: Rect,
         state: TraversalState,
     ): NodeRecord? {
-        if (depth > MAX_SCREEN_DEPTH || state.visited >= MAX_SCREEN_NODES) {
+        if (depth > MAX_SCREEN_DEPTH || state.timedOut()) {
+            state.failed = true
+            return null
+        }
+        if (state.visited >= state.maxNodes) {
             state.truncated = true
             return null
         }
@@ -588,6 +599,11 @@ class VirtualDisplayAccessibilityController(
         }
 
         for (index in 0 until node.childCount) {
+            if (state.timedOut()) return null
+            if (state.maxNodes < MAX_SCREEN_NODES && state.visited >= state.maxNodes) {
+                state.truncated = true
+                break
+            }
             val child = runCatching { node.getChild(index) }.getOrElse {
                 state.failed = true
                 return null
@@ -595,7 +611,8 @@ class VirtualDisplayAccessibilityController(
             try {
                 captureNode(child, "$ref/$index", depth + 1, displayBounds, state)
                     ?.let(record.children::add)
-                if (state.failed || state.truncated) return null
+                if (state.failed || state.timedOut()) return null
+                if (state.truncated) break
             } finally {
                 runCatching { child.recycle() }
             }
@@ -765,7 +782,9 @@ class VirtualDisplayAccessibilityController(
     private fun unknownReceipt(reason: String) =
         ScreenActionReceipt(status = "unknown", dispatched = true, reason = reason)
 
-    private class TraversalState {
+    private class TraversalState(val maxNodes: Int, private val deadlineNanos: Long?) {
+        fun timedOut(): Boolean = deadlineNanos?.let { System.nanoTime() - it >= 0 } ?: false
+
         var visited: Int = 0
         var truncated: Boolean = false
         var failed: Boolean = false

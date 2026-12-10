@@ -545,7 +545,7 @@ class ChatGenerationRoundEngine(
  * and merges consecutive USER messages (e.g. after thinking-phase draft retraction) so
  * provider role alternation stays strictly valid without altering timeline bubbles.
  */
-/** Tool-result image support varies by provider. Deliver inspection frames through their shared vision input. */
+/** Tool-result image support varies by provider. Deliver only the newest screen frame and compact historical screen steps. */
 internal fun withScreenCaptureForModel(
     messages: List<UIMessage>,
     vision: Boolean,
@@ -554,27 +554,77 @@ internal fun withScreenCaptureForModel(
     val currentStart = messages.indexOfFirst { it.id == currentUserId }.takeIf { it >= 0 } ?: messages.lastIndex
     var latestScreen: UIMessagePart.Image? = null
     val viewedImages = mutableListOf<UIMessagePart.Image>()
+
+    // Locate the most recent completed screen-control tool call across messages so earlier
+    // historical screen-control steps can be slimmed into compact 1-line text summaries.
+    var latestScreenToolMsgIndex = -1
+    var latestScreenToolPartIndex = -1
+    messages.forEachIndexed { msgIdx, message ->
+        if (message.role != MessageRole.ASSISTANT) return@forEachIndexed
+        message.parts.forEachIndexed { partIdx, part ->
+            if (part is UIMessagePart.Tool &&
+                app.amber.core.automation.ScreenVisionFrameSlimmer.isScreenControlTool(part.toolName) &&
+                !part.isPending
+            ) {
+                latestScreenToolMsgIndex = msgIdx
+                latestScreenToolPartIndex = partIdx
+            }
+        }
+    }
+
     val prompt = messages.mapIndexed { index, message ->
-        if (message.role != MessageRole.ASSISTANT || message.getTools().none {
-            it.toolName in MODEL_TOOL_IMAGE_HANDLING_TOOLS && it.output.any { part -> part is UIMessagePart.Image }
-        }) return@mapIndexed message
-        message.copy(parts = message.parts.map { part ->
-            if (part !is UIMessagePart.Tool || part.toolName !in MODEL_TOOL_IMAGE_HANDLING_TOOLS) return@map part
+        if (message.role != MessageRole.ASSISTANT) return@mapIndexed message
+        val hasRelevantTool = message.getTools().any { tool ->
+            (tool.toolName in MODEL_TOOL_IMAGE_HANDLING_TOOLS && tool.output.any { part -> part is UIMessagePart.Image }) ||
+                app.amber.core.automation.ScreenVisionFrameSlimmer.isScreenControlTool(tool.toolName)
+        }
+        if (!hasRelevantTool) return@mapIndexed message
+
+        message.copy(parts = message.parts.mapIndexed { partIdx, part ->
+            if (part !is UIMessagePart.Tool) return@mapIndexed part
+            val isImageTool = part.toolName in MODEL_TOOL_IMAGE_HANDLING_TOOLS
+            val isScreenTool = app.amber.core.automation.ScreenVisionFrameSlimmer.isScreenControlTool(part.toolName)
+            if (!isImageTool && !isScreenTool) return@mapIndexed part
+
             val imgs = part.output.filterIsInstance<UIMessagePart.Image>()
             val active = index >= currentStart && !part.isPending &&
                 part.approvalState !is app.amber.ai.ui.ToolApprovalState.Denied
-            if (active && imgs.isNotEmpty()) {
+            if (active && imgs.isNotEmpty() && isImageTool) {
                 when (part.toolName) {
                     "screen_screenshot", "device_call", "device_screen_snapshot" -> latestScreen = imgs.last()
                     "view_image" -> viewedImages.addAll(imgs)
                 }
             }
             val textOutput = part.output.filterNot { it is UIMessagePart.Image }
-            val output = if (active && !vision && part.toolName == "view_image" && imgs.isNotEmpty()) {
-                textOutput + UIMessagePart.Text("The current model cannot see images. Use ocr_image for text in the image.")
-            } else if (imgs.isNotEmpty() && textOutput.isEmpty()) {
-                listOf(UIMessagePart.Text("Image result is available in the original tool receipt."))
-            } else textOutput
+            val isHistoricalScreenStep = isScreenTool && !part.isPending &&
+                latestScreenToolMsgIndex >= 0 &&
+                (index < latestScreenToolMsgIndex || (index == latestScreenToolMsgIndex && partIdx < latestScreenToolPartIndex))
+
+            val output = when {
+                active && !vision && part.toolName == "view_image" && imgs.isNotEmpty() ->
+                    textOutput + UIMessagePart.Text("The current model cannot see images. Use ocr_image for text in the image.")
+                isHistoricalScreenStep -> {
+                    val combinedText = textOutput.filterIsInstance<UIMessagePart.Text>()
+                        .joinToString("\n") { it.text }
+                    if (combinedText.isNotBlank()) {
+                        listOf(
+                            UIMessagePart.Text(
+                                app.amber.core.automation.ScreenVisionFrameSlimmer.compactHistoricalToolOutput(
+                                    toolName = part.toolName,
+                                    rawText = combinedText,
+                                )
+                            )
+                        )
+                    } else if (imgs.isNotEmpty()) {
+                        listOf(UIMessagePart.Text("[历史控屏摘要] ${part.toolName}(frame=omitted)"))
+                    } else {
+                        textOutput
+                    }
+                }
+                imgs.isNotEmpty() && textOutput.isEmpty() ->
+                    listOf(UIMessagePart.Text("Image result is available in the original tool receipt."))
+                else -> textOutput
+            }
             part.copy(output = output)
         })
     }

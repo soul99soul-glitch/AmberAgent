@@ -140,7 +140,11 @@ internal class AccessibilityNativeScreen(private val service: AccessibilityServi
     ): ScreenSnapshot? {
         if (packageName.isBlank()) return null
         val displayBounds = screenBounds() ?: return null
-        val state = ScreenTraversalState()
+        val lightweight = ScreenAccelerationPolicy.isHeavyListApp(packageName)
+        val state = ScreenTraversalState(
+            lightweight = lightweight,
+            deadlineNanos = System.nanoTime() + ScreenAccelerationPolicy.TREE_READ_HARD_TIMEOUT_MS * 1_000_000L,
+        )
         val tree = captureScreenNode(
             node = root,
             ref = ROOT_SCREEN_REF,
@@ -148,7 +152,7 @@ internal class AccessibilityNativeScreen(private val service: AccessibilityServi
             displayBounds = displayBounds,
             state = state,
         ) ?: return null
-        if (state.failed || state.truncated) return null
+        if (state.failed || state.truncated || System.nanoTime() >= state.deadlineNanos) return null
 
         val records = buildList { flattenScreenNodes(tree, this) }
         if (records.isEmpty() || records.any { it.ref.isBlank() }) return null
@@ -169,6 +173,10 @@ internal class AccessibilityNativeScreen(private val service: AccessibilityServi
         displayBounds: Rect,
         state: ScreenTraversalState,
     ): ScreenNodeRecord? {
+        if (System.nanoTime() >= state.deadlineNanos) {
+            state.failed = true
+            return null
+        }
         if (depth > MAX_SCREEN_DEPTH || state.visited >= MAX_SCREEN_NODES) {
             state.truncated = true
             return null
@@ -209,6 +217,12 @@ internal class AccessibilityNativeScreen(private val service: AccessibilityServi
 
         try {
             for (index in 0 until node.childCount) {
+                // The same bounded prefix is used again to validate a dispatched target.
+                if (state.lightweight && state.visited >= ScreenAccelerationPolicy.LIGHTWEIGHT_NODE_BUDGET) break
+                if (System.nanoTime() >= state.deadlineNanos) {
+                    state.failed = true
+                    return null
+                }
                 val child = runCatching { node.getChild(index) }.getOrElse {
                     state.failed = true
                     return null
@@ -484,7 +498,10 @@ private const val MAX_PARENT_CHILD_LABELS = 3
 private const val MAX_SCREEN_LABEL_LENGTH = 160
 private const val MASKED_SCREEN_LABEL = "[password]"
 
-private class ScreenTraversalState {
+private class ScreenTraversalState(
+    val lightweight: Boolean = false,
+    val deadlineNanos: Long = Long.MAX_VALUE,
+) {
     var visited: Int = 0
     var truncated: Boolean = false
     var failed: Boolean = false

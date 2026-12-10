@@ -72,7 +72,7 @@ fun VoiceCallSummaryCard(
     val tokens = LocalAmberTokens.current
     val durationSeconds = summary.durationSeconds
     val turnCount = summary.turnCount
-    val keyPoints = summary.keyPoints.take(4)
+    val keyPoints = summary.keyPoints.take(MAX_VOICE_CALL_DIGEST_KEY_POINTS)
     val previewLines = summary.previewLines.take(2)
     val hasDigest = keyPoints.isNotEmpty() || summary.extractedTodos.isNotEmpty() || summary.extractedMemories.isNotEmpty()
     var digestExpanded by remember(summary.callId) { mutableStateOf(false) }
@@ -345,7 +345,7 @@ fun VoiceCallTranscriptSheet(
                             style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
                             color = tokens.accent,
                         )
-                        summary.keyPoints.take(4).forEach { point ->
+                        summary.keyPoints.take(MAX_VOICE_CALL_DIGEST_KEY_POINTS).forEach { point ->
                             Text(
                                 text = "• $point",
                                 style = MaterialTheme.typography.bodySmall.copy(lineHeight = 19.sp),

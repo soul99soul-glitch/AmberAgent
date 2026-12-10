@@ -528,4 +528,267 @@ class VoiceModeUpgradeCapabilitiesTest {
         val decoded = Json.decodeFromString(UIMessageAnnotation.VoiceCallSummary.serializer(), encoded)
         assertEquals(summary, decoded)
     }
+
+    // ---- 8. Voice Tool Approval Suppression, Conversational Fillers & Reconnect Carry-Over ----
+
+    @Test
+    fun `tool approval accepts conversational fillers around explicit decisions while guarding ambiguous and high-risk gates`() {
+        val standard = VoiceInteractiveDecisionMatcher.extractPendingInteraction(
+            UIMessagePart.Tool(
+                toolCallId = "call_std",
+                toolName = "web_search",
+                input = """{"query":"杭州天气"}""",
+                approvalState = ToolApprovalState.Pending,
+            )
+        ) as PendingVoiceInteraction.ToolApproval
+
+        assertTrue(VoiceInteractiveDecisionMatcher.match("好的同意", standard) is VoiceDecisionMatch.Approve)
+        assertTrue(VoiceInteractiveDecisionMatcher.match("嗯同意执行吧", standard) is VoiceDecisionMatch.Approve)
+        assertTrue(VoiceInteractiveDecisionMatcher.match("可以的", standard) is VoiceDecisionMatch.Approve)
+        assertTrue(VoiceInteractiveDecisionMatcher.match("我同意", standard) is VoiceDecisionMatch.Approve)
+        assertTrue(VoiceInteractiveDecisionMatcher.match("嗯取消吧", standard) is VoiceDecisionMatch.Deny)
+        assertTrue(VoiceInteractiveDecisionMatcher.match("不要了", standard) is VoiceDecisionMatch.Deny)
+        assertEquals(VoiceDecisionMatch.Unmatched, VoiceInteractiveDecisionMatcher.match("好", standard))
+        assertEquals(VoiceDecisionMatch.Unmatched, VoiceInteractiveDecisionMatcher.match("好的", standard))
+        assertEquals(VoiceDecisionMatch.Unmatched, VoiceInteractiveDecisionMatcher.match("行", standard))
+
+        val highRisk = VoiceInteractiveDecisionMatcher.extractPendingInteraction(
+            UIMessagePart.Tool(
+                toolCallId = "call_hr",
+                toolName = "external_file_delete",
+                input = """{"path":"/sdcard/tmp.txt"}""",
+                approvalState = ToolApprovalState.Pending,
+            )
+        ) as PendingVoiceInteraction.ToolApproval
+
+        assertTrue(
+            VoiceInteractiveDecisionMatcher.match("好的同意", highRisk, setOf("call_hr")) is VoiceDecisionMatch.RequireExplicitConfirm
+        )
+        assertTrue(
+            VoiceInteractiveDecisionMatcher.match("确认执行吧", highRisk, setOf("call_hr")) is VoiceDecisionMatch.Approve
+        )
+    }
+
+    @Test
+    fun `realtime transport suppresses delegation while approval is pending instead of cancelling or misreporting`() = runBlocking {
+        val incoming = Channel<String>(Channel.UNLIMITED)
+        val sentPayloads = mutableListOf<String>()
+        val fakeSocket = object : CodexRealtimeWebSocketConnection {
+            override suspend fun sendText(text: String) { sentPayloads.add(text) }
+            override suspend fun receiveText(): String = incoming.receive()
+            override fun close(code: Int) { incoming.close() }
+        }
+        val signaling = CodexRealtimeSignalingClient(
+            credentialProvider = object : CodexRealtimeCredentialProvider {
+                override suspend fun resolveCredentials(forceRefresh: Boolean) =
+                    CodexRealtimeCredentials("tok", "acc", "slot")
+            },
+            httpTransport = object : CodexRealtimeHttpTransport {
+                override suspend fun send(request: Request) = CodexRealtimeHttpResponse(
+                    statusCode = 200,
+                    body = "v=0\r\ns=-\r\n".toByteArray(),
+                    locationHeader = "https://chatgpt.com/realtime/calls/rtc_suppress1",
+                )
+            },
+            webSocketConnector = object : CodexRealtimeWebSocketConnector {
+                override suspend fun connect(request: Request) = fakeSocket
+            },
+        )
+        val fakePeer = object : CodexRealtimePeerConnectionEngine {
+            override var onConnectionLost: ((String) -> Unit)? = null
+            override var onRouteChanged: ((VoiceAudioRoute) -> Unit)? = null
+            override suspend fun connect(direct: Boolean, exchangeOffer: suspend (String) -> String) {
+                exchangeOffer("v=0\r\n")
+            }
+            override fun setInputMuted(muted: Boolean) = Unit
+            override fun setRemoteVolume(value: Double) = Unit
+            override fun toggleSpeakerRoute() = Unit
+            override fun currentAudioRoute() = VoiceAudioRoute.SPEAKER
+            override suspend fun pollAudioLevels() = CodexRealtimeAudioLevels()
+            override fun close() = Unit
+        }
+
+        val taskRelease = CompletableDeferred<String>()
+        var cancelledCount = 0
+        var awaitingApproval = false
+        val executed = mutableListOf<String>()
+        val fakeExecutor = object : CodexRealtimeDelegationExecutor {
+            override suspend fun executeDelegation(prompt: String, onStatus: (String?) -> Unit): String {
+                executed.add(prompt)
+                return taskRelease.await()
+            }
+            override fun cancelActiveDelegation() { cancelledCount++ }
+        }
+
+        val transport = CodexRealtimeVoiceTransport(
+            signalingClient = signaling,
+            peerEngine = fakePeer,
+            delegationExecutor = fakeExecutor,
+            instructions = "test",
+            scope = this,
+            isAwaitingApproval = { awaitingApproval },
+        )
+        transport.attach(
+            VoiceCallTransportCallbacks(
+                onAssistantTextDelta = {},
+                onAssistantTurnCompleted = {},
+                onAssistantTurnFailed = {},
+                onStatusChanged = { _, _ -> },
+            )
+        )
+        transport.start()
+
+        incoming.send("""{"type":"delegation.created","item":{"id":"del_run","type":"delegation","target":"client","text":"发一条短信给老王"}}""")
+        delay(60)
+        val cancelBaseline = cancelledCount
+
+        // Main brain pauses for tool approval; spoken "取消" / "同意" must NOT cancel whole task or claim still running
+        awaitingApproval = true
+        incoming.send("""{"type":"delegation.created","item":{"id":"del_cancel_tool","type":"delegation","target":"client","text":"取消"}}""")
+        incoming.send("""{"type":"delegation.created","item":{"id":"del_approve_tool","type":"delegation","target":"client","text":"同意"}}""")
+        delay(80)
+
+        assertEquals(cancelBaseline, cancelledCount)
+        assertTrue(sentPayloads.any { it.contains("del_cancel_tool") && it.contains("需要用户确认") && it.contains("\"commentary\"") })
+        assertTrue(sentPayloads.any { it.contains("del_approve_tool") && it.contains("需要用户确认") && !it.contains("后台任务仍在继续处理") })
+
+        awaitingApproval = false
+        taskRelease.complete("任务已处理完成。")
+        delay(80)
+        assertTrue(sentPayloads.any { it.contains("del_run") && it.contains("任务已处理完成") })
+        incoming.send("""{"type":"delegation.created","item":{"id":"del_next","type":"delegation","target":"client","text":"帮我查明天的日程"}}""")
+        delay(80)
+        assertEquals(listOf("发一条短信给老王", "帮我查明天的日程"), executed)
+        assertTrue(sentPayloads.any { it.contains("del_next") && it.contains("任务已处理完成") })
+        transport.stop()
+    }
+
+    @Test
+    fun `realtime transport carries in-flight delegation across reconnect and delivers buffered result via speakable context`() = runBlocking {
+        fun makePair(callId: String): Triple<Channel<String>, MutableList<String>, Pair<CodexRealtimeSignalingClient, CodexRealtimePeerConnectionEngine>> {
+            val incoming = Channel<String>(Channel.UNLIMITED)
+            val sent = mutableListOf<String>()
+            val socket = object : CodexRealtimeWebSocketConnection {
+                override suspend fun sendText(text: String) { sent.add(text) }
+                override suspend fun receiveText(): String = incoming.receive()
+                override fun close(code: Int) { incoming.close() }
+            }
+            val signaling = CodexRealtimeSignalingClient(
+                credentialProvider = object : CodexRealtimeCredentialProvider {
+                    override suspend fun resolveCredentials(forceRefresh: Boolean) =
+                        CodexRealtimeCredentials("tok", "acc", "slot")
+                },
+                httpTransport = object : CodexRealtimeHttpTransport {
+                    override suspend fun send(request: Request) = CodexRealtimeHttpResponse(
+                        statusCode = 200,
+                        body = "v=0\r\ns=-\r\n".toByteArray(),
+                        locationHeader = "https://chatgpt.com/realtime/calls/$callId",
+                    )
+                },
+                webSocketConnector = object : CodexRealtimeWebSocketConnector {
+                    override suspend fun connect(request: Request) = socket
+                },
+            )
+            val peer = object : CodexRealtimePeerConnectionEngine {
+                override var onConnectionLost: ((String) -> Unit)? = null
+                override var onRouteChanged: ((VoiceAudioRoute) -> Unit)? = null
+                override suspend fun connect(direct: Boolean, exchangeOffer: suspend (String) -> String) {
+                    exchangeOffer("v=0\r\n")
+                }
+                override fun setInputMuted(muted: Boolean) = Unit
+                override fun setRemoteVolume(value: Double) = Unit
+                override fun toggleSpeakerRoute() = Unit
+                override fun currentAudioRoute() = VoiceAudioRoute.SPEAKER
+                override suspend fun pollAudioLevels() = CodexRealtimeAudioLevels()
+                override fun close() = Unit
+            }
+            return Triple(incoming, sent, signaling to peer)
+        }
+
+        val (incoming1, _, sigPeer1) = makePair("rtc_reconn1")
+        val (_, sent2, sigPeer2) = makePair("rtc_reconn2")
+        val taskRelease = CompletableDeferred<String>()
+        var cancelledCount = 0
+        var detachedCount = 0
+        val executor = object : CodexRealtimeDelegationExecutor {
+            override suspend fun executeDelegation(prompt: String, onStatus: (String?) -> Unit): String = taskRelease.await()
+            override fun detachActiveDelegation() { detachedCount++ }
+            override fun cancelActiveDelegation() { cancelledCount++ }
+        }
+
+        var disconnectFailure: CodexRealtimeException.Disconnected? = null
+        val transport1 = CodexRealtimeVoiceTransport(
+            signalingClient = sigPeer1.first,
+            peerEngine = sigPeer1.second,
+            delegationExecutor = executor,
+            instructions = "test",
+            scope = this,
+        )
+        transport1.attach(
+            VoiceCallTransportCallbacks(
+                onAssistantTextDelta = {},
+                onAssistantTurnCompleted = {},
+                onAssistantTurnFailed = {},
+                onStatusChanged = { _, _ -> },
+                onConnectionClosed = { disconnectFailure = it },
+            )
+        )
+        transport1.start()
+
+        incoming1.send("""{"type":"delegation.created","item":{"id":"del_keep","type":"delegation","target":"client","text":"帮我查询明天的日程"}}""")
+        delay(60)
+        val cancelBeforeDrop = cancelledCount
+
+        // Simulate recoverable network drop while main brain tool is running
+        sigPeer1.second.onConnectionLost?.invoke("ICE connection failed")
+        delay(60)
+        assertNotNull(disconnectFailure)
+        assertTrue(disconnectFailure!!.recoverable)
+        assertEquals(cancelBeforeDrop, cancelledCount)
+        assertEquals(0, detachedCount)
+
+        val carryOver = transport1.takeDelegationForReconnect()
+        assertNotNull(carryOver)
+        transport1.stop(cancelMainBrainTurn = false)
+        assertEquals(cancelBeforeDrop, cancelledCount)
+
+        // Main brain finishes while transport is offline reconnecting -> result is buffered
+        taskRelease.complete("明天上午十点有产品评审会。")
+        delay(60)
+
+        // New transport reconnects and adopts the buffered delegation
+        var finishedItemId: String? = null
+        val transport2 = CodexRealtimeVoiceTransport(
+            signalingClient = sigPeer2.first,
+            peerEngine = sigPeer2.second,
+            delegationExecutor = object : CodexRealtimeDelegationExecutor {
+                override suspend fun executeDelegation(prompt: String, onStatus: (String?) -> Unit): String = ""
+                override fun cancelActiveDelegation() = Unit
+            },
+            instructions = "test",
+            scope = this,
+        )
+        transport2.attach(
+            VoiceCallTransportCallbacks(
+                onAssistantTextDelta = {},
+                onAssistantTurnCompleted = {},
+                onAssistantTurnFailed = {},
+                onStatusChanged = { _, _ -> },
+                onDelegationFinished = { id, _ -> finishedItemId = id },
+            )
+        )
+        transport2.start()
+        transport2.adoptDelegationFromReconnect(carryOver!!)
+        delay(80)
+
+        assertEquals("del_keep", finishedItemId)
+        assertTrue(
+            sent2.any {
+                it.contains("\"session.context.append\"") &&
+                    it.contains("\"speakable\"") &&
+                    it.contains("明天上午十点有产品评审会")
+            }
+        )
+        transport2.stop()
+    }
 }

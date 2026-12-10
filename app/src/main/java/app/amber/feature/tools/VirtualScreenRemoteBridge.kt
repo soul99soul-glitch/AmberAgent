@@ -6,6 +6,7 @@ import android.graphics.BitmapFactory
 import app.amber.agent.BuildConfig
 import app.amber.ai.core.Tool
 import app.amber.ai.ui.UIMessagePart
+import app.amber.core.automation.RemoteScreenFastPathHints
 import app.amber.core.automation.getActiveAccessibilityController
 import app.amber.core.automation.display.ActiveVirtualDisplayRun
 import app.amber.core.automation.display.AmberDisplayUserService
@@ -379,7 +380,7 @@ class VirtualScreenRemoteBridge internal constructor(
             val tool = toolsProvider(runId).firstOrNull { it.name == toolName }
                 ?: return failure("unsupported", "virtual_screen_tool_unavailable")
             val result = withTimeoutOrNull(budget) {
-                val output = tool.execute(buildJsonObject {
+                val toolInput = buildJsonObject {
                     put("package_name", packageName)
                     put("display_mode", "virtual")
                     args.flag("screenOff")?.let { put("screen_off", it) }
@@ -388,7 +389,8 @@ class VirtualScreenRemoteBridge internal constructor(
                         (args.int("maxSteps") ?: args.int("max_steps"))?.let { put("max_steps", it.coerceIn(1, 20)) }
                         put("max_duration_ms", budget)
                     }
-                })
+                }
+                val output = withContext(RemoteScreenFastPathHints.from(args)) { tool.execute(toolInput) }
                 val payload = try {
                     val text = output.filterIsInstance<UIMessagePart.Text>().firstOrNull()?.text.orEmpty()
                     Json.parseToJsonElement(text).jsonObject
@@ -548,8 +550,9 @@ class VirtualScreenRemoteBridge internal constructor(
                     }
                     SharedScreenDisplays.touch(active.runId)
 
-                    if (dispatched && postActionDelayMs > 0L) {
-                        delay(minOf(postActionDelayMs, (budget / 4).coerceAtLeast(1L)))
+                    val actionWaitMs = RemoteScreenFastPathHints.from(args).actionWaitMs ?: postActionDelayMs
+                    if (dispatched && actionWaitMs > 0L) {
+                        delay(minOf(actionWaitMs, (budget / 4).coerceAtLeast(1L)))
                     }
 
                     sessionFaultOutcome(active)?.let { return@withTimeoutOrNull it }

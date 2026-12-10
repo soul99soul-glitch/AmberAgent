@@ -57,8 +57,10 @@ import java.util.concurrent.ConcurrentHashMap
 import kotlin.uuid.Uuid
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -200,6 +202,94 @@ class LocalAsyncTaskCoordinatorTest : DurableRuntimeTestBase() {
             })
             assertEquals(finalAnswer.id.toString(), first.completion.await()?.assistantMessageId)
             assertNotNull(second.completion.await())
+            assertEquals(2, activations)
+        }
+    }
+
+    @Test
+    fun `paused voice delegation waiting for tool approval can be stopped by conversation stopTask and wakes awaitResult`() = runBlocking {
+        withTimeout(15_000) {
+            val fixture = createFixture()
+            val target = Uuid.random()
+            fixture.repo.insertConversation(Conversation.ofId(target))
+            fixture.store.ensureInitialized(target)
+            val pending = UIMessagePart.Tool(
+                toolCallId = "voice-approval-stop",
+                toolName = "web_search",
+                input = """{"query":"test"}""",
+                approvalState = ToolApprovalState.Pending,
+            )
+            fixture.runner.onTurn("run voice tool") { session ->
+                emit(
+                    GenerationChunk.Messages(
+                        session.messages + UIMessage(
+                            role = MessageRole.ASSISTANT,
+                            parts = listOf(UIMessagePart.Text("准备执行"), pending),
+                        )
+                    )
+                )
+            }
+            val handle = checkNotNull(
+                fixture.coordinator.submitVoiceDelegation(
+                    conversationId = target,
+                    prompt = "run voice tool",
+                    delegationItemId = "del_voice_pause",
+                )
+            )
+            val awaitResult = kotlinx.coroutines.CompletableDeferred<VoiceDelegationResult>()
+            val awaitJob = launch { awaitResult.complete(handle.awaitResult()) }
+            fixture.runner.awaitTurnCompleted("run voice tool")
+            fixture.coordinator.uiState.first {
+                fixture.coordinator.pendingApprovalOwner(target, "voice-approval-stop")?.status == LocalTaskStatus.PAUSED
+            }
+            assertFalse(awaitResult.isCompleted)
+
+            // Conversation-level stopTask (taskId = null) must stop a PAUSED voice task and release awaitResult
+            assertTrue(fixture.coordinator.stopTask(target, null))
+            val result = awaitResult.await()
+            awaitJob.join()
+            assertTrue(result.blockedOrFailed)
+            assertFalse(result.awaitingApproval)
+        }
+    }
+
+    @Test
+    fun `paused voice delegation waits for resumed activation while approval is being persisted`() = runBlocking {
+        withTimeout(15_000) {
+            val fixture = createFixture()
+            val target = Uuid.random()
+            fixture.repo.insertConversation(Conversation.ofId(target))
+            fixture.store.ensureInitialized(target)
+            val pending = UIMessagePart.Tool(
+                toolCallId = "voice-approval-resume",
+                toolName = "web_search",
+                input = """{"query":"test"}""",
+                approvalState = ToolApprovalState.Pending,
+            )
+            var activations = 0
+            fixture.runner.onTurn("run voice tool") { session ->
+                val message = if (++activations == 1) {
+                    UIMessage(role = MessageRole.ASSISTANT, parts = listOf(pending))
+                } else {
+                    UIMessage.assistant("approved answer")
+                }
+                emit(GenerationChunk.Messages(session.messages + message))
+            }
+            val handle = checkNotNull(fixture.coordinator.submitVoiceDelegation(target, "run voice tool", "del_voice_resume"))
+            fixture.runner.awaitTurnCompleted("run voice tool")
+            val owner = checkNotNull(fixture.coordinator.pendingApprovalOwner(target, pending.toolCallId))
+            val approvals = ChatApprovalActions(context, JsonInstant, fixture.store)
+            lateinit var result: Deferred<VoiceDelegationResult>
+            assertTrue(fixture.coordinator.applyManagedDecision(owner) {
+                val decision = approvals.applyToolApprovalDecision(
+                    target, pending.toolCallId, true, "", null, screenTask = owner,
+                )
+                assertTrue(decision.shouldResume)
+                result = async(start = CoroutineStart.UNDISPATCHED) { handle.awaitResult() }
+                assertFalse(result.isCompleted)
+                decision
+            })
+            assertEquals("approved answer", result.await().text)
             assertEquals(2, activations)
         }
     }

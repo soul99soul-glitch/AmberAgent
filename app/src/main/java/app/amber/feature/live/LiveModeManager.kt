@@ -396,6 +396,7 @@ class LiveModeManager(
                 val snapshot = service.captureLiveUiSnapshot(
                     ownPackageName = context.packageName,
                     maxNodes = liveSetting.maxNodes.coerceIn(40, 260),
+                    allowCachedSnapshot = true,
                 )
                 if (snapshot == null) {
                     _state.update {

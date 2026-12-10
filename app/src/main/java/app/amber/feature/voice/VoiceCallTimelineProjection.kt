@@ -201,19 +201,23 @@ internal class RealtimeVoiceCallTranscriptSession(
     fun flushPendingTranscripts(
         appendTranscript: (role: MessageRole, text: String, callId: String, beforeDelegation: String?) -> Uuid?,
         updateTranscript: (messageId: Uuid, text: String) -> Unit,
+        preserveDelegationState: Boolean = false,
     ) {
         onUserTurnCompleted("", appendTranscript, updateTranscript)
         onAssistantTurnCompleted(appendTranscript)
         userTurnCompleted = false
-        isDelegationInFlight = false
+        if (!preserveDelegationState) {
+            isDelegationInFlight = false
+        }
     }
 
     fun finishSegment(
         currentDurationSeconds: Int,
         appendTranscript: (role: MessageRole, text: String, callId: String, beforeDelegation: String?) -> Uuid?,
         updateTranscript: (messageId: Uuid, text: String) -> Unit,
+        preserveDelegationState: Boolean = false,
     ) {
-        flushPendingTranscripts(appendTranscript, updateTranscript)
+        flushPendingTranscripts(appendTranscript, updateTranscript, preserveDelegationState = preserveDelegationState)
         accumulatedDurationSeconds = maxOf(accumulatedDurationSeconds, currentDurationSeconds.coerceAtLeast(0))
     }
 
