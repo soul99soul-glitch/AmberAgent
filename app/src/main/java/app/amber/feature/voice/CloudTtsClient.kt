@@ -330,6 +330,25 @@ class CloudTtsClient(
                 .build()
         }
 
+        fun isValidBaseUrl(provider: TtsProviderKind, baseUrl: String): Boolean {
+            val trimmed = baseUrl.trim()
+            if (trimmed.isEmpty()) return false
+            return when (provider) {
+                TtsProviderKind.SYSTEM -> true
+                TtsProviderKind.OPENAI_COMPATIBLE -> buildOpenAISpeechEndpoint(trimmed) != null
+                TtsProviderKind.MINIMAX -> buildMiniMaxEndpoint(trimmed, null) != null
+                TtsProviderKind.COSYVOICE -> {
+                    val endpoint = httpEndpoint(trimmed, "") ?: return false
+                    val host = endpoint.host.lowercase()
+                    if (host == "dashscope.aliyuncs.com" || host.endsWith(".cn-beijing.maas.aliyuncs.com")) {
+                        buildDashScopeSpeechEndpoint(trimmed) != null
+                    } else {
+                        buildOpenAISpeechEndpoint(trimmed) != null
+                    }
+                }
+            }
+        }
+
         fun httpEndpoint(baseUrl: String, suffix: String): HttpUrl? {
             val trimmed = baseUrl.trim()
             val parsed = trimmed.toHttpUrlOrNull() ?: return null

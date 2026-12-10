@@ -3636,6 +3636,10 @@
   <string name="voice_settings_editor_api_key_keep">API Key（留空保持不变）</string>
   <string name="voice_settings_editor_model">模型</string>
   <string name="voice_settings_editor_voice_id">音色</string>
+  <string name="voice_settings_editor_voice_id_hint">支持选择预设，或直接粘贴自定义克隆音色 ID</string>
+  <string name="voice_settings_editor_clear_field_cd">清空</string>
+  <string name="voice_settings_editor_error_empty_name">请输入声音名称</string>
+  <string name="voice_settings_editor_error_invalid_url">请输入有效的接口地址（需以 http:// 或 https:// 开头）</string>
   <string name="voice_settings_editor_group_id">Group ID（选填）</string>
   <string name="voice_settings_editor_style">语气与风格（选填）</string>
   <string name="voice_settings_editor_save">保存</string>

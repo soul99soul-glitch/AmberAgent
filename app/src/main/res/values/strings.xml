@@ -3638,6 +3638,10 @@ My task:</string>
   <string name="voice_settings_editor_api_key_keep">API Key (leave blank to keep current)</string>
   <string name="voice_settings_editor_model">Model</string>
   <string name="voice_settings_editor_voice_id">Voice</string>
+  <string name="voice_settings_editor_voice_id_hint">Pick a preset below or paste a custom cloned voice ID</string>
+  <string name="voice_settings_editor_clear_field_cd">Clear</string>
+  <string name="voice_settings_editor_error_empty_name">Please enter a voice name</string>
+  <string name="voice_settings_editor_error_invalid_url">Please enter a valid API URL starting with http:// or https://</string>
   <string name="voice_settings_editor_group_id">Group ID (optional)</string>
   <string name="voice_settings_editor_style">Style &amp; tone (optional)</string>
   <string name="voice_settings_editor_save">Save</string>

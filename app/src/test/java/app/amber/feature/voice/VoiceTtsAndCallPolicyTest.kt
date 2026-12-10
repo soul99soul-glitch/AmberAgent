@@ -322,4 +322,68 @@ class VoiceTtsAndCallPolicyTest {
         assertEquals(4, published.size)
         assertEquals(90_000L, published.last().callStartedAtMillis)
     }
+
+    @Test
+    fun `AndroidVoiceSettings routes active speech speed to active cloud profile or system voice`() {
+        val miniMax = TtsEngineProfile(
+            id = "mm-1",
+            name = "赵匡胤·河南话",
+            provider = TtsProviderKind.MINIMAX,
+            baseUrl = "https://api.minimaxi.com/v1",
+            model = "speech-2.6-turbo",
+            voiceId = "zhao_kuangyin_henan_v2",
+            speed = 1.0,
+        )
+        val openAi = TtsEngineProfile(
+            id = "oa-1",
+            name = "OpenAI",
+            provider = TtsProviderKind.OPENAI_COMPATIBLE,
+            baseUrl = "https://api.openai.com/v1",
+            speed = 1.0,
+        )
+        val base = AndroidVoiceSettings(
+            activeTtsProfileId = TtsEngineProfile.SYSTEM_PROFILE_ID,
+            systemSpeechSpeed = 1.0,
+            profiles = listOf(miniMax, openAi),
+        )
+
+        // System voice active -> updates systemSpeechSpeed only
+        val systemFast = base.withActiveSpeechSpeed(1.25)
+        assertEquals(1.25, systemFast.systemSpeechSpeed, 0.0001)
+        assertEquals(1.25, systemFast.activeSpeechSpeed, 0.0001)
+        assertEquals(1.0, systemFast.profiles.first { it.id == "mm-1" }.speed, 0.0001)
+
+        // Cloud profile active -> updates active cloud profile speed (clamped) and leaves system/other profiles untouched
+        val cloudFast = systemFast.copy(activeTtsProfileId = "mm-1").withActiveSpeechSpeed(1.5)
+        assertEquals(1.5, cloudFast.activeSpeechSpeed, 0.0001)
+        assertEquals(1.5, cloudFast.activeTtsProfile().clampedSpeed, 0.0001)
+        assertEquals(1.25, cloudFast.systemSpeechSpeed, 0.0001)
+        assertEquals(1.0, cloudFast.profiles.first { it.id == "oa-1" }.speed, 0.0001)
+
+        val cloudClamped = cloudFast.withActiveSpeechSpeed(3.0)
+        assertEquals(2.0, cloudClamped.activeTtsProfile().clampedSpeed, 0.0001)
+    }
+
+    @Test
+    fun `TTS editor provider switch preserves custom names and validates base URLs`() {
+        assertEquals(
+            "MiniMax",
+            resolveTtsNameAfterProviderSwitch("OpenAI", "OpenAI", "MiniMax"),
+        )
+        assertEquals(
+            "MiniMax",
+            resolveTtsNameAfterProviderSwitch("   ", "OpenAI", "MiniMax"),
+        )
+        assertEquals(
+            "赵匡胤·河南话",
+            resolveTtsNameAfterProviderSwitch("赵匡胤·河南话", "OpenAI", "MiniMax"),
+        )
+
+        assertTrue(CloudTtsClient.isValidBaseUrl(TtsProviderKind.MINIMAX, "https://api.minimaxi.com/v1"))
+        assertTrue(CloudTtsClient.isValidBaseUrl(TtsProviderKind.OPENAI_COMPATIBLE, "https://api.openai.com/v1"))
+        assertFalse(CloudTtsClient.isValidBaseUrl(TtsProviderKind.MINIMAX, ""))
+        assertFalse(CloudTtsClient.isValidBaseUrl(TtsProviderKind.MINIMAX, "not-a-url"))
+        assertFalse(CloudTtsClient.isValidBaseUrl(TtsProviderKind.COSYVOICE, "http://dashscope.aliyuncs.com/compatible-mode/v1"))
+        assertTrue(CloudTtsClient.isValidBaseUrl(TtsProviderKind.COSYVOICE, "https://dashscope.aliyuncs.com/compatible-mode/v1"))
+    }
 }

@@ -33,6 +33,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
@@ -71,7 +72,6 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
-import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.DpOffset
@@ -100,6 +100,7 @@ import app.amber.feature.ui.theme.LocalAmberType
 import app.amber.feature.ui.theme.LocalThemeDesign
 import app.amber.feature.voice.AmberTtsPlayer
 import app.amber.feature.voice.CODEX_VOICE_AUTH_SLOT_ID
+import app.amber.feature.voice.CloudTtsClient
 import app.amber.feature.voice.CodexRealtimeVoice
 import app.amber.feature.voice.CodexVoiceAccountResolver
 import app.amber.feature.voice.CodexVoiceAccountSummary
@@ -113,6 +114,7 @@ import app.amber.feature.voice.VoiceAsrMode
 import app.amber.feature.voice.VoiceCallEngineMode
 import app.amber.feature.voice.VoiceCallInterruptMode
 import app.amber.feature.voice.VoiceSettingsStore
+import app.amber.feature.voice.resolveTtsNameAfterProviderSwitch
 import com.composables.icons.lucide.Check
 import com.composables.icons.lucide.ChevronRight
 import com.composables.icons.lucide.Lucide
@@ -120,6 +122,7 @@ import com.composables.icons.lucide.Pencil
 import com.composables.icons.lucide.Plus
 import com.composables.icons.lucide.Volume2
 import com.composables.icons.lucide.VolumeX
+import com.composables.icons.lucide.X
 import com.dokar.sonner.ToastType
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -187,7 +190,7 @@ fun SettingTtsPage() {
         onDispose { ttsPlayer.stop() }
     }
 
-    val activeProfile = remember(voiceSettings) { voiceSettingsStore.activeTtsProfile() }
+    val activeProfile = remember(voiceSettings) { voiceSettings.activeTtsProfile() }
     val openAIProviders = remember(appSettings.providers) {
         voiceSettingsStore.availableOpenAICompatibleProviders(appSettings.providers)
     }
@@ -201,8 +204,9 @@ fun SettingTtsPage() {
         GeminiLiveCredentialResolver.editableProvider(appSettings.providers, voiceSettings.geminiLiveLinkedProviderId)
     }
     val newGeminiProvider = remember { ProviderSetting.Google(name = "Gemini") }
-    val selectedSpeed = remember(voiceSettings.systemSpeechSpeed) {
-        SpeechSpeedOptions.minByOrNull { abs(it - voiceSettings.systemSpeechSpeed) } ?: 1.0
+    val activeSpeechSpeed = activeProfile.clampedSpeed
+    val selectedSpeed = remember(activeSpeechSpeed) {
+        SpeechSpeedOptions.minByOrNull { abs(it - activeSpeechSpeed) } ?: 1.0
     }
     val previewSampleText = stringResource(R.string.voice_settings_preview_sample)
 
@@ -398,7 +402,7 @@ fun SettingTtsPage() {
                         VoiceRowDivider()
                         VoiceValueRow(
                             title = stringResource(R.string.voice_settings_speed_label),
-                            value = formatSpeechSpeed(selectedSpeed),
+                            value = formatSpeechSpeed(activeSpeechSpeed),
                             valueStyle = type.meta,
                             onClick = { activePickerSheet = VoiceOptionSheetKind.SPEECH_SPEED },
                         )
@@ -587,7 +591,7 @@ fun SettingTtsPage() {
                 optionTitleStyle = type.meta,
                 optionSubtitle = { speed -> if (speed == 1.0) normalLabel else null },
                 onSelect = { speed ->
-                    voiceSettingsStore.setSystemSpeechSpeed(speed)
+                    voiceSettingsStore.setActiveSpeechSpeed(speed)
                     activePickerSheet = null
                 },
                 onDismiss = { activePickerSheet = null },
@@ -1383,6 +1387,8 @@ private fun TtsEngineEditorSheet(
     var instructions by remember(initialProfile) { mutableStateOf(initialProfile?.instructions.orEmpty()) }
     var apiKey by remember(initialProfile) { mutableStateOf("") }
     var linkedProviderId by remember(initialProfile) { mutableStateOf(initialProfile?.linkedChatProviderId) }
+    var nameError by remember(initialProfile) { mutableStateOf<String?>(null) }
+    var baseUrlError by remember(initialProfile) { mutableStateOf<String?>(null) }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -1417,14 +1423,35 @@ private fun TtsEngineEditorSheet(
                 options = cloudKinds,
                 selected = kind,
                 onSelected = { next ->
+                    if (next == kind) return@SettingSegmentedChoice
+                    val prev = kind
+                    val wasLinked = linkedProviderId != null
                     kind = next
-                    if (initialProfile == null) {
-                        name = context.getString(next.shortLabelRes())
+                    name = resolveTtsNameAfterProviderSwitch(
+                        currentName = name,
+                        previousDefaultName = context.getString(prev.shortLabelRes()),
+                        nextDefaultName = context.getString(next.shortLabelRes()),
+                    )
+                    val trimmedUrl = baseUrl.trim()
+                    if (trimmedUrl.isEmpty() || trimmedUrl == prev.defaultBaseUrl || wasLinked) {
                         baseUrl = next.defaultBaseUrl
+                    }
+                    val trimmedModel = model.trim()
+                    if (trimmedModel.isEmpty() || trimmedModel == prev.defaultModel || trimmedModel in prev.modelPresets) {
                         model = next.defaultModel
+                    }
+                    val trimmedVoice = voiceId.trim()
+                    if (trimmedVoice.isEmpty() ||
+                        trimmedVoice == prev.defaultVoiceId ||
+                        prev.voicePresets.any { it.first == trimmedVoice }
+                    ) {
                         voiceId = next.defaultVoiceId
+                    }
+                    if (next != TtsProviderKind.OPENAI_COMPATIBLE) {
                         linkedProviderId = null
                     }
+                    nameError = null
+                    baseUrlError = null
                 },
                 label = { item ->
                     Text(
@@ -1438,8 +1465,21 @@ private fun TtsEngineEditorSheet(
 
             OutlinedTextField(
                 value = name,
-                onValueChange = { name = it },
+                onValueChange = {
+                    name = it
+                    if (nameError != null) nameError = null
+                },
                 label = { Text(stringResource(R.string.voice_settings_editor_name)) },
+                isError = nameError != null,
+                supportingText = nameError?.let { msg ->
+                    { Text(text = msg, style = type.secondary, color = colors.red) }
+                },
+                trailingIcon = {
+                    ClearFieldIconButton(visible = name.isNotEmpty()) {
+                        name = ""
+                        nameError = null
+                    }
+                },
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth(),
             )
@@ -1460,7 +1500,11 @@ private fun TtsEngineEditorSheet(
                         ProviderChoiceChip(
                             label = stringResource(R.string.voice_settings_editor_custom),
                             selected = linkedProviderId == null,
-                            onClick = { linkedProviderId = null },
+                            onClick = {
+                                linkedProviderId = null
+                                if (baseUrl.isBlank()) baseUrl = kind.defaultBaseUrl
+                                baseUrlError = null
+                            },
                         )
                         openAIProviders.forEach { prov ->
                             ProviderChoiceChip(
@@ -1469,8 +1513,10 @@ private fun TtsEngineEditorSheet(
                                 onClick = {
                                     linkedProviderId = prov.id
                                     baseUrl = prov.baseUrl
-                                    if (name.isBlank() || name == context.getString(kind.shortLabelRes())) {
+                                    baseUrlError = null
+                                    if (name.isBlank() || name.trim() == context.getString(kind.shortLabelRes())) {
                                         name = prov.name
+                                        nameError = null
                                     }
                                 },
                             )
@@ -1482,8 +1528,26 @@ private fun TtsEngineEditorSheet(
             if (linkedProviderId == null) {
                 OutlinedTextField(
                     value = baseUrl,
-                    onValueChange = { baseUrl = it },
+                    onValueChange = {
+                        baseUrl = it
+                        if (baseUrlError != null) baseUrlError = null
+                    },
                     label = { Text(stringResource(R.string.voice_settings_editor_base_url)) },
+                    placeholder = { Text(kind.defaultBaseUrl, color = colors.faint) },
+                    isError = baseUrlError != null,
+                    supportingText = baseUrlError?.let { msg ->
+                        { Text(text = msg, style = type.secondary, color = colors.red) }
+                    },
+                    trailingIcon = {
+                        ClearFieldIconButton(visible = baseUrl.isNotEmpty()) {
+                            baseUrl = ""
+                            baseUrlError = null
+                        }
+                    },
+                    keyboardOptions = KeyboardOptions(
+                        autoCorrectEnabled = false,
+                        keyboardType = KeyboardType.Uri,
+                    ),
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth(),
                 )
@@ -1501,35 +1565,101 @@ private fun TtsEngineEditorSheet(
                             ),
                         )
                     },
-                    visualTransformation = PasswordVisualTransformation(),
+                    trailingIcon = {
+                        ClearFieldIconButton(visible = apiKey.isNotEmpty()) {
+                            apiKey = ""
+                        }
+                    },
+                    keyboardOptions = KeyboardOptions(
+                        autoCorrectEnabled = false,
+                        keyboardType = KeyboardType.Ascii,
+                    ),
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth(),
                 )
             }
 
-            OutlinedTextField(
-                value = model,
-                onValueChange = { model = it },
-                label = { Text(stringResource(R.string.voice_settings_editor_model)) },
-                placeholder = { Text(kind.defaultModel, color = colors.faint) },
-                singleLine = true,
-                modifier = Modifier.fillMaxWidth(),
-            )
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedTextField(
+                    value = model,
+                    onValueChange = { model = it },
+                    label = { Text(stringResource(R.string.voice_settings_editor_model)) },
+                    placeholder = { Text(kind.defaultModel, color = colors.faint) },
+                    trailingIcon = {
+                        ClearFieldIconButton(visible = model.isNotEmpty()) {
+                            model = ""
+                        }
+                    },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                if (kind.modelPresets.isNotEmpty()) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        kind.modelPresets.forEach { presetModel ->
+                            ProviderChoiceChip(
+                                label = presetModel,
+                                selected = model.trim() == presetModel,
+                                onClick = { model = presetModel },
+                            )
+                        }
+                    }
+                }
+            }
 
-            OutlinedTextField(
-                value = voiceId,
-                onValueChange = { voiceId = it },
-                label = { Text(stringResource(R.string.voice_settings_editor_voice_id)) },
-                placeholder = { Text(kind.defaultVoiceId.substringAfterLast(':'), color = colors.faint) },
-                singleLine = true,
-                modifier = Modifier.fillMaxWidth(),
-            )
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedTextField(
+                    value = voiceId,
+                    onValueChange = { voiceId = it },
+                    label = { Text(stringResource(R.string.voice_settings_editor_voice_id)) },
+                    placeholder = { Text(kind.defaultVoiceId.substringAfterLast(':'), color = colors.faint) },
+                    supportingText = {
+                        Text(
+                            text = stringResource(R.string.voice_settings_editor_voice_id_hint),
+                            style = type.secondary,
+                            color = colors.muted,
+                        )
+                    },
+                    trailingIcon = {
+                        ClearFieldIconButton(visible = voiceId.isNotEmpty()) {
+                            voiceId = ""
+                        }
+                    },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                if (kind.voicePresets.isNotEmpty()) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        kind.voicePresets.forEach { (presetId, presetLabel) ->
+                            ProviderChoiceChip(
+                                label = presetLabel,
+                                selected = voiceId.trim() == presetId,
+                                onClick = { voiceId = presetId },
+                            )
+                        }
+                    }
+                }
+            }
 
             if (kind == TtsProviderKind.MINIMAX) {
                 OutlinedTextField(
                     value = groupId,
                     onValueChange = { groupId = it },
                     label = { Text(stringResource(R.string.voice_settings_editor_group_id)) },
+                    trailingIcon = {
+                        ClearFieldIconButton(visible = groupId.isNotEmpty()) {
+                            groupId = ""
+                        }
+                    },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth(),
                 )
@@ -1539,6 +1669,11 @@ private fun TtsEngineEditorSheet(
                 value = instructions,
                 onValueChange = { instructions = it },
                 label = { Text(stringResource(R.string.voice_settings_editor_style)) },
+                trailingIcon = {
+                    ClearFieldIconButton(visible = instructions.isNotEmpty()) {
+                        instructions = ""
+                    }
+                },
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth(),
             )
@@ -1546,12 +1681,27 @@ private fun TtsEngineEditorSheet(
             Spacer(Modifier.height(4.dp))
             Button(
                 onClick = {
-                    val fallbackName = context.getString(kind.shortLabelRes())
+                    val trimmedName = name.trim()
+                    val trimmedBaseUrl = baseUrl.trim()
+                    val hasNameError = trimmedName.isEmpty()
+                    val hasBaseUrlError = linkedProviderId == null && !CloudTtsClient.isValidBaseUrl(kind, trimmedBaseUrl)
+                    nameError = if (hasNameError) {
+                        context.getString(R.string.voice_settings_editor_error_empty_name)
+                    } else {
+                        null
+                    }
+                    baseUrlError = if (hasBaseUrlError) {
+                        context.getString(R.string.voice_settings_editor_error_invalid_url)
+                    } else {
+                        null
+                    }
+                    if (hasNameError || hasBaseUrlError) return@Button
+
                     val profile = TtsEngineProfile(
                         id = initialProfile?.id ?: UUID.randomUUID().toString(),
-                        name = name.trim().ifEmpty { fallbackName },
+                        name = trimmedName,
                         provider = kind,
-                        baseUrl = baseUrl.trim(),
+                        baseUrl = trimmedBaseUrl,
                         apiKeyRef = initialProfile?.apiKeyRef,
                         linkedChatProviderId = if (kind == TtsProviderKind.OPENAI_COMPATIBLE) linkedProviderId else null,
                         groupId = groupId.trim().takeIf { it.isNotEmpty() },
@@ -1584,6 +1734,26 @@ private fun TtsEngineEditorSheet(
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun ClearFieldIconButton(
+    visible: Boolean,
+    onClick: () -> Unit,
+) {
+    if (!visible) return
+    val colors = workspaceColors()
+    IconButton(
+        onClick = onClick,
+        modifier = Modifier.size(36.dp),
+    ) {
+        Icon(
+            imageVector = Lucide.X,
+            contentDescription = stringResource(R.string.voice_settings_editor_clear_field_cd),
+            modifier = Modifier.size(16.dp),
+            tint = colors.muted,
+        )
     }
 }
 

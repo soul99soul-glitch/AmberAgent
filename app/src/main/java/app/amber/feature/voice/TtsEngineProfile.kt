@@ -423,7 +423,44 @@ data class AndroidVoiceSettings(
     val cloudAsrLinkedProviderId: String? = null,
     val cloudAsrApiKeyRef: String? = null,
     val showLiveTranscriptInCall: Boolean = true,
-)
+) {
+    fun activeTtsProfile(): TtsEngineProfile {
+        if (activeTtsProfileId != TtsEngineProfile.SYSTEM_PROFILE_ID) {
+            profiles.firstOrNull { it.id == activeTtsProfileId }?.let { return it }
+        }
+        return TtsEngineProfile.systemDefault(speed = systemSpeechSpeed)
+    }
+
+    val activeSpeechSpeed: Double
+        get() = activeTtsProfile().clampedSpeed
+
+    fun withActiveSpeechSpeed(speed: Double): AndroidVoiceSettings {
+        val clamped = speed.coerceIn(0.5, 2.0)
+        if (activeTtsProfileId != TtsEngineProfile.SYSTEM_PROFILE_ID &&
+            profiles.any { it.id == activeTtsProfileId }
+        ) {
+            return copy(
+                profiles = profiles.map { profile ->
+                    if (profile.id == activeTtsProfileId) profile.copy(speed = clamped) else profile
+                },
+            )
+        }
+        return copy(systemSpeechSpeed = clamped)
+    }
+}
+
+internal fun resolveTtsNameAfterProviderSwitch(
+    currentName: String,
+    previousDefaultName: String,
+    nextDefaultName: String,
+): String {
+    val trimmed = currentName.trim()
+    return if (trimmed.isEmpty() || trimmed == previousDefaultName.trim()) {
+        nextDefaultName
+    } else {
+        currentName
+    }
+}
 
 /**
  * Pure helper resolving Codex voice accounts & distinguishing official SIWC chat accounts.
@@ -529,13 +566,7 @@ class VoiceSettingsStore(
         _settings.value = next
     }
 
-    fun activeTtsProfile(): TtsEngineProfile {
-        val s = _settings.value
-        if (s.activeTtsProfileId != TtsEngineProfile.SYSTEM_PROFILE_ID) {
-            s.profiles.firstOrNull { it.id == s.activeTtsProfileId }?.let { return it }
-        }
-        return TtsEngineProfile.systemDefault(speed = s.systemSpeechSpeed)
-    }
+    fun activeTtsProfile(): TtsEngineProfile = _settings.value.activeTtsProfile()
 
     fun selectActiveTtsProfile(id: String) {
         update { s ->
@@ -551,13 +582,31 @@ class VoiceSettingsStore(
         update { it.copy(systemSpeechSpeed = speed.coerceIn(0.5, 2.0)) }
     }
 
+    fun setActiveSpeechSpeed(speed: Double) {
+        update { it.withActiveSpeechSpeed(speed) }
+    }
+
     fun upsertTtsProfile(
         profile: TtsEngineProfile,
         apiKey: String?,
         activate: Boolean = false,
         providers: List<ProviderSetting> = emptyList(),
     ): TtsEngineProfile? {
-        var updated = profile
+        val trimmedName = profile.name.trim()
+        if (trimmedName.isEmpty()) return null
+        val trimmedBaseUrl = profile.baseUrl.trim()
+        if (profile.provider != TtsProviderKind.SYSTEM &&
+            profile.linkedChatProviderId == null &&
+            !CloudTtsClient.isValidBaseUrl(profile.provider, trimmedBaseUrl)
+        ) {
+            return null
+        }
+
+        var updated = profile.copy(
+            name = trimmedName,
+            baseUrl = trimmedBaseUrl,
+            speed = profile.clampedSpeed,
+        )
         val descriptor = ttsSecretDescriptor(updated.id)
         if (updated.linkedChatProviderId != null) {
             if (updated.provider != TtsProviderKind.OPENAI_COMPATIBLE ||
