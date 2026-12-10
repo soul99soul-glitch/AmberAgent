@@ -20,6 +20,7 @@ import type {
   VoiceHostAvailability, VoiceHostRoutePlan,
   VoiceCallRecapResult, VoiceCallTranscriptEntry,
   PendingApprovalItem, ApprovalResolveDecision, ApprovalResolveResponse,
+  GeminiLiveServerEvent, GeminiLiveInteractionStatus,
 } from '@amber/chat-domain';
 import {
   newId, nowIso, currentMessages, toText, makeUIMessage, cloneUIMessageWithParts,
@@ -31,6 +32,9 @@ import {
   sharedVoiceCallPromptRegistry,
   CodexRealtimeSignalingClient, buildCodexRealtimeInstructions, buildCodexRealtimeInitialItems,
   localizeCodexRealtimeServerError,
+  GeminiLiveVoiceTransport, GEMINI_LIVE_DELEGATE_TOOL_NAME,
+  buildGeminiLiveInstructions, localizeGeminiLiveError,
+  isRealtimeVoiceEngineMode,
   makeVoiceSettings, formatCallTimelineSummary,
   makeVoiceCallTranscriptMetadata, makeVoiceCallSummaryMetadata, makeVoiceCallSummaryText,
   readVoiceCallMeta, isVoiceCallMessage, buildVoiceCallTranscriptEntriesForCall,
@@ -43,7 +47,7 @@ import {
   resolveVoiceHostRoute, resolveVoiceHostGatewayMeta, voiceHostDisplayName,
   VOICE_RECONNECT_BACKOFF_DELAYS_MS, VoiceReconnectPolicy,
   buildRecentConversationDigestForVoice, buildReconnectTranscriptDigest,
-  extractVoiceCallRecap,
+  generateVoiceCallRecap,
 } from '@amber/chat-domain';
 import type {
   ConversationRunService, ConversationRunSnapshot, ConversationRunHandle,
@@ -57,6 +61,8 @@ import {
   HarmonyCodexRealtimeHttpTransport,
   HarmonyCodexRealtimeWebSocketConnector,
 } from './HarmonyCodexRealtimeAdapters.ets';
+import { HarmonyGeminiLiveCredentialProvider } from './HarmonyGeminiLiveAdapters.ets';
+import { HarmonyPcmAudioEngine } from './HarmonyPcmAudioEngine.ets';
 import { WebRtcAudioBridgeController } from './WebRtcAudioBridge.ets';
 import {
   type VoiceCallKeepAliveOptions, acquireVoiceCallKeepAlive, voiceCallKeepAliveActive,
@@ -92,6 +98,10 @@ export interface VoiceCallHostPorts {
     conversationId: string,
     recap: VoiceCallRecapResult,
   ) => Promise<VoiceCallRecapPersistOutcome>;
+  generateRecapText?: (
+    conversation: Conversation,
+    prompt: string,
+  ) => Promise<string>;
   fetchRemotePendingApprovals?: () => Promise<PendingApprovalItem[]>;
   resolveRemotePendingApproval?: (
     item: PendingApprovalItem,
@@ -114,6 +124,11 @@ interface RealtimeSpokenTurn {
 }
 
 const CODEX_REALTIME_MODEL_ID: string = 'gpt-live-1.1-codex';
+
+const isRealtimeVoiceModelId = (modelId: string | null): boolean =>
+  modelId === CODEX_REALTIME_MODEL_ID
+  || modelId === 'gemini-3.8-live'
+  || modelId === 'gemini-3.8-live-extended-thinking';
 
 @Observed
 export class VoiceCallController {
@@ -143,6 +158,11 @@ export class VoiceCallController {
     httpTransport: new HarmonyCodexRealtimeHttpTransport(),
     webSocketConnector: new HarmonyCodexRealtimeWebSocketConnector(),
   });
+  private readonly geminiLiveTransport: GeminiLiveVoiceTransport = new GeminiLiveVoiceTransport({
+    credentialProvider: new HarmonyGeminiLiveCredentialProvider(),
+    webSocketConnector: new HarmonyCodexRealtimeWebSocketConnector(),
+  });
+  private readonly pcmAudio: HarmonyPcmAudioEngine = new HarmonyPcmAudioEngine();
   private readonly interactionTracker: VoiceInteractionTracker = new VoiceInteractionTracker();
   private readonly milestoneAnnouncer: VoiceMilestoneAnnouncer = new VoiceMilestoneAnnouncer();
   private readonly reconnectPolicy: VoiceReconnectPolicy;
@@ -160,6 +180,8 @@ export class VoiceCallController {
   private reconnectAccumulatedDurationSeconds: number = 0;
   private reconnectHadTranscripts: boolean = false;
   private reconnectRecentDigest: string = '';
+  private reconnectGeminiResumptionHandle: string = '';
+  private geminiInteractionStatus: GeminiLiveInteractionStatus = 'IDLE';
   private settings: VoiceSettings = makeVoiceSettings();
   private keepAliveOwner: VoiceCallKeepAliveOptions | null = null;
   private callEpoch: number = 0;
@@ -253,7 +275,7 @@ export class VoiceCallController {
     }
     const epoch: number = this.callEpoch;
     this.scheduledHangup.request(epoch, this.engineMode);
-    if (this.engineMode === 'codex_realtime' && this.realtimePlaybackFinishedAt > 0) {
+    if (isRealtimeVoiceEngineMode(this.engineMode) && this.realtimePlaybackFinishedAt > 0) {
       this.scheduledHangup.playbackFinished(epoch, Math.max(0, 1000 - (Date.now() - this.realtimePlaybackFinishedAt)));
     } else if (this.engineMode === 'cascaded' && this.activeCascadedRunId.length === 0 && !this.tts.isSpeaking()) {
       this.scheduledHangup.playbackFinished(epoch, 800);
@@ -305,6 +327,7 @@ export class VoiceCallController {
 
     const isReconnect: boolean = this.reconnectVoiceCallId.length > 0 && this.reconnectConversationId === conv.id;
     const savedDigest: string = isReconnect ? this.reconnectRecentDigest : '';
+    const savedGeminiHandle: string = isReconnect ? this.reconnectGeminiResumptionHandle : '';
     if (isReconnect) {
       this.activeVoiceCallId = this.reconnectVoiceCallId;
       this.activeCallStartedAt = this.reconnectStartedAt;
@@ -366,6 +389,8 @@ export class VoiceCallController {
 
     if (targetMode === 'codex_realtime') {
       await this.startSchemeBCall(epoch, conv, isReconnect, savedDigest, isAutoReconnect);
+    } else if (targetMode === 'gemini_live') {
+      await this.startGeminiLiveCall(epoch, conv, isReconnect, savedDigest, savedGeminiHandle, isAutoReconnect);
     } else {
       await this.startCascadedCall(epoch, isAutoReconnect);
     }
@@ -420,6 +445,11 @@ export class VoiceCallController {
     }
     if (this.engineMode === 'codex_realtime') {
       this.webRtcBridge.setMuted(nextMuted);
+    } else if (this.engineMode === 'gemini_live') {
+      this.pcmAudio.setMuted(nextMuted);
+      if (nextMuted) {
+        this.geminiLiveTransport.sendAudioStreamEnd().catch((): void => {});
+      }
     } else if (nextMuted) {
       this.asr.stop();
     } else if (this.callEstablished) {
@@ -528,8 +558,8 @@ export class VoiceCallController {
       started = true;
       this.stateMachine.onAssistantActing('正在由主脑查看图片…');
       this.syncFromStateMachine();
-      if (this.engineMode === 'codex_realtime') {
-        this.signalingClient.sendSessionContextAppend(
+      if (isRealtimeVoiceEngineMode(this.engineMode)) {
+        this.sendRealtimeSessionContext(
           '【系统提示】用户在通话中发来图片，主脑正在查看。请简短回应“收到图片了，我看看”，等主脑结论再口播。',
           'commentary',
         ).catch((): void => {});
@@ -556,9 +586,9 @@ export class VoiceCallController {
       this.stateMachine.settleToListening();
       this.syncFromStateMachine();
 
-      if (this.engineMode === 'codex_realtime') {
+      if (isRealtimeVoiceEngineMode(this.engineMode)) {
         const outcome: string = this.extractDelegationRunOutcome(finalSnapshot);
-        await this.signalingClient.sendSessionContextAppend(outcome).catch((): void => {});
+        await this.sendRealtimeSessionContext(outcome).catch((): void => {});
       } else {
         const summary = buildVoiceDualTrackSummary(this.extractDelegationRunOutcomeRaw(finalSnapshot));
         this.tts.speakMessage(newId(), summary.spokenSummary || '图片分析没有返回文字结论。', {}).catch((): void => {});
@@ -745,9 +775,9 @@ export class VoiceCallController {
     this.stateMachine.setStatusLine(statusLabel, false);
     this.syncFromStateMachine();
 
-    if (this.engineMode === 'codex_realtime') {
+    if (isRealtimeVoiceEngineMode(this.engineMode)) {
       const prompt: string = buildVoiceInteractionPrompt(first);
-      this.signalingClient.sendSessionContextAppend(prompt).catch((err: Error): void => {
+      this.sendRealtimeSessionContext(prompt).catch((err: Error): void => {
         hilog.warn(DOMAIN, TAG, 'inject pending interaction prompt failed: %{public}s', err.message);
       });
     } else {
@@ -772,8 +802,8 @@ export class VoiceCallController {
     if (decision.kind === 'needs_screen_confirmation') {
       this.stateMachine.setStatusLine('高风险操作请直接在屏幕点击确认', false);
       this.syncFromStateMachine();
-      if (this.engineMode === 'codex_realtime') {
-        this.signalingClient.sendSessionContextAppend(
+      if (isRealtimeVoiceEngineMode(this.engineMode)) {
+        this.sendRealtimeSessionContext(
           `【安全提醒】${decision.spokenReply} 请用 1 句简短口语提醒用户查看屏幕确认。`,
         ).catch((): void => {});
       } else {
@@ -809,8 +839,8 @@ export class VoiceCallController {
           const reply: string = res.status === 'already_resolved'
             ? '这条审批已经结束。'
             : decision.spokenReply;
-          if (this.engineMode === 'codex_realtime') {
-            this.signalingClient.sendSessionContextAppend(formatDelegationOutcomeForRealtime(reply)).catch((): void => {});
+          if (isRealtimeVoiceEngineMode(this.engineMode)) {
+            this.sendRealtimeSessionContext(formatDelegationOutcomeForRealtime(reply)).catch((): void => {});
           } else {
             this.tts.speakMessage(newId(), reply, {}).catch((): void => {});
           }
@@ -860,8 +890,8 @@ export class VoiceCallController {
     const outcome: string = failed
       ? '这次确认未能处理，请在屏幕上查看。'
       : this.extractDelegationRunOutcomeRaw(snap) || '收到，已处理你的确认。';
-    if (this.engineMode === 'codex_realtime') {
-      this.signalingClient.sendSessionContextAppend(formatDelegationOutcomeForRealtime(outcome)).catch((): void => {});
+    if (isRealtimeVoiceEngineMode(this.engineMode)) {
+      this.sendRealtimeSessionContext(formatDelegationOutcomeForRealtime(outcome)).catch((): void => {});
     } else if (this.callEpoch === epoch) {
       this.tts.speakMessage(newId(), buildVoiceDualTrackSummary(outcome).spokenSummary, {}).catch((): void => {});
     }
@@ -1011,6 +1041,9 @@ export class VoiceCallController {
     this.scheduledHangup.playbackResumed();
     this.realtimePlaybackFinishedAt = 0;
     this.tts.stop();
+    if (this.engineMode === 'gemini_live') {
+      this.pcmAudio.clearPlaybackQueue();
+    }
     this.cancelActiveCascadedRun();
     this.cancelActiveDelegation(false);
     this.stateMachine.onInterrupted(reasonLine);
@@ -1427,7 +1460,294 @@ export class VoiceCallController {
     }
   }
 
-  // Scheme B main-brain delegation loop:
+  private sendRealtimeSessionContext(
+    text: string,
+    channel: 'speakable' | 'commentary' = 'speakable',
+  ): Promise<void> {
+    if (this.engineMode === 'gemini_live') {
+      return this.geminiLiveTransport.sendContextAppend(text, channel === 'speakable');
+    }
+    return this.signalingClient.sendSessionContextAppend(text, channel);
+  }
+
+  private sendRealtimeDelegationResult(itemId: string, text: string): Promise<void> {
+    if (this.engineMode === 'gemini_live') {
+      return this.geminiLiveTransport.sendToolResponse(itemId, text);
+    }
+    return this.signalingClient.sendDelegationContextAppend(itemId, text);
+  }
+
+  private currentRealtimeModelId(): string | null {
+    if (this.engineMode === 'codex_realtime') return CODEX_REALTIME_MODEL_ID;
+    if (this.engineMode === 'gemini_live') return this.geminiLiveTransport.activeModel();
+    return null;
+  }
+
+  // ===== Gemini Live Realtime Voice (Native @kit.NetworkKit WS + @kit.AudioKit PCM) =====
+
+  private async startGeminiLiveCall(
+    epoch: number,
+    conv: Conversation,
+    isReconnect: boolean,
+    reconnectRecentTranscript: string,
+    resumptionHandle: string,
+    isAutoReconnect: boolean,
+  ): Promise<void> {
+    this.webRtcHostMounted = false;
+    this.geminiInteractionStatus = 'IDLE';
+    this.uiTick++;
+
+    try {
+      this.stateMachine.setStatusLine(
+        isAutoReconnect ? '信号波动，正在恢复 Gemini Live 音频通道…' : '正在初始化实时语音音频通道…',
+        false,
+      );
+      this.syncFromStateMachine();
+
+      const messages: UIMessage[] = currentMessages(conv);
+      const memoriesPromise: Promise<string[]> = this.loadCoreMemoriesSafely(messages);
+
+      await this.pcmAudio.start({
+        onCapturedPcmBase64: (base64: string): void => {
+          if (this.callEpoch !== epoch || this.muted || !this.geminiLiveTransport.isConnected()) return;
+          this.geminiLiveTransport.sendAudioPcmBase64(base64).catch((): void => {});
+        },
+        onPlaybackDrained: (): void => {
+          if (this.callEpoch !== epoch) return;
+          if (this.liveRealtimeTurn === null && this.geminiInteractionStatus !== 'IN_PROGRESS') {
+            this.markGeminiPlaybackFinished(epoch);
+          }
+        },
+      }, this.muted);
+      if (this.callEpoch !== epoch) return;
+      this.acquireCallKeepAlive(epoch);
+
+      this.stateMachine.setStatusLine(
+        isAutoReconnect ? '正在自动重连 Gemini Live…' : '正在连接 Gemini Live 实时语音…',
+        false,
+      );
+      this.syncFromStateMachine();
+
+      const agentName: string = this.ports !== null ? this.ports.agentDisplayName() : 'Amber';
+      const soulMd: string = this.ports !== null ? this.ports.agentSoulMarkdown() : '';
+      const userNickname: string = this.ports !== null && this.ports.userNickname !== undefined
+        ? this.ports.userNickname() : '';
+      const coreMemories: string[] = await memoriesPromise;
+      if (this.callEpoch !== epoch) return;
+
+      const recentContextSummary: string = buildRecentConversationDigestForVoice(messages, agentName);
+      const instructionOptions: BuildCodexRealtimeInstructionsOptions = {
+        userNickname: userNickname,
+        coreMemories: coreMemories,
+        recentContextSummary: recentContextSummary,
+        isReconnect: isReconnect,
+        reconnectRecentTranscript: reconnectRecentTranscript,
+      };
+      const instructions: string = buildGeminiLiveInstructions(agentName, soulMd, instructionOptions);
+      const initialItems: CodexRealtimeInitialItem[] = buildCodexRealtimeInitialItems(messages);
+
+      await this.geminiLiveTransport.connect({
+        model: this.settings.geminiLiveModel,
+        voice: this.settings.geminiLiveVoice,
+        instructions: instructions,
+        initialItems: initialItems,
+        preferredProviderId: this.settings.geminiLiveProviderId,
+        resumptionHandle: resumptionHandle,
+      }, {
+        onEvent: (event: GeminiLiveServerEvent): void => {
+          if (this.callEpoch !== epoch) return;
+          this.handleGeminiLiveEvent(epoch, event);
+        },
+        onDisconnect: (reason: string): void => {
+          if (this.callEpoch !== epoch) return;
+          this.handleTransportDisconnect(epoch, reason);
+        },
+        onSessionResumed: (): void => {
+          if (this.callEpoch !== epoch) return;
+          hilog.info(DOMAIN, TAG, 'Gemini Live session silently rolled over');
+        },
+        onSilentRolloverNotice: (msg: string): void => {
+          if (this.callEpoch !== epoch) return;
+          this.showTransientFallbackNotice(epoch, msg);
+        },
+      });
+      if (this.callEpoch !== epoch) return;
+
+      this.callEstablished = true;
+      this.reconnecting = false;
+      this.reconnectPolicy.resetBackoffOnly();
+      if (isAutoReconnect) {
+        this.pcmAudio.playSoftTone('reconnected');
+        this.showTransientFallbackNotice(epoch, '已自动重连，继续聊吧', 2400);
+      }
+      this.stateMachine.markConnected();
+      this.syncFromStateMachine();
+      this.startDurationClock(epoch);
+      this.startInteractionWatcher(epoch, this.activeConversationId);
+    } catch (err) {
+      const msg: string = err instanceof Error ? err.message : String(err);
+      this.handleTransportDisconnect(epoch, msg);
+    }
+  }
+
+  private markGeminiPlaybackFinished(epoch: number): void {
+    if (this.pcmAudio.hasPendingPlayback() || this.geminiInteractionStatus === 'IN_PROGRESS') return;
+    this.realtimePlaybackFinishedAt = Date.now();
+    this.scheduledHangup.playbackFinished(epoch, 600);
+  }
+
+  private handleGeminiLiveEvent(epoch: number, event: GeminiLiveServerEvent): void {
+    if (event.type === 'session.resumption') {
+      return;
+    }
+
+    if (event.type === 'interrupted') {
+      this.pcmAudio.clearPlaybackQueue();
+      this.scheduledHangup.playbackResumed();
+      this.realtimePlaybackFinishedAt = 0;
+      if (this.liveRealtimeTurn !== null && this.liveRealtimeTurn.role === 'assistant') {
+        const idx: number = this.realtimeTurns.indexOf(this.liveRealtimeTurn);
+        if (idx >= 0) {
+          this.flushRealtimeBuffers(idx);
+          this.realtimeTurns.splice(idx, 1);
+        }
+        this.liveRealtimeTurn = null;
+      }
+      if (!this.isDelegationInFlight) {
+        this.stateMachine.settleToListening();
+        this.syncFromStateMachine();
+      }
+      return;
+    }
+
+    if (event.type === 'audio.chunk') {
+      this.pcmAudio.enqueuePcmBase64(event.dataBase64);
+      this.realtimePlaybackFinishedAt = 0;
+      this.scheduledHangup.playbackResumed();
+      if (this.phase !== 'acting') {
+        this.stateMachine.onAssistantSpeakingStarted();
+        this.syncFromStateMachine();
+      }
+      return;
+    }
+
+    if (event.type === 'input_transcript' || event.type === 'output_transcript') {
+      if (event.text.length === 0) return;
+      const role: 'user' | 'assistant' = event.type === 'input_transcript' ? 'user' : 'assistant';
+      const previous: RealtimeSpokenTurn | null = this.liveRealtimeTurn;
+      // When speaker flips on Gemini Live, finalize the preceding turn so transcripts stay strictly ordered.
+      if (previous !== null && previous.role !== role) {
+        const prevIdx: number = this.realtimeTurns.indexOf(previous);
+        if (prevIdx >= 0) {
+          this.flushRealtimeBuffers(prevIdx);
+          if (previous.role === 'user') {
+            const finalUserText: string = previous.text.trim();
+            if (finalUserText.length > 0) {
+              this.tryHandlePendingInteractionByVoice(epoch, finalUserText, previous.interaction);
+            }
+            this.realtimeUserFinalized = true;
+          }
+          this.realtimeTurns.splice(prevIdx, 1);
+        }
+        this.liveRealtimeTurn = null;
+      }
+      const turn: RealtimeSpokenTurn = this.liveRealtimeTurn?.role === role
+        ? this.liveRealtimeTurn : this.newRealtimeTurn(role);
+      if (role === 'user' && turn.text.length === 0) {
+        turn.interaction = this.promptedInteraction;
+      }
+      turn.text += event.text;
+      this.liveRealtimeTurn = turn;
+      this.clearFallbackNotice();
+      if (role === 'user') {
+        this.realtimePlaybackFinishedAt = 0;
+        this.realtimeUserFinalized = false;
+        this.stateMachine.onUserSpeechPartial(turn.text);
+      } else {
+        const fresh: boolean = previous !== turn;
+        if (fresh) {
+          this.realtimePlaybackFinishedAt = 0;
+          this.scheduledHangup.playbackResumed();
+        }
+        this.stateMachine.onAssistantSpeakingDelta(event.text, fresh);
+      }
+      this.syncFromStateMachine();
+      return;
+    }
+
+    if (event.type === 'turn.complete') {
+      if (this.realtimeTurns.length > 0) {
+        const lastIdx: number = this.realtimeTurns.length - 1;
+        const lastTurn: RealtimeSpokenTurn = this.realtimeTurns[lastIdx];
+        this.flushRealtimeBuffers(lastIdx);
+        this.realtimeTurns.length = 0;
+        this.liveRealtimeTurn = null;
+        if (lastTurn.role === 'user') {
+          this.realtimeUserFinalized = true;
+          const finalUserText: string = lastTurn.text.trim();
+          const handledInteraction: boolean = finalUserText.length > 0
+            && this.tryHandlePendingInteractionByVoice(epoch, finalUserText, lastTurn.interaction);
+          this.stateMachine.onUserTurnSubmitted(lastTurn.text, handledInteraction);
+        } else {
+          this.markGeminiPlaybackFinished(epoch);
+          if (lastTurn.acknowledgement || this.isDelegationInFlight) {
+            this.stateMachine.onDelegationAckCompleted();
+            if (!this.isDelegationInFlight && this.geminiInteractionStatus !== 'IN_PROGRESS') {
+              this.stateMachine.settleToListening();
+            }
+          } else if (this.geminiInteractionStatus !== 'IN_PROGRESS') {
+            this.stateMachine.onAssistantTurnCompleted(lastTurn.text);
+          }
+        }
+      } else if (!this.isDelegationInFlight && this.geminiInteractionStatus !== 'IN_PROGRESS') {
+        this.markGeminiPlaybackFinished(epoch);
+        this.stateMachine.settleToListening();
+      }
+      this.syncFromStateMachine();
+      return;
+    }
+
+    if (event.type === 'interaction.status') {
+      this.geminiInteractionStatus = event.status;
+      return;
+    }
+
+    if (event.type === 'tool.call') {
+      if (this.seenDelegationIds.has(event.callId)) return;
+      const prompt: string = event.prompt.trim();
+      if (event.name !== GEMINI_LIVE_DELEGATE_TOOL_NAME || prompt.length === 0) {
+        this.geminiLiveTransport.sendToolResponse(event.callId, '未收到可执行的委派请求。', event.name)
+          .catch((): void => {});
+        return;
+      }
+      this.seenDelegationIds.add(event.callId);
+      this.clearFallbackNotice();
+      this.executeSchemeBDelegation(epoch, event.callId, prompt).catch((): void => {
+        if (this.callEpoch !== epoch) return;
+        if (this.activeDelegationItemId === event.callId) this.finishActiveDelegation();
+        this.sendRealtimeDelegationResult(event.callId, '主脑暂时无法处理这项任务。').catch((): void => {});
+        hilog.warn(DOMAIN, TAG, 'Gemini Live delegation failed');
+      });
+      return;
+    }
+
+    if (event.type === 'tool.cancel') {
+      if (this.activeDelegationItemId.length > 0 && event.ids.indexOf(this.activeDelegationItemId) >= 0) {
+        this.cancelActiveDelegation(true, true);
+      }
+      return;
+    }
+
+    if (event.type === 'error') {
+      const localized: string = event.message;
+      if (!this.isDelegationInFlight && this.phase === 'thinking') {
+        this.stateMachine.settleToListening();
+      }
+      this.showTransientFallbackNotice(epoch, localized);
+    }
+  }
+
+  // Scheme B / Gemini Live shared main-brain delegation loop:
   // delegation.created -> host routing + mid-flight steer guard + milestone throttling + dual-track return
   private async executeSchemeBDelegation(epoch: number, itemId: string, prompt: string): Promise<void> {
     if (this.ports === null || !this.isShowingConversation(this.activeConversationId)) return;
@@ -1436,7 +1756,7 @@ export class VoiceCallController {
 
     // The finalized transcript owns approval. Only delegation.created steers an in-flight realtime task.
     if (!hangup && (this.promptedInteraction !== null || this.voiceVerdictRunId.length > 0)) {
-      await this.signalingClient.sendDelegationContextAppend(
+      await this.sendRealtimeDelegationResult(
         itemId, '确认或回答由客户端处理，请等待确认操作的结果。',
       ).catch((): void => {});
       return;
@@ -1446,7 +1766,7 @@ export class VoiceCallController {
       const runId: string = this.activeDelegationRunId;
       if (busyDecision.intent === 'cancel' && runId.length > 0) {
         this.cancelActiveDelegation(true, true);
-        await this.signalingClient.sendDelegationContextAppend(
+        await this.sendRealtimeDelegationResult(
           itemId, '已按用户要求取消正在执行的后台任务，请简短确认。',
         ).catch((): void => {});
         return;
@@ -1461,13 +1781,13 @@ export class VoiceCallController {
             this.stateMachine.onAssistantActing('已同步纠偏要求，主脑继续处理…');
             this.syncFromStateMachine();
           }
-          await this.signalingClient.sendDelegationContextAppend(
+          await this.sendRealtimeDelegationResult(
             itemId, '已将用户的新要求实时补充给正在执行的主脑任务，请用 1 句简短自然口语确认，继续等待最终结果。',
           ).catch((): void => {});
           return;
         } catch (_steerErr) {
           if (this.callEpoch !== epoch) return;
-          await this.signalingClient.sendDelegationContextAppend(
+          await this.sendRealtimeDelegationResult(
             itemId, '没能将要求补充到这项任务，请简短请用户再说一次。',
           ).catch((): void => {});
           return;
@@ -1476,7 +1796,7 @@ export class VoiceCallController {
       const busyNotice: string = busyDecision.intent === 'chitchat'
         ? '后台任务仍在处理，请按已知进展自然回应。'
         : '任务还在调度或已经交给远端。请告诉用户可以在任务页查看和管理。';
-      await this.signalingClient.sendDelegationContextAppend(itemId, busyNotice).catch((): void => {});
+      await this.sendRealtimeDelegationResult(itemId, busyNotice).catch((): void => {});
       return;
     }
 
@@ -1503,13 +1823,13 @@ export class VoiceCallController {
         if (this.callEpoch !== epoch || this.activeDelegationItemId !== itemId) return;
         const payload: string = formatDelegationOutcomeForRealtime(remoteOutcome);
         this.finishActiveDelegation();
-        await this.signalingClient.sendDelegationContextAppend(itemId, payload).catch((): void => {});
+        await this.sendRealtimeDelegationResult(itemId, payload).catch((): void => {});
       } catch (remoteErr) {
         if (this.callEpoch !== epoch || this.activeDelegationItemId !== itemId) return;
         const rawMsg: string = remoteErr instanceof Error ? remoteErr.message : String(remoteErr);
         this.finishActiveDelegation();
         this.showTransientFallbackNotice(epoch, `${hostLabel} 调度失败：${rawMsg}`);
-        await this.signalingClient.sendDelegationContextAppend(
+        await this.sendRealtimeDelegationResult(
           itemId, `${hostLabel} 暂时无法响应（${rawMsg}），请简短如实告诉用户。`,
         ).catch((): void => {});
       }
@@ -1568,7 +1888,7 @@ export class VoiceCallController {
           // Capability 3: >= 6s throttled milestone light announcement
           const milestone: string | null = this.milestoneAnnouncer.consider(headline, Date.now());
           if (milestone !== null) {
-            this.signalingClient.sendSessionContextAppend(
+            this.sendRealtimeSessionContext(
               formatMilestoneContextHint(milestone), 'commentary',
             ).catch((): void => {});
           }
@@ -1581,21 +1901,26 @@ export class VoiceCallController {
       const payload: string = this.extractDelegationRunOutcome(terminal, routePlan.fallbackSpokenNotice);
       this.finishActiveDelegation();
       try {
-        await this.signalingClient.sendDelegationContextAppend(itemId, payload);
+        await this.sendRealtimeDelegationResult(itemId, payload);
       } catch (sendErr) {
         if (this.callEpoch === epoch && this.activeDelegationItemId.length === 0) {
           const sendMsg: string = sendErr instanceof Error ? sendErr.message : String(sendErr);
-          this.showTransientFallbackNotice(epoch, localizeCodexRealtimeServerError(null, sendMsg));
+          const localizedSend: string = this.engineMode === 'gemini_live'
+            ? localizeGeminiLiveError(null, sendMsg)
+            : localizeCodexRealtimeServerError(null, sendMsg);
+          this.showTransientFallbackNotice(epoch, localizedSend);
         }
       }
     } catch (err) {
       if (this.callEpoch !== epoch || this.activeDelegationItemId !== itemId) return;
       const rawMsg: string = err instanceof Error ? err.message : String(err);
-      const localizedReason: string = localizeCodexRealtimeServerError(null, rawMsg);
+      const localizedReason: string = this.engineMode === 'gemini_live'
+        ? localizeGeminiLiveError(null, rawMsg)
+        : localizeCodexRealtimeServerError(null, rawMsg);
       const fallbackNote: string = `后台任务未能完成：${localizedReason} 请简短如实告诉用户。`;
       this.finishActiveDelegation();
       this.showTransientFallbackNotice(epoch, localizedReason);
-      await this.signalingClient.sendDelegationContextAppend(itemId, fallbackNote);
+      await this.sendRealtimeDelegationResult(itemId, fallbackNote).catch((): void => {});
     }
   }
 
@@ -1620,7 +1945,7 @@ export class VoiceCallController {
       const startIdx: number = finalSnapshot.historyNodeCount;
       for (let i: number = startIdx; i < nodes.length; i++) {
         const msg: UIMessage = nodeCurrentMessage(nodes[i]);
-        if (msg.role !== 'assistant' || msg.modelId === CODEX_REALTIME_MODEL_ID
+        if (msg.role !== 'assistant' || isRealtimeVoiceModelId(msg.modelId)
           || isLocalProactiveResult(msg) || isVoiceCallMessage(msg)) continue;
         const cleaned: string = stripAssistantBubbleSplitMarkers(toText(msg), false).trim();
         if (cleaned.length > 0) {
@@ -1645,7 +1970,7 @@ export class VoiceCallController {
       const startIdx: number = finalSnapshot.historyNodeCount;
       for (let i: number = startIdx; i < nodes.length; i++) {
         const msg: UIMessage = nodeCurrentMessage(nodes[i]);
-        if (msg.role !== 'assistant' || msg.modelId === CODEX_REALTIME_MODEL_ID
+        if (msg.role !== 'assistant' || isRealtimeVoiceModelId(msg.modelId)
           || isLocalProactiveResult(msg) || isVoiceCallMessage(msg)) continue;
         const cleaned: string = stripAssistantBubbleSplitMarkers(toText(msg), false).trim();
         for (let pIdx: number = 0; pIdx < msg.parts.length; pIdx++) {
@@ -1764,7 +2089,7 @@ export class VoiceCallController {
     }];
     if (callId.length > 0) this.activeCallHadTranscripts = true;
     const message: UIMessage = makeUIMessage(role, parts, {
-      id: existingId || newId(), modelId: role === 'assistant' && this.engineMode === 'codex_realtime' ? CODEX_REALTIME_MODEL_ID : null,
+      id: existingId || newId(), modelId: role === 'assistant' ? this.currentRealtimeModelId() : null,
     });
     this.ports.runService.mutateVoiceTranscript(convId, (latest: Conversation): Conversation => {
       const nodes = latest.messageNodes.slice();
@@ -1857,7 +2182,15 @@ export class VoiceCallController {
     const entries: VoiceCallTranscriptEntry[] =
       buildVoiceCallTranscriptEntriesForCall(currentMessages(conversation), callId);
     const agentName: string = ports.agentDisplayName();
-    const recap: VoiceCallRecapResult = extractVoiceCallRecap(entries, agentName);
+    const generateTextPort: ((prompt: string) => Promise<string>) | undefined =
+      ports.generateRecapText !== undefined
+        ? (prompt: string): Promise<string> => ports.generateRecapText!(conversation, prompt)
+        : undefined;
+    const recap: VoiceCallRecapResult = await generateVoiceCallRecap(entries, {
+      agentDisplayName: agentName,
+      durationSeconds: durationSeconds,
+      generateText: generateTextPort,
+    });
     if (!recap.hasMeaningfulContent || recap.bullets.length === 0) return;
 
     let todosSaved: number = 0;
@@ -1886,6 +2219,7 @@ export class VoiceCallController {
     this.reconnectAccumulatedDurationSeconds = 0;
     this.reconnectHadTranscripts = false;
     this.reconnectRecentDigest = '';
+    this.reconnectGeminiResumptionHandle = '';
   }
 
   // ===== Capability 5: Auto-Reconnect with Soft Tone & Exponential Backoff =====
@@ -1922,6 +2256,7 @@ export class VoiceCallController {
     }
     const agentName: string = this.ports?.agentDisplayName() ?? 'Amber';
     this.reconnectRecentDigest = buildReconnectTranscriptDigest(entries, agentName);
+    this.reconnectGeminiResumptionHandle = this.geminiLiveTransport.latestResumptionHandle();
   }
 
   private handleTransportDisconnect(epoch: number, message: string): void {
@@ -1941,6 +2276,8 @@ export class VoiceCallController {
         this.captureReconnectContext();
         if (mode === 'codex_realtime') {
           this.webRtcBridge.playSoftTone('reconnecting');
+        } else if (mode === 'gemini_live') {
+          this.pcmAudio.playSoftTone('reconnecting');
         }
         const reconnectEpoch: number = ++this.callEpoch;
         this.teardownActiveTransports();
@@ -2058,6 +2395,9 @@ export class VoiceCallController {
     this.webRtcBridge.setOnConnectionLost(null);
     this.webRtcBridge.close();
     this.signalingClient.closeGracefully().catch((): void => {});
+    this.geminiLiveTransport.closeGracefully();
+    this.geminiInteractionStatus = 'IDLE';
+    this.pcmAudio.stop().catch((): void => {});
   }
 
   private clearDurationTimer(): void {

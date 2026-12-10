@@ -249,7 +249,9 @@ export class VoiceCallStateMachine {
       durationSeconds: 0,
       userTranscript: '',
       assistantTranscript: '',
-      statusLine: engineMode === 'codex_realtime' ? '正在建立极速语音通道…' : '正在准备语音通话…',
+      statusLine: engineMode === 'gemini_live'
+        ? '正在连接 Gemini Live 实时语音…'
+        : (engineMode === 'codex_realtime' ? '正在建立极速语音通道…' : '正在准备语音通话…'),
       errorMessage: '',
       fallbackNotice: '',
     };

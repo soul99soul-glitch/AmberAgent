@@ -26,9 +26,13 @@ export interface TtsEngineProfile {
 }
 
 export type VoiceCallInterruptMode = 'auto' | 'headphones_only' | 'push_to_talk';
-export type VoiceCallEngineMode = 'cascaded' | 'codex_realtime';
+export type VoiceCallEngineMode = 'cascaded' | 'codex_realtime' | 'gemini_live';
 export type CodexRealtimeVoice =
   'cove' | 'juniper' | 'maple' | 'spruce' | 'ember' | 'vale' | 'breeze' | 'arbor' | 'sol';
+export type GeminiLiveVoice =
+  'Kore' | 'Puck' | 'Charon' | 'Fenrir' | 'Aoede' | 'Leda' | 'Zephyr' | 'Orus';
+export type GeminiLiveModelId =
+  'gemini-3.8-live' | 'gemini-3.8-live-extended-thinking';
 
 export interface VoiceSettings {
   activeTtsProfileId: string;
@@ -36,6 +40,9 @@ export interface VoiceSettings {
   profiles: TtsEngineProfile[];
   callEngineMode: VoiceCallEngineMode;
   codexRealtimeVoice: CodexRealtimeVoice;
+  geminiLiveVoice: GeminiLiveVoice;
+  geminiLiveModel: GeminiLiveModelId;
+  geminiLiveProviderId: string;
   callInterruptMode: VoiceCallInterruptMode;
   showLiveTranscriptInCall: boolean;
 }
@@ -64,6 +71,20 @@ export const CLOUD_TTS_PROVIDER_KINDS: TtsProviderKind[] = [
 export const CODEX_REALTIME_VOICES: CodexRealtimeVoice[] = [
   'cove', 'juniper', 'maple', 'spruce', 'ember', 'vale', 'breeze', 'arbor', 'sol',
 ];
+
+export const GEMINI_LIVE_VOICES: GeminiLiveVoice[] = [
+  'Kore', 'Puck', 'Charon', 'Fenrir', 'Aoede', 'Leda', 'Zephyr', 'Orus',
+];
+
+export const GEMINI_LIVE_MODELS: GeminiLiveModelId[] = [
+  'gemini-3.8-live', 'gemini-3.8-live-extended-thinking',
+];
+
+export const DEFAULT_GEMINI_LIVE_MODEL: GeminiLiveModelId = 'gemini-3.8-live';
+export const DEFAULT_GEMINI_LIVE_VOICE: GeminiLiveVoice = 'Kore';
+
+export const isRealtimeVoiceEngineMode = (mode: VoiceCallEngineMode): boolean =>
+  mode === 'codex_realtime' || mode === 'gemini_live';
 
 export const clampSpeechSpeed = (speed: number): number => {
   if (!Number.isFinite(speed)) return 1.0;
@@ -157,16 +178,53 @@ export const codexRealtimeVoiceLabel = (voice: CodexRealtimeVoice): string => {
   return 'Cove（沉稳自然）';
 };
 
+export const geminiLiveVoiceLabel = (voice: GeminiLiveVoice): string => {
+  if (voice === 'Puck') return 'Puck（轻快活泼）';
+  if (voice === 'Charon') return 'Charon（沉稳清晰）';
+  if (voice === 'Fenrir') return 'Fenrir（低沉有力）';
+  if (voice === 'Aoede') return 'Aoede（柔和清亮）';
+  if (voice === 'Leda') return 'Leda（温柔自然）';
+  if (voice === 'Zephyr') return 'Zephyr（明快流畅）';
+  if (voice === 'Orus') return 'Orus（稳重干练）';
+  return 'Kore（清晰笃定）';
+};
+
+export const geminiLiveVoiceTrait = (voice: GeminiLiveVoice): string => {
+  if (voice === 'Puck') return '轻快活泼';
+  if (voice === 'Charon') return '沉稳清晰';
+  if (voice === 'Fenrir') return '低沉有力';
+  if (voice === 'Aoede') return '柔和清亮';
+  if (voice === 'Leda') return '温柔自然';
+  if (voice === 'Zephyr') return '明快流畅';
+  if (voice === 'Orus') return '稳重干练';
+  return '清晰笃定';
+};
+
+export const geminiLiveModelTitle = (model: GeminiLiveModelId): string => {
+  if (model === 'gemini-3.8-live-extended-thinking') return '深度思考';
+  return '标准实时';
+};
+
+export const geminiLiveModelDetail = (model: GeminiLiveModelId): string => {
+  if (model === 'gemini-3.8-live-extended-thinking') return '边聊边后台推理，适合复杂问题';
+  return '超低延迟自然口语对话（默认）';
+};
+
 export const voiceCallEngineModeTitle = (mode: VoiceCallEngineMode): string => {
-  if (mode === 'codex_realtime') return '极速语音';
+  if (mode === 'codex_realtime' || mode === 'gemini_live') return '极速语音';
   return '标准语音';
 };
 
 export const voiceCallEngineModeShortBadge = (mode: VoiceCallEngineMode): string => {
-  return mode === 'codex_realtime' ? '极速' : '标准';
+  if (mode === 'gemini_live') return 'Gemini';
+  if (mode === 'codex_realtime') return '极速';
+  return '标准';
 };
 
 export const voiceCallEngineModeDetail = (mode: VoiceCallEngineMode): string => {
+  if (mode === 'gemini_live') {
+    return 'Gemini Live 原生实时对话';
+  }
   if (mode === 'codex_realtime') {
     return '真人感实时对话';
   }
@@ -230,6 +288,12 @@ export const makeVoiceSettings = (patch?: Partial<VoiceSettings>): VoiceSettings
       ? patch.callEngineMode : 'cascaded',
     codexRealtimeVoice: patch !== undefined && patch.codexRealtimeVoice !== undefined
       ? patch.codexRealtimeVoice : 'cove',
+    geminiLiveVoice: patch !== undefined && patch.geminiLiveVoice !== undefined
+      ? patch.geminiLiveVoice : DEFAULT_GEMINI_LIVE_VOICE,
+    geminiLiveModel: patch !== undefined && patch.geminiLiveModel !== undefined
+      ? patch.geminiLiveModel : DEFAULT_GEMINI_LIVE_MODEL,
+    geminiLiveProviderId: patch !== undefined && patch.geminiLiveProviderId !== undefined
+      ? patch.geminiLiveProviderId : '',
     callInterruptMode: patch !== undefined && patch.callInterruptMode !== undefined
       ? patch.callInterruptMode : 'auto',
     showLiveTranscriptInCall: patch !== undefined && patch.showLiveTranscriptInCall !== undefined
@@ -285,6 +349,9 @@ export const upsertVoiceTtsProfile = (
     profiles: nextProfiles,
     callEngineMode: settings.callEngineMode,
     codexRealtimeVoice: settings.codexRealtimeVoice,
+    geminiLiveVoice: settings.geminiLiveVoice,
+    geminiLiveModel: settings.geminiLiveModel,
+    geminiLiveProviderId: settings.geminiLiveProviderId,
     callInterruptMode: settings.callInterruptMode,
     showLiveTranscriptInCall: settings.showLiveTranscriptInCall,
   });
@@ -304,6 +371,9 @@ export const deleteVoiceTtsProfile = (settings: VoiceSettings, profileId: string
     profiles: nextProfiles,
     callEngineMode: settings.callEngineMode,
     codexRealtimeVoice: settings.codexRealtimeVoice,
+    geminiLiveVoice: settings.geminiLiveVoice,
+    geminiLiveModel: settings.geminiLiveModel,
+    geminiLiveProviderId: settings.geminiLiveProviderId,
     callInterruptMode: settings.callInterruptMode,
     showLiveTranscriptInCall: settings.showLiveTranscriptInCall,
   });
@@ -316,10 +386,16 @@ const isInterruptMode = (v: string): boolean =>
   v === 'auto' || v === 'headphones_only' || v === 'push_to_talk';
 
 const isEngineMode = (v: string): boolean =>
-  v === 'cascaded' || v === 'codex_realtime';
+  v === 'cascaded' || v === 'codex_realtime' || v === 'gemini_live';
 
 const isCodexVoice = (v: string): boolean =>
   CODEX_REALTIME_VOICES.indexOf(v as CodexRealtimeVoice) >= 0;
+
+const isGeminiLiveVoice = (v: string): boolean =>
+  GEMINI_LIVE_VOICES.indexOf(v as GeminiLiveVoice) >= 0;
+
+const isGeminiLiveModel = (v: string): boolean =>
+  GEMINI_LIVE_MODELS.indexOf(v as GeminiLiveModelId) >= 0;
 
 export const parseVoiceSettings = (raw: string | null): VoiceSettings => {
   if (raw === null || raw.trim().length === 0) return makeVoiceSettings();
@@ -359,6 +435,12 @@ export const parseVoiceSettings = (raw: string | null): VoiceSettings => {
       ? obj['callEngineMode'] as string : 'cascaded';
     const voiceRaw: string = typeof obj['codexRealtimeVoice'] === 'string'
       ? obj['codexRealtimeVoice'] as string : 'cove';
+    const geminiVoiceRaw: string = typeof obj['geminiLiveVoice'] === 'string'
+      ? obj['geminiLiveVoice'] as string : DEFAULT_GEMINI_LIVE_VOICE;
+    const geminiModelRaw: string = typeof obj['geminiLiveModel'] === 'string'
+      ? obj['geminiLiveModel'] as string : DEFAULT_GEMINI_LIVE_MODEL;
+    const geminiProviderIdRaw: string = typeof obj['geminiLiveProviderId'] === 'string'
+      ? (obj['geminiLiveProviderId'] as string).trim() : '';
     const interruptRaw: string = typeof obj['callInterruptMode'] === 'string'
       ? obj['callInterruptMode'] as string : 'auto';
     const showLive: boolean = typeof obj['showLiveTranscriptInCall'] === 'boolean'
@@ -370,6 +452,11 @@ export const parseVoiceSettings = (raw: string | null): VoiceSettings => {
       profiles: profiles,
       callEngineMode: isEngineMode(engineRaw) ? engineRaw as VoiceCallEngineMode : 'cascaded',
       codexRealtimeVoice: isCodexVoice(voiceRaw) ? voiceRaw as CodexRealtimeVoice : 'cove',
+      geminiLiveVoice: isGeminiLiveVoice(geminiVoiceRaw)
+        ? geminiVoiceRaw as GeminiLiveVoice : DEFAULT_GEMINI_LIVE_VOICE,
+      geminiLiveModel: isGeminiLiveModel(geminiModelRaw)
+        ? geminiModelRaw as GeminiLiveModelId : DEFAULT_GEMINI_LIVE_MODEL,
+      geminiLiveProviderId: geminiProviderIdRaw,
       callInterruptMode: isInterruptMode(interruptRaw) ? interruptRaw as VoiceCallInterruptMode : 'auto',
       showLiveTranscriptInCall: showLive,
     });

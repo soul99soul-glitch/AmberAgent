@@ -240,6 +240,7 @@ import {
   readVoiceHostAvailability,
   dispatchVoiceRemoteHostPrompt,
   persistVoiceCallRecapItems,
+  generateVoiceCallRecapText,
   fetchVoiceRemotePendingApprovals,
   resolveVoiceRemotePendingApproval,
 } from '../platform_impl/voice/VoiceCallHostWiring.ets';
@@ -2324,6 +2325,8 @@ struct ChatPage {
         recap: VoiceCallRecapResult,
       ): Promise<VoiceCallRecapPersistOutcome> =>
         persistVoiceCallRecapItems(getChatKvStore(), conversationId, recap),
+      generateRecapText: (conversation: Conversation, prompt: string): Promise<string> =>
+        generateVoiceCallRecapText(conversation, prompt),
       fetchRemotePendingApprovals: (): Promise<PendingApprovalItem[]> =>
         fetchVoiceRemotePendingApprovals(getChatKvStore()),
       resolveRemotePendingApproval: (

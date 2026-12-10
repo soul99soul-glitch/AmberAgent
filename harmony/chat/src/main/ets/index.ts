@@ -810,7 +810,9 @@ export {
   toChatModel, seedConversationWithPresets,
 } from './chat/context_assembly.ts';
 export {
-  TOOL_IMAGE_KEEP_RECENT, TOOL_IMAGE_PLACEHOLDER_PREFIX, MISSING_TOOL_IMAGE_TEXT,
+  TOOL_IMAGE_KEEP_RECENT, SCREEN_OR_VOICE_TOOL_IMAGE_KEEP_RECENT,
+  TOOL_IMAGE_PLACEHOLDER_PREFIX, MISSING_TOOL_IMAGE_TEXT,
+  isScreenOrVisualControlToolName, resolveToolImageKeepRecent,
   toolImagePlaceholderText, applyToolImageRequestBudget, countToolImageParts,
 } from './chat/tool_image_budget.ts';
 export type {
@@ -1809,9 +1811,12 @@ export {
 export {
   SYSTEM_TTS_PROFILE_ID, VOICE_SETTINGS_KEY, CODEX_VOICE_AUTH_SLOT_ID,
   TTS_PROVIDER_KINDS, CLOUD_TTS_PROVIDER_KINDS, CODEX_REALTIME_VOICES,
+  GEMINI_LIVE_VOICES, GEMINI_LIVE_MODELS, DEFAULT_GEMINI_LIVE_MODEL, DEFAULT_GEMINI_LIVE_VOICE,
+  isRealtimeVoiceEngineMode,
   clampSpeechSpeed, ttsProviderDisplayName, ttsProviderSubtitle,
   ttsProviderDefaultBaseUrl, ttsProviderDefaultModel, ttsProviderModelPresets,
   ttsProviderVoicePresets, ttsProviderDefaultVoiceId, codexRealtimeVoiceLabel,
+  geminiLiveVoiceLabel, geminiLiveVoiceTrait, geminiLiveModelTitle, geminiLiveModelDetail,
   voiceCallEngineModeTitle, voiceCallEngineModeShortBadge, voiceCallEngineModeDetail,
   voiceCallInterruptModeTitle, makeSystemTtsProfile, makeTtsProfile, makeVoiceSettings,
   cloneTtsProfile, resolveActiveTtsProfile, upsertVoiceTtsProfile, deleteVoiceTtsProfile,
@@ -1821,6 +1826,7 @@ export {
 export type {
   TtsProviderKind, TtsVoicePreset, TtsEngineProfile,
   VoiceCallInterruptMode, VoiceCallEngineMode, CodexRealtimeVoice,
+  GeminiLiveVoice, GeminiLiveModelId,
   VoiceSettings, CodexVoiceAccountSummary,
 } from './voice/voice_settings.ts';
 
@@ -1874,6 +1880,25 @@ export type {
   CodexRealtimeWebSocketConnector, CodexRealtimeCredentialProvider,
   CodexRealtimeSignalingClientDeps,
 } from './voice/codex_realtime_protocol.ts';
+
+export {
+  GEMINI_LIVE_DEFAULT_BASE_URL, GEMINI_LIVE_DELEGATE_TOOL_NAME,
+  GEMINI_LIVE_INPUT_AUDIO_MIME, GEMINI_LIVE_INPUT_SAMPLE_RATE,
+  GEMINI_LIVE_OUTPUT_SAMPLE_RATE, GEMINI_LIVE_SETUP_TIMEOUT_MS,
+  GeminiLiveError, GeminiLiveVoiceTransport,
+  buildGeminiLiveWebSocketUrl, buildGeminiLiveWebSocketRequest, normalizeGeminiLiveModelPath,
+  buildGeminiLiveSetupMessage, buildGeminiLiveAudioInputMessage,
+  buildGeminiLiveAudioStreamEndMessage, buildGeminiLiveTextInputMessage,
+  buildGeminiLiveClientContentMessage, buildGeminiLiveToolResponseMessage,
+  buildGeminiLiveInstructions, buildGeminiLiveInitialTurns,
+  parseGeminiLiveServerMessage, localizeGeminiLiveError,
+} from './voice/gemini_live_protocol.ts';
+export type {
+  GeminiLiveErrorCode, GeminiLiveCredentials, GeminiLiveCredentialProvider,
+  GeminiLiveSetupOptions, GeminiLiveClientTurn, GeminiLiveInteractionStatus,
+  GeminiLiveServerEvent, GeminiLiveConnectOptions, GeminiLiveTransportCallbacks,
+  GeminiLiveTransportDeps,
+} from './voice/gemini_live_protocol.ts';
 
 export {
   VOICE_CALL_ID_METADATA_KEY, VOICE_CALL_KIND_METADATA_KEY,
@@ -1974,11 +1999,18 @@ export {
 export type { VoiceReconnectScheduleResult } from './voice/voice_reconnect.ts';
 
 export {
-  VOICE_RECAP_MAX_BULLETS, VOICE_RECAP_MAX_TODOS, VOICE_RECAP_MAX_FACTS,
-  extractVoiceCallRecap, deduplicateVoiceTodos, deduplicateVoiceFacts,
+  VOICE_RECAP_SHORT_MIN_BULLETS, VOICE_RECAP_SHORT_MAX_BULLETS,
+  VOICE_RECAP_LONG_MIN_BULLETS, VOICE_RECAP_LONG_MAX_BULLETS,
+  VOICE_RECAP_MAX_BULLETS, VOICE_RECAP_SINGLE_PASS_MAX_CHARS, VOICE_RECAP_CHUNK_MAX_CHARS,
+  VOICE_RECAP_MAX_TODOS, VOICE_RECAP_MAX_FACTS,
+  resolveVoiceRecapBulletTarget, formatVoiceCallTranscriptForRecap, chunkVoiceCallTranscriptEntries,
+  parseVoiceCallRecapLlmOutput, extractVoiceCallRecap, generateVoiceCallRecap,
+  deduplicateVoiceTodos, deduplicateVoiceFacts,
 } from './voice/voice_call_recap.ts';
 export type {
   VoiceExtractedTodo, VoiceExtractedFact, VoiceCallRecapResult,
+  VoiceRecapBulletTarget, VoiceCallTranscriptChunk, VoiceCallRecapGenerateOptions,
+  ParsedVoiceRecapLlmOutput,
 } from './voice/voice_call_recap.ts';
 
 // ===== Cross-Device Wave 2 (#3 Approve Anywhere / #4 DeviceContext / #5 Todo+Rules Sync / #7 Peek+Handoff) =====
@@ -2132,6 +2164,14 @@ export {
   makeProcessScreenshot, isProcessScreenshot, isToolScreenFileCard, isProcessScreenCard,
   canRefreshScreenCard, collectProcessScreenshots,
 } from './chat/screen_capture.ts';
+export {
+  HEAVY_LIST_APP_TREE_NODE_LIMIT, HEAVY_LIST_APP_TREE_TIMEOUT_MS,
+  ACTION_WAIT_FAST_MS, ACTION_WAIT_MEDIUM_MS, ACTION_WAIT_LAUNCH_MS, ACTION_WAIT_DEFAULT_MS,
+  HEAVY_LIST_APPS, matchHeavyListApp, isRemoteScreenControlToolName,
+  resolveActionSettleWaitMs, enhanceCrossDeviceScreenCallArgs,
+  isExplicitSingleStepScreenInstruction, tryBuildDeterministicScreenShortCircuit,
+} from './chat/screen_fast_path.ts';
+export type { HeavyListAppDescriptor } from './chat/screen_fast_path.ts';
 export type { DeviceCallScreenshot } from './chat/screen_capture.ts';
 export type {
   CrossDeviceOutboundAction, CrossDeviceOutboundScope, CrossDeviceOutboundAuthorization,

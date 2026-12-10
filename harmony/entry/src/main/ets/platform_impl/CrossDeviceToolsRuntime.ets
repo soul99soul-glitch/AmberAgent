@@ -142,6 +142,7 @@ import {
   type SendFileLanOrCloudOutcome,
 } from './CrossDeviceWave2Runtime.ets';
 import { mimeByName, readUriBytes } from './chat/ChatAttachmentIO.ets';
+import { compressRemoteScreenBase64IfLarge, type CompressedScreenImageResult } from './ImageCompress.ets';
 
 export interface DeviceCallOwner {
   conversationId: string;
@@ -1653,7 +1654,8 @@ export const createEntryCrossDeviceTools = (ctx: CrossDeviceToolsContext): Agent
         mime = detail.mimeType;
       }
       if (base64.length === 0 || !mime.startsWith('image/')) return null;
-      return saveBase64MediaToLocalFile(base64, mime, 'image', undefined, ctx.conversationId);
+      const compacted: CompressedScreenImageResult = await compressRemoteScreenBase64IfLarge(base64, mime);
+      return saveBase64MediaToLocalFile(compacted.base64, compacted.mimeType, 'image', undefined, ctx.conversationId);
     },
 
     recordDeviceScreen: async (deviceId: string, seconds: number): Promise<CrossDeviceScreenRecordOutcome> => {

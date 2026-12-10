@@ -56,6 +56,7 @@ import { buildAgentLoopBudgetPrompt, agentLoopShouldHideTools } from './agent_lo
 import { captureSecretToolInput, clearSecretToolInput, clearSecretToolPart } from './tool_input_vault.ts';
 
 import { recoverInterruptedSideEffectTools, withSideEffectStarted } from './tool_safety_net.ts';
+import { tryBuildDeterministicScreenShortCircuit } from './screen_fast_path.ts';
 
 // ===== 环路守护(Android DefaultRunKernel duplicate_tool_call 对齐) =====
 // 签名 = toolName+args JSON;出现次数:1 执行,2 跳过(structured reminder,
@@ -862,6 +863,26 @@ const runToolLoopCore = async (
       conv = mergeSteerMessages(conv, steerMessages);
       await deps.store.save(conv);
       emitSnapshot(conv, deps, ctx);
+    } else if (stepIndex === 0 && !recipeBatch && loop.manualToolCallId === undefined) {
+      const executedResults: UIMessagePartTool[] = executedPairs.map(
+        (pair: ToolBatchResultPair): UIMessagePartTool => pair.result,
+      );
+      const shortCircuitText: string | null = tryBuildDeterministicScreenShortCircuit(
+        currentMessages(conv),
+        executedResults,
+      );
+      if (shortCircuitText !== null && conv.messageNodes.length > 0) {
+        const lastAssistant: UIMessage = nodeCurrentMessage(conv.messageNodes[conv.messageNodes.length - 1]);
+        if (lastAssistant.role === 'assistant') {
+          const updatedParts: UIMessagePart[] = lastAssistant.parts.concat([
+            { type: 'text', text: shortCircuitText, metadata: null },
+          ]);
+          conv = rewriteLastMessage(conv, { ...lastAssistant, parts: updatedParts });
+          await deps.store.save(conv);
+          emitSnapshot(conv, deps, ctx);
+          break;
+        }
+      }
     }
   }
   return conv;

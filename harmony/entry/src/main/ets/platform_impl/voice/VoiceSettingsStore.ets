@@ -3,10 +3,11 @@
 
 import type {
   VoiceSettings, TtsEngineProfile, CodexVoiceAccountSummary,
-  ProviderSetting, ProviderSettingOpenAIVariant, SecretFieldStore,
+  ProviderSetting, ProviderSettingOpenAIVariant, ProviderSettingGoogle, SecretFieldStore,
+  GeminiLiveCredentials,
 } from '@amber/chat-domain';
 import {
-  CODEX_VOICE_AUTH_SLOT_ID, SYSTEM_TTS_PROFILE_ID,
+  CODEX_VOICE_AUTH_SLOT_ID, SYSTEM_TTS_PROFILE_ID, GEMINI_LIVE_DEFAULT_BASE_URL,
   loadVoiceSettings, saveVoiceSettings, makeVoiceSettings, resolveActiveTtsProfile,
   upsertVoiceTtsProfile, deleteVoiceTtsProfile, cloneTtsProfile,
   ttsProviderDefaultBaseUrl, loadProviders, isRedactedSecretPlaceholder,
@@ -19,6 +20,13 @@ export interface OpenAICompatibleProviderOption {
   id: string;
   name: string;
   baseUrl: string;
+  hasApiKey: boolean;
+}
+
+export interface GeminiLiveProviderOption {
+  id: string;
+  name: string;
+  enabled: boolean;
   hasApiKey: boolean;
 }
 
@@ -225,6 +233,76 @@ export const signOutDedicatedCodexVoiceSlot = async (): Promise<void> => {
   await clearCodexTokens(CODEX_VOICE_AUTH_SLOT_ID);
 };
 
+export const listConfiguredGeminiLiveProviders = async (): Promise<GeminiLiveProviderOption[]> => {
+  const providers: ProviderSetting[] | null = await loadProviders(resolveChatKvStore());
+  if (providers === null) return [];
+  const out: GeminiLiveProviderOption[] = [];
+  for (let i: number = 0; i < providers.length; i++) {
+    const p: ProviderSetting = providers[i];
+    if (p.type !== 'google') continue;
+    const g: ProviderSettingGoogle = p as ProviderSettingGoogle;
+    if (g.authMode !== 'api_key' || g.vertexAI) continue;
+    const key: string = g.apiKey.trim();
+    const hasKey: boolean = key.length > 0 && !isRedactedSecretPlaceholder(key);
+    out.push({
+      id: g.id,
+      name: g.name.trim().length > 0 ? g.name.trim() : 'Google Gemini',
+      enabled: g.enabled,
+      hasApiKey: hasKey,
+    });
+  }
+  out.sort((a: GeminiLiveProviderOption, b: GeminiLiveProviderOption): number => {
+    if (a.enabled !== b.enabled) return a.enabled ? -1 : 1;
+    if (a.hasApiKey !== b.hasApiKey) return a.hasApiKey ? -1 : 1;
+    return 0;
+  });
+  return out;
+};
+
+export const resolveConfiguredGeminiLiveCredentials = async (
+  preferredProviderId: string = '',
+): Promise<GeminiLiveCredentials | null> => {
+  const providers: ProviderSetting[] | null = await loadProviders(resolveChatKvStore());
+  if (providers === null) return null;
+  const preferred: string = preferredProviderId.trim().toLowerCase();
+  const candidates: ProviderSettingGoogle[] = [];
+  for (let i: number = 0; i < providers.length; i++) {
+    const p: ProviderSetting = providers[i];
+    if (p.type !== 'google') continue;
+    const g: ProviderSettingGoogle = p as ProviderSettingGoogle;
+    if (g.authMode !== 'api_key' || g.vertexAI) continue;
+    const key: string = g.apiKey.trim();
+    if (key.length === 0 || isRedactedSecretPlaceholder(key)) continue;
+    candidates.push(g);
+  }
+  if (candidates.length === 0) return null;
+  if (preferred.length > 0) {
+    for (let i: number = 0; i < candidates.length; i++) {
+      if (candidates[i].id.toLowerCase() === preferred) {
+        const picked: ProviderSettingGoogle = candidates[i];
+        return {
+          apiKey: picked.apiKey.trim(),
+          baseUrl: picked.baseUrl.trim().length > 0 ? picked.baseUrl.trim() : GEMINI_LIVE_DEFAULT_BASE_URL,
+          providerId: picked.id,
+          providerName: picked.name.trim().length > 0 ? picked.name.trim() : 'Google Gemini',
+        };
+      }
+    }
+    return null;
+  }
+  candidates.sort((a: ProviderSettingGoogle, b: ProviderSettingGoogle): number => {
+    if (a.enabled === b.enabled) return 0;
+    return a.enabled ? -1 : 1;
+  });
+  const first: ProviderSettingGoogle = candidates[0];
+  return {
+    apiKey: first.apiKey.trim(),
+    baseUrl: first.baseUrl.trim().length > 0 ? first.baseUrl.trim() : GEMINI_LIVE_DEFAULT_BASE_URL,
+    providerId: first.id,
+    providerName: first.name.trim().length > 0 ? first.name.trim() : 'Google Gemini',
+  };
+};
+
 export const selectActiveTtsProfileId = async (profileId: string): Promise<VoiceSettings> => {
   const current: VoiceSettings = await readVoiceSettings();
   const exists: boolean = profileId === SYSTEM_TTS_PROFILE_ID
@@ -236,6 +314,9 @@ export const selectActiveTtsProfileId = async (profileId: string): Promise<Voice
     profiles: current.profiles,
     callEngineMode: current.callEngineMode,
     codexRealtimeVoice: current.codexRealtimeVoice,
+    geminiLiveVoice: current.geminiLiveVoice,
+    geminiLiveModel: current.geminiLiveModel,
+    geminiLiveProviderId: current.geminiLiveProviderId,
     callInterruptMode: current.callInterruptMode,
     showLiveTranscriptInCall: current.showLiveTranscriptInCall,
   });

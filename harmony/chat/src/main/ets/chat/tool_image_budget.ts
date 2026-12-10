@@ -17,11 +17,109 @@ import { cloneUIMessageWithParts } from './message.ts';
 import { isMissingBlobImage } from './conversation_blobs.ts';
 
 export const TOOL_IMAGE_KEEP_RECENT: number = 2;
+export const SCREEN_OR_VOICE_TOOL_IMAGE_KEEP_RECENT: number = 1;
 export const TOOL_IMAGE_PLACEHOLDER_PREFIX: string = '[较早的截图已省略';
 export const MISSING_TOOL_IMAGE_TEXT: string = '[截图文件缺失]';
 
-export const toolImagePlaceholderText = (step: number): string =>
-  `${TOOL_IMAGE_PLACEHOLDER_PREFIX}：第 ${step} 步]`;
+export const isScreenOrVisualControlToolName = (toolName: string): boolean => {
+  const clean: string = toolName.trim().toLowerCase();
+  return clean === 'device_call'
+    || clean === 'device_screen_snapshot'
+    || clean === 'screen_screenshot'
+    || clean === 'screen.snapshot'
+    || clean === 'android_virtual_screen_run'
+    || clean === 'android_virtual_screen_screenshot'
+    || clean === 'wm_screenshot'
+    || clean === 'wm_visual_snapshot';
+};
+
+export const toolImagePlaceholderText = (step: number, compactSummary: string = ''): string => {
+  const summary: string = compactSummary.replace(/[\r\n]+/g, ' ').replace(/\s+/g, ' ').trim();
+  if (summary.length === 0) {
+    return `${TOOL_IMAGE_PLACEHOLDER_PREFIX}：第 ${step} 步]`;
+  }
+  const clipped: string = summary.length > 96 ? `${summary.substring(0, 95)}…` : summary;
+  return `${TOOL_IMAGE_PLACEHOLDER_PREFIX}：第 ${step} 步 · ${clipped}]`;
+};
+
+const extractCompactVisualStepSummary = (tool: UIMessagePartTool): string => {
+  const details: string[] = [];
+  if (tool.input.trim().length > 0) {
+    try {
+      const parsed = JSON.parse(tool.input) as Record<string, Object>;
+      if (parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        const remoteTool: string = typeof parsed['tool'] === 'string' ? (parsed['tool'] as string).trim() : '';
+        const action: string = typeof parsed['action'] === 'string' ? (parsed['action'] as string).trim() : '';
+        const task: string = typeof parsed['task'] === 'string' ? (parsed['task'] as string).trim() : '';
+        const stepTitle: string = typeof parsed['stepTitle'] === 'string' ? (parsed['stepTitle'] as string).trim() : '';
+        const url: string = typeof parsed['url'] === 'string' ? (parsed['url'] as string).trim() : '';
+        const argsObj = parsed['arguments'];
+        let nestedTask: string = '';
+        if (argsObj !== null && typeof argsObj === 'object' && !Array.isArray(argsObj)) {
+          const rec = argsObj as Record<string, Object>;
+          const tVal = rec['task'] ?? rec['action'] ?? rec['app'] ?? rec['prompt'];
+          if (typeof tVal === 'string' && tVal.trim().length > 0) nestedTask = tVal.trim();
+        }
+        const label: string = stepTitle || nestedTask || task || action || remoteTool || url;
+        if (label.length > 0) details.push(label);
+      }
+    } catch (_e) {
+      // Ignore non-JSON input
+    }
+  }
+  for (let i: number = 0; i < tool.output.length; i++) {
+    const outPart: UIMessagePart = tool.output[i];
+    if (outPart.type !== 'text') continue;
+    const raw: string = outPart.text.trim();
+    if (raw.length === 0 || raw.startsWith(TOOL_IMAGE_PLACEHOLDER_PREFIX)) continue;
+    try {
+      const parsed = JSON.parse(raw) as Record<string, Object>;
+      if (parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        const resultObj = parsed['result'];
+        let resultSummary: string = '';
+        if (typeof resultObj === 'string' && resultObj.trim().length > 0) {
+          resultSummary = resultObj.trim();
+        } else if (resultObj !== null && typeof resultObj === 'object' && !Array.isArray(resultObj)) {
+          const resRec = resultObj as Record<string, Object>;
+          const s = resRec['summary'] ?? resRec['message'] ?? resRec['text'];
+          if (typeof s === 'string' && s.trim().length > 0) resultSummary = s.trim();
+        }
+        const topSummary = parsed['summary'] ?? parsed['message'] ?? parsed['deviceName'] ?? parsed['title'];
+        const picked: string = resultSummary || (typeof topSummary === 'string' ? topSummary.trim() : '');
+        if (picked.length > 0) {
+          details.push(picked);
+          break;
+        }
+      }
+    } catch (_e) {
+      // Plain text output is already preserved as a sibling text part
+    }
+  }
+  return details.join(' → ');
+};
+
+export const resolveToolImageKeepRecent = (
+  messages: UIMessage[],
+  isVoiceCallActive: boolean = false,
+): number => {
+  if (isVoiceCallActive) return SCREEN_OR_VOICE_TOOL_IMAGE_KEEP_RECENT;
+  let screenImageCount: number = 0;
+  for (let i: number = messages.length - 1; i >= 0; i--) {
+    if (messages[i].role === 'user') break;
+    const parts: UIMessagePart[] = messages[i].parts;
+    for (let j: number = 0; j < parts.length; j++) {
+      const part: UIMessagePart = parts[j];
+      if (part.type !== 'tool') continue;
+      if (!isScreenOrVisualControlToolName(part.toolName)) continue;
+      const scan = scanToolImages(part.output);
+      if (scan.real > 0 || scan.dropped) {
+        screenImageCount += Math.max(1, scan.real);
+        if (screenImageCount >= 2) return SCREEN_OR_VOICE_TOOL_IMAGE_KEEP_RECENT;
+      }
+    }
+  }
+  return TOOL_IMAGE_KEEP_RECENT;
+};
 
 const isPlaceholderText = (part: UIMessagePart): boolean =>
   part.type === 'text' && part.text.startsWith(TOOL_IMAGE_PLACEHOLDER_PREFIX);
@@ -43,42 +141,49 @@ const scanToolImages = (output: UIMessagePart[]): {
   return { real, missing, dropped };
 };
 
-type LocatedKind = 'image' | 'missing' | 'dropped';
-
 interface LocatedToolResult {
   messageIndex: number;
   partIndex: number;
-  kind: LocatedKind;
+  imageCount: number;
   hasMissing: boolean;
 }
 
 const transformToolOutput = (
-  output: UIMessagePart[], placeholder: string | null,
+  output: UIMessagePart[], placeholder: string, keepImages: number,
 ): UIMessagePart[] => {
   let changed: boolean = false;
+  let remaining: number = scanToolImages(output).real;
   const next: UIMessagePart[] = output.map((part: UIMessagePart): UIMessagePart => {
     if (part.type !== 'image') return part;
-    changed = true;
     if (isMissingBlobImage(part)) {
+      changed = true;
       return { type: 'text', text: MISSING_TOOL_IMAGE_TEXT, metadata: null };
     }
-    if (placeholder === null) return part;
+    if (remaining-- <= keepImages) return part;
+    changed = true;
     return { type: 'text', text: placeholder, metadata: null };
   });
   return changed ? next : output;
 };
 
 const budgetToolPart = (
-  tool: UIMessagePartTool, placeholder: string | null, stripMissing: boolean,
+  tool: UIMessagePartTool, step: number, keepImages: number, imageCount: number,
 ): UIMessagePartTool => {
+  const summary: string = keepImages < imageCount ? extractCompactVisualStepSummary(tool) : '';
   const nextOutput: UIMessagePart[] = transformToolOutput(
-    tool.output, stripMissing ? null : placeholder);
+    tool.output, toolImagePlaceholderText(step, summary), keepImages);
   if (nextOutput === tool.output) return tool;
   return {
     type: 'tool', toolCallId: tool.toolCallId, toolName: tool.toolName,
     input: tool.input, output: nextOutput, approvalState: tool.approvalState, metadata: tool.metadata,
   };
 };
+
+interface ToolImageReplacement {
+  step: number;
+  keepImages: number;
+  imageCount: number;
+}
 
 export const applyToolImageRequestBudget = (
   messages: UIMessage[], keepRecent: number = TOOL_IMAGE_KEEP_RECENT,
@@ -91,30 +196,30 @@ export const applyToolImageRequestBudget = (
       if (part.type !== 'tool') continue;
       const scan = scanToolImages(part.output);
       if (scan.real > 0) {
-        located.push({ messageIndex, partIndex, kind: 'image', hasMissing: scan.missing > 0 });
+        located.push({
+          messageIndex, partIndex, imageCount: scan.real, hasMissing: scan.missing > 0,
+        });
       } else if (scan.missing > 0) {
-        located.push({ messageIndex, partIndex, kind: 'missing', hasMissing: true });
+        located.push({
+          messageIndex, partIndex, hasMissing: true, imageCount: 0,
+        });
       } else if (scan.dropped) {
-        located.push({ messageIndex, partIndex, kind: 'dropped', hasMissing: false });
+        located.push({
+          messageIndex, partIndex, hasMissing: false, imageCount: 0,
+        });
       }
     }
   }
-  const imageOrdinals: number[] = [];
-  for (let index: number = 0; index < located.length; index++) {
-    if (located[index].kind === 'image') imageOrdinals.push(index);
-  }
-  const keep: Set<number> = new Set<number>(
-    imageOrdinals.slice(Math.max(imageOrdinals.length - Math.max(keepRecent, 0))));
-  const replacements: Map<string, string | null> = new Map<string, string | null>();
-  for (let index: number = 0; index < located.length; index++) {
+  let remaining: number = Math.max(0, keepRecent);
+  const replacements: Map<string, ToolImageReplacement> = new Map<string, ToolImageReplacement>();
+  for (let index: number = located.length - 1; index >= 0; index--) {
     const entry: LocatedToolResult = located[index];
-    const key: string = `${entry.messageIndex}:${entry.partIndex}`;
-    if (entry.kind === 'image' && !keep.has(index)) {
-      replacements.set(key, toolImagePlaceholderText(index + 1));
-    } else if (entry.kind === 'image' && entry.hasMissing) {
-      replacements.set(key, null);
-    } else if (entry.kind === 'missing') {
-      replacements.set(key, null);
+    const keepImages: number = Math.min(remaining, entry.imageCount);
+    remaining -= keepImages;
+    if (keepImages < entry.imageCount || entry.hasMissing) {
+      replacements.set(`${entry.messageIndex}:${entry.partIndex}`, {
+        step: index + 1, keepImages: keepImages, imageCount: entry.imageCount,
+      });
     }
   }
   if (replacements.size === 0) return messages;
@@ -123,9 +228,10 @@ export const applyToolImageRequestBudget = (
     const parts: UIMessagePart[] = message.parts.map((part: UIMessagePart, partIndex: number): UIMessagePart => {
       if (part.type !== 'tool') return part;
       const key: string = `${messageIndex}:${partIndex}`;
-      if (!replacements.has(key)) return part;
+      const replacement: ToolImageReplacement | undefined = replacements.get(key);
+      if (replacement === undefined) return part;
       changed = true;
-      return budgetToolPart(part, replacements.get(key) ?? null, replacements.get(key) === null);
+      return budgetToolPart(part, replacement.step, replacement.keepImages, replacement.imageCount);
     });
     if (!changed) return message;
     return cloneUIMessageWithParts(message, parts);

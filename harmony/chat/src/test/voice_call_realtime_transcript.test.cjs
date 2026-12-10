@@ -202,7 +202,9 @@ const createVoiceControllerFixture = (opts = {}) => {
     },
     buildRecentConversationDigestForVoice: () => '',
     buildReconnectTranscriptDigest: (entries) => entries.map((e) => `${e.role}:${e.text}`).join('\n'),
-    extractVoiceCallRecap: opts.extractVoiceCallRecap ?? ((entries) => ({
+    isRealtimeVoiceEngineMode: (mode) => mode === 'codex_realtime' || mode === 'gemini_live',
+    GeminiLiveVoiceTransport: class { closeGracefully() {} latestResumptionHandle() { return ''; } },
+    generateVoiceCallRecap: opts.extractVoiceCallRecap ?? ((entries) => ({
       hasMeaningfulContent: entries.length > 0,
       bullets: entries.length > 0 ? [`讨论主题：${entries[0].text}`] : [],
       extractedTodos: [],
@@ -261,6 +263,11 @@ const createVoiceControllerFixture = (opts = {}) => {
       HarmonyCodexRealtimeCredentialProvider: class {},
       HarmonyCodexRealtimeHttpTransport: class {},
       HarmonyCodexRealtimeWebSocketConnector: class {},
+    },
+    './HarmonyGeminiLiveAdapters.ets': { HarmonyGeminiLiveCredentialProvider: class {} },
+    './HarmonyPcmAudioEngine.ets': { HarmonyPcmAudioEngine: class { async stop() {} } },
+    '../CrossDeviceContinuityRuntime.ets': {
+      getCrossDeviceContinuityRuntime: () => ({ recordVoiceCallRecapWhisper() {} }),
     },
     './WebRtcAudioBridge.ets': {
       WebRtcAudioBridgeController: class {

@@ -127,7 +127,9 @@ const readStringArrayField = (meta: JsonObject, key: string): string[] => {
 
 const readEngineModeField = (meta: JsonObject): VoiceCallEngineMode => {
   const raw: string = readStringField(meta, VOICE_CALL_ENGINE_MODE_METADATA_KEY);
-  return raw === 'cascaded' ? 'cascaded' : 'codex_realtime';
+  if (raw === 'cascaded') return 'cascaded';
+  if (raw === 'gemini_live') return 'gemini_live';
+  return 'codex_realtime';
 };
 
 export const makeVoiceCallTranscriptMetadata = (

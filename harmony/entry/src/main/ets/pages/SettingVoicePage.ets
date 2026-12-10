@@ -6,11 +6,14 @@ import { pasteboard } from '@kit.BasicServicesKit';
 import type { common, Want } from '@kit.AbilityKit';
 import type {
   VoiceSettings, TtsEngineProfile, TtsProviderKind, TtsVoicePreset, CodexRealtimeVoice,
+  GeminiLiveVoice, GeminiLiveModelId,
   VoiceCallInterruptMode, CodexVoiceAccountSummary,
 } from '@amber/chat-domain';
 import {
   SYSTEM_TTS_PROFILE_ID, CODEX_VOICE_AUTH_SLOT_ID, CLOUD_TTS_PROVIDER_KINDS,
-  CODEX_REALTIME_VOICES, makeVoiceSettings, makeTtsProfile, cloneTtsProfile,
+  CODEX_REALTIME_VOICES, GEMINI_LIVE_VOICES, GEMINI_LIVE_MODELS, isRealtimeVoiceEngineMode,
+  geminiLiveVoiceTrait, geminiLiveModelTitle, geminiLiveModelDetail,
+  makeVoiceSettings, makeTtsProfile, cloneTtsProfile,
   resolveActiveTtsProfile, clampSpeechSpeed, ttsProviderDisplayName, ttsProviderSubtitle,
   ttsProviderDefaultBaseUrl, ttsProviderDefaultModel, ttsProviderModelPresets,
   ttsProviderVoicePresets, ttsProviderDefaultVoiceId,
@@ -31,9 +34,10 @@ import {
 } from '../design/fonts.ets';
 import {
   readVoiceSettings, writeVoiceSettings, listOpenAICompatibleChatProviders,
+  listConfiguredGeminiLiveProviders,
   saveVoiceTtsProfileWithSecret, removeVoiceTtsProfileWithSecret,
   resolveSignedInCodexVoiceAccount, signOutDedicatedCodexVoiceSlot,
-  type OpenAICompatibleProviderOption,
+  type OpenAICompatibleProviderOption, type GeminiLiveProviderOption,
 } from '../platform_impl/voice/VoiceSettingsStore.ets';
 import { sharedUnifiedTtsEngine } from '../platform_impl/voice/UnifiedStreamingTtsEngine.ets';
 import {
@@ -312,9 +316,14 @@ struct SettingVoicePage {
   @State codexVerificationUrl: string = '';
   @State codexLoginStatus: string = '';
   @State chatProviders: OpenAICompatibleProviderOption[] = [];
+  @State geminiProviders: GeminiLiveProviderOption[] = [];
 
   // Secondary sheet flags (each mounted on a dedicated invisible host node)
+  @State realtimeEngineSheetOpen: boolean = false;
   @State voicePickerOpen: boolean = false;
+  @State geminiVoicePickerOpen: boolean = false;
+  @State geminiModelPickerOpen: boolean = false;
+  @State geminiProviderPickerOpen: boolean = false;
   @State accountSheetOpen: boolean = false;
   @State speedPickerOpen: boolean = false;
   @State interruptPickerOpen: boolean = false;
@@ -364,10 +373,12 @@ struct SettingVoicePage {
     const loadedSettings: VoiceSettings = await readVoiceSettings();
     const account: CodexVoiceAccountSummary | null = await resolveSignedInCodexVoiceAccount();
     const providers: OpenAICompatibleProviderOption[] = await listOpenAICompatibleChatProviders();
+    const geminiList: GeminiLiveProviderOption[] = await listConfiguredGeminiLiveProviders();
     if (!this.pageAlive) return;
     this.settings = loadedSettings;
     this.codexAccount = account;
     this.chatProviders = providers;
+    this.geminiProviders = geminiList;
     this.loaded = true;
   }
 
@@ -385,10 +396,40 @@ struct SettingVoicePage {
       profiles: patch.profiles ?? this.settings.profiles,
       callEngineMode: patch.callEngineMode ?? this.settings.callEngineMode,
       codexRealtimeVoice: patch.codexRealtimeVoice ?? this.settings.codexRealtimeVoice,
+      geminiLiveVoice: patch.geminiLiveVoice ?? this.settings.geminiLiveVoice,
+      geminiLiveModel: patch.geminiLiveModel ?? this.settings.geminiLiveModel,
+      geminiLiveProviderId: patch.geminiLiveProviderId ?? this.settings.geminiLiveProviderId,
       callInterruptMode: patch.callInterruptMode ?? this.settings.callInterruptMode,
       showLiveTranscriptInCall: patch.showLiveTranscriptInCall ?? this.settings.showLiveTranscriptInCall,
     });
     this.persistSettings(next);
+  }
+
+  private realtimeEngineLabel(): string {
+    return this.settings.callEngineMode === 'gemini_live' ? 'Gemini Live' : 'Codex Realtime';
+  }
+
+  private activeGeminiProvider(): GeminiLiveProviderOption | null {
+    const preferred: string = this.settings.geminiLiveProviderId.trim().toLowerCase();
+    if (preferred.length > 0) {
+      for (let i: number = 0; i < this.geminiProviders.length; i++) {
+        if (this.geminiProviders[i].id.toLowerCase() === preferred && this.geminiProviders[i].hasApiKey) {
+          return this.geminiProviders[i];
+        }
+      }
+    }
+    for (let i: number = 0; i < this.geminiProviders.length; i++) {
+      if (this.geminiProviders[i].hasApiKey) {
+        return this.geminiProviders[i];
+      }
+    }
+    return null;
+  }
+
+  private geminiProviderRowValue(): string {
+    const active: GeminiLiveProviderOption | null = this.activeGeminiProvider();
+    if (active === null) return '未配置 Key';
+    return active.name;
   }
 
   private accountRowValue(): string {
@@ -591,11 +632,15 @@ struct SettingVoicePage {
     Column() {
       VoiceRadioRow({
         label: voiceCallEngineModeTitle('codex_realtime'),
-        desc: voiceCallEngineModeDetail('codex_realtime'),
-        selected: this.settings.callEngineMode === 'codex_realtime',
+        desc: this.settings.callEngineMode === 'gemini_live'
+          ? voiceCallEngineModeDetail('gemini_live')
+          : voiceCallEngineModeDetail('codex_realtime'),
+        selected: isRealtimeVoiceEngineMode(this.settings.callEngineMode),
         isLast: false,
         onSelect: (): void => {
-          this.updateSettingsField({ callEngineMode: 'codex_realtime' });
+          if (!isRealtimeVoiceEngineMode(this.settings.callEngineMode)) {
+            this.updateSettingsField({ callEngineMode: 'codex_realtime' });
+          }
         },
       })
 
@@ -603,29 +648,64 @@ struct SettingVoicePage {
         label: voiceCallEngineModeTitle('cascaded'),
         desc: voiceCallEngineModeDetail('cascaded'),
         selected: this.settings.callEngineMode === 'cascaded',
-        isLast: this.settings.callEngineMode !== 'codex_realtime',
+        isLast: !isRealtimeVoiceEngineMode(this.settings.callEngineMode),
         onSelect: (): void => {
           this.updateSettingsField({ callEngineMode: 'cascaded' });
         },
       })
 
-      if (this.settings.callEngineMode === 'codex_realtime') {
+      if (isRealtimeVoiceEngineMode(this.settings.callEngineMode)) {
         VoiceValueRow({
-          label: '音色',
-          valueText: codexVoiceShortName(this.settings.codexRealtimeVoice),
+          label: '极速引擎',
+          valueText: this.realtimeEngineLabel(),
           showChevron: true,
           isLast: false,
-          onRowClick: (): void => { this.voicePickerOpen = true; },
+          onRowClick: (): void => { this.realtimeEngineSheetOpen = true; },
         })
 
-        VoiceValueRow({
-          label: '账号',
-          valueText: this.accountRowValue(),
-          accentValue: this.codexAccount === null,
-          showChevron: true,
-          isLast: true,
-          onRowClick: (): void => { this.accountSheetOpen = true; },
-        })
+        if (this.settings.callEngineMode === 'codex_realtime') {
+          VoiceValueRow({
+            label: '音色',
+            valueText: codexVoiceShortName(this.settings.codexRealtimeVoice),
+            showChevron: true,
+            isLast: false,
+            onRowClick: (): void => { this.voicePickerOpen = true; },
+          })
+
+          VoiceValueRow({
+            label: '账号',
+            valueText: this.accountRowValue(),
+            accentValue: this.codexAccount === null,
+            showChevron: true,
+            isLast: true,
+            onRowClick: (): void => { this.accountSheetOpen = true; },
+          })
+        } else {
+          VoiceValueRow({
+            label: '音色',
+            valueText: this.settings.geminiLiveVoice,
+            showChevron: true,
+            isLast: false,
+            onRowClick: (): void => { this.geminiVoicePickerOpen = true; },
+          })
+
+          VoiceValueRow({
+            label: '对话模式',
+            valueText: geminiLiveModelTitle(this.settings.geminiLiveModel),
+            showChevron: true,
+            isLast: false,
+            onRowClick: (): void => { this.geminiModelPickerOpen = true; },
+          })
+
+          VoiceValueRow({
+            label: '服务商',
+            valueText: this.geminiProviderRowValue(),
+            accentValue: this.activeGeminiProvider() === null,
+            showChevron: true,
+            isLast: true,
+            onRowClick: (): void => { this.geminiProviderPickerOpen = true; },
+          })
+        }
       }
     }
     .width('100%')
@@ -739,6 +819,174 @@ struct SettingVoicePage {
     }
     .width('100%')
     .alignItems(VerticalAlign.Center)
+  }
+
+  @Builder
+  RealtimeEngineListCard(): void {
+    Column() {
+      VoiceRadioRow({
+        label: 'Codex Realtime',
+        desc: '使用 ChatGPT 订阅账号进行实时对话',
+        selected: this.settings.callEngineMode === 'codex_realtime',
+        isLast: false,
+        onSelect: (): void => {
+          this.updateSettingsField({ callEngineMode: 'codex_realtime' });
+          this.realtimeEngineSheetOpen = false;
+        },
+      })
+      VoiceRadioRow({
+        label: 'Gemini Live',
+        desc: '复用已配置的 Gemini 接口，超低延迟原生语音',
+        selected: this.settings.callEngineMode === 'gemini_live',
+        isLast: true,
+        onSelect: (): void => {
+          this.updateSettingsField({ callEngineMode: 'gemini_live' });
+          this.realtimeEngineSheetOpen = false;
+        },
+      })
+    }
+    .width('100%')
+  }
+
+  @Builder
+  RealtimeEnginePickerSheet(): void {
+    Column({ space: 12 }) {
+      this.SheetHeader('选择极速引擎', (): void => { this.realtimeEngineSheetOpen = false; })
+      CardGroup({ radius: 18, stroke: true, content: (): void => { this.RealtimeEngineListCard(); } })
+      Column().height(20)
+    }
+    .width('100%')
+    .padding({ left: GUTTER, right: GUTTER, top: 12, bottom: 16 })
+    .backgroundColor(BG)
+  }
+
+  @Builder
+  GeminiVoiceListCard(): void {
+    Column() {
+      ForEach(GEMINI_LIVE_VOICES, (voice: GeminiLiveVoice, idx: number): void => {
+        VoiceRadioRow({
+          label: voice,
+          desc: geminiLiveVoiceTrait(voice),
+          selected: this.settings.geminiLiveVoice === voice,
+          isLast: idx === GEMINI_LIVE_VOICES.length - 1,
+          onSelect: (): void => {
+            this.updateSettingsField({ geminiLiveVoice: voice });
+            this.geminiVoicePickerOpen = false;
+          },
+        })
+      }, (voice: GeminiLiveVoice): string => `gemini-voice-${voice}-${this.settings.geminiLiveVoice === voice}`)
+    }
+    .width('100%')
+  }
+
+  @Builder
+  GeminiVoicePickerSheet(): void {
+    Column({ space: 12 }) {
+      this.SheetHeader('选择 Gemini 音色', (): void => { this.geminiVoicePickerOpen = false; })
+      Scroll() {
+        Column() {
+          CardGroup({ radius: 18, stroke: true, content: (): void => { this.GeminiVoiceListCard(); } })
+          Column().height(20)
+        }
+        .width('100%')
+      }
+      .align(Alignment.TopStart)
+      .layoutWeight(1)
+    }
+    .width('100%')
+    .height('100%')
+    .padding({ left: GUTTER, right: GUTTER, top: 12, bottom: 12 })
+    .backgroundColor(BG)
+  }
+
+  @Builder
+  GeminiModelListCard(): void {
+    Column() {
+      ForEach(GEMINI_LIVE_MODELS, (model: GeminiLiveModelId, idx: number): void => {
+        VoiceRadioRow({
+          label: geminiLiveModelTitle(model),
+          desc: geminiLiveModelDetail(model),
+          selected: this.settings.geminiLiveModel === model,
+          isLast: idx === GEMINI_LIVE_MODELS.length - 1,
+          onSelect: (): void => {
+            this.updateSettingsField({ geminiLiveModel: model });
+            this.geminiModelPickerOpen = false;
+          },
+        })
+      }, (model: GeminiLiveModelId): string => `gemini-model-${model}-${this.settings.geminiLiveModel === model}`)
+    }
+    .width('100%')
+  }
+
+  @Builder
+  GeminiModelPickerSheet(): void {
+    Column({ space: 12 }) {
+      this.SheetHeader('选择对话模式', (): void => { this.geminiModelPickerOpen = false; })
+      CardGroup({ radius: 18, stroke: true, content: (): void => { this.GeminiModelListCard(); } })
+      Column().height(20)
+    }
+    .width('100%')
+    .padding({ left: GUTTER, right: GUTTER, top: 12, bottom: 16 })
+    .backgroundColor(BG)
+  }
+
+  @Builder
+  GeminiProviderListCard(): void {
+    Column() {
+      if (this.geminiProviders.length === 0) {
+        Column({ space: 6 }) {
+          Text('未找到已配置的 Google Gemini 服务商')
+            .fontSize(15)
+            .fontWeight(FontWeight.Medium)
+            .fontFamily(FONT_SANS_MEDIUM)
+            .fontColor(INK)
+          Text('请先在「设置 › 模型服务商」中添加 Google Gemini 并填入 API Key（支持官方地址与自定义代理），保存后会自动复用。')
+            .fontSize(13)
+            .lineHeight(19)
+            .fontFamily(FONT_SANS_MEDIUM)
+            .fontColor(INK3)
+        }
+        .width('100%')
+        .padding({ left: 16, right: 16, top: 16, bottom: 16 })
+        .alignItems(HorizontalAlign.Start)
+      } else {
+        VoiceRadioRow({
+          label: '自动选择',
+          desc: '优先使用已启用的 Google Gemini 服务商',
+          selected: this.settings.geminiLiveProviderId.length === 0,
+          isLast: this.geminiProviders.length === 0,
+          onSelect: (): void => {
+            this.updateSettingsField({ geminiLiveProviderId: '' });
+            this.geminiProviderPickerOpen = false;
+          },
+        })
+        ForEach(this.geminiProviders, (opt: GeminiLiveProviderOption, idx: number): void => {
+          VoiceRadioRow({
+            label: opt.name,
+            desc: opt.hasApiKey ? '' : '未填写 API Key',
+            selected: this.settings.geminiLiveProviderId === opt.id,
+            isLast: idx === this.geminiProviders.length - 1,
+            onSelect: (): void => {
+              this.updateSettingsField({ geminiLiveProviderId: opt.id });
+              this.geminiProviderPickerOpen = false;
+            },
+          })
+        }, (opt: GeminiLiveProviderOption): string => `gprov-${opt.id}-${this.settings.geminiLiveProviderId === opt.id}-${opt.hasApiKey}`)
+      }
+    }
+    .width('100%')
+  }
+
+  @Builder
+  GeminiProviderPickerSheet(): void {
+    Column({ space: 12 }) {
+      this.SheetHeader('选择 Gemini 服务商', (): void => { this.geminiProviderPickerOpen = false; })
+      CardGroup({ radius: 18, stroke: true, content: (): void => { this.GeminiProviderListCard(); } })
+      Column().height(20)
+    }
+    .width('100%')
+    .padding({ left: GUTTER, right: GUTTER, top: 12, bottom: 16 })
+    .backgroundColor(BG)
   }
 
   @Builder
@@ -1188,6 +1436,54 @@ struct SettingVoicePage {
     Column() {
       ForEach([this.themeEpoch], (_e: number): void => {
         // 独立宿主节点注册各次级面板，互不干扰收起状态
+        Column() {}
+          .width(0)
+          .height(0)
+          .hitTestBehavior(HitTestMode.None)
+          .bindSheet(this.realtimeEngineSheetOpen, this.RealtimeEnginePickerSheet(), {
+            height: SheetSize.FIT_CONTENT,
+            dragBar: true,
+            showClose: false,
+            backgroundColor: BG,
+            onDisappear: (): void => { this.realtimeEngineSheetOpen = false; },
+          })
+
+        Column() {}
+          .width(0)
+          .height(0)
+          .hitTestBehavior(HitTestMode.None)
+          .bindSheet(this.geminiVoicePickerOpen, this.GeminiVoicePickerSheet(), {
+            height: SheetSize.MEDIUM,
+            dragBar: true,
+            showClose: false,
+            backgroundColor: BG,
+            onDisappear: (): void => { this.geminiVoicePickerOpen = false; },
+          })
+
+        Column() {}
+          .width(0)
+          .height(0)
+          .hitTestBehavior(HitTestMode.None)
+          .bindSheet(this.geminiModelPickerOpen, this.GeminiModelPickerSheet(), {
+            height: SheetSize.FIT_CONTENT,
+            dragBar: true,
+            showClose: false,
+            backgroundColor: BG,
+            onDisappear: (): void => { this.geminiModelPickerOpen = false; },
+          })
+
+        Column() {}
+          .width(0)
+          .height(0)
+          .hitTestBehavior(HitTestMode.None)
+          .bindSheet(this.geminiProviderPickerOpen, this.GeminiProviderPickerSheet(), {
+            height: SheetSize.FIT_CONTENT,
+            dragBar: true,
+            showClose: false,
+            backgroundColor: BG,
+            onDisappear: (): void => { this.geminiProviderPickerOpen = false; },
+          })
+
         Column() {}
           .width(0)
           .height(0)

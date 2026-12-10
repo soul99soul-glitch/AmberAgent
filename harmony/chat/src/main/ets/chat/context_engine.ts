@@ -1,5 +1,6 @@
 import type { JevPreparedToolResults } from './jev_context.ts';
-import { applyToolImageRequestBudget } from './tool_image_budget.ts';
+import { applyToolImageRequestBudget, resolveToolImageKeepRecent } from './tool_image_budget.ts';
+import { sharedVoiceCallPromptRegistry } from '../voice/voice_call_state.ts';
 // context_engine.ts — 上下文压缩引擎(执行 + prepareContext 管线 + 存储 Port)
 //
 // Android 基准:
@@ -697,7 +698,11 @@ export const prepareContext = async (
 ): Promise<PreparedContext> => {
   // Estimate and compact the same screenshot-bounded request that will be sent.
   // Durable conversation messages retain every original tool image.
-  const requestMessages: UIMessage[] = applyToolImageRequestBudget(messages);
+  const keepRecent: number = resolveToolImageKeepRecent(
+    messages,
+    sharedVoiceCallPromptRegistry.hasAnyActive(),
+  );
+  const requestMessages: UIMessage[] = applyToolImageRequestBudget(messages, keepRecent);
   const requestConversation: Conversation | null = conversation === null ? null
     : withEffectiveMessages(conversation, requestMessages);
   const keepRecentMessages: number = Math.max(policy.keepRecentTurns * 2, 4);

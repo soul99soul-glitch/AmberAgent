@@ -23,6 +23,7 @@ import type { HandoffKind } from './conversation_handoff.ts';
 import { newId } from './ids.ts';
 import type { DeviceCallScreenshot } from './screen_capture.ts';
 import { makeProcessScreenshot, readDeviceCallScreenshot } from './screen_capture.ts';
+import { enhanceCrossDeviceScreenCallArgs } from './screen_fast_path.ts';
 
 export interface CrossDeviceScreenSnapshotOutcome {
   ok: boolean;
@@ -533,7 +534,8 @@ export const createCrossDeviceTools = (
       if (!isDirectDeviceCapability(toolName)) {
         return [deviceCallErrorPart('unsupported', '给 Mac 发消息或交代事情，请使用跨端发消息。')];
       }
-      const args: JsonObject = readObjectArg(obj, 'arguments');
+      const rawArgs: JsonObject = readObjectArg(obj, 'arguments');
+      const args: JsonObject = enhanceCrossDeviceScreenCallArgs(toolName, rawArgs);
       const orchestrationId: string | null = readStringArg(obj, 'orchestrationId');
       const taskTitle: string | null = readStringArg(obj, 'taskTitle');
       const stepTitleArg: string | null = readStringArg(obj, 'stepTitle');

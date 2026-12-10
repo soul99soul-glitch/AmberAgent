@@ -231,6 +231,57 @@ const encodeSourceToDataUrl = async (source: image.ImageSource, uri: string): Pr
 const isDirectPassthroughMime = (mime: string): boolean =>
   mime === 'image/jpeg' || mime === 'image/png' || mime === 'image/webp' || mime === 'image/gif';
 
+export interface CompressedScreenImageResult {
+  base64: string;
+  mimeType: string;
+}
+
+const REMOTE_SCREEN_COMPRESS_THRESHOLD_BYTES: number = 180 * 1024;
+const REMOTE_SCREEN_JPEG_QUALITY: number = 65;
+
+// Best-effort JPEG compression for large remote screen-control frames (> 180 KB)
+// so multi-step / voice visual context stays fast and lightweight.
+export const compressRemoteScreenBase64IfLarge = async (
+  rawBase64: string,
+  rawMimeType: string,
+): Promise<CompressedScreenImageResult> => {
+  const fallback: CompressedScreenImageResult = { base64: rawBase64, mimeType: rawMimeType };
+  if (rawBase64.length < 240000) return fallback;
+  let source: image.ImageSource | null = null;
+  let pixelMap: image.PixelMap | null = null;
+  let packer: image.ImagePacker | null = null;
+  try {
+    const bytes: Uint8Array = new util.Base64Helper().decodeSync(rawBase64);
+    if (bytes.byteLength <= REMOTE_SCREEN_COMPRESS_THRESHOLD_BYTES) return fallback;
+    const buf: ArrayBuffer = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
+    source = image.createImageSource(buf);
+    // The device reports action coordinates in the source screenshot's pixel space.
+    pixelMap = await source.createPixelMap();
+    packer = image.createImagePacker();
+    const packed: ArrayBuffer = await packer.packToData(pixelMap, {
+      format: 'image/jpeg',
+      quality: REMOTE_SCREEN_JPEG_QUALITY,
+    });
+    if (packed.byteLength === 0 || packed.byteLength >= bytes.byteLength) return fallback;
+    return {
+      base64: toBase64(new Uint8Array(packed)),
+      mimeType: 'image/jpeg',
+    };
+  } catch (_err) {
+    return fallback;
+  } finally {
+    if (packer !== null) {
+      await packer.release().catch((): void => {});
+    }
+    if (pixelMap !== null) {
+      await pixelMap.release().catch((): void => {});
+    }
+    if (source !== null) {
+      await source.release().catch((): void => {});
+    }
+  }
+};
+
 export const compressImageAsDataUrl = async (uri: string, preserveAnimation: boolean = true): Promise<string> => {
   const file: fileIo.File = fileIo.openSync(uri, fileIo.OpenMode.READ_ONLY);
   try {

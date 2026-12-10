@@ -3,6 +3,7 @@
 
 import {
   voiceCallPhaseTitle, voiceCallEngineModeShortBadge, formatCallDuration,
+  isRealtimeVoiceEngineMode,
 } from '@amber/chat-domain';
 import {
   ACCENT, ACCENT_INK, ERROR, ERROR_BG, HOME_GLASS_SHADOW, INK, INK2, INK3,
@@ -114,8 +115,8 @@ export struct VoiceCallTalkBar {
               .backgroundColor(this.accentColorStore)
               .onClick((): void => { this.controller.retryCall().catch((): void => {}); })
 
-            if (this.controller.engineMode === 'codex_realtime') {
-              Text('切回全能模式')
+            if (isRealtimeVoiceEngineMode(this.controller.engineMode)) {
+              Text('切回标准语音')
                 .fontSize(13)
                 .fontWeight(FontWeight.Medium)
                 .fontColor(INK)

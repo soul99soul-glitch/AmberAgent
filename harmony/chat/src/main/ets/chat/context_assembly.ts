@@ -20,8 +20,9 @@ import { makeUIMessage } from './message.ts';
 import type { ChatModel, CustomBody, Modality, ReasoningLevel } from './provider_model.ts';
 import type { ProviderModel } from './provider_settings.ts';
 import type { AgentTool } from './tool.ts';
-import { applyToolImageRequestBudget } from './tool_image_budget.ts';
+import { applyToolImageRequestBudget, resolveToolImageKeepRecent } from './tool_image_budget.ts';
 import { isVoiceCallSummaryMessage } from '../voice/voice_call_record.ts';
+import { sharedVoiceCallPromptRegistry } from '../voice/voice_call_state.ts';
 
 // ===== SystemPromptMarkers.kt =====
 
@@ -98,8 +99,12 @@ export const assembleInternalMessages = (input: AssembleInternalInput): UIMessag
   const contextMessages: UIMessage[] = input.messages.filter(
     (m: UIMessage): boolean => !isVoiceCallSummaryMessage(m),
   );
-  const truncated = applyToolImageRequestBudget(
-    limitContext(contextMessages, input.contextMessageSize));
+  const limitedMessages: UIMessage[] = limitContext(contextMessages, input.contextMessageSize);
+  const keepRecent: number = resolveToolImageKeepRecent(
+    limitedMessages,
+    sharedVoiceCallPromptRegistry.hasAnyActive(),
+  );
+  const truncated = applyToolImageRequestBudget(limitedMessages, keepRecent);
   const out: UIMessage[] = [];
   if (systemParts.length > 0) {
     out.push(makeUIMessage('system', systemParts));

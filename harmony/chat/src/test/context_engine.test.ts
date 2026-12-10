@@ -305,7 +305,7 @@ describe('prepareContext(engine:112-286)', () => {
     });
     assert.deepEqual(prepared.messages.map(message => message.id), messages.map(message => message.id));
     assert.equal(prepared.messages[0], user);
-    assert.equal(countToolImageParts(prepared.messages), 2);
+    assert.equal(countToolImageParts(prepared.messages), 1);
     assert.equal(countToolImageParts(messages), 30, 'request budgeting must not change durable messages');
     assert.equal(summaryCalls, 0);
     assert.ok(!prepared.trace.steps.some(step => step.stage === 'fit' || step.stage === 'compact'));

@@ -10,14 +10,20 @@ import { photoAccessHelper } from '@kit.MediaLibraryKit';
 import type { common } from '@kit.AbilityKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import type {
-  KeyValueStore, MemoryRecord, PersonalTodoItem, PersonalTodoState, UIMessage,
+  Conversation, KeyValueStore, MemoryRecord, MessageChunk, PersonalTodoItem, PersonalTodoState, UIMessage,
   VoiceCallRecapResult, VoiceHostAvailability, VoiceHostTarget,
   PendingApprovalItem, ApprovalResolveDecision, ApprovalResolveResponse,
 } from '@amber/chat-domain';
 import {
   detectRequestedVoiceHost, newId, recallMemoryRecords,
   deduplicateVoiceTodos, deduplicateVoiceFacts, voiceHostDisplayName,
+  makeChatModel, makeTextGenerationParams, makeUserMessage, recapCustomBody, toText,
 } from '@amber/chat-domain';
+import {
+  readTaskModelReference, resolveChatRuntime, resolveTaskModelReference, TASK_TITLE_MODEL_KEY,
+  type ChatProviderChoice, type ChatRuntime,
+} from '../../di/AppContainer.ets';
+import { EntryAbortController } from '../EntryAbortController.ets';
 import {
   fetchDualSlotPendingApprovals,
   resolveCrossDeviceApproval,
@@ -237,6 +243,59 @@ const saveRecapItems = async (
     todosSaved: todosSaved,
     memoriesSaved: memoriesSaved,
   };
+};
+
+export const generateVoiceCallRecapText = async (
+  conversation: Conversation,
+  prompt: string,
+): Promise<string> => {
+  const current: ChatRuntime | null = await resolveChatRuntime(conversation.assistantId);
+  const choice: ChatProviderChoice | null = await resolveTaskModelReference(
+    await readTaskModelReference(TASK_TITLE_MODEL_KEY),
+    current === null ? undefined : current.resolvedChoice,
+  );
+  if (choice === null) throw new Error('未配置可用的纪要模型');
+  const runtime: ChatRuntime | null = current !== null
+    && choice.model.id === current.resolvedChoice.model.id
+    && choice.providerContainerId === current.resolvedChoice.providerContainerId
+    ? current
+    : await resolveChatRuntime(conversation.assistantId, choice.model.id, choice.providerContainerId);
+  if (runtime === null) throw new Error('纪要模型当前不可用');
+  const abort: EntryAbortController = new EntryAbortController();
+  let timer: number = -1;
+  const deadline: Promise<MessageChunk> = new Promise<MessageChunk>(
+    (_resolve: (chunk: MessageChunk) => void, reject: (error: Error) => void): void => {
+      timer = setTimeout((): void => {
+        reject(new Error('语音纪要生成超时'));
+        abort.abort();
+      }, 25000);
+    },
+  );
+  const generation: Promise<MessageChunk> = runtime.api.generateText(
+    [makeUserMessage(prompt)],
+    makeTextGenerationParams({
+      model: makeChatModel({
+        modelId: runtime.params.model.modelId,
+        displayName: runtime.params.model.displayName,
+        abilities: runtime.params.model.abilities,
+        inputModalities: runtime.params.model.inputModalities,
+        outputModalities: runtime.params.model.outputModalities,
+        tools: [],
+      }),
+      temperature: runtime.params.temperature,
+      topP: runtime.params.topP,
+      customBody: recapCustomBody(runtime.params.customBody),
+      tools: [],
+      reasoningLevel: 'off',
+    }),
+    { signal: abort.signal },
+  );
+  try {
+    const chunk: MessageChunk = await Promise.race([generation, deadline]);
+    return chunk.choices.length === 0 ? '' : toText(chunk.choices[0].message);
+  } finally {
+    clearTimeout(timer);
+  }
 };
 
 export const fetchVoiceRemotePendingApprovals = (

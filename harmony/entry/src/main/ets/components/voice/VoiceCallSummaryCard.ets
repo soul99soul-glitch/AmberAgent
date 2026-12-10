@@ -1,5 +1,5 @@
 // VoiceCallSummaryCard.ets — 时间线通话纪要与总结卡片
-// 通话结束后展示时长、轮数、可折叠 2–4 条精炼通话纪要与顺口沉淀标记；点击卡片打开 bindSheet 查看全部原文。
+// 通话结束后展示时长、轮数、可折叠全量通话纪要（短通话 2–4 条 / 长通话 4–8 条）与顺口沉淀标记；点击卡片打开 bindSheet 查看全部原文。
 
 import type { VoiceCallCardModel } from '@amber/chat-domain';
 import { formatCallDuration, voiceCallEngineModeShortBadge } from '@amber/chat-domain';
@@ -144,7 +144,7 @@ export struct VoiceCallSummaryCard {
                     .fontFamily(FONT_SANS)
                     .fontColor(INK2)
                     .lineHeight(18)
-                    .maxLines(2)
+                    .maxLines(3)
                     .textOverflow({ overflow: TextOverflow.Ellipsis })
                     .layoutWeight(1)
                 }
