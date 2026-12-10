@@ -14,7 +14,8 @@ import {
   CODEX_REALTIME_VOICES, GEMINI_LIVE_VOICES, GEMINI_LIVE_MODELS, isRealtimeVoiceEngineMode,
   geminiLiveVoiceTrait, geminiLiveModelTitle, geminiLiveModelDetail,
   makeVoiceSettings, makeTtsProfile, cloneTtsProfile,
-  resolveActiveTtsProfile, clampSpeechSpeed, ttsProviderDisplayName, ttsProviderSubtitle,
+  resolveActiveTtsProfile, activeSpeechSpeed, updateActiveSpeechSpeed,
+  resolveProfileNameOnProviderSwitch, clampSpeechSpeed, ttsProviderDisplayName, ttsProviderSubtitle,
   ttsProviderDefaultBaseUrl, ttsProviderDefaultModel, ttsProviderModelPresets,
   ttsProviderVoicePresets, ttsProviderDefaultVoiceId,
   voiceCallEngineModeTitle, voiceCallEngineModeDetail, voiceCallInterruptModeTitle,
@@ -438,7 +439,7 @@ struct SettingVoicePage {
   }
 
   private isSpeedSelected(target: number): boolean {
-    return Math.abs(this.settings.systemSpeechSpeed - target) < 0.05;
+    return Math.abs(activeSpeechSpeed(this.settings) - target) < 0.05;
   }
 
   private profileRowDesc(profile: TtsEngineProfile): string {
@@ -544,9 +545,10 @@ struct SettingVoicePage {
   // ===== Cloud TTS Profile Editor =====
 
   private applyProviderDefaults(kind: TtsProviderKind): void {
+    const prevProvider: TtsProviderKind = this.draftProvider;
     const draft: TtsEngineProfile = makeTtsProfile(kind, this.draftId.length > 0 ? this.draftId : newId());
     this.draftProvider = draft.provider;
-    this.draftName = draft.name;
+    this.draftName = resolveProfileNameOnProviderSwitch(this.draftName, prevProvider, kind);
     this.draftBaseUrl = draft.baseUrl;
     this.draftLinkedChatProviderId = '';
     this.draftGroupId = '';
@@ -558,10 +560,22 @@ struct SettingVoicePage {
   private openAddProfileEditor(kind: TtsProviderKind): void {
     this.editingExisting = false;
     this.draftId = newId();
+    this.draftName = '';
     this.draftApiKey = '';
     this.draftSpeed = 1.0;
     this.applyProviderDefaults(kind);
     this.editorOpen = true;
+  }
+
+  private openEditProfileById(profileId: string, fallback: TtsEngineProfile): void {
+    let target: TtsEngineProfile = fallback;
+    for (let i: number = 0; i < this.settings.profiles.length; i++) {
+      if (this.settings.profiles[i].id === profileId) {
+        target = this.settings.profiles[i];
+        break;
+      }
+    }
+    this.openEditProfileEditor(target);
   }
 
   private openEditProfileEditor(profile: TtsEngineProfile): void {
@@ -735,14 +749,14 @@ struct SettingVoicePage {
             this.updateSettingsField({ activeTtsProfileId: profile.id });
           },
           onTrailingAction: (): void => {
-            this.openEditProfileEditor(profile);
+            this.openEditProfileById(profile.id, profile);
           },
         })
-      }, (p: TtsEngineProfile): string => `tts-${p.id}-${this.settings.activeTtsProfileId === p.id}-${p.name}-${p.voiceId}`)
+      }, (p: TtsEngineProfile): string => `tts-${p.id}-${this.settings.activeTtsProfileId === p.id}-${p.name}-${p.voiceId}-${p.speed}`)
 
       VoiceValueRow({
         label: '语速',
-        valueText: formatSpeedLabel(this.settings.systemSpeechSpeed),
+        valueText: formatSpeedLabel(activeSpeechSpeed(this.settings)),
         valueMono: true,
         showChevron: true,
         isLast: false,
@@ -1148,7 +1162,7 @@ struct SettingVoicePage {
           selected: this.isSpeedSelected(opt.value),
           isLast: idx === SPEED_OPTIONS.length - 1,
           onSelect: (): void => {
-            this.updateSettingsField({ systemSpeechSpeed: opt.value });
+            this.persistSettings(updateActiveSpeechSpeed(this.settings, opt.value));
             this.speedPickerOpen = false;
           },
         })
@@ -1236,6 +1250,7 @@ struct SettingVoicePage {
             .fontFamily(FONT_SANS_MEDIUM)
             .fontColor(INK3)
           TextInput({ text: this.draftName, placeholder: ttsProviderDisplayName(this.draftProvider) })
+            .cancelButton({ style: CancelButtonStyle.INPUT })
             .backgroundColor(SURFACE2)
             .borderRadius(10)
             .padding(12)
@@ -1288,6 +1303,7 @@ struct SettingVoicePage {
               .fontFamily(FONT_SANS_MEDIUM)
               .fontColor(INK3)
             TextInput({ text: this.draftBaseUrl, placeholder: ttsProviderDefaultBaseUrl(this.draftProvider) })
+              .cancelButton({ style: CancelButtonStyle.INPUT })
               .backgroundColor(SURFACE2)
               .borderRadius(10)
               .padding(12)
@@ -1306,7 +1322,7 @@ struct SettingVoicePage {
               text: this.draftApiKey,
               placeholder: this.editingExisting ? '留空保持不变' : '输入 API Key',
             })
-              .type(InputType.Password)
+              .cancelButton({ style: CancelButtonStyle.INPUT })
               .backgroundColor(SURFACE2)
               .borderRadius(10)
               .padding(12)
@@ -1324,6 +1340,7 @@ struct SettingVoicePage {
               .fontFamily(FONT_SANS_MEDIUM)
               .fontColor(INK3)
             TextInput({ text: this.draftGroupId, placeholder: 'MiniMax GroupId' })
+              .cancelButton({ style: CancelButtonStyle.INPUT })
               .backgroundColor(SURFACE2)
               .borderRadius(10)
               .padding(12)
@@ -1340,6 +1357,7 @@ struct SettingVoicePage {
             .fontFamily(FONT_SANS_MEDIUM)
             .fontColor(INK3)
           TextInput({ text: this.draftModel, placeholder: ttsProviderDefaultModel(this.draftProvider) })
+            .cancelButton({ style: CancelButtonStyle.INPUT })
             .backgroundColor(SURFACE2)
             .borderRadius(10)
             .padding(12)
@@ -1368,6 +1386,7 @@ struct SettingVoicePage {
             .fontFamily(FONT_SANS_MEDIUM)
             .fontColor(INK3)
           TextInput({ text: this.draftVoiceId, placeholder: ttsProviderDefaultVoiceId(this.draftProvider) })
+            .cancelButton({ style: CancelButtonStyle.INPUT })
             .backgroundColor(SURFACE2)
             .borderRadius(10)
             .padding(12)
@@ -1399,6 +1418,7 @@ struct SettingVoicePage {
             text: this.draftInstructions,
             placeholder: this.draftProvider === 'minimax' ? '例如：happy、neutral' : '例如：自然亲切、语速稍慢',
           })
+            .cancelButton({ style: CancelButtonStyle.INPUT })
             .backgroundColor(SURFACE2)
             .borderRadius(10)
             .padding(12)

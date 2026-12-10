@@ -15,6 +15,9 @@ import {
   makeVoiceSettings,
   makeTtsProfile,
   resolveActiveTtsProfile,
+  activeSpeechSpeed,
+  updateActiveSpeechSpeed,
+  resolveProfileNameOnProviderSwitch,
   upsertVoiceTtsProfile,
   deleteVoiceTtsProfile,
   loadVoiceSettings,
@@ -191,6 +194,57 @@ describe('VoiceSettings & CloudTTSProtocol', () => {
     const removed = deleteVoiceTtsProfile(reloaded, 'p_minimax');
     assert.equal(removed.activeTtsProfileId, SYSTEM_TTS_PROFILE_ID);
     assert.equal(removed.profiles.length, 0);
+  });
+
+  it('reads and updates speech speed for the active system or cloud profile', async () => {
+    const kv = makeMemoryKv();
+    const initial = makeVoiceSettings({ systemSpeechSpeed: 1.0 });
+    assert.equal(activeSpeechSpeed(initial), 1.0);
+
+    // System active: updates systemSpeechSpeed
+    const fasterSystem = updateActiveSpeechSpeed(initial, 1.25);
+    assert.equal(fasterSystem.systemSpeechSpeed, 1.25);
+    assert.equal(activeSpeechSpeed(fasterSystem), 1.25);
+    assert.equal(resolveActiveTtsProfile(fasterSystem).speed, 1.25);
+
+    // Cloud active: reads & updates active cloud profile speed without clobbering systemSpeechSpeed
+    const minimax = makeTtsProfile('minimax', 'p_minimax', '赵匡胤 · 河南话');
+    minimax.voiceId = 'zhao_kuangyin_henan_v2';
+    const withMinimax = upsertVoiceTtsProfile(fasterSystem, minimax, true);
+    assert.equal(activeSpeechSpeed(withMinimax), 1.0);
+
+    const fasterCloud = updateActiveSpeechSpeed(withMinimax, 1.5);
+    assert.equal(fasterCloud.systemSpeechSpeed, 1.25);
+    assert.equal(activeSpeechSpeed(fasterCloud), 1.5);
+    assert.equal(resolveActiveTtsProfile(fasterCloud).speed, 1.5);
+
+    await saveVoiceSettings(kv, fasterCloud);
+    const reloaded = await loadVoiceSettings(kv);
+    assert.equal(activeSpeechSpeed(reloaded), 1.5);
+    const req = buildCloudTtsRequest('测试语速', resolveActiveTtsProfile(reloaded), 'sk-mm', 'https://api.minimaxi.com/v1');
+    const body = JSON.parse(req.bodyJson) as Record<string, Object>;
+    const voiceSetting = body['voice_setting'] as Record<string, Object>;
+    assert.equal(voiceSetting['speed'], 1.5);
+    assert.equal(voiceSetting['voice_id'], 'zhao_kuangyin_henan_v2');
+  });
+
+  it('preserves custom profile name when switching providers and updates default or blank names', () => {
+    assert.equal(
+      resolveProfileNameOnProviderSwitch('OpenAI 兼容', 'openai_compatible', 'minimax'),
+      'MiniMax',
+    );
+    assert.equal(
+      resolveProfileNameOnProviderSwitch('', 'openai_compatible', 'minimax'),
+      'MiniMax',
+    );
+    assert.equal(
+      resolveProfileNameOnProviderSwitch('   ', 'minimax', 'cosyvoice'),
+      'CosyVoice',
+    );
+    assert.equal(
+      resolveProfileNameOnProviderSwitch('赵匡胤 · 河南话', 'openai_compatible', 'minimax'),
+      '赵匡胤 · 河南话',
+    );
   });
 
   it('builds OpenAI, MiniMax, and DashScope CosyVoice requests and decodes responses', () => {

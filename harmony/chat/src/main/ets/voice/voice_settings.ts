@@ -327,6 +327,46 @@ export const resolveActiveTtsProfile = (settings: VoiceSettings): TtsEngineProfi
   return makeSystemTtsProfile(settings.systemSpeechSpeed);
 };
 
+export const activeSpeechSpeed = (settings: VoiceSettings): number =>
+  resolveActiveTtsProfile(settings).speed;
+
+export const updateActiveSpeechSpeed = (settings: VoiceSettings, speed: number): VoiceSettings => {
+  const clamped: number = clampSpeechSpeed(speed);
+  if (settings.activeTtsProfileId !== SYSTEM_TTS_PROFILE_ID) {
+    for (let i: number = 0; i < settings.profiles.length; i++) {
+      if (settings.profiles[i].id === settings.activeTtsProfileId) {
+        const updated: TtsEngineProfile = cloneTtsProfile(settings.profiles[i]);
+        updated.speed = clamped;
+        return upsertVoiceTtsProfile(settings, updated, false);
+      }
+    }
+  }
+  return makeVoiceSettings({
+    activeTtsProfileId: settings.activeTtsProfileId,
+    systemSpeechSpeed: clamped,
+    profiles: settings.profiles,
+    callEngineMode: settings.callEngineMode,
+    codexRealtimeVoice: settings.codexRealtimeVoice,
+    geminiLiveVoice: settings.geminiLiveVoice,
+    geminiLiveModel: settings.geminiLiveModel,
+    geminiLiveProviderId: settings.geminiLiveProviderId,
+    callInterruptMode: settings.callInterruptMode,
+    showLiveTranscriptInCall: settings.showLiveTranscriptInCall,
+  });
+};
+
+export const resolveProfileNameOnProviderSwitch = (
+  currentName: string,
+  previousProvider: TtsProviderKind,
+  nextProvider: TtsProviderKind,
+): string => {
+  const trimmed: string = currentName.trim();
+  if (trimmed.length === 0 || trimmed === ttsProviderDisplayName(previousProvider)) {
+    return ttsProviderDisplayName(nextProvider);
+  }
+  return currentName;
+};
+
 export const upsertVoiceTtsProfile = (
   settings: VoiceSettings, profile: TtsEngineProfile, activate: boolean = false,
 ): VoiceSettings => {

@@ -1819,7 +1819,8 @@ export {
   geminiLiveVoiceLabel, geminiLiveVoiceTrait, geminiLiveModelTitle, geminiLiveModelDetail,
   voiceCallEngineModeTitle, voiceCallEngineModeShortBadge, voiceCallEngineModeDetail,
   voiceCallInterruptModeTitle, makeSystemTtsProfile, makeTtsProfile, makeVoiceSettings,
-  cloneTtsProfile, resolveActiveTtsProfile, upsertVoiceTtsProfile, deleteVoiceTtsProfile,
+  cloneTtsProfile, resolveActiveTtsProfile, activeSpeechSpeed, updateActiveSpeechSpeed,
+  resolveProfileNameOnProviderSwitch, upsertVoiceTtsProfile, deleteVoiceTtsProfile,
   parseVoiceSettings, serializeVoiceSettings, loadVoiceSettings, saveVoiceSettings,
   formatCodexVoiceAccountLabel,
 } from './voice/voice_settings.ts';
