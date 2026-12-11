@@ -29,6 +29,7 @@ private const val VOICE_ACTIVITY_LEVEL_THRESHOLD = 0.18f
  */
 internal interface GeminiTranscribeAudioCapture {
     var onCapturedPcmFrame: ((pcmBytes: ByteArray, inputLevel: Float) -> Unit)?
+    var onCaptureFailure: (() -> Unit)?
     val hasHardwareAec: Boolean
 
     fun start()
@@ -40,7 +41,10 @@ internal interface GeminiTranscribeAudioCapture {
  * `VOICE_COMMUNICATION` + [AcousticEchoCanceler] + [NoiseSuppressor] pipeline in 80 ms (2,560 B) frames.
  */
 internal class AndroidGeminiTranscribeAudioCapture : GeminiTranscribeAudioCapture {
+    @Volatile
     override var onCapturedPcmFrame: ((pcmBytes: ByteArray, inputLevel: Float) -> Unit)? = null
+    @Volatile
+    override var onCaptureFailure: (() -> Unit)? = null
 
     @Volatile
     override var hasHardwareAec: Boolean = false
@@ -106,7 +110,11 @@ internal class AndroidGeminiTranscribeAudioCapture : GeminiTranscribeAudioCaptur
                 val read = runCatching {
                     record.read(chunk, filled, chunk.size - filled)
                 }.getOrDefault(-1)
-                if (read <= 0) {
+                if (read < 0) {
+                    if (isActive && running.get()) onCaptureFailure?.invoke()
+                    break
+                }
+                if (read == 0) {
                     delay(20L)
                     continue
                 }
@@ -129,11 +137,11 @@ internal class AndroidGeminiTranscribeAudioCapture : GeminiTranscribeAudioCaptur
         hasHardwareAec = false
         captureScope?.coroutineContext?.get(Job)?.cancel()
         captureScope = null
+        runCatching { audioRecord?.stop() }
         runCatching { aec?.release() }
         aec = null
         runCatching { ns?.release() }
         ns = null
-        runCatching { audioRecord?.stop() }
         runCatching { audioRecord?.release() }
         audioRecord = null
     }
@@ -165,7 +173,7 @@ internal class GeminiTranscribeSpeechRecognizer(
     private val onFallbackToSystemRequested: (String) -> Unit,
     private val onBargeInTriggered: () -> Unit = {},
     private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate),
-    private val nowMillis: () -> Long = { System.currentTimeMillis() },
+    private val nowMillis: () -> Long = { System.nanoTime() / 1_000_000L },
     private val reconnectBackoffMs: List<Long> = GeminiTranscribeProtocol.RECONNECT_BACKOFF_MS,
     private val setupTimeoutMs: Long = GeminiTranscribeProtocol.SETUP_TIMEOUT_MS,
     private val serverFinalMergeWindowMs: Long = GeminiTranscribeProtocol.SERVER_FINAL_MERGE_WINDOW_MS,
@@ -197,7 +205,7 @@ internal class GeminiTranscribeSpeechRecognizer(
         private set
     private var rolloverPending = false
     private var rolloverInProgress = false
-    private var connectedAtMs = 0L
+    private var lastVoiceActivityMs: Long? = null
 
     private var utteranceToken = 0L
     private var committedToken = -1L
@@ -227,11 +235,14 @@ internal class GeminiTranscribeSpeechRecognizer(
                     scope.launch { handleCapturedPcmFrame(pcmBytes, inputLevel) }
                 }
             }
+            audioCapture.onCaptureFailure = {
+                scope.launch { triggerFallbackToSystem(GeminiTranscribeProtocol.NOTICE_CAPTURE_FAILED) }
+            }
             try {
                 audioCapture.start()
             } catch (e: Throwable) {
                 Log.w(TRANSCRIBE_LOG_TAG, "Audio capture start failed: ${e.message}")
-                triggerFallbackToSystem(GeminiTranscribeProtocol.NOTICE_NETWORK_UNSTABLE)
+                triggerFallbackToSystem(GeminiTranscribeProtocol.NOTICE_CAPTURE_FAILED)
                 return@launch
             }
             connectInitial()
@@ -247,8 +258,7 @@ internal class GeminiTranscribeSpeechRecognizer(
             handshakePreRoll.clear()
             onAudioLevelChanged(0f)
             if (hasStreamedAudioSinceEnd && socketReady) {
-                hasStreamedAudioSinceEnd = false
-                activeSocket?.sendText(GeminiTranscribeProtocol.buildAudioStreamEndFrame())
+                finishAudioStream()
             }
             resetUtteranceState()
             maybePerformSilentRollover()
@@ -280,16 +290,8 @@ internal class GeminiTranscribeSpeechRecognizer(
             serverFinalMergeJob = null
 
             val token = utteranceToken
-            val hasOpenSocket = socketReady && activeSocket != null
-            if (!hasOpenSocket) {
-                pendingPttCommit = true
-                commitUtterance(token, emitEmptyForPtt = true)
-                return@launch
-            }
-
             pendingPttCommit = true
-            hasStreamedAudioSinceEnd = false
-            activeSocket?.sendText(GeminiTranscribeProtocol.buildAudioStreamEndFrame())
+            if (socketReady) finishAudioStream()
 
             serverFinalFallbackJob?.cancel()
             serverFinalFallbackJob = scope.launch {
@@ -308,17 +310,18 @@ internal class GeminiTranscribeSpeechRecognizer(
             agentSpeaking = speaking
             this@GeminiTranscribeSpeechRecognizer.allowAutoBargeIn = speaking && allowAutoBargeIn
             if (speaking) {
-                bargeInSpeechStartMs = null
                 if (!wasSpeaking) {
+                    bargeInSpeechStartMs = null
                     bargeInPreRoll.clear()
                     handshakePreRoll.clear()
                     resetUtteranceState()
                     if (hasStreamedAudioSinceEnd && socketReady) {
-                        hasStreamedAudioSinceEnd = false
-                        activeSocket?.sendText(GeminiTranscribeProtocol.buildAudioStreamEndFrame())
+                        finishAudioStream()
                     }
                 }
                 if (!canUseLocalBargeIn()) {
+                    bargeInSpeechStartMs = null
+                    bargeInPreRoll.clear()
                     onAudioLevelChanged(0f)
                 }
                 maybePerformSilentRollover()
@@ -354,6 +357,7 @@ internal class GeminiTranscribeSpeechRecognizer(
         handshakePreRoll.clear()
         bargeInPreRoll.clear()
         audioCapture.onCapturedPcmFrame = null
+        audioCapture.onCaptureFailure = null
         runCatching { audioCapture.stop() }
         val socket = activeSocket
         activeSocket = null
@@ -383,13 +387,13 @@ internal class GeminiTranscribeSpeechRecognizer(
             if (inputLevel >= BARGE_IN_LEVEL_THRESHOLD) {
                 val startMs = bargeInSpeechStartMs
                 if (startMs == null) {
-                    bargeInSpeechStartMs = now
+                    bargeInSpeechStartMs = now - GeminiTranscribeProtocol.CHUNK_DURATION_MS
                 } else if (now - startMs >= VoiceBargeInPolicy.SUSTAINED_SPEECH_MS) {
                     bargeInSpeechStartMs = null
                     agentSpeaking = false
                     allowAutoBargeIn = false
-                    onBargeInTriggered()
                     val preRollFrames = bargeInPreRoll.drain()
+                    onBargeInTriggered()
                     for (frame in preRollFrames) {
                         sendOrBufferAudioChunk(frame)
                     }
@@ -406,12 +410,23 @@ internal class GeminiTranscribeSpeechRecognizer(
         }
 
         onAudioLevelChanged(inputLevel)
-        // If user resumes speaking during the 250 ms post-final merge window, extend the utterance.
-        if (serverFinalMergeJob?.isActive == true && inputLevel >= VOICE_ACTIVITY_LEVEL_THRESHOLD) {
-            serverFinalMergeJob?.cancel()
-            serverFinalMergeJob = null
+        if (awaitingServerFinal) return
+        if (inputLevel >= VOICE_ACTIVITY_LEVEL_THRESHOLD) {
+            lastVoiceActivityMs = nowMillis()
+            val live = GeminiTranscribeProtocol.joinTranscriptParts(accumulatedFinal, currentInterim)
+            if (live.isNotEmpty() && !isPushToTalkMode()) {
+                serverFinalMergeJob?.cancel()
+                serverFinalMergeJob = null
+                scheduleClientSilenceEndpoint(live)
+            }
         }
+        maybePerformSilentRollover()
         sendOrBufferAudioChunk(pcmBytes)
+    }
+
+    private fun finishAudioStream() {
+        hasStreamedAudioSinceEnd = false
+        activeSocket?.sendText(GeminiTranscribeProtocol.buildAudioStreamEndFrame())
     }
 
     private fun sendOrBufferAudioChunk(chunk: ByteArray) {
@@ -426,7 +441,7 @@ internal class GeminiTranscribeSpeechRecognizer(
     }
 
     private fun flushHandshakePreRoll() {
-        if (stopped || paused || agentSpeaking || !socketReady || rolloverInProgress) {
+        if (stopped || (paused && !pendingPttCommit) || agentSpeaking) {
             handshakePreRoll.clear()
             return
         }
@@ -436,6 +451,7 @@ internal class GeminiTranscribeSpeechRecognizer(
             socket.sendText(GeminiTranscribeProtocol.buildRealtimeAudioFrame(frame))
             hasStreamedAudioSinceEnd = true
         }
+        if (pendingPttCommit) finishAudioStream()
     }
 
     private fun connectInitial() {
@@ -452,10 +468,14 @@ internal class GeminiTranscribeSpeechRecognizer(
         }
     }
 
-    private suspend fun openAndHandshakeSocket(resumptionHandle: String?): GeminiLiveWebSocketSession {
+    private suspend fun openAndHandshakeSocket(resumptionHandle: String?) {
         val socketId = ++activeSocketId
+        val previousSocket = activeSocket
+        activeSocket = null
+        socketReady = false
+        hasStreamedAudioSinceEnd = false
+        previousSocket?.close(1000, "rollover")
         val ready = CompletableDeferred<Unit>()
-        var openedSession: GeminiLiveWebSocketSession? = null
 
         val session = webSocketConnector.connect(
             url = wsUrl,
@@ -487,16 +507,12 @@ internal class GeminiTranscribeSpeechRecognizer(
                 }
             },
         )
-        openedSession = session
-
         if (stopped || socketId != activeSocketId) {
             session.close(1000, "superseded")
             throw CancellationException("Transcribe socket superseded")
         }
 
-        val previousSocket = activeSocket
         activeSocket = session
-        socketReady = false
         try {
             val setupJson = GeminiTranscribeProtocol.buildSetupFrame(
                 customVocabulary = customVocabulary,
@@ -518,18 +534,16 @@ internal class GeminiTranscribeSpeechRecognizer(
             }
             socketReady = true
             hasConnectedOnce = true
-            connectedAtMs = nowMillis()
             rolloverPending = false
-            previousSocket?.close(1000, "rollover")
             scheduleRolloverWatcher(socketId)
             flushHandshakePreRoll()
-            return session
         } catch (e: Throwable) {
-            if (activeSocket === openedSession) {
+            if (activeSocket === session) {
+                activeSocketId += 1L
                 activeSocket = null
                 socketReady = false
             }
-            openedSession.close(1000, "handshake_failed")
+            session.close(1000, "handshake_failed")
             throw e
         }
     }
@@ -547,7 +561,10 @@ internal class GeminiTranscribeSpeechRecognizer(
     }
 
     private fun isCurrentlySpeaking(): Boolean =
-        currentInterim.isNotEmpty() || accumulatedFinal.isNotEmpty() || awaitingServerFinal || pendingPttCommit
+        currentInterim.isNotEmpty() || accumulatedFinal.isNotEmpty() || awaitingServerFinal || pendingPttCommit ||
+            (!paused && (isPushToTalkMode() || lastVoiceActivityMs?.let {
+                nowMillis() - it < serverFinalMergeWindowMs
+            } == true))
 
     private fun maybePerformSilentRollover() {
         if (stopped || fallbackTriggered || rolloverInProgress || !rolloverPending) return
@@ -558,35 +575,11 @@ internal class GeminiTranscribeSpeechRecognizer(
         rolloverJob?.cancel()
         rolloverJob = scope.launch {
             try {
-                val handle = latestResumptionHandle
-                val swapped = try {
-                    openAndHandshakeSocket(resumptionHandle = handle)
-                    true
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: Throwable) {
-                    if (!handle.isNullOrBlank()) {
-                        latestResumptionHandle = null
-                        try {
-                            openAndHandshakeSocket(resumptionHandle = null)
-                            true
-                        } catch (fallbackErr: CancellationException) {
-                            throw fallbackErr
-                        } catch (fallbackErr: Throwable) {
-                            rolloverInProgress = false
-                            handleConnectionFailure(fallbackErr)
-                            false
-                        }
-                    } else {
-                        rolloverInProgress = false
-                        handleConnectionFailure(e)
-                        false
-                    }
-                }
-                if (swapped) {
-                    rolloverInProgress = false
-                    flushHandshakePreRoll()
-                }
+                openWithResumption()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                handleConnectionFailure(e)
             } finally {
                 rolloverInProgress = false
             }
@@ -620,7 +613,8 @@ internal class GeminiTranscribeSpeechRecognizer(
 
         message.resumptionUpdate?.let { update ->
             val handle = update.newHandle?.trim().orEmpty()
-            latestResumptionHandle = handle.takeIf { update.resumable && it.isNotEmpty() }
+            if (!update.resumable) latestResumptionHandle = null
+            else if (handle.isNotEmpty()) latestResumptionHandle = handle
         }
 
         if (message.goAwayReceived) {
@@ -641,14 +635,14 @@ internal class GeminiTranscribeSpeechRecognizer(
 
         // 1. Interim speculative transcript replaces currentInterim (never appends).
         content.interimInputTranscription?.let { rawInterim ->
-            if (!paused && !agentSpeaking && !awaitingServerFinal && !pendingPttCommit) {
+            if (!agentSpeaking && ((!paused && !awaitingServerFinal) || pendingPttCommit)) {
                 currentInterim = rawInterim.trim()
                 serverFinalMergeJob?.cancel()
                 serverFinalMergeJob = null
                 val live = GeminiTranscribeProtocol.joinTranscriptParts(accumulatedFinal, currentInterim)
                 if (live.isNotEmpty()) {
                     onPartialResult(live)
-                    if (!isPushToTalkMode()) {
+                    if (!isPushToTalkMode() && !pendingPttCommit) {
                         scheduleClientSilenceEndpoint(live)
                     }
                 }
@@ -658,36 +652,19 @@ internal class GeminiTranscribeSpeechRecognizer(
         // 2. Authoritative finalized segment in VERBATIM mode appends to accumulatedFinal.
         content.inputTranscription?.let { rawFinal ->
             val canConsumeFinal = !agentSpeaking && (!paused || awaitingServerFinal || pendingPttCommit)
-            if (canConsumeFinal) {
-                val trimmed = rawFinal.trim()
-                if (trimmed.isNotEmpty()) {
-                    accumulatedFinal = GeminiTranscribeProtocol.joinTranscriptParts(accumulatedFinal, trimmed)
-                    currentInterim = ""
-                }
+            val trimmed = rawFinal.trim()
+            if (canConsumeFinal && trimmed.isNotEmpty()) {
+                accumulatedFinal = GeminiTranscribeProtocol.joinTranscriptParts(accumulatedFinal, trimmed)
+                currentInterim = ""
                 val token = utteranceToken
                 when {
-                    pendingPttCommit -> {
-                        if (accumulatedFinal.isNotEmpty()) {
-                            commitUtterance(token, emitEmptyForPtt = false)
-                        }
-                    }
-                    isPushToTalkMode() -> {
-                        if (accumulatedFinal.isNotEmpty()) {
-                            onPartialResult(accumulatedFinal)
-                        }
-                    }
-                    awaitingServerFinal -> {
-                        if (accumulatedFinal.isNotEmpty()) {
-                            commitUtterance(token, emitEmptyForPtt = false)
-                        }
-                    }
+                    pendingPttCommit || awaitingServerFinal -> commitUtterance(token, emitEmptyForPtt = false)
+                    isPushToTalkMode() -> onPartialResult(accumulatedFinal)
                     else -> {
-                        if (accumulatedFinal.isNotEmpty()) {
-                            onPartialResult(accumulatedFinal)
-                            silenceEndpointJob?.cancel()
-                            silenceEndpointJob = null
-                            scheduleServerFinalMergeWindow(token)
-                        }
+                        onPartialResult(accumulatedFinal)
+                        silenceEndpointJob?.cancel()
+                        silenceEndpointJob = null
+                        scheduleServerFinalMergeWindow(token)
                     }
                 }
             }
@@ -698,7 +675,7 @@ internal class GeminiTranscribeSpeechRecognizer(
             val token = utteranceToken
             if (pendingPttCommit) {
                 commitUtterance(token, emitEmptyForPtt = true)
-            } else if (awaitingServerFinal && GeminiTranscribeProtocol.joinTranscriptParts(accumulatedFinal, currentInterim).isNotEmpty()) {
+            } else if (awaitingServerFinal && accumulatedFinal.isNotEmpty()) {
                 commitUtterance(token, emitEmptyForPtt = false)
             }
         }
@@ -718,8 +695,7 @@ internal class GeminiTranscribeSpeechRecognizer(
             awaitingServerFinal = true
             val socket = activeSocket
             if (socketReady && socket != null) {
-                hasStreamedAudioSinceEnd = false
-                socket.sendText(GeminiTranscribeProtocol.buildAudioStreamEndFrame())
+                finishAudioStream()
                 serverFinalFallbackJob?.cancel()
                 serverFinalFallbackJob = scope.launch {
                     delay(serverFinalFallbackTimeoutMs)
@@ -749,6 +725,7 @@ internal class GeminiTranscribeSpeechRecognizer(
         if (stopped || expectedToken != utteranceToken || committedToken == expectedToken) return
         committedToken = expectedToken
         val finalText = GeminiTranscribeProtocol.joinTranscriptParts(accumulatedFinal, currentInterim)
+        if (pendingPttCommit) handshakePreRoll.clear()
         resetUtteranceState()
         if (finalText.isNotEmpty() || emitEmptyForPtt) {
             onFinalResult(finalText)
@@ -764,6 +741,7 @@ internal class GeminiTranscribeSpeechRecognizer(
         currentInterim = ""
         awaitingServerFinal = false
         pendingPttCommit = false
+        lastVoiceActivityMs = null
         cancelUtteranceTimers()
     }
 
@@ -776,22 +754,28 @@ internal class GeminiTranscribeSpeechRecognizer(
         serverFinalFallbackJob = null
     }
 
-    private fun handleConnectionFailure(error: Throwable) {
-        if (stopped || fallbackTriggered) return
+    private fun classifyTransportFailure(error: Throwable): GeminiTranscribeErrorClassification {
         val wrapped = wrapTransportFailure(error)
-        val classification = GeminiTranscribeProtocol.classifyError(
+        return GeminiTranscribeProtocol.classifyError(
             httpStatusCode = wrapped.httpStatusCode,
             wsCloseCode = wrapped.wsCloseCode,
             errorCode = wrapped.errorCode,
             errorStatus = wrapped.errorStatus,
             errorMessage = wrapped.detail,
         )
+    }
+
+    private fun handleConnectionFailure(error: Throwable) {
+        if (stopped || fallbackTriggered) return
+        val wrapped = wrapTransportFailure(error)
+        val classification = classifyTransportFailure(wrapped)
         Log.w(
             TRANSCRIBE_LOG_TAG,
             "Transcribe connection failure disposition=${classification.disposition} http=${wrapped.httpStatusCode} ws=${wrapped.wsCloseCode}",
         )
 
         socketReady = false
+        activeSocketId += 1L
         activeSocket?.close(1000, "reconnect")
         activeSocket = null
 
@@ -836,57 +820,20 @@ internal class GeminiTranscribeSpeechRecognizer(
                 delay(waitMs)
                 if (stopped || fallbackTriggered) return@launch
 
-                val attemptedHandle = latestResumptionHandle
-                val result = runCatching {
-                    openAndHandshakeSocket(resumptionHandle = attemptedHandle)
-                }
-                if (result.isSuccess) {
+                try {
+                    openWithResumption()
                     reconnectJob = null
                     return@launch
-                }
-
-                val err = result.exceptionOrNull()!!
-                if (err is CancellationException) throw err
-
-                // If resumption handle handshake failed, immediately retry once with a clean session.
-                if (!attemptedHandle.isNullOrBlank()) {
-                    latestResumptionHandle = null
-                    val cleanResult = runCatching { openAndHandshakeSocket(resumptionHandle = null) }
-                    if (cleanResult.isSuccess) {
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (error: Throwable) {
+                    val classified = classifyTransportFailure(error)
+                    if (classified.disposition != GeminiTranscribeErrorDisposition.RECONNECT_WITH_BACKOFF) {
                         reconnectJob = null
+                        handleConnectionFailure(error)
                         return@launch
                     }
-                    val cleanErr = cleanResult.exceptionOrNull()!!
-                    if (cleanErr is CancellationException) throw cleanErr
-                    val wrappedClean = wrapTransportFailure(cleanErr)
-                    val classifiedClean = GeminiTranscribeProtocol.classifyError(
-                        httpStatusCode = wrappedClean.httpStatusCode,
-                        wsCloseCode = wrappedClean.wsCloseCode,
-                        errorCode = wrappedClean.errorCode,
-                        errorStatus = wrappedClean.errorStatus,
-                        errorMessage = wrappedClean.detail,
-                    )
-                    if (classifiedClean.disposition == GeminiTranscribeErrorDisposition.FALLBACK_IMMEDIATELY) {
-                        reconnectJob = null
-                        triggerFallbackToSystem(classifiedClean.userNotice)
-                        return@launch
-                    }
-                    notice = classifiedClean.userNotice
-                } else {
-                    val wrapped = wrapTransportFailure(err)
-                    val classified = GeminiTranscribeProtocol.classifyError(
-                        httpStatusCode = wrapped.httpStatusCode,
-                        wsCloseCode = wrapped.wsCloseCode,
-                        errorCode = wrapped.errorCode,
-                        errorStatus = wrapped.errorStatus,
-                        errorMessage = wrapped.detail,
-                    )
-                    if (classified.disposition == GeminiTranscribeErrorDisposition.FALLBACK_IMMEDIATELY) {
-                        reconnectJob = null
-                        triggerFallbackToSystem(classified.userNotice)
-                        return@launch
-                    }
-                    notice = classified.userNotice
+                    if (!rateLimitRetriedInCall) notice = classified.userNotice
                 }
             }
             reconnectJob = null
@@ -900,6 +847,21 @@ internal class GeminiTranscribeSpeechRecognizer(
         stopped = true
         teardownInternal()
         onFallbackToSystemRequested(notice)
+    }
+
+    private suspend fun openWithResumption() {
+        val handle = latestResumptionHandle
+        try {
+            openAndHandshakeSocket(handle)
+        } catch (e: GeminiTranscribeTransportException) {
+            // Upgrade failures occur before the server sees the handle and bypass this retry.
+            val notice = classifyTransportFailure(e).userNotice
+            if (handle == null || notice == GeminiTranscribeProtocol.NOTICE_AUTH_INVALID ||
+                notice == GeminiTranscribeProtocol.NOTICE_RATE_LIMITED
+            ) throw e
+            latestResumptionHandle = null
+            openAndHandshakeSocket(resumptionHandle = null)
+        }
     }
 
     private fun wrapTransportFailure(error: Throwable): GeminiTranscribeTransportException = when (error) {
@@ -940,7 +902,14 @@ private class ByteRingBuffer(
         chunks.addLast(chunk)
         totalBytes += chunk.size
         while (totalBytes > maxBytes && chunks.isNotEmpty()) {
-            totalBytes -= chunks.removeFirst().size
+            val first = chunks.removeFirst()
+            val excess = totalBytes - maxBytes
+            if (first.size > excess) {
+                chunks.addFirst(first.copyOfRange(excess, first.size))
+                totalBytes -= excess
+            } else {
+                totalBytes -= first.size
+            }
         }
     }
 

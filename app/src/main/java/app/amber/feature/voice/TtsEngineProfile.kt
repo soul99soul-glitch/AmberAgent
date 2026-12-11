@@ -375,11 +375,8 @@ object GeminiLiveCredentialResolver {
         preferredProviderId: String? = null,
     ): ResolvedGeminiVoiceCredential? {
         val cleanDedicatedKey = dedicatedApiKey?.let(::firstUsableApiKey)
-        val fallbackProvider = resolve(providers, preferredProviderId)
         if (cleanDedicatedKey != null) {
-            val baseUrl = dedicatedBaseUrl?.trim().orEmpty()
-                .ifEmpty { fallbackProvider?.baseUrl.orEmpty() }
-                .ifEmpty { DEFAULT_BASE_URL }
+            val baseUrl = dedicatedBaseUrl?.trim().orEmpty().ifEmpty { DEFAULT_BASE_URL }
             return ResolvedGeminiVoiceCredential(
                 apiKey = cleanDedicatedKey,
                 baseUrl = baseUrl,
@@ -387,7 +384,7 @@ object GeminiLiveCredentialResolver {
                 isDedicatedVoiceSlot = true,
             )
         }
-        return fallbackProvider?.let { provider ->
+        return resolve(providers, preferredProviderId)?.let { provider ->
             ResolvedGeminiVoiceCredential(
                 apiKey = provider.apiKey,
                 baseUrl = provider.baseUrl,

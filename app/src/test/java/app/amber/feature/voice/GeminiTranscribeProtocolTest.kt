@@ -5,6 +5,7 @@ import app.amber.ai.provider.ProviderSetting
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestScope
+import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
@@ -37,6 +38,13 @@ class GeminiTranscribeProtocolTest {
         val officialUrl = GeminiTranscribeProtocol.buildWebSocketUrl(
             baseUrl = "https://generativelanguage.googleapis.com/v1beta",
             apiKey = "AIzaTestKey123",
+        )
+        assertEquals(
+            officialUrl,
+            GeminiTranscribeProtocol.buildWebSocketUrl(
+                baseUrl = officialUrl.substringBefore('?').replace(".v1beta.", ".v1alpha."),
+                apiKey = "AIzaTestKey123",
+            ),
         )
         assertEquals(
             "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key=AIzaTestKey123",
@@ -256,7 +264,13 @@ class GeminiTranscribeProtocolTest {
         // Path 2a: client 800 ms silence triggers audioStreamEnd -> server final arrives within 600 ms -> single commit.
         connector.sockets[0].deliver("""{"serverContent":{"interimInputTranscription":{"text":"帮我定个闹钟"}}}""")
         scope.runCurrent()
-        scope.advanceTimeBy(800L)
+        scope.advanceTimeBy(750L)
+        audio.emitFrame(ByteArray(GeminiTranscribeProtocol.CHUNK_BYTES), 0.5f)
+        scope.runCurrent()
+        scope.advanceTimeBy(50L)
+        scope.runCurrent()
+        assertFalse(connector.sockets[0].sent.any { it.contains("audioStreamEnd") })
+        scope.advanceTimeBy(750L)
         scope.runCurrent()
         assertTrue(connector.sockets[0].sent.any { it.contains("audioStreamEnd") })
         assertEquals(1, finals.size)
@@ -287,6 +301,10 @@ class GeminiTranscribeProtocolTest {
         // Warm keep-alive: pauseListening does NOT close WS
         recognizer.pauseListening()
         scope.runCurrent()
+        connector.sockets[0].deliver("""{"serverContent":{"inputTranscription":{"text":"我想问一下"}}}""")
+        scope.advanceTimeBy(250L)
+        scope.runCurrent()
+        assertEquals(3, finals.size)
         assertFalse(connector.sockets[0].closed)
 
         recognizer.stopAndRelease()
@@ -349,15 +367,68 @@ class GeminiTranscribeProtocolTest {
     }
 
     @Test
+    fun `PTT released during setup sends buffered speech before ending the stream`() = runTest {
+        val scope = TestScope(StandardTestDispatcher(testScheduler))
+        val connector = FakeTranscribeWebSocketConnector(autoSetup = false)
+        val audio = FakeTranscribeAudioCapture()
+        val finals = mutableListOf<String>()
+        val recognizer = GeminiTranscribeSpeechRecognizer(
+            wsUrl = "wss://example.com/ws",
+            apiKey = "k",
+            customVocabulary = emptyList(),
+            webSocketConnector = connector,
+            audioCapture = audio,
+            isPushToTalkMode = { true },
+            onPartialResult = {},
+            onFinalResult = { finals += it },
+            onAudioLevelChanged = {},
+            onFallbackToSystemRequested = { error(it) },
+            scope = scope,
+        )
+
+        recognizer.startListening(initiallyPaused = true)
+        scope.runCurrent()
+        recognizer.resumeListening()
+        scope.runCurrent()
+        val pcm = ByteArray(GeminiTranscribeProtocol.CHUNK_BYTES) { 7 }
+        audio.emitFrame(pcm, 0.5f)
+        scope.runCurrent()
+        recognizer.commitNow()
+        scope.runCurrent()
+        assertTrue(finals.isEmpty())
+
+        val socket = connector.sockets.single()
+        assertEquals(1, socket.sent.size)
+        socket.deliver("""{"setupComplete":{}}""")
+        scope.runCurrent()
+        assertEquals(
+            listOf(GeminiTranscribeProtocol.buildRealtimeAudioFrame(pcm), GeminiTranscribeProtocol.buildAudioStreamEndFrame()),
+            socket.sent.drop(1),
+        )
+        socket.deliver("""{"serverContent":{"interimInputTranscription":{"text":"最后半句"}}}""")
+        socket.deliver("""{"serverContent":{"inputTranscription":{}}}""")
+        scope.runCurrent()
+        assertTrue(finals.isEmpty())
+        scope.advanceTimeBy(600L)
+        scope.runCurrent()
+        socket.deliver("""{"serverContent":{"inputTranscription":{"text":"迟到的定稿"}}}""")
+        scope.runCurrent()
+        assertEquals(listOf("最后半句"), finals)
+        recognizer.stopAndRelease()
+        scope.runCurrent()
+    }
+
+    @Test
     fun `TTS speaking gates PCM uplink and flushes 300ms pre-roll on sustained 220ms barge-in`() = runTest {
-        val dispatcher = StandardTestDispatcher(testScheduler)
+        val dispatcher = UnconfinedTestDispatcher(testScheduler)
         val scope = TestScope(dispatcher)
         val connector = FakeTranscribeWebSocketConnector(autoSetup = true)
         val audio = FakeTranscribeAudioCapture(hasHardwareAec = true)
         var now = 1_000L
         var bargeInCount = 0
 
-        val recognizer = GeminiTranscribeSpeechRecognizer(
+        lateinit var recognizer: GeminiTranscribeSpeechRecognizer
+        recognizer = GeminiTranscribeSpeechRecognizer(
             wsUrl = "wss://example.com/ws?key=k",
             apiKey = "k",
             customVocabulary = emptyList(),
@@ -368,7 +439,10 @@ class GeminiTranscribeProtocolTest {
             onFinalResult = {},
             onAudioLevelChanged = {},
             onFallbackToSystemRequested = {},
-            onBargeInTriggered = { bargeInCount++ },
+            onBargeInTriggered = {
+                bargeInCount++
+                recognizer.setAgentSpeaking(speaking = false, allowAutoBargeIn = false)
+            },
             scope = scope,
             nowMillis = { now },
         )
@@ -395,7 +469,7 @@ class GeminiTranscribeProtocolTest {
         val chunk3 = ByteArray(GeminiTranscribeProtocol.CHUNK_BYTES) { 33 }
         val chunk4 = ByteArray(GeminiTranscribeProtocol.CHUNK_BYTES) { 44 }
 
-        audio.emitFrame(chunk1, 0.65f) // t = 1000
+        audio.emitFrame(chunk1, 0.1f) // t = 1000, trailing context before speech
         scope.runCurrent()
         now += 80L
         audio.emitFrame(chunk2, 0.65f) // t = 1080
@@ -404,21 +478,21 @@ class GeminiTranscribeProtocolTest {
         audio.emitFrame(chunk3, 0.65f) // t = 1160
         scope.runCurrent()
 
-        // Still under 220 ms -> NO PCM leaked to cloud yet
+        // Two 80 ms speech frames are below the sustained threshold.
         assertEquals(0, bargeInCount)
         assertEquals(initialSentCount, connector.sockets[0].sent.size)
 
-        now += 80L // t = 1240 (elapsed 240ms >= 220ms) -> BARGE-IN!
+        now += 80L // Third speech frame brings the sustained input to 240 ms.
         audio.emitFrame(chunk4, 0.65f)
         scope.runCurrent()
 
         assertEquals(1, bargeInCount)
         val audioFrames = connector.sockets[0].sent.filter { it.contains("audio/pcm;rate=16000") }
-        // 300 ms cap = 9,600 B -> holds 3 full 2,560 B chunks (7,680 B <= 9,600 B; 4 chunks = 10,240 B evicts oldest chunk1)
-        assertEquals(3, audioFrames.size)
-        assertTrue(audioFrames[0].contains(Base64.encode(chunk2)))
-        assertTrue(audioFrames[1].contains(Base64.encode(chunk3)))
-        assertTrue(audioFrames[2].contains(Base64.encode(chunk4)))
+        assertEquals(
+            listOf(chunk1.copyOfRange(640, chunk1.size), chunk2, chunk3, chunk4)
+                .map(GeminiTranscribeProtocol::buildRealtimeAudioFrame),
+            audioFrames,
+        )
 
         recognizer.stopAndRelease()
         scope.runCurrent()
@@ -444,15 +518,23 @@ class GeminiTranscribeProtocolTest {
             onAudioLevelChanged = {},
             onFallbackToSystemRequested = { fallbacks += it },
             scope = scope,
+            nowMillis = { testScheduler.currentTime },
         )
 
         recognizer.startListening(initiallyPaused = false)
         scope.runCurrent()
         assertEquals(1, connector.sockets.size)
 
-        // Receive resumption handle + goAway while idle -> silent rollover with handle
+        // A goAway during local speech must wait for an idle gap, even before any transcript arrives.
+        connector.autoSetup = false
+        audio.emitFrame(ByteArray(GeminiTranscribeProtocol.CHUNK_BYTES), 0.5f)
         connector.sockets[0].deliver("""{"sessionResumptionUpdate":{"newHandle":"resume-abc","resumable":true}}""")
+        connector.sockets[0].deliver("""{"sessionResumptionUpdate":{"resumable":true}}""")
         connector.sockets[0].deliver("""{"goAway":{"timeLeft":"30s"}}""")
+        scope.runCurrent()
+        assertEquals(1, connector.sockets.size)
+        scope.advanceTimeBy(250L)
+        audio.emitFrame(ByteArray(GeminiTranscribeProtocol.CHUNK_BYTES), 0f)
         scope.runCurrent()
 
         assertEquals(2, connector.sockets.size)
@@ -460,12 +542,23 @@ class GeminiTranscribeProtocolTest {
         assertTrue(connector.sockets[0].closed)
         assertTrue(fallbacks.isEmpty())
 
+        val pcm = ByteArray(GeminiTranscribeProtocol.CHUNK_BYTES) { 7 }
+        audio.emitFrame(pcm, 0.5f)
+        connector.sockets[1].deliver("""{"error":{"code":400,"status":"INVALID_ARGUMENT"}}""")
+        scope.runCurrent()
+        assertTrue(connector.sockets[1].closed)
+        val fresh = connector.sockets[2]
+        assertFalse(fresh.sent.single().contains("resume-abc"))
+        fresh.deliver("""{"setupComplete":{}}""")
+        scope.runCurrent()
+        assertEquals(GeminiTranscribeProtocol.buildRealtimeAudioFrame(pcm), fresh.sent.last())
+
         // Unrecoverable 401/1008 -> immediate fallback to system ASR with localized notice (no raw JSON/key)
-        connector.sockets[1].deliver("""{"error":{"code":401,"status":"UNAUTHENTICATED","message":"API key secret-key invalid"}}""")
+        fresh.deliver("""{"error":{"code":401,"status":"UNAUTHENTICATED","message":"API key secret-key invalid"}}""")
         scope.runCurrent()
 
         assertEquals(listOf(GeminiTranscribeProtocol.NOTICE_AUTH_INVALID), fallbacks)
-        assertTrue(connector.sockets[1].closed)
+        assertTrue(fresh.closed)
         assertTrue(audio.stopped)
     }
 
@@ -513,6 +606,44 @@ class GeminiTranscribeProtocolTest {
     }
 
     @Test
+    fun `rate limit during recovery gets only one retry and stale closes are ignored`() = runTest {
+        val scope = TestScope(StandardTestDispatcher(testScheduler))
+        val connector = FakeTranscribeWebSocketConnector()
+        val audio = FakeTranscribeAudioCapture()
+        val fallbacks = mutableListOf<String>()
+        val recognizer = GeminiTranscribeSpeechRecognizer(
+            wsUrl = "wss://example.com/ws",
+            apiKey = "k",
+            customVocabulary = emptyList(),
+            webSocketConnector = connector,
+            audioCapture = audio,
+            isPushToTalkMode = { false },
+            onPartialResult = {},
+            onFinalResult = {},
+            onAudioLevelChanged = {},
+            onFallbackToSystemRequested = { fallbacks += it },
+            scope = scope,
+        )
+
+        recognizer.startListening()
+        scope.runCurrent()
+        connector.failedUpgradeHttpCode = 429
+        val oldClose = connector.serverClosures.single()
+        oldClose(1006, "network dropped")
+        oldClose(1008, "stale close from the same socket")
+        scope.runCurrent()
+        scope.advanceTimeBy(1_000L)
+        scope.runCurrent()
+        assertEquals(2, connector.connectAttempts)
+        assertTrue(fallbacks.isEmpty())
+        scope.advanceTimeBy(1_000L)
+        scope.runCurrent()
+        assertEquals(3, connector.connectAttempts)
+        assertEquals(listOf(GeminiTranscribeProtocol.NOTICE_RATE_LIMITED), fallbacks)
+        assertTrue(audio.stopped)
+    }
+
+    @Test
     fun `key priority prefers dedicated voice SecretStore slot over chat provider and asrMode deserialization is safe`() {
         val vertex = ProviderSetting.Google(name = "Vertex", apiKey = "v-key", vertexAI = true, enabled = true)
         val oauth = ProviderSetting.Google(name = "OAuth", apiKey = "o-key", authMode = GoogleAuthMode.GEMINI_CODE_ASSIST_OAUTH, enabled = true)
@@ -533,6 +664,14 @@ class GeminiTranscribeProtocolTest {
         assertTrue(fromDedicated!!.isDedicatedVoiceSlot)
         assertEquals("AIzaDedicatedVoiceKey", fromDedicated.apiKey)
         assertEquals("https://voice.proxy.example/v1beta", fromDedicated.baseUrl)
+        assertEquals(
+            GeminiLiveCredentialResolver.DEFAULT_BASE_URL,
+            GeminiLiveCredentialResolver.resolveVoiceCredential(
+                dedicatedApiKey = "voice-key",
+                dedicatedBaseUrl = "",
+                providers = listOf(chatGemini),
+            )?.baseUrl,
+        )
 
         // 2. Without dedicated slot, falls back to enabled non-Vertex API-key Google provider
         val fromChat = GeminiLiveCredentialResolver.resolveVoiceCredential(
@@ -575,6 +714,7 @@ class GeminiTranscribeProtocolTest {
         override val hasHardwareAec: Boolean = false,
     ) : GeminiTranscribeAudioCapture {
         override var onCapturedPcmFrame: ((ByteArray, Float) -> Unit)? = null
+        override var onCaptureFailure: (() -> Unit)? = null
         var started = false
         var stopped = false
 
@@ -619,6 +759,7 @@ class GeminiTranscribeProtocolTest {
         val sockets = mutableListOf<FakeTranscribeSocket>()
         val serverClosures = mutableListOf<(Int, String) -> Unit>()
         var failNextConnections = false
+        var failedUpgradeHttpCode: Int? = null
         var connectAttempts = 0
 
         override suspend fun connect(
@@ -629,6 +770,9 @@ class GeminiTranscribeProtocolTest {
             onFailure: (Throwable) -> Unit,
         ): GeminiLiveWebSocketSession {
             connectAttempts += 1
+            failedUpgradeHttpCode?.let { code ->
+                throw CodexRealtimeException.Disconnected("upgrade failed", recoverable = true, httpStatusCode = code)
+            }
             if (failNextConnections) {
                 throw CodexRealtimeException.Disconnected("network unreachable", recoverable = true)
             }

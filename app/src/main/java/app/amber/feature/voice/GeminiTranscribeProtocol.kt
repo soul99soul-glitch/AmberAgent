@@ -48,6 +48,7 @@ internal object GeminiTranscribeProtocol {
     const val NOTICE_UNSUPPORTED_ENDPOINT = "当前接口暂不支持 Gemini 语音识别，已切回系统识别"
     const val NOTICE_RATE_LIMITED = "Gemini 语音识别繁忙，已临时切回系统识别"
     const val NOTICE_NETWORK_UNSTABLE = "网络不稳定，已临时切回系统识别"
+    const val NOTICE_CAPTURE_FAILED = "Gemini 语音录音中断，已切回系统识别"
     const val NOTICE_ASR_UNAVAILABLE = "语音识别暂不可用，请检查网络或系统语音权限"
 
     private val json = Json {
@@ -56,6 +57,7 @@ internal object GeminiTranscribeProtocol {
     }
 
     private val strippableVersionSegments = setOf("models", "v1beta", "v1", "v1alpha")
+    private val versionedBidiMethod = Regex("""google\.ai\.generativelanguage\.(v1alpha|v1)\.GenerativeService\.BidiGenerateContent""")
 
     /**
      * Resolves the `v1beta` `BidiGenerateContent` WebSocket URL by stripping trailing
@@ -78,11 +80,14 @@ internal object GeminiTranscribeProtocol {
         }
         val parsed = httpUrl.toHttpUrlOrNull() ?: return raw
         val segments = parsed.encodedPathSegments.dropLastWhile(String::isEmpty)
-        if (segments.lastOrNull().orEmpty().endsWith(".BidiGenerateContent", ignoreCase = true)) {
-            return raw
+        val lastSegment = segments.lastOrNull().orEmpty()
+        val normalizedSegments = when {
+            versionedBidiMethod.matches(lastSegment) ->
+                segments.dropLast(1) + "google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
+            lastSegment.endsWith(".BidiGenerateContent", ignoreCase = true) -> return raw
+            else -> segments.dropLastWhile { it.lowercase(Locale.ROOT) in strippableVersionSegments }
         }
-        val stripped = segments.dropLastWhile { it.lowercase(Locale.ROOT) in strippableVersionSegments }
-        val path = if (stripped.isEmpty()) "/" else stripped.joinToString("/", prefix = "/")
+        val path = normalizedSegments.joinToString("/", prefix = "/")
         val rebuilt = parsed.newBuilder()
             .fragment(null)
             .encodedPath(path)

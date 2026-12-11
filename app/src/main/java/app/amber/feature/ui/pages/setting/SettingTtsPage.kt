@@ -49,11 +49,10 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.key
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
-import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -80,7 +79,6 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import app.amber.agent.R
-import app.amber.ai.provider.ProviderSetting
 import app.amber.ai.provider.providers.openai.OpenAIChatGptSiwcAuthStore
 import app.amber.ai.provider.providers.openai.OpenAICodexAuthStore
 import app.amber.ai.provider.providers.openai.OpenAICodexOAuthClient
@@ -210,10 +208,7 @@ fun SettingTtsPage() {
     ) {
         voiceSettingsStore.resolvedGeminiVoiceCredential(appSettings.providers)
     }
-    val editableGeminiProvider = remember(appSettings.providers, voiceSettings.geminiLiveLinkedProviderId) {
-        GeminiLiveCredentialResolver.editableProvider(appSettings.providers, voiceSettings.geminiLiveLinkedProviderId)
-    }
-    val newGeminiProvider = remember { ProviderSetting.Google(name = "Gemini") }
+    val dedicatedGeminiKey = resolvedGeminiVoiceCredential?.takeIf { it.isDedicatedVoiceSlot }?.apiKey.orEmpty()
     val activeSpeechSpeed = activeProfile.clampedSpeed
     val selectedSpeed = remember(activeSpeechSpeed) {
         SpeechSpeedOptions.minByOrNull { abs(it - activeSpeechSpeed) } ?: 1.0
@@ -255,7 +250,7 @@ fun SettingTtsPage() {
                 } else {
                     colors.muted
                 }
-                val geminiProviderValue = editableGeminiProvider?.name
+                val geminiProviderValue = resolvedGeminiProvider?.name
                     ?: stringResource(R.string.voice_settings_gemini_provider_missing)
                 val geminiProviderColor = if (resolvedGeminiVoiceCredential == null) {
                     colors.amber
@@ -311,7 +306,7 @@ fun SettingTtsPage() {
                                 value = voiceSettings.geminiLiveVoice.wireId,
                                 onClick = { activePickerSheet = VoiceOptionSheetKind.GEMINI_VOICE },
                             )
-                            if (geminiProviders.isNotEmpty()) {
+                            if (dedicatedGeminiKey.isEmpty() && geminiProviders.isNotEmpty()) {
                                 VoiceRowDivider()
                                 VoiceValueRow(
                                     title = stringResource(R.string.voice_settings_gemini_provider_label),
@@ -321,14 +316,7 @@ fun SettingTtsPage() {
                                 )
                             }
                             if (!appSettings.init) {
-                                val provider = editableGeminiProvider ?: newGeminiProvider
-                                key(provider.id) {
-                                    GeminiApiKeyField(
-                                        provider = provider,
-                                        createIfMissing = editableGeminiProvider == null,
-                                        settingsStore = settingsStore,
-                                    )
-                                }
+                                GeminiApiKeyField(dedicatedGeminiKey, voiceSettingsStore)
                             }
                         } else {
                             VoiceRowDivider()
@@ -510,14 +498,8 @@ fun SettingTtsPage() {
                             !appSettings.init &&
                             (resolvedGeminiVoiceCredential == null || asrGeminiKeyFocused)
                         if (showInlineAsrKeyField) {
-                            val provider = editableGeminiProvider ?: newGeminiProvider
-                            key(provider.id) {
-                                GeminiApiKeyField(
-                                    provider = provider,
-                                    createIfMissing = editableGeminiProvider == null,
-                                    settingsStore = settingsStore,
-                                    onFocusChange = { asrGeminiKeyFocused = it },
-                                )
+                            GeminiApiKeyField(dedicatedGeminiKey, voiceSettingsStore) {
+                                asrGeminiKeyFocused = it
                             }
                         } else if (resolvedGeminiVoiceCredential != null) {
                             val reuseHint = resolvedGeminiVoiceCredential.sourceProviderName
@@ -858,9 +840,8 @@ private fun VoiceChoiceRow(
 
 @Composable
 private fun GeminiApiKeyField(
-    provider: ProviderSetting.Google,
-    createIfMissing: Boolean,
-    settingsStore: SettingsAggregator,
+    savedKey: String,
+    voiceSettingsStore: VoiceSettingsStore,
     onFocusChange: (Boolean) -> Unit = {},
 ) {
     val appScope: AppScope = koinInject()
@@ -868,29 +849,21 @@ private fun GeminiApiKeyField(
     val context = LocalContext.current
     val colors = workspaceColors()
     val type = LocalAmberType.current
-    val latestProvider by rememberUpdatedState(provider)
-    val canCreateProvider by rememberUpdatedState(createIfMissing)
-    var draft by remember(provider.id) { mutableStateOf<String?>(null) }
-    var pendingWrite by remember(provider.id) { mutableStateOf<String?>(null) }
-    var focused by remember(provider.id) { mutableStateOf(false) }
+    var draft by remember { mutableStateOf<String?>(null) }
+    var pendingWrite by remember { mutableStateOf<String?>(null) }
+    var focused by remember { mutableStateOf(false) }
 
     fun save() {
         val key = draft?.trim() ?: return
         if (key == pendingWrite) return
-        val target = latestProvider
-        val create = canCreateProvider
-        if (pendingWrite == null && key == target.apiKey) {
+        if (pendingWrite == null && key == savedKey) {
             draft = null
             return
         }
         pendingWrite = key
         appScope.launch {
             try {
-                settingsStore.update { settings ->
-                    settings.copy(providers = GeminiLiveCredentialResolver.updateApiKey(
-                        settings.providers, target, key, create,
-                    ))
-                }
+                voiceSettingsStore.setGeminiVoiceApiKey(key)
                 if (draft?.trim() == key) draft = null
             } catch (error: CancellationException) {
                 throw error
@@ -902,15 +875,16 @@ private fun GeminiApiKeyField(
         }
     }
 
-    LaunchedEffect(provider.id, draft) {
+    LaunchedEffect(draft) {
         delay(350)
         save()
     }
     LifecycleEventEffect(Lifecycle.Event.ON_STOP) { save() }
-    DisposableEffect(provider.id) { onDispose { save() } }
+    val saveLatest by rememberUpdatedState { save() }
+    DisposableEffect(Unit) { onDispose { saveLatest() } }
 
     OutlinedTextField(
-        value = draft ?: provider.apiKey,
+        value = draft ?: savedKey,
         onValueChange = { draft = it },
         label = { Text(stringResource(R.string.voice_settings_gemini_api_key)) },
         singleLine = true,

@@ -791,6 +791,10 @@ class VoiceCallSessionManager(
         } else {
             if (nextMuted) {
                 speechRecognizer?.pauseListening()
+            } else if (_uiState.value.phase == VoiceCallPhase.SPEAKING &&
+                speechRecognizer?.handlesEndpointingInternally == true
+            ) {
+                updateCascadedSpeechPlaybackGate()
             } else if (_uiState.value.phase.acceptsUserSpeech &&
                 (_uiState.value.interruptMode != VoiceCallInterruptMode.PUSH_TO_TALK || _uiState.value.isPushToTalkActive)
             ) {
@@ -804,17 +808,7 @@ class VoiceCallSessionManager(
         if (transport?.handlesFullDuplexAudio == true) {
             transport.toggleSpeakerRoute()
         } else {
-            val route = cascadedRouteController?.toggleSpeakerRoute() ?: return
-            _uiState.update { it.copy(audioRoute = route) }
-            val state = _uiState.value
-            if (state.phase == VoiceCallPhase.SPEAKING) {
-                val allowAutoBargeIn = !cascadedApprovalPromptPlaying &&
-                    VoiceBargeInPolicy.shouldTriggerAutomaticBargeIn(state.interruptMode, route)
-                speechRecognizer?.setAgentSpeaking(speaking = true, allowAutoBargeIn = allowAutoBargeIn)
-                if (speechRecognizer?.handlesEndpointingInternally == true && !state.isMuted) {
-                    if (allowAutoBargeIn) speechRecognizer?.resumeListening() else speechRecognizer?.pauseListening()
-                }
-            }
+            cascadedRouteController?.toggleSpeakerRoute()
         }
     }
 
@@ -992,6 +986,11 @@ class VoiceCallSessionManager(
     ) {
         val routeCtrl = VoiceAudioRouteController(appContext) { route ->
             _uiState.update { it.copy(audioRoute = route) }
+            if (_uiState.value.phase == VoiceCallPhase.SPEAKING &&
+                speechRecognizer?.handlesEndpointingInternally == true
+            ) {
+                updateCascadedSpeechPlaybackGate()
+            }
         }
         cascadedRouteController = routeCtrl
         routeCtrl.acquire(defaultSpeaker = true)
@@ -1178,7 +1177,14 @@ class VoiceCallSessionManager(
         val state = _uiState.value
         val startPaused = state.isMuted ||
             cascadedApprovalPromptPlaying ||
+            state.phase == VoiceCallPhase.THINKING || state.phase == VoiceCallPhase.ACTING ||
             (state.interruptMode == VoiceCallInterruptMode.PUSH_TO_TALK && !state.isPushToTalkActive)
+        _uiState.update {
+            it.copy(
+                phase = if (it.phase == VoiceCallPhase.HEARING) VoiceCallPhase.LISTENING else it.phase,
+                liveUserTranscript = "",
+            )
+        }
         fallbackAsr.startListening(initiallyPaused = startPaused)
     }
 
@@ -1886,11 +1892,15 @@ class VoiceCallSessionManager(
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Throwable) {
+                if (activeTransport !== transport) return@launch
                 ttsPlayer.stop()
                 _uiState.update {
                     it.copy(
                         phase = VoiceCallPhase.LISTENING,
                     )
+                }
+                if (!_uiState.value.isMuted && _uiState.value.interruptMode != VoiceCallInterruptMode.PUSH_TO_TALK) {
+                    speechRecognizer?.resumeListening()
                 }
                 showTransientFallbackNotice(e.message ?: "发送语音消息失败")
             }
@@ -2357,21 +2367,13 @@ class VoiceCallSessionManager(
         val baseUrl = voiceSettingsStore.resolvedTtsBaseUrl(profile, providers)
         val notice = ++cascadedNoticeGeneration
         cascadedApprovalPromptPlaying = hasPendingApprovalInteraction
-        val allowAutoBargeIn = !cascadedApprovalPromptPlaying &&
-            VoiceBargeInPolicy.shouldTriggerAutomaticBargeIn(_uiState.value.interruptMode, _uiState.value.audioRoute)
-        speechRecognizer?.setAgentSpeaking(speaking = true, allowAutoBargeIn = allowAutoBargeIn)
+        updateCascadedSpeechPlaybackGate()
         if (cascadedApprovalPromptPlaying) {
             speechTargetCaptured = false
             pendingToolAtSpeechStart = null
             crossDeviceApprovalAtSpeechStart = null
             explicitConfirmationAtSpeechStart = false
             speechRecognizer?.pauseListening()
-        } else if (speechRecognizer?.handlesEndpointingInternally == true && !_uiState.value.isMuted) {
-            if (allowAutoBargeIn) {
-                speechRecognizer?.resumeListening()
-            } else {
-                speechRecognizer?.pauseListening()
-            }
         }
         _uiState.update { it.copy(phase = VoiceCallPhase.SPEAKING, liveAgentCaption = clean.take(240)) }
         ttsPlayer.speak(
@@ -2393,6 +2395,17 @@ class VoiceCallSessionManager(
                 onFinished()
             },
         )
+    }
+
+    private fun updateCascadedSpeechPlaybackGate() {
+        val recognizer = speechRecognizer ?: return
+        val state = _uiState.value
+        val allowAutoBargeIn = !state.isMuted && !cascadedApprovalPromptPlaying &&
+            VoiceBargeInPolicy.shouldTriggerAutomaticBargeIn(state.interruptMode, state.audioRoute)
+        recognizer.setAgentSpeaking(speaking = true, allowAutoBargeIn = allowAutoBargeIn)
+        if (recognizer.handlesEndpointingInternally) {
+            if (allowAutoBargeIn) recognizer.resumeListening() else recognizer.pauseListening()
+        }
     }
 
     private suspend fun resolveMemoryContextQuickly(): String? {
