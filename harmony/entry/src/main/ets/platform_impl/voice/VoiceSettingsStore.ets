@@ -36,6 +36,14 @@ export interface ResolvedTtsCredentials {
   apiKey: string;
 }
 
+export interface ResolvedGeminiLiveCredentialSource {
+  credentials: GeminiLiveCredentials | null;
+  isDedicatedSlot: boolean;
+  sourceLabel: string;
+}
+
+export const GEMINI_VOICE_API_KEY_SLOT: string = 'voice_gemini_live';
+
 const secretStore: SecretFieldStore = createEntrySecretFieldStore();
 
 const ttsKeyRefFor = (profileId: string): string => `voice_tts:${profileId}`;
@@ -259,9 +267,45 @@ export const listConfiguredGeminiLiveProviders = async (): Promise<GeminiLivePro
   return out;
 };
 
+export const readInlineGeminiVoiceApiKey = async (): Promise<string> => {
+  try {
+    const stored: string | null = await secretStore.read(GEMINI_VOICE_API_KEY_SLOT, 'apiKey');
+    if (stored === null) return '';
+    const trimmed: string = stored.trim();
+    if (trimmed.length === 0 || isRedactedSecretPlaceholder(trimmed)) return '';
+    return trimmed;
+  } catch (_e) {
+    return '';
+  }
+};
+
+export const saveInlineGeminiVoiceApiKey = async (apiKey: string): Promise<void> => {
+  const trimmed: string = apiKey.trim();
+  if (trimmed.length === 0) {
+    await secretStore.remove(GEMINI_VOICE_API_KEY_SLOT, 'apiKey');
+    return;
+  }
+  if (isRedactedSecretPlaceholder(trimmed)) {
+    return;
+  }
+  await secretStore.write(GEMINI_VOICE_API_KEY_SLOT, 'apiKey', trimmed);
+};
+
 export const resolveConfiguredGeminiLiveCredentials = async (
   preferredProviderId: string = '',
 ): Promise<GeminiLiveCredentials | null> => {
+  // Priority 1: Dedicated shared voice_gemini_live slot in ProviderKeyVault (never stored in plain KV)
+  const dedicatedKey: string = await readInlineGeminiVoiceApiKey();
+  if (dedicatedKey.length > 0) {
+    return {
+      apiKey: dedicatedKey,
+      baseUrl: GEMINI_LIVE_DEFAULT_BASE_URL,
+      providerId: GEMINI_VOICE_API_KEY_SLOT,
+      providerName: 'Gemini API Key',
+    };
+  }
+
+  // Priority 2: Configured Google Gemini chat provider (api_key mode, non-Vertex, enabled first)
   const providers: ProviderSetting[] | null = await loadProviders(resolveChatKvStore());
   if (providers === null) return null;
   const preferred: string = preferredProviderId.trim().toLowerCase();
@@ -288,7 +332,6 @@ export const resolveConfiguredGeminiLiveCredentials = async (
         };
       }
     }
-    return null;
   }
   candidates.sort((a: ProviderSettingGoogle, b: ProviderSettingGoogle): number => {
     if (a.enabled === b.enabled) return 0;
@@ -303,6 +346,24 @@ export const resolveConfiguredGeminiLiveCredentials = async (
   };
 };
 
+export const resolveGeminiVoiceCredentialSource = async (
+  preferredProviderId: string = '',
+): Promise<ResolvedGeminiLiveCredentialSource> => {
+  const creds: GeminiLiveCredentials | null = await resolveConfiguredGeminiLiveCredentials(preferredProviderId);
+  if (creds === null) {
+    return { credentials: null, isDedicatedSlot: false, sourceLabel: '' };
+  }
+  const isDedicated: boolean = creds.providerId === GEMINI_VOICE_API_KEY_SLOT;
+  const sourceLabel: string = isDedicated
+    ? '已复用 Gemini API Key'
+    : `已复用「${creds.providerName}」密钥`;
+  return {
+    credentials: creds,
+    isDedicatedSlot: isDedicated,
+    sourceLabel: sourceLabel,
+  };
+};
+
 export const selectActiveTtsProfileId = async (profileId: string): Promise<VoiceSettings> => {
   const current: VoiceSettings = await readVoiceSettings();
   const exists: boolean = profileId === SYSTEM_TTS_PROFILE_ID
@@ -313,6 +374,7 @@ export const selectActiveTtsProfileId = async (profileId: string): Promise<Voice
     systemSpeechSpeed: current.systemSpeechSpeed,
     profiles: current.profiles,
     callEngineMode: current.callEngineMode,
+    asrMode: current.asrMode,
     codexRealtimeVoice: current.codexRealtimeVoice,
     geminiLiveVoice: current.geminiLiveVoice,
     geminiLiveModel: current.geminiLiveModel,

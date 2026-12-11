@@ -1830,6 +1830,7 @@ export {
   SYSTEM_TTS_PROFILE_ID, VOICE_SETTINGS_KEY, CODEX_VOICE_AUTH_SLOT_ID,
   TTS_PROVIDER_KINDS, CLOUD_TTS_PROVIDER_KINDS, CODEX_REALTIME_VOICES,
   GEMINI_LIVE_VOICES, GEMINI_LIVE_MODELS, DEFAULT_GEMINI_LIVE_MODEL, DEFAULT_GEMINI_LIVE_VOICE,
+  VOICE_ASR_MODES, DEFAULT_VOICE_ASR_MODE, voiceAsrModeTitle, voiceAsrModeSubtitle,
   isRealtimeVoiceEngineMode,
   clampSpeechSpeed, ttsProviderDisplayName, ttsProviderSubtitle,
   ttsProviderDefaultBaseUrl, ttsProviderDefaultModel, ttsProviderModelPresets,
@@ -1844,7 +1845,7 @@ export {
 } from './voice/voice_settings.ts';
 export type {
   TtsProviderKind, TtsVoicePreset, TtsEngineProfile,
-  VoiceCallInterruptMode, VoiceCallEngineMode, CodexRealtimeVoice,
+  VoiceCallInterruptMode, VoiceCallEngineMode, VoiceAsrMode, CodexRealtimeVoice,
   GeminiLiveVoice, GeminiLiveModelId,
   VoiceSettings, CodexVoiceAccountSummary,
 } from './voice/voice_settings.ts';
@@ -1918,6 +1919,32 @@ export type {
   GeminiLiveServerEvent, GeminiLiveConnectOptions, GeminiLiveTransportCallbacks,
   GeminiLiveTransportDeps,
 } from './voice/gemini_live_protocol.ts';
+
+export {
+  GEMINI_TRANSCRIBE_MODEL_ID, GEMINI_TRANSCRIBE_MODEL_PATH,
+  GEMINI_TRANSCRIBE_INPUT_SAMPLE_RATE, GEMINI_TRANSCRIBE_INPUT_MIME, GEMINI_TRANSCRIBE_BYTES_PER_MS,
+  GEMINI_TRANSCRIBE_SETUP_TIMEOUT_MS, GEMINI_TRANSCRIBE_SERVER_FINAL_MERGE_MS,
+  GEMINI_TRANSCRIBE_FINALIZE_FALLBACK_MS, GEMINI_TRANSCRIBE_ROLLOVER_INTERVAL_MS,
+  GEMINI_TRANSCRIBE_RECONNECT_DELAYS_MS, GEMINI_TRANSCRIBE_RATE_LIMIT_RETRY_DELAY_MS,
+  GEMINI_TRANSCRIBE_HANDSHAKE_PREBUFFER_MAX_BYTES, GEMINI_TRANSCRIBE_BARGE_IN_PREBUFFER_MAX_BYTES,
+  GEMINI_TRANSCRIBE_AUDIO_CHUNK_BYTES, GEMINI_TRANSCRIBE_MAX_AUDIO_CHUNK_BYTES,
+  GEMINI_TRANSCRIBE_CUSTOM_VOCAB_DEFAULT_LIMIT, GEMINI_TRANSCRIBE_CUSTOM_VOCAB_HARD_LIMIT,
+  GEMINI_TRANSCRIBE_DEFAULT_SPEECH_RMS_THRESHOLD, GEMINI_TRANSCRIBE_DEFAULT_BARGE_IN_RMS_THRESHOLD,
+  GEMINI_TRANSCRIBE_MISSING_KEY_NOTICE, GEMINI_TRANSCRIBE_AUTH_ERROR_NOTICE,
+  GEMINI_TRANSCRIBE_UNSUPPORTED_NOTICE, GEMINI_TRANSCRIBE_RATE_LIMITED_NOTICE,
+  GEMINI_TRANSCRIBE_NETWORK_FALLBACK_NOTICE, GEMINI_TRANSCRIBE_SYSTEM_UNAVAILABLE_NOTICE,
+  redactGeminiApiKey, normalizeGeminiTranscribeBaseUrl, buildGeminiTranscribeWebSocketRequest,
+  sanitizeCustomVocabularyTerms, buildCustomVocabulary,
+  buildGeminiTranscribeSetupMessage, buildGeminiTranscribeAudioInputMessage,
+  buildGeminiTranscribeAudioStreamEndMessage, parseGeminiTranscribeServerMessage,
+  classifyGeminiTranscribeError, computePcm16Rms, encodePcmBytesBase64, joinTranscriptSegments,
+  PcmByteRingBuffer, GeminiTranscribeSessionController,
+} from './voice/gemini_transcribe_protocol.ts';
+export type {
+  CustomVocabularyInput, GeminiTranscribeSetupOptions, GeminiTranscribeServerEvent,
+  GeminiTranscribeErrorKind, GeminiTranscribeClassifiedError, GeminiTranscribeTimerCancel,
+  GeminiTranscribeSessionCallbacks, GeminiTranscribeSessionDeps, GeminiTranscribeSessionStartOptions,
+} from './voice/gemini_transcribe_protocol.ts';
 
 export {
   VOICE_CALL_ID_METADATA_KEY, VOICE_CALL_KIND_METADATA_KEY,

@@ -27,6 +27,7 @@ export interface TtsEngineProfile {
 
 export type VoiceCallInterruptMode = 'auto' | 'headphones_only' | 'push_to_talk';
 export type VoiceCallEngineMode = 'cascaded' | 'codex_realtime' | 'gemini_live';
+export type VoiceAsrMode = 'system' | 'gemini_transcribe_live';
 export type CodexRealtimeVoice =
   'cove' | 'juniper' | 'maple' | 'spruce' | 'ember' | 'vale' | 'breeze' | 'arbor' | 'sol';
 export type GeminiLiveVoice =
@@ -39,6 +40,7 @@ export interface VoiceSettings {
   systemSpeechSpeed: number;
   profiles: TtsEngineProfile[];
   callEngineMode: VoiceCallEngineMode;
+  asrMode: VoiceAsrMode;
   codexRealtimeVoice: CodexRealtimeVoice;
   geminiLiveVoice: GeminiLiveVoice;
   geminiLiveModel: GeminiLiveModelId;
@@ -82,6 +84,18 @@ export const GEMINI_LIVE_MODELS: GeminiLiveModelId[] = [
 
 export const DEFAULT_GEMINI_LIVE_MODEL: GeminiLiveModelId = 'gemini-3.8-live';
 export const DEFAULT_GEMINI_LIVE_VOICE: GeminiLiveVoice = 'Kore';
+export const VOICE_ASR_MODES: VoiceAsrMode[] = ['system', 'gemini_transcribe_live'];
+export const DEFAULT_VOICE_ASR_MODE: VoiceAsrMode = 'system';
+
+export const voiceAsrModeTitle = (mode: VoiceAsrMode): string => {
+  if (mode === 'gemini_transcribe_live') return 'Gemini Transcribe Live 1';
+  return '系统识别';
+};
+
+export const voiceAsrModeSubtitle = (mode: VoiceAsrMode): string => {
+  if (mode === 'gemini_transcribe_live') return '高精度多语种流式识别';
+  return '本机实时识别，默认';
+};
 
 export const isRealtimeVoiceEngineMode = (mode: VoiceCallEngineMode): boolean =>
   mode === 'codex_realtime' || mode === 'gemini_live';
@@ -286,6 +300,8 @@ export const makeVoiceSettings = (patch?: Partial<VoiceSettings>): VoiceSettings
     profiles: profiles,
     callEngineMode: patch !== undefined && patch.callEngineMode !== undefined
       ? patch.callEngineMode : 'cascaded',
+    asrMode: patch !== undefined && patch.asrMode !== undefined
+      ? patch.asrMode : DEFAULT_VOICE_ASR_MODE,
     codexRealtimeVoice: patch !== undefined && patch.codexRealtimeVoice !== undefined
       ? patch.codexRealtimeVoice : 'cove',
     geminiLiveVoice: patch !== undefined && patch.geminiLiveVoice !== undefined
@@ -346,6 +362,7 @@ export const updateActiveSpeechSpeed = (settings: VoiceSettings, speed: number):
     systemSpeechSpeed: clamped,
     profiles: settings.profiles,
     callEngineMode: settings.callEngineMode,
+    asrMode: settings.asrMode,
     codexRealtimeVoice: settings.codexRealtimeVoice,
     geminiLiveVoice: settings.geminiLiveVoice,
     geminiLiveModel: settings.geminiLiveModel,
@@ -388,6 +405,7 @@ export const upsertVoiceTtsProfile = (
     systemSpeechSpeed: settings.systemSpeechSpeed,
     profiles: nextProfiles,
     callEngineMode: settings.callEngineMode,
+    asrMode: settings.asrMode,
     codexRealtimeVoice: settings.codexRealtimeVoice,
     geminiLiveVoice: settings.geminiLiveVoice,
     geminiLiveModel: settings.geminiLiveModel,
@@ -410,6 +428,7 @@ export const deleteVoiceTtsProfile = (settings: VoiceSettings, profileId: string
     systemSpeechSpeed: settings.systemSpeechSpeed,
     profiles: nextProfiles,
     callEngineMode: settings.callEngineMode,
+    asrMode: settings.asrMode,
     codexRealtimeVoice: settings.codexRealtimeVoice,
     geminiLiveVoice: settings.geminiLiveVoice,
     geminiLiveModel: settings.geminiLiveModel,
@@ -427,6 +446,9 @@ const isInterruptMode = (v: string): boolean =>
 
 const isEngineMode = (v: string): boolean =>
   v === 'cascaded' || v === 'codex_realtime' || v === 'gemini_live';
+
+const isAsrMode = (v: string): boolean =>
+  v === 'system' || v === 'gemini_transcribe_live';
 
 const isCodexVoice = (v: string): boolean =>
   CODEX_REALTIME_VOICES.indexOf(v as CodexRealtimeVoice) >= 0;
@@ -473,6 +495,8 @@ export const parseVoiceSettings = (raw: string | null): VoiceSettings => {
       ? obj['systemSpeechSpeed'] as number : 1.0;
     const engineRaw: string = typeof obj['callEngineMode'] === 'string'
       ? obj['callEngineMode'] as string : 'cascaded';
+    const asrModeRaw: string = typeof obj['asrMode'] === 'string'
+      ? obj['asrMode'] as string : DEFAULT_VOICE_ASR_MODE;
     const voiceRaw: string = typeof obj['codexRealtimeVoice'] === 'string'
       ? obj['codexRealtimeVoice'] as string : 'cove';
     const geminiVoiceRaw: string = typeof obj['geminiLiveVoice'] === 'string'
@@ -491,6 +515,7 @@ export const parseVoiceSettings = (raw: string | null): VoiceSettings => {
       systemSpeechSpeed: speed,
       profiles: profiles,
       callEngineMode: isEngineMode(engineRaw) ? engineRaw as VoiceCallEngineMode : 'cascaded',
+      asrMode: isAsrMode(asrModeRaw) ? asrModeRaw as VoiceAsrMode : DEFAULT_VOICE_ASR_MODE,
       codexRealtimeVoice: isCodexVoice(voiceRaw) ? voiceRaw as CodexRealtimeVoice : 'cove',
       geminiLiveVoice: isGeminiLiveVoice(geminiVoiceRaw)
         ? geminiVoiceRaw as GeminiLiveVoice : DEFAULT_GEMINI_LIVE_VOICE,

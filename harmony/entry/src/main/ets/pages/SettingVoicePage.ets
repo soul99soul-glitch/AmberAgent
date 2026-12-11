@@ -6,13 +6,15 @@ import { pasteboard } from '@kit.BasicServicesKit';
 import type { common, Want } from '@kit.AbilityKit';
 import type {
   VoiceSettings, TtsEngineProfile, TtsProviderKind, TtsVoicePreset, CodexRealtimeVoice,
-  GeminiLiveVoice, GeminiLiveModelId,
+  GeminiLiveVoice, GeminiLiveModelId, VoiceAsrMode,
   VoiceCallInterruptMode, CodexVoiceAccountSummary,
 } from '@amber/chat-domain';
 import {
   SYSTEM_TTS_PROFILE_ID, CODEX_VOICE_AUTH_SLOT_ID, CLOUD_TTS_PROVIDER_KINDS,
-  CODEX_REALTIME_VOICES, GEMINI_LIVE_VOICES, GEMINI_LIVE_MODELS, isRealtimeVoiceEngineMode,
+  CODEX_REALTIME_VOICES, GEMINI_LIVE_VOICES, GEMINI_LIVE_MODELS, VOICE_ASR_MODES,
+  isRealtimeVoiceEngineMode,
   geminiLiveVoiceTrait, geminiLiveModelTitle, geminiLiveModelDetail,
+  voiceAsrModeTitle, voiceAsrModeSubtitle,
   makeVoiceSettings, makeTtsProfile, cloneTtsProfile,
   resolveActiveTtsProfile, activeSpeechSpeed, updateActiveSpeechSpeed,
   resolveProfileNameOnProviderSwitch, clampSpeechSpeed, ttsProviderDisplayName, ttsProviderSubtitle,
@@ -36,9 +38,11 @@ import {
 import {
   readVoiceSettings, writeVoiceSettings, listOpenAICompatibleChatProviders,
   listConfiguredGeminiLiveProviders,
+  readInlineGeminiVoiceApiKey, saveInlineGeminiVoiceApiKey, resolveGeminiVoiceCredentialSource,
   saveVoiceTtsProfileWithSecret, removeVoiceTtsProfileWithSecret,
   resolveSignedInCodexVoiceAccount, signOutDedicatedCodexVoiceSlot,
   type OpenAICompatibleProviderOption, type GeminiLiveProviderOption,
+  type ResolvedGeminiLiveCredentialSource,
 } from '../platform_impl/voice/VoiceSettingsStore.ets';
 import { sharedUnifiedTtsEngine } from '../platform_impl/voice/UnifiedStreamingTtsEngine.ets';
 import {
@@ -318,6 +322,10 @@ struct SettingVoicePage {
   @State codexLoginStatus: string = '';
   @State chatProviders: OpenAICompatibleProviderOption[] = [];
   @State geminiProviders: GeminiLiveProviderOption[] = [];
+  @State inlineGeminiApiKey: string = '';
+  @State hasResolvedGeminiKey: boolean = false;
+  @State resolvedGeminiKeySourceLabel: string = '';
+  @State asrInlineKeyExpanded: boolean = false;
 
   // Secondary sheet flags (each mounted on a dedicated invisible host node)
   @State realtimeEngineSheetOpen: boolean = false;
@@ -327,6 +335,7 @@ struct SettingVoicePage {
   @State geminiProviderPickerOpen: boolean = false;
   @State accountSheetOpen: boolean = false;
   @State speedPickerOpen: boolean = false;
+  @State asrPickerOpen: boolean = false;
   @State interruptPickerOpen: boolean = false;
   @State editorOpen: boolean = false;
 
@@ -347,6 +356,8 @@ struct SettingVoicePage {
   private pageAlive: boolean = true;
   private codexCancelled: boolean = false;
   private unsubTts: (() => void) | null = null;
+  private geminiKeySaveTimer: number = -1;
+  private geminiKeyDirty: boolean = false;
 
   aboutToAppear(): void {
     this.pageAlive = true;
@@ -363,6 +374,11 @@ struct SettingVoicePage {
   aboutToDisappear(): void {
     this.pageAlive = false;
     this.codexCancelled = true;
+    this.clearGeminiKeySaveTimer();
+    if (this.geminiKeyDirty) {
+      this.geminiKeyDirty = false;
+      saveInlineGeminiVoiceApiKey(this.inlineGeminiApiKey).catch((): void => {});
+    }
     this.unsubTts?.();
     this.unsubTts = null;
     if (sharedUnifiedTtsEngine.activeMessageId() === '__sample__') {
@@ -375,12 +391,72 @@ struct SettingVoicePage {
     const account: CodexVoiceAccountSummary | null = await resolveSignedInCodexVoiceAccount();
     const providers: OpenAICompatibleProviderOption[] = await listOpenAICompatibleChatProviders();
     const geminiList: GeminiLiveProviderOption[] = await listConfiguredGeminiLiveProviders();
+    const dedicatedKey: string = await readInlineGeminiVoiceApiKey();
+    const credSource: ResolvedGeminiLiveCredentialSource = await resolveGeminiVoiceCredentialSource(
+      loadedSettings.geminiLiveProviderId,
+    );
     if (!this.pageAlive) return;
     this.settings = loadedSettings;
     this.codexAccount = account;
     this.chatProviders = providers;
     this.geminiProviders = geminiList;
+    this.inlineGeminiApiKey = dedicatedKey;
+    this.hasResolvedGeminiKey = credSource.credentials !== null;
+    this.resolvedGeminiKeySourceLabel = credSource.sourceLabel;
+    this.asrInlineKeyExpanded = loadedSettings.asrMode === 'gemini_transcribe_live'
+      && !this.hasResolvedGeminiKey
+      && loadedSettings.callEngineMode !== 'gemini_live';
     this.loaded = true;
+  }
+
+  private clearGeminiKeySaveTimer(): void {
+    if (this.geminiKeySaveTimer !== -1) {
+      clearTimeout(this.geminiKeySaveTimer);
+      this.geminiKeySaveTimer = -1;
+    }
+  }
+
+  private async refreshGeminiCredentialSource(): Promise<void> {
+    const credSource: ResolvedGeminiLiveCredentialSource = await resolveGeminiVoiceCredentialSource(
+      this.settings.geminiLiveProviderId,
+    );
+    if (!this.pageAlive) return;
+    this.hasResolvedGeminiKey = credSource.credentials !== null;
+    this.resolvedGeminiKeySourceLabel = credSource.sourceLabel;
+  }
+
+  private scheduleInlineGeminiKeySave(value: string): void {
+    this.inlineGeminiApiKey = value;
+    this.geminiKeyDirty = true;
+    this.clearGeminiKeySaveTimer();
+    this.geminiKeySaveTimer = setTimeout((): void => {
+      this.geminiKeySaveTimer = -1;
+      this.flushInlineGeminiKeySave();
+    }, 350);
+  }
+
+  private flushInlineGeminiKeySave(): void {
+    this.clearGeminiKeySaveTimer();
+    if (!this.geminiKeyDirty) return;
+    this.geminiKeyDirty = false;
+    const toSave: string = this.inlineGeminiApiKey;
+    saveInlineGeminiVoiceApiKey(toSave).then((): Promise<void> => {
+      return this.refreshGeminiCredentialSource();
+    }).catch((err: Error): void => {
+      if (this.pageAlive) {
+        promptAction.showToast({ message: `密钥保存失败：${err.message}`, duration: 2000 });
+      }
+    });
+  }
+
+  private shouldShowTopGeminiKeyInput(): boolean {
+    return this.settings.callEngineMode === 'gemini_live';
+  }
+
+  private shouldShowAsrGeminiKeyInput(): boolean {
+    if (this.settings.asrMode !== 'gemini_transcribe_live') return false;
+    if (this.shouldShowTopGeminiKeyInput()) return false;
+    return this.asrInlineKeyExpanded;
   }
 
   private persistSettings(next: VoiceSettings): void {
@@ -396,6 +472,7 @@ struct SettingVoicePage {
       systemSpeechSpeed: patch.systemSpeechSpeed ?? this.settings.systemSpeechSpeed,
       profiles: patch.profiles ?? this.settings.profiles,
       callEngineMode: patch.callEngineMode ?? this.settings.callEngineMode,
+      asrMode: patch.asrMode ?? this.settings.asrMode,
       codexRealtimeVoice: patch.codexRealtimeVoice ?? this.settings.codexRealtimeVoice,
       geminiLiveVoice: patch.geminiLiveVoice ?? this.settings.geminiLiveVoice,
       geminiLiveModel: patch.geminiLiveModel ?? this.settings.geminiLiveModel,
@@ -404,6 +481,21 @@ struct SettingVoicePage {
       showLiveTranscriptInCall: patch.showLiveTranscriptInCall ?? this.settings.showLiveTranscriptInCall,
     });
     this.persistSettings(next);
+    if (patch.geminiLiveProviderId !== undefined) {
+      this.refreshGeminiCredentialSource().catch((): void => {});
+    }
+    if (patch.callEngineMode !== undefined) {
+      if (next.callEngineMode === 'gemini_live') {
+        this.asrInlineKeyExpanded = false;
+      } else if (next.asrMode === 'gemini_transcribe_live' && !this.hasResolvedGeminiKey) {
+        this.asrInlineKeyExpanded = true;
+      }
+    }
+    if (patch.asrMode !== undefined) {
+      this.asrInlineKeyExpanded = next.asrMode === 'gemini_transcribe_live'
+        && !this.hasResolvedGeminiKey
+        && next.callEngineMode !== 'gemini_live';
+    }
   }
 
   private realtimeEngineLabel(): string {
@@ -428,6 +520,7 @@ struct SettingVoicePage {
   }
 
   private geminiProviderRowValue(): string {
+    if (this.inlineGeminiApiKey.trim().length > 0) return '专用密钥';
     const active: GeminiLiveProviderOption | null = this.activeGeminiProvider();
     if (active === null) return '未配置 Key';
     return active.name;
@@ -714,12 +807,66 @@ struct SettingVoicePage {
           VoiceValueRow({
             label: '服务商',
             valueText: this.geminiProviderRowValue(),
-            accentValue: this.activeGeminiProvider() === null,
+            accentValue: !this.hasResolvedGeminiKey,
             showChevron: true,
-            isLast: true,
+            isLast: false,
             onRowClick: (): void => { this.geminiProviderPickerOpen = true; },
           })
+
+          this.InlineGeminiApiKeyRow(true)
         }
+      }
+    }
+    .width('100%')
+  }
+
+  @Builder
+  InlineGeminiApiKeyRow(isLast: boolean): void {
+    Column() {
+      Column({ space: 6 }) {
+        Text('Gemini API Key')
+          .fontSize(12)
+          .fontWeight(FontWeight.Medium)
+          .fontFamily(FONT_SANS_MEDIUM)
+          .fontColor(INK3)
+        TextInput({
+          text: this.inlineGeminiApiKey,
+          placeholder: this.activeGeminiProvider() !== null
+            ? '留空复用已配置的服务商密钥'
+            : '输入 Gemini API Key',
+        })
+          .type(InputType.Normal)
+          .cancelButton({ style: CancelButtonStyle.INPUT })
+          .backgroundColor(SURFACE2)
+          .borderRadius(10)
+          .padding({ left: 12, right: 12, top: 10, bottom: 10 })
+          .fontSize(14)
+          .fontFamily(FONT_MONO)
+          .fontColor(INK)
+          .placeholderColor(INK4)
+          .onChange((v: string): void => {
+            this.scheduleInlineGeminiKeySave(v);
+          })
+          .onBlur((): void => {
+            this.flushInlineGeminiKeySave();
+          })
+          .onSubmit((): void => {
+            this.flushInlineGeminiKeySave();
+          })
+      }
+      .width('100%')
+      .alignItems(HorizontalAlign.Start)
+      .padding({ left: 14, right: 14, top: 10, bottom: 12 })
+
+      if (!isLast) {
+        Row() {
+          Row()
+            .width('100%')
+            .height(1)
+            .backgroundColor(LINE)
+        }
+        .width('100%')
+        .padding({ left: 14, right: 14 })
       }
     }
     .width('100%')
@@ -786,6 +933,39 @@ struct SettingVoicePage {
   @Builder
   CallPreferenceCard(): void {
     Column() {
+      VoiceValueRow({
+        label: '语音识别',
+        valueText: voiceAsrModeTitle(this.settings.asrMode),
+        showChevron: true,
+        isLast: false,
+        onRowClick: (): void => { this.asrPickerOpen = true; },
+      })
+
+      if (this.shouldShowAsrGeminiKeyInput()) {
+        this.InlineGeminiApiKeyRow(false)
+      } else if (this.settings.asrMode === 'gemini_transcribe_live' && this.resolvedGeminiKeySourceLabel.length > 0) {
+        Column() {
+          Text(this.resolvedGeminiKeySourceLabel)
+            .fontSize(12)
+            .lineHeight(lineHeightForSize(12))
+            .fontFamily(FONT_SANS_MEDIUM)
+            .fontColor(INK3)
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+            .width('100%')
+            .padding({ left: 14, right: 14, top: 8, bottom: 10 })
+          Row() {
+            Row()
+              .width('100%')
+              .height(1)
+              .backgroundColor(LINE)
+          }
+          .width('100%')
+          .padding({ left: 14, right: 14 })
+        }
+        .width('100%')
+      }
+
       VoiceValueRow({
         label: '打断方式',
         valueText: voiceCallInterruptModeTitle(this.settings.callInterruptMode),
@@ -1184,6 +1364,37 @@ struct SettingVoicePage {
   }
 
   @Builder
+  AsrModeListCard(): void {
+    Column() {
+      ForEach(VOICE_ASR_MODES, (mode: VoiceAsrMode, idx: number): void => {
+        VoiceRadioRow({
+          label: voiceAsrModeTitle(mode),
+          desc: voiceAsrModeSubtitle(mode),
+          selected: this.settings.asrMode === mode,
+          isLast: idx === VOICE_ASR_MODES.length - 1,
+          onSelect: (): void => {
+            this.updateSettingsField({ asrMode: mode });
+            this.asrPickerOpen = false;
+          },
+        })
+      }, (mode: VoiceAsrMode): string => `asr-${mode}-${this.settings.asrMode === mode}`)
+    }
+    .width('100%')
+  }
+
+  @Builder
+  AsrPickerSheet(): void {
+    Column({ space: 12 }) {
+      this.SheetHeader('语音识别', (): void => { this.asrPickerOpen = false; })
+      CardGroup({ radius: 18, stroke: true, content: (): void => { this.AsrModeListCard(); } })
+      Column().height(20)
+    }
+    .width('100%')
+    .padding({ left: GUTTER, right: GUTTER, top: 12, bottom: 16 })
+    .backgroundColor(BG)
+  }
+
+  @Builder
   InterruptListCard(): void {
     Column() {
       ForEach(INTERRUPT_OPTIONS, (opt: InterruptOption, idx: number): void => {
@@ -1538,6 +1749,18 @@ struct SettingVoicePage {
             showClose: false,
             backgroundColor: BG,
             onDisappear: (): void => { this.speedPickerOpen = false; },
+          })
+
+        Column() {}
+          .width(0)
+          .height(0)
+          .hitTestBehavior(HitTestMode.None)
+          .bindSheet(this.asrPickerOpen, this.AsrPickerSheet(), {
+            height: SheetSize.FIT_CONTENT,
+            dragBar: true,
+            showClose: false,
+            backgroundColor: BG,
+            onDisappear: (): void => { this.asrPickerOpen = false; },
           })
 
         Column() {}
