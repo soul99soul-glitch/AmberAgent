@@ -183,7 +183,7 @@ export class HarmonyCodexRealtimeWebSocketConnector implements CodexRealtimeWebS
             const code: number | null = extractStatusCodeFromWsError(lastHeaders, reason);
             finishReject(new CodexRealtimeWebSocketConnectError(code, reason));
           } else {
-            callbacks.onClose(reason);
+            callbacks.onClose(reason, result?.code);
           }
         });
 

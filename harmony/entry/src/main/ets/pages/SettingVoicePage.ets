@@ -325,7 +325,7 @@ struct SettingVoicePage {
   @State inlineGeminiApiKey: string = '';
   @State hasResolvedGeminiKey: boolean = false;
   @State resolvedGeminiKeySourceLabel: string = '';
-  @State asrInlineKeyExpanded: boolean = false;
+  @State geminiKeyFocused: boolean = false;
 
   // Secondary sheet flags (each mounted on a dedicated invisible host node)
   @State realtimeEngineSheetOpen: boolean = false;
@@ -374,11 +374,8 @@ struct SettingVoicePage {
   aboutToDisappear(): void {
     this.pageAlive = false;
     this.codexCancelled = true;
-    this.clearGeminiKeySaveTimer();
-    if (this.geminiKeyDirty) {
-      this.geminiKeyDirty = false;
-      saveInlineGeminiVoiceApiKey(this.inlineGeminiApiKey).catch((): void => {});
-    }
+    this.geminiKeyFocused = false;
+    this.flushInlineGeminiKeySave();
     this.unsubTts?.();
     this.unsubTts = null;
     if (sharedUnifiedTtsEngine.activeMessageId() === '__sample__') {
@@ -403,9 +400,6 @@ struct SettingVoicePage {
     this.inlineGeminiApiKey = dedicatedKey;
     this.hasResolvedGeminiKey = credSource.credentials !== null;
     this.resolvedGeminiKeySourceLabel = credSource.sourceLabel;
-    this.asrInlineKeyExpanded = loadedSettings.asrMode === 'gemini_transcribe_live'
-      && !this.hasResolvedGeminiKey
-      && loadedSettings.callEngineMode !== 'gemini_live';
     this.loaded = true;
   }
 
@@ -417,10 +411,9 @@ struct SettingVoicePage {
   }
 
   private async refreshGeminiCredentialSource(): Promise<void> {
-    const credSource: ResolvedGeminiLiveCredentialSource = await resolveGeminiVoiceCredentialSource(
-      this.settings.geminiLiveProviderId,
-    );
-    if (!this.pageAlive) return;
+    const providerId: string = this.settings.geminiLiveProviderId;
+    const credSource: ResolvedGeminiLiveCredentialSource = await resolveGeminiVoiceCredentialSource(providerId);
+    if (!this.pageAlive || this.settings.geminiLiveProviderId !== providerId) return;
     this.hasResolvedGeminiKey = credSource.credentials !== null;
     this.resolvedGeminiKeySourceLabel = credSource.sourceLabel;
   }
@@ -442,9 +435,9 @@ struct SettingVoicePage {
     const toSave: string = this.inlineGeminiApiKey;
     saveInlineGeminiVoiceApiKey(toSave).then((): Promise<void> => {
       return this.refreshGeminiCredentialSource();
-    }).catch((err: Error): void => {
+    }).catch((): void => {
       if (this.pageAlive) {
-        promptAction.showToast({ message: `密钥保存失败：${err.message}`, duration: 2000 });
+        promptAction.showToast({ message: 'Gemini API Key 保存失败', duration: 2000 });
       }
     });
   }
@@ -456,7 +449,7 @@ struct SettingVoicePage {
   private shouldShowAsrGeminiKeyInput(): boolean {
     if (this.settings.asrMode !== 'gemini_transcribe_live') return false;
     if (this.shouldShowTopGeminiKeyInput()) return false;
-    return this.asrInlineKeyExpanded;
+    return !this.hasResolvedGeminiKey || this.geminiKeyFocused;
   }
 
   private persistSettings(next: VoiceSettings): void {
@@ -484,18 +477,6 @@ struct SettingVoicePage {
     if (patch.geminiLiveProviderId !== undefined) {
       this.refreshGeminiCredentialSource().catch((): void => {});
     }
-    if (patch.callEngineMode !== undefined) {
-      if (next.callEngineMode === 'gemini_live') {
-        this.asrInlineKeyExpanded = false;
-      } else if (next.asrMode === 'gemini_transcribe_live' && !this.hasResolvedGeminiKey) {
-        this.asrInlineKeyExpanded = true;
-      }
-    }
-    if (patch.asrMode !== undefined) {
-      this.asrInlineKeyExpanded = next.asrMode === 'gemini_transcribe_live'
-        && !this.hasResolvedGeminiKey
-        && next.callEngineMode !== 'gemini_live';
-    }
   }
 
   private realtimeEngineLabel(): string {
@@ -520,7 +501,13 @@ struct SettingVoicePage {
   }
 
   private geminiProviderRowValue(): string {
-    if (this.inlineGeminiApiKey.trim().length > 0) return '专用密钥';
+    if (this.inlineGeminiApiKey.trim().length > 0) {
+      const linkedId: string = this.settings.geminiLiveProviderId;
+      const linked: GeminiLiveProviderOption | undefined = this.geminiProviders.find(
+        (provider: GeminiLiveProviderOption): boolean => provider.id === linkedId,
+      );
+      return linked?.name ?? 'Google Gemini';
+    }
     const active: GeminiLiveProviderOption | null = this.activeGeminiProvider();
     if (active === null) return '未配置 Key';
     return active.name;
@@ -847,7 +834,11 @@ struct SettingVoicePage {
           .onChange((v: string): void => {
             this.scheduleInlineGeminiKeySave(v);
           })
+          .onFocus((): void => {
+            this.geminiKeyFocused = true;
+          })
           .onBlur((): void => {
+            this.geminiKeyFocused = false;
             this.flushInlineGeminiKeySave();
           })
           .onSubmit((): void => {

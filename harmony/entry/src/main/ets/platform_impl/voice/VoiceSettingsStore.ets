@@ -296,48 +296,37 @@ export const resolveConfiguredGeminiLiveCredentials = async (
 ): Promise<GeminiLiveCredentials | null> => {
   // Priority 1: Dedicated shared voice_gemini_live slot in ProviderKeyVault (never stored in plain KV)
   const dedicatedKey: string = await readInlineGeminiVoiceApiKey();
+  const preferred: string = preferredProviderId.trim().toLowerCase();
+  const providers: ProviderSetting[] = dedicatedKey.length > 0 && preferred.length === 0
+    ? [] : (await loadProviders(resolveChatKvStore()) ?? []);
+  let linked: ProviderSettingGoogle | null = null;
+  let fallback: ProviderSettingGoogle | null = null;
+  for (let i: number = 0; i < providers.length; i++) {
+    const provider: ProviderSetting = providers[i];
+    if (provider.type !== 'google') continue;
+    const google: ProviderSettingGoogle = provider as ProviderSettingGoogle;
+    if (google.authMode !== 'api_key' || google.vertexAI) continue;
+    if (google.id.toLowerCase() === preferred) linked = google;
+    const key: string = google.apiKey.trim();
+    if (key.length === 0 || isRedactedSecretPlaceholder(key)) continue;
+    if (fallback === null || (!fallback.enabled && google.enabled)) fallback = google;
+  }
   if (dedicatedKey.length > 0) {
+    // Only an explicitly linked provider may supply a proxy for the dedicated secret.
+    const linkedUrl: string = linked?.baseUrl.trim() ?? '';
     return {
       apiKey: dedicatedKey,
-      baseUrl: GEMINI_LIVE_DEFAULT_BASE_URL,
+      baseUrl: linkedUrl.length > 0 ? linkedUrl : GEMINI_LIVE_DEFAULT_BASE_URL,
       providerId: GEMINI_VOICE_API_KEY_SLOT,
       providerName: 'Gemini API Key',
     };
   }
 
   // Priority 2: Configured Google Gemini chat provider (api_key mode, non-Vertex, enabled first)
-  const providers: ProviderSetting[] | null = await loadProviders(resolveChatKvStore());
-  if (providers === null) return null;
-  const preferred: string = preferredProviderId.trim().toLowerCase();
-  const candidates: ProviderSettingGoogle[] = [];
-  for (let i: number = 0; i < providers.length; i++) {
-    const p: ProviderSetting = providers[i];
-    if (p.type !== 'google') continue;
-    const g: ProviderSettingGoogle = p as ProviderSettingGoogle;
-    if (g.authMode !== 'api_key' || g.vertexAI) continue;
-    const key: string = g.apiKey.trim();
-    if (key.length === 0 || isRedactedSecretPlaceholder(key)) continue;
-    candidates.push(g);
-  }
-  if (candidates.length === 0) return null;
-  if (preferred.length > 0) {
-    for (let i: number = 0; i < candidates.length; i++) {
-      if (candidates[i].id.toLowerCase() === preferred) {
-        const picked: ProviderSettingGoogle = candidates[i];
-        return {
-          apiKey: picked.apiKey.trim(),
-          baseUrl: picked.baseUrl.trim().length > 0 ? picked.baseUrl.trim() : GEMINI_LIVE_DEFAULT_BASE_URL,
-          providerId: picked.id,
-          providerName: picked.name.trim().length > 0 ? picked.name.trim() : 'Google Gemini',
-        };
-      }
-    }
-  }
-  candidates.sort((a: ProviderSettingGoogle, b: ProviderSettingGoogle): number => {
-    if (a.enabled === b.enabled) return 0;
-    return a.enabled ? -1 : 1;
-  });
-  const first: ProviderSettingGoogle = candidates[0];
+  const linkedKey: string = linked?.apiKey.trim() ?? '';
+  const first: ProviderSettingGoogle | null = linkedKey.length > 0 && !isRedactedSecretPlaceholder(linkedKey)
+    ? linked : fallback;
+  if (first === null) return null;
   return {
     apiKey: first.apiKey.trim(),
     baseUrl: first.baseUrl.trim().length > 0 ? first.baseUrl.trim() : GEMINI_LIVE_DEFAULT_BASE_URL,

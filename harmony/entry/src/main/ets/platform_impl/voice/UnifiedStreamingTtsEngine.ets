@@ -187,6 +187,10 @@ export class UnifiedStreamingTtsEngine {
     return this.draining || this.queue.length > 0 || !this.streamClosed;
   }
 
+  isPlayingSpeech(): boolean {
+    return this.draining;
+  }
+
   activeMessageId(): string {
     return this.isSpeaking() ? this.speakingMessageId : '';
   }

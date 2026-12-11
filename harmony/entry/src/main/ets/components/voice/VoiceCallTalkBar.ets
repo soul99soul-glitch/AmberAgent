@@ -43,6 +43,9 @@ export struct VoiceCallTalkBar {
   }
 
   private actionButtonLabel(): string {
+    if (this.controller.canHoldToTalk()) {
+      return this.controller.pushToTalkArmed ? '松开发送' : '按住说话';
+    }
     if (this.controller.phase === 'speaking' || this.controller.phase === 'thinking' || this.controller.phase === 'acting') {
       return '打断';
     }
@@ -229,7 +232,8 @@ export struct VoiceCallTalkBar {
             .accessibilityText(this.controller.muted ? '取消静音' : '静音麦克风')
 
             // Interrupt / Push-to-talk action
-            if (this.controller.phase === 'speaking' || this.controller.phase === 'thinking' || this.controller.phase === 'acting') {
+            if ((this.controller.usesCascadedHoldToTalk() && this.controller.phase !== 'connecting')
+              || this.controller.phase === 'speaking' || this.controller.phase === 'thinking' || this.controller.phase === 'acting') {
               Row() {
                 Text(this.actionButtonLabel())
                   .fontSize(12.5)
@@ -244,8 +248,20 @@ export struct VoiceCallTalkBar {
               .border({ width: 0.75, color: accentEdge(this.accentColorStore) })
               .justifyContent(FlexAlign.Center)
               .alignItems(VerticalAlign.Center)
-              .onClick((): void => { this.controller.interruptOrSpeakNow(); })
-              .accessibilityText('打断当前回复')
+              .onTouch((event: TouchEvent): void => {
+                if (!this.controller.canHoldToTalk()) return;
+                if (event.type === TouchType.Down) this.controller.beginPushToTalk();
+                if (event.type === TouchType.Up || event.type === TouchType.Cancel) this.controller.commitPushToTalk();
+              })
+              .onClick((): void => {
+                if (this.controller.canHoldToTalk()) return;
+                if (this.controller.usesCascadedHoldToTalk()) {
+                  this.controller.beginPushToTalk();
+                } else {
+                  this.controller.interruptOrSpeakNow();
+                }
+              })
+              .accessibilityText(this.actionButtonLabel())
             }
 
             // Hang up button

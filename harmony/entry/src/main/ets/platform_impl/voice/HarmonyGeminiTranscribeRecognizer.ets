@@ -36,6 +36,7 @@ export interface HarmonyGeminiTranscribeCallbacks {
   onPartialResult: (text: string) => void;
   onFinalResult: (text: string) => void;
   onAutoBargeIn: () => void;
+  onHeadwornOutputChanged: (headworn: boolean) => void;
   onFallbackToSystem: (reason: string) => void;
 }
 
@@ -44,6 +45,8 @@ export class HarmonyGeminiTranscribeRecognizer {
   private readonly base64: util.Base64Helper = new util.Base64Helper();
   private controller: GeminiTranscribeSessionController | null = null;
   private capturer: audio.AudioCapturer | null = null;
+  private capturerStarting: Promise<void> | null = null;
+  private unsubscribeOutputRoute: (() => void) | null = null;
   private running: boolean = false;
   private epoch: number = 0;
   private stopping: Promise<void> = Promise.resolve();
@@ -129,14 +132,17 @@ export class HarmonyGeminiTranscribeRecognizer {
         await createdCapturer.release().catch((): void => {});
         return false;
       }
+      this.capturer = createdCapturer;
       createdCapturer.on('readData', (buffer: ArrayBuffer): void => {
         if (this.epoch !== myEpoch || !this.running || buffer.byteLength === 0) return;
         // Copy buffer because AudioCapturer reuses the underlying ArrayBuffer across readData ticks.
         const copy: Uint8Array = new Uint8Array(buffer.slice(0));
         this.controller?.pushAudioPcm(copy);
       });
-      this.capturer = createdCapturer;
-      this.running = true;
+      this.capturerStarting = createdCapturer.start();
+      await this.capturerStarting;
+      if (this.epoch !== myEpoch) return false;
+      this.capturerStarting = null;
 
       const startOpts: GeminiTranscribeSessionStartOptions = {
         credentials: creds,
@@ -144,9 +150,10 @@ export class HarmonyGeminiTranscribeRecognizer {
         pushToTalk: options.pushToTalk,
         initiallyPaused: options.initiallyPaused,
       };
+      this.running = true;
       ctrl.start(startOpts);
-      await createdCapturer.start();
-      if (this.epoch !== myEpoch) return false;
+      if (!this.isRunning()) return false;
+      this.watchHeadwornOutput(myEpoch, callbacks.onHeadwornOutputChanged);
       return true;
     } catch (err) {
       if (this.epoch !== myEpoch) return false;
@@ -166,8 +173,8 @@ export class HarmonyGeminiTranscribeRecognizer {
     this.controller?.pauseListening();
   }
 
-  resumeListening(): void {
-    this.controller?.resumeListening();
+  resumeListening(): boolean {
+    return this.controller?.resumeListening() ?? false;
   }
 
   commitNow(): void {
@@ -182,19 +189,48 @@ export class HarmonyGeminiTranscribeRecognizer {
     this.controller?.setAgentSpeaking(speaking, allowAutoBargeIn);
   }
 
+  private watchHeadwornOutput(epoch: number, onChanged: (headworn: boolean) => void): void {
+    if (!canIUse('SystemCapability.Multimedia.Audio.Device')) return;
+    try {
+      const routing: audio.AudioRoutingManager = audio.getAudioManager().getRoutingManager();
+      // Also used by UnifiedStreamingTtsEngine for AVPlayer output.
+      const rendererInfo: audio.AudioRendererInfo = {
+        usage: audio.StreamUsage.STREAM_USAGE_VOICE_ASSISTANT,
+        rendererFlags: 0,
+      };
+      const update = (devices: audio.AudioDeviceDescriptors): void => {
+        if (this.epoch !== epoch) return;
+        const type: audio.DeviceType | undefined = devices[0]?.deviceType;
+        // A2DP can also be a loudspeaker. It provides no device category at this API level.
+        onChanged(type === audio.DeviceType.WIRED_HEADSET || type === audio.DeviceType.WIRED_HEADPHONES
+          || type === audio.DeviceType.USB_HEADSET || type === audio.DeviceType.BLUETOOTH_SCO);
+      };
+      routing.on('preferOutputDeviceChangeForRendererInfo', rendererInfo, update);
+      this.unsubscribeOutputRoute = (): void => { routing.off('preferOutputDeviceChangeForRendererInfo', update); };
+      update(routing.getPreferredOutputDeviceForRendererInfoSync(rendererInfo));
+    } catch (_e) {
+      // Keep the speaker-safe gate if the output route is unavailable.
+    }
+  }
+
   async teardown(): Promise<void> {
     this.epoch++;
     this.running = false;
+    try { this.unsubscribeOutputRoute?.(); } catch (_e) { /* route already gone */ }
+    this.unsubscribeOutputRoute = null;
     const ctrl: GeminiTranscribeSessionController | null = this.controller;
     this.controller = null;
     if (ctrl !== null) {
       ctrl.teardown();
     }
     const cap: audio.AudioCapturer | null = this.capturer;
+    const starting: Promise<void> | null = this.capturerStarting;
     this.capturer = null;
+    this.capturerStarting = null;
     this.stopping = this.stopping.then(async (): Promise<void> => {
       if (cap !== null) {
         try { cap.off('readData'); } catch (_e) { /* ignore */ }
+        if (starting !== null) await starting.catch((): void => {});
         try { await cap.stop(); } catch (_e) { /* ignore */ }
         try { await cap.release(); } catch (_e) { /* ignore */ }
       }

@@ -842,7 +842,7 @@ export interface CodexRealtimeHttpTransport {
 
 export interface CodexRealtimeWebSocketCallbacks {
   onMessage: (text: string) => void;
-  onClose: (reason: string) => void;
+  onClose: (reason: string, code?: number) => void;
 }
 
 export interface CodexRealtimeWebSocketConnection {

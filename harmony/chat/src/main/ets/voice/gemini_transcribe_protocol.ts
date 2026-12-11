@@ -127,7 +127,7 @@ export interface GeminiTranscribeSessionStartOptions {
 export const redactGeminiApiKey = (text: string, apiKey: string = ''): string => {
   let out: string = text.replace(/([?&]key=)[^&\s]+/gi, '$1[REDACTED]');
   const trimmedKey: string = apiKey.trim();
-  if (trimmedKey.length >= 6) {
+  if (trimmedKey.length > 0) {
     out = out.split(trimmedKey).join('[REDACTED]');
   }
   return out;
@@ -143,12 +143,18 @@ export const normalizeGeminiTranscribeBaseUrl = (baseUrl: string): string => {
   const withoutHash: string = hashIdx >= 0 ? afterScheme.substring(0, hashIdx) : afterScheme;
   const queryIdx: number = withoutHash.indexOf('?');
   const hostAndPath: string = queryIdx >= 0 ? withoutHash.substring(0, queryIdx) : withoutHash;
-  const existingQuery: string = queryIdx >= 0 ? withoutHash.substring(queryIdx) : '';
+  const query: string = queryIdx >= 0 ? withoutHash.substring(queryIdx + 1) : '';
+  const proxyParams: string = query.split('&').filter((pair: string): boolean => {
+    return pair.length > 0 && pair.split('=')[0].toLowerCase() !== 'key';
+  }).join('&');
+  const existingQuery: string = proxyParams.length > 0 ? `?${proxyParams}` : '';
+  const schemePrefix: string = raw.substring(0, schemeIdx + 3);
   const slashIdx: number = hostAndPath.indexOf('/');
-  if (slashIdx < 0) return raw;
-  const schemeAndHost: string = raw.substring(0, schemeIdx + 3) + hostAndPath.substring(0, slashIdx);
+  if (slashIdx < 0 || hostAndPath.indexOf('BidiGenerateContent', slashIdx) >= 0) {
+    return `${schemePrefix}${hostAndPath}${existingQuery}`;
+  }
+  const schemeAndHost: string = schemePrefix + hostAndPath.substring(0, slashIdx);
   let path: string = hostAndPath.substring(slashIdx);
-  if (path.indexOf('BidiGenerateContent') >= 0) return raw;
 
   while (path.endsWith('/')) {
     path = path.substring(0, path.length - 1);
@@ -223,7 +229,7 @@ export const sanitizeCustomVocabularyTerms = (
   for (let i: number = 0; i < rawTerms.length; i++) {
     if (result.length >= cap) break;
     const raw: string = rawTerms[i];
-    if (raw.indexOf('\n') >= 0 || raw.indexOf('\r') >= 0) continue;
+    if (/[\r\n\u2028\u2029]/.test(raw)) continue;
     const cleaned: string = raw.trim().replace(/\s+/g, ' ');
     if (cleaned.length < 2 || cleaned.length > 40) continue;
     if (isBlockedVocabularyTerm(cleaned)) continue;
@@ -406,7 +412,7 @@ export const parseGeminiTranscribeServerMessage = (rawJson: string): GeminiTrans
   if (resumption !== null) {
     const handle: string = readStr(resumption, 'newHandle', 'new_handle').trim();
     const resumableFlag: boolean | undefined = readBool(resumption, 'resumable');
-    const resumable: boolean = resumableFlag !== false && handle.length > 0;
+    const resumable: boolean = resumableFlag !== false;
     events.push({ type: 'session.resumption', handle: handle, resumable: resumable });
   }
 
@@ -588,22 +594,18 @@ export class PcmByteRingBuffer {
 
   push(chunk: Uint8Array): void {
     if (chunk.byteLength === 0 || this.maxBytes <= 0) return;
-    let toStore: Uint8Array = chunk;
-    if (toStore.byteLength > this.maxBytes) {
-      // Keep the newest tail aligned to 2-byte PCM16 sample boundary
-      let offset: number = toStore.byteLength - this.maxBytes;
-      if ((offset & 1) === 1 && offset < toStore.byteLength) {
-        offset += 1;
-      }
-      toStore = toStore.slice(offset);
-      this.chunks = [];
-      this.bytesCount = 0;
-    }
-    this.chunks.push(toStore);
-    this.bytesCount += toStore.byteLength;
+    this.chunks.push(chunk);
+    this.bytesCount += chunk.byteLength;
     while (this.bytesCount > this.maxBytes && this.chunks.length > 0) {
-      const removed: Uint8Array = this.chunks.shift()!;
-      this.bytesCount = Math.max(0, this.bytesCount - removed.byteLength);
+      const oldest: Uint8Array = this.chunks[0];
+      const excess: number = this.bytesCount - this.maxBytes;
+      const trim: number = Math.min(oldest.byteLength, excess + (excess % 2));
+      if (trim === oldest.byteLength) {
+        this.chunks.shift();
+      } else {
+        this.chunks[0] = oldest.subarray(trim);
+      }
+      this.bytesCount -= trim;
     }
   }
 
@@ -696,7 +698,8 @@ export class GeminiTranscribeSessionController {
 
   // Retry counters
   private networkReconnectAttempts: number = 0;
-  private rateLimitRetriesUsed: number = 0;
+  private rateLimitRetryUsed: boolean = false;
+  private rateLimitRetryPending: boolean = false;
 
   // Timers (null means inactive)
   private cancelSetupTimer: GeminiTranscribeTimerCancel | null = null;
@@ -761,7 +764,8 @@ export class GeminiTranscribeSessionController {
     this.fallbackEmitted = false;
     this.hasEstablishedOnce = false;
     this.networkReconnectAttempts = 0;
-    this.rateLimitRetriesUsed = 0;
+    this.rateLimitRetryUsed = false;
+    this.rateLimitRetryPending = false;
     this.credentials = options.credentials;
     this.customVocabulary = options.customVocabulary !== undefined
       ? sanitizeCustomVocabularyTerms(options.customVocabulary, GEMINI_TRANSCRIBE_CUSTOM_VOCAB_DEFAULT_LIMIT)
@@ -792,15 +796,14 @@ export class GeminiTranscribeSessionController {
   setAgentSpeaking(speaking: boolean, allowAutoBargeIn: boolean): void {
     if (!this.active) return;
     this.agentSpeaking = speaking;
-    this.allowAutoBargeIn = speaking && allowAutoBargeIn;
+    this.allowAutoBargeIn = speaking && allowAutoBargeIn && !this.pushToTalk;
     if (speaking) {
       this.sustainedBargeInMs = 0;
       this.isUserSpeakingLocally = false;
       this.bargeInPrebuffer.clear();
       this.clearPendingAudioTail();
-      if (!this.allowAutoBargeIn) {
-        this.resetUtteranceState(true);
-      }
+      this.resetUtteranceState(true);
+      this.listeningPaused = !this.allowAutoBargeIn;
     } else {
       this.sustainedBargeInMs = 0;
       this.bargeInPrebuffer.clear();
@@ -825,18 +828,18 @@ export class GeminiTranscribeSessionController {
     this.maybeTriggerRollover();
   }
 
-  resumeListening(): void {
-    if (!this.active) return;
+  resumeListening(): boolean {
+    if (!this.active || this.awaitingServerFinal || this.pendingCommitAfterSetup) return false;
     this.listeningPaused = false;
     this.agentSpeaking = false;
     this.allowAutoBargeIn = false;
     this.sustainedBargeInMs = 0;
-    this.pendingCommitAfterSetup = false;
     this.bargeInPrebuffer.clear();
+    return true;
   }
 
   commitNow(): void {
-    if (!this.active) return;
+    if (!this.active || this.listeningPaused) return;
     this.flushPendingAudioTail(true);
     this.listeningPaused = true;
     this.isUserSpeakingLocally = false;
@@ -1061,12 +1064,12 @@ export class GeminiTranscribeSessionController {
     const wsCallbacks: CodexRealtimeWebSocketCallbacks = {
       onMessage: (rawText: string): void => {
         if (!this.active || this.sessionEpoch !== sessionEpoch) return;
-        const isCurrentActive: boolean = this.activeSocketEpoch === socketEpoch;
+        const isCurrentActive: boolean = this.activeSocketEpoch === socketEpoch && !this.rollingOver;
         const isCurrentPending: boolean = this.pendingSocketEpoch === socketEpoch;
         if (!isCurrentActive && !isCurrentPending) return;
         this.handleInboundFrame(sessionEpoch, socketEpoch, rawText, handleToUse.length > 0);
       },
-      onClose: (reason: string): void => {
+      onClose: (reason: string, code?: number): void => {
         if (!this.active || this.sessionEpoch !== sessionEpoch) return;
         const isCurrentActive: boolean = this.activeSocketEpoch === socketEpoch;
         const isCurrentPending: boolean = this.pendingSocketEpoch === socketEpoch;
@@ -1081,17 +1084,15 @@ export class GeminiTranscribeSessionController {
           this.socketReady = false;
           return;
         }
-        this.handleSocketFailure(sessionEpoch, socketEpoch, null, null, reason, isCurrentPending && handleToUse.length > 0);
+        this.handleSocketFailure(
+          sessionEpoch, socketEpoch, code ?? null, null, reason, isCurrentPending && handleToUse.length > 0,
+        );
       },
     };
 
     this.cancelSetupTimer = this.scheduleTimerFn((): void => {
       this.cancelSetupTimer = null;
       if (!this.active || this.sessionEpoch !== sessionEpoch || this.pendingSocketEpoch !== socketEpoch) return;
-      const timedOutConn: CodexRealtimeWebSocketConnection | null = this.pendingConn;
-      this.pendingConn = null;
-      this.pendingSocketEpoch = 0;
-      if (timedOutConn !== null) timedOutConn.close();
       this.handleSocketFailure(sessionEpoch, socketEpoch, null, null, 'setup_timeout', handleToUse.length > 0);
     }, this.setupTimeoutMs);
 
@@ -1153,14 +1154,17 @@ export class GeminiTranscribeSessionController {
       // Only accept live transcription/session events from the active socket
       if (this.activeSocketEpoch !== socketEpoch) continue;
 
-      if (ev.type === 'interim_transcript') {
+      const acceptsTranscript: boolean = !this.agentSpeaking && (!this.listeningPaused || this.awaitingServerFinal);
+      if (ev.type === 'interim_transcript' && acceptsTranscript) {
         this.handleInterimTranscript(ev.text);
-      } else if (ev.type === 'final_transcript') {
+      } else if (ev.type === 'final_transcript' && acceptsTranscript) {
         this.handleFinalTranscript(ev.text);
       } else if (ev.type === 'turn.complete') {
         this.handleTurnComplete();
       } else if (ev.type === 'session.resumption') {
-        this.resumptionHandle = ev.resumable ? ev.handle : '';
+        if (!ev.resumable || ev.handle.length > 0) {
+          this.resumptionHandle = ev.resumable ? ev.handle : '';
+        }
       } else if (ev.type === 'go_away') {
         sawGoAway = true;
         this.rolloverPending = true;
@@ -1190,6 +1194,7 @@ export class GeminiTranscribeSessionController {
     this.rolloverPending = false;
     this.hasEstablishedOnce = true;
     this.networkReconnectAttempts = 0;
+    this.rateLimitRetryPending = false;
 
     if (oldConn !== null && oldConn !== newConn) {
       oldConn.close();
@@ -1252,7 +1257,17 @@ export class GeminiTranscribeSessionController {
       if (conn !== null) conn.close();
     }
 
-    const classified: GeminiTranscribeClassifiedError = classifyGeminiTranscribeError(code, status, rawMessage);
+    const classified: GeminiTranscribeClassifiedError = classifyGeminiTranscribeError(
+      code, status, redactGeminiApiKey(rawMessage, this.credentials?.apiKey ?? ''),
+    );
+
+    // An invalid/expired handle can reject setup with INVALID_ARGUMENT. Retry without it once.
+    if (failedWithResumptionHandle && (classified.recoverable && classified.kind !== 'rate_limited'
+      || code === 400 || code === '400' || status === 'INVALID_ARGUMENT')) {
+      this.resumptionHandle = '';
+      this.openSocket(sessionEpoch, '', this.rollingOver && this.activeConn !== null);
+      return;
+    }
 
     // Unrecoverable errors -> immediate graceful fallback to system ASR
     if (!classified.recoverable) {
@@ -1261,14 +1276,21 @@ export class GeminiTranscribeSessionController {
       return;
     }
 
+    if (this.rateLimitRetryPending) {
+      this.teardown();
+      this.emitFallbackOnce(GEMINI_TRANSCRIBE_RATE_LIMITED_NOTICE);
+      return;
+    }
+
     // Rate limit (429 / RESOURCE_EXHAUSTED): immediate fallback on first connect, at most 1 retry in-call
     if (classified.kind === 'rate_limited') {
-      if (!this.hasEstablishedOnce || this.rateLimitRetriesUsed >= 1) {
+      if (!this.hasEstablishedOnce || this.rateLimitRetryUsed) {
         this.teardown();
         this.emitFallbackOnce(classified.userMessage);
         return;
       }
-      this.rateLimitRetriesUsed += 1;
+      this.rateLimitRetryUsed = true;
+      this.rateLimitRetryPending = true;
       this.rollingOver = false;
       this.socketReady = false;
       const oldActive: CodexRealtimeWebSocketConnection | null = this.activeConn;
@@ -1281,13 +1303,6 @@ export class GeminiTranscribeSessionController {
         if (!this.active || this.sessionEpoch !== sessionEpoch) return;
         this.openSocket(sessionEpoch, '', false);
       }, this.rateLimitRetryDelayMs);
-      return;
-    }
-
-    // If a resumption-handle handshake failed, immediately fall back to a fresh connection without handle (§2.5 B)
-    if (failedWithResumptionHandle) {
-      this.resumptionHandle = '';
-      this.openSocket(sessionEpoch, '', this.rollingOver && this.activeConn !== null);
       return;
     }
 
@@ -1331,7 +1346,7 @@ export class GeminiTranscribeSessionController {
     if (!this.active || !this.socketReady || this.rollingOver) return false;
     if (this.awaitingServerFinal || this.pendingCommitAfterSetup) return false;
     if (this.accumulatedFinal.length > 0 || this.interimText.length > 0) return false;
-    if (this.isUserSpeakingLocally && !this.listeningPaused) return false;
+    if (!this.listeningPaused && (this.pushToTalk || this.isUserSpeakingLocally)) return false;
     return true;
   }
 
@@ -1366,8 +1381,6 @@ export class GeminiTranscribeSessionController {
   private handleInterimTranscript(text: string): void {
     const trimmed: string = text.trim();
     if (trimmed.length === 0) return;
-    // Reset rate-limit budget only after real transcription succeeds
-    this.rateLimitRetriesUsed = 0;
     this.interimText = trimmed;
     // User is actively speaking: cancel any pending 250ms merge timer so we don't split the sentence
     this.clearServerFinalMergeTimer();
@@ -1381,7 +1394,6 @@ export class GeminiTranscribeSessionController {
     const trimmed: string = text.trim();
     // CRITICAL: Empty inputTranscription MUST be ignored — NEVER clear interimText or prematurely consume subtitles!
     if (trimmed.length === 0) return;
-    this.rateLimitRetriesUsed = 0;
     this.accumulatedFinal = joinTranscriptSegments(this.accumulatedFinal, trimmed);
     this.interimText = '';
     this.hasSentAudioInCurrentUtterance = false;
@@ -1408,10 +1420,8 @@ export class GeminiTranscribeSessionController {
     if (!this.awaitingServerFinal || this.awaitingUtteranceToken !== this.utteranceToken) {
       return;
     }
-    // Per contract §2.4: commit immediately only when accumulatedFinal is non-empty.
-    // If accumulatedFinal is empty (only interim exists), keep the 600ms fallback timer alive
-    // so an out-of-order/empty turnComplete does not prematurely drop a forthcoming inputTranscription.
-    if (this.accumulatedFinal.trim().length > 0) {
+    // Completion may refer to a preceding segment. Keep waiting if a newer hypothesis is still pending.
+    if (this.accumulatedFinal.length > 0 && this.interimText.length === 0) {
       this.commitCurrentUtteranceOnce(this.accumulatedFinal, false);
     }
   }
@@ -1482,14 +1492,8 @@ export class GeminiTranscribeSessionController {
       if (!this.active || this.sessionEpoch !== epoch || this.utteranceToken !== token) return;
       if (!this.awaitingServerFinal) return;
       const fallbackText: string = this.currentDisplayText();
-      if (fallbackText.length > 0) {
-        // Timed out waiting for server finalization: commit fallback ONCE and rotate WS
-        // to isolate any delayed server inputTranscription from leaking into the next turn!
-        this.commitCurrentUtteranceOnce(fallbackText, true);
-      } else {
-        this.resetUtteranceState(true);
-        this.maybeTriggerRollover();
-      }
+      // Even a blank timeout can have a late server reply on the old socket.
+      this.commitCurrentUtteranceOnce(fallbackText, true);
     }, this.finalizeFallbackMs);
   }
 

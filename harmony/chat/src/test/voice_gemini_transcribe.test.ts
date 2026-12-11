@@ -169,6 +169,12 @@ describe('Gemini Transcribe Live 1: Wire Protocol, Custom Vocabulary & Parser', 
     );
     assert.equal(official.headers['x-goog-api-key'], TEST_CREDS.apiKey);
 
+    const withOldKey = buildGeminiTranscribeWebSocketRequest({
+      ...TEST_CREDS, baseUrl: 'https://proxy.example/v1alpha/models?region=jp&key=stale',
+    });
+    assert.equal(new URL(withOldKey.url).searchParams.getAll('key').join(), TEST_CREDS.apiKey);
+    assert.equal(new URL(withOldKey.url).searchParams.get('region'), 'jp');
+
     const proxyWithModels = buildGeminiTranscribeWebSocketRequest({
       apiKey: 'proxy-secret-999',
       baseUrl: 'https://proxy.example.com/gemini/v1alpha/models/',
@@ -305,6 +311,9 @@ describe('Gemini Transcribe Live 1: Wire Protocol, Custom Vocabulary & Parser', 
     assert.ok(snakeEvents.some((e) => e.type === 'turn.complete'));
     assert.ok(snakeEvents.some((e) => e.type === 'session.resumption' && e.resumable === false));
     assert.ok(snakeEvents.some((e) => e.type === 'go_away' && e.timeLeft === '15s'));
+    assert.deepEqual(parseGeminiTranscribeServerMessage('{"sessionResumptionUpdate":{"resumable":true}}'), [
+      { type: 'session.resumption', handle: '', resumable: true },
+    ]);
   });
 });
 
@@ -421,6 +430,7 @@ describe('Gemini Transcribe Live 1: Hybrid VAD, PTT, Barge-In, Rollover & Error 
     ctrl.pushAudioPcm(makePcmChunk(80, 0.25));
     ctrl.pushAudioPcm(makePcmChunk(80, 0.35));
     ctrl.commitNow();
+    assert.equal(ctrl.resumeListening(), false, 'a second press must not reopen PCM while the first press is finalizing');
     assert.equal(sock.sent.length, 1, 'must NOT send audioStreamEnd before setupComplete');
 
     // Now setupComplete arrives -> must flush both audio chunks BEFORE audioStreamEnd!
@@ -435,6 +445,7 @@ describe('Gemini Transcribe Live 1: Hybrid VAD, PTT, Barge-In, Rollover & Error 
       serverContent: { inputTranscription: { text: '按住说话的完整内容' }, turnComplete: true },
     }));
     assert.deepEqual(finals, ['按住说话的完整内容']);
+    assert.equal(ctrl.resumeListening(), true);
   });
 
   it('PTT accumulates multiple server final segments across pauses until commitNow()', async () => {
@@ -507,6 +518,7 @@ describe('Gemini Transcribe Live 1: Hybrid VAD, PTT, Barge-In, Rollover & Error 
 
     // Case 2: speaking with allowAutoBargeIn = true -> 0 frames sent during first 160ms,
     // then 300ms prebuffer flushed immediately once sustained speech reaches >= 220ms
+    ctrl.pauseListening(); // Host previously entered thinking and paused upstream PCM.
     ctrl.setAgentSpeaking(true, true);
     ctrl.pushAudioPcm(makePcmChunk(80, 0.002)); // leading context in 300ms ring
     ctrl.pushAudioPcm(makePcmChunk(80, 0.3));   // 80ms loud
@@ -518,6 +530,84 @@ describe('Gemini Transcribe Live 1: Hybrid VAD, PTT, Barge-In, Rollover & Error 
     assert.equal(bargeInCount, 1);
     const audioFramesSent = sock.sent.filter((s) => s.includes('"audio"'));
     assert.ok(audioFramesSent.length >= 2, 'must flush saved 300ms prebuffer right after barge-in');
+    const audioBytes = audioFramesSent.reduce((total, frame) => {
+      return total + Buffer.from(JSON.parse(frame).realtimeInput.audio.data, 'base64').length;
+    }, 0);
+    assert.equal(audioBytes, GEMINI_TRANSCRIBE_BARGE_IN_PREBUFFER_MAX_BYTES);
+  });
+
+  it('keeps the PTT tail when a previous segment completes and ignores transcripts while paused', async () => {
+    const scheduler = new FakeTimerScheduler();
+    const connector = new MockWebSocketConnector();
+    const finals: string[] = [];
+    const partials: string[] = [];
+    const ctrl = new GeminiTranscribeSessionController(
+      { webSocketConnector: connector, scheduleTimer: scheduler.schedule },
+      { onPartialTranscript: (t) => partials.push(t), onFinalTranscript: (t) => finals.push(t), onFallbackToSystem: () => {} },
+    );
+    ctrl.start({ credentials: TEST_CREDS, pushToTalk: true });
+    await flushMicrotasks();
+    const sock = connector.sockets[0];
+    sock.callbacks.onMessage('{"setupComplete":{}}');
+    sock.callbacks.onMessage('{"serverContent":{"inputTranscription":{"text":"第一段，"}}}');
+    ctrl.pushAudioPcm(makePcmChunk(80, 0.3));
+    sock.callbacks.onMessage('{"serverContent":{"interimInputTranscription":{"text":"还有第二段"}}}');
+    ctrl.commitNow();
+    sock.callbacks.onMessage('{"serverContent":{"turnComplete":true}}');
+    assert.deepEqual(finals, []);
+    sock.callbacks.onMessage('{"serverContent":{"inputTranscription":{"text":"还有第二段。"}}}');
+    assert.deepEqual(finals, ['第一段，还有第二段。']);
+
+    const partialCount = partials.length;
+    sock.callbacks.onMessage('{"serverContent":{"inputTranscription":{"text":"迟到的回包"}}}');
+    assert.equal(partials.length, partialCount);
+    ctrl.resumeListening();
+    sock.callbacks.onMessage('{"serverContent":{"inputTranscription":{"text":"下一句话"}}}');
+    ctrl.commitNow();
+    sock.callbacks.onMessage('{"serverContent":{"turnComplete":true}}');
+    assert.deepEqual(finals, ['第一段，还有第二段。', '下一句话']);
+  });
+
+  it('retries a timed-out setup with the documented schedule, then falls back', async () => {
+    const scheduler = new FakeTimerScheduler();
+    const connector = new MockWebSocketConnector();
+    const fallbacks: string[] = [];
+    const ctrl = new GeminiTranscribeSessionController(
+      { webSocketConnector: connector, scheduleTimer: scheduler.schedule },
+      { onPartialTranscript: () => {}, onFinalTranscript: () => {}, onFallbackToSystem: (reason) => fallbacks.push(reason) },
+    );
+    ctrl.start({ credentials: TEST_CREDS });
+    await flushMicrotasks();
+    for (const [index, delay] of [1000, 2500, 5000].entries()) {
+      scheduler.advance(10000 + delay - 1);
+      assert.equal(connector.sockets.length, index + 1);
+      assert.ok(connector.sockets[index].closed);
+      scheduler.advance(1);
+      await flushMicrotasks();
+      assert.equal(connector.sockets.length, index + 2);
+    }
+    scheduler.advance(10000);
+    assert.deepEqual(fallbacks, [GEMINI_TRANSCRIBE_NETWORK_FALLBACK_NOTICE]);
+  });
+
+  it('falls back if the single 429 recovery attempt times out', async () => {
+    const scheduler = new FakeTimerScheduler();
+    const connector = new MockWebSocketConnector();
+    const fallbacks: string[] = [];
+    const ctrl = new GeminiTranscribeSessionController(
+      { webSocketConnector: connector, scheduleTimer: scheduler.schedule },
+      { onPartialTranscript: () => {}, onFinalTranscript: () => {}, onFallbackToSystem: (reason) => fallbacks.push(reason) },
+    );
+    ctrl.start({ credentials: TEST_CREDS });
+    await flushMicrotasks();
+    connector.sockets[0].callbacks.onMessage('{"setupComplete":{}}');
+    connector.sockets[0].callbacks.onMessage('{"error":{"code":429}}');
+    scheduler.advance(1500);
+    await flushMicrotasks();
+    scheduler.advance(10000);
+    assert.deepEqual(fallbacks, [GEMINI_TRANSCRIBE_RATE_LIMITED_NOTICE]);
+    scheduler.advance(10000);
+    assert.equal(connector.sockets.length, 2);
   });
 
   it('preserves same-frame final transcript on goAway, rolls over silently without swallowing audio, and ignores stale socket callbacks', async () => {
@@ -610,7 +700,9 @@ describe('Gemini Transcribe Live 1: Hybrid VAD, PTT, Barge-In, Rollover & Error 
     assert.ok(sock2.sent[0].includes('"handle":"stale_handle"'));
 
     // Resumption handshake fails -> must automatically retry fresh WITHOUT handle!
-    sock2.callbacks.onClose('1006 resumption rejected');
+    sock1.callbacks.onMessage('{"error":{"code":401,"message":"stale socket"}}');
+    assert.deepEqual(fallbacks, [], 'old socket messages cannot abort an in-flight replacement');
+    sock2.callbacks.onMessage('{"error":{"code":400,"status":"INVALID_ARGUMENT","message":"invalid handle"}}');
     await flushMicrotasks();
     assert.equal(connector.sockets.length, 3);
     const sock3 = connector.sockets[2];
@@ -669,7 +761,9 @@ describe('Gemini Transcribe Live 1: Hybrid VAD, PTT, Barge-In, Rollover & Error 
     await flushMicrotasks();
     assert.equal(conn2.sockets.length, 2);
 
-    // Retry also gets 429 -> MUST fallback immediately, NO infinite loop!
+    // A healthy setup and transcript still do not reset the call-wide retry budget.
+    conn2.sockets[1].callbacks.onMessage('{"setupComplete":{}}');
+    conn2.sockets[1].callbacks.onMessage('{"serverContent":{"interimInputTranscription":{"text":"测试"}}}');
     conn2.sockets[1].callbacks.onMessage(JSON.stringify({ error: { code: 429, status: 'RESOURCE_EXHAUSTED', message: 'still busy' } }));
     assert.deepEqual(fb2, [GEMINI_TRANSCRIBE_RATE_LIMITED_NOTICE]);
     sched2.advance(10000);
@@ -747,6 +841,6 @@ describe('Gemini Transcribe Live 1: Hybrid VAD, PTT, Barge-In, Rollover & Error 
     const ring = new PcmByteRingBuffer(GEMINI_TRANSCRIBE_BARGE_IN_PREBUFFER_MAX_BYTES);
     ring.push(new Uint8Array(6000));
     ring.push(new Uint8Array(6000));
-    assert.ok(ring.totalBytes() <= GEMINI_TRANSCRIBE_BARGE_IN_PREBUFFER_MAX_BYTES);
+    assert.equal(ring.totalBytes(), GEMINI_TRANSCRIBE_BARGE_IN_PREBUFFER_MAX_BYTES);
   });
 });

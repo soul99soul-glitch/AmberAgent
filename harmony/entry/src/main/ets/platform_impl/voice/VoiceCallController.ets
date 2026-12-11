@@ -163,6 +163,8 @@ export class VoiceCallController {
   private activeCascadedAsrMode: VoiceAsrMode = 'system';
   private cascadedFallbackLockedToSystem: boolean = false;
   private lastGeminiGateKey: string = '';
+  private geminiHeadwornOutput: boolean = false;
+  private unsubscribeGeminiTts: (() => void) | null = null;
   private readonly webRtcBridge: WebRtcAudioBridgeController = new WebRtcAudioBridgeController();
   private readonly signalingClient: CodexRealtimeSignalingClient = new CodexRealtimeSignalingClient({
     credentialProvider: new HarmonyCodexRealtimeCredentialProvider(),
@@ -321,30 +323,25 @@ export class VoiceCallController {
       || !this.geminiTranscribeAsr.isRunning()) {
       return;
     }
-    const gateKey: string = `${snap.phase}|${snap.muted}|${this.pushToTalkArmed}|${snap.audioRoute}`;
+    const isPtt: boolean = this.settings.callInterruptMode === 'push_to_talk';
+    const playingSpeech: boolean = !snap.muted && this.tts.isPlayingSpeech();
+    const pause: boolean = snap.muted || (!playingSpeech && this.promptedInteraction === null
+      && (snap.phase === 'thinking' || snap.phase === 'acting' || snap.phase === 'speaking'));
+    // Voice-assistant TTS does not activate the capturer's voice-communication AEC on speaker.
+    const allowAuto: boolean = playingSpeech && !isPtt && this.geminiHeadwornOutput;
+    const gateKey: string = `${pause}|${playingSpeech}|${allowAuto}|${isPtt && this.pushToTalkArmed}`;
     if (gateKey === this.lastGeminiGateKey) return;
     this.lastGeminiGateKey = gateKey;
 
-    if (snap.muted) {
-      this.geminiTranscribeAsr.setAgentSpeaking(false, false);
-      this.geminiTranscribeAsr.pauseListening();
-      return;
-    }
-    if (snap.phase === 'speaking') {
-      const allowAuto: boolean = shouldTriggerAutomaticBargeIn(this.settings.callInterruptMode, snap.audioRoute);
+    if (playingSpeech) {
       this.geminiTranscribeAsr.setAgentSpeaking(true, allowAuto);
       return;
     }
-    if (snap.phase === 'thinking' || snap.phase === 'acting') {
-      this.geminiTranscribeAsr.setAgentSpeaking(false, false);
+    this.geminiTranscribeAsr.setAgentSpeaking(false, false);
+    if (pause) {
       this.geminiTranscribeAsr.pauseListening();
-      return;
-    }
-    if (snap.phase === 'listening' || snap.phase === 'hearing' || snap.phase === 'interrupted') {
-      this.geminiTranscribeAsr.setAgentSpeaking(false, false);
-      if (this.settings.callInterruptMode !== 'push_to_talk' || this.pushToTalkArmed) {
-        this.geminiTranscribeAsr.resumeListening();
-      }
+    } else if (!isPtt || this.pushToTalkArmed) {
+      this.geminiTranscribeAsr.resumeListening();
     }
   }
 
@@ -485,6 +482,7 @@ export class VoiceCallController {
 
   toggleMute(): void {
     const nextMuted: boolean = !this.muted;
+    if (nextMuted && this.usesCascadedHoldToTalk()) this.pushToTalkArmed = false;
     this.stateMachine.setMuted(nextMuted);
     this.syncFromStateMachine();
     if (this.keepAliveOwner !== null) {
@@ -498,9 +496,7 @@ export class VoiceCallController {
         this.geminiLiveTransport.sendAudioStreamEnd().catch((): void => {});
       }
     } else if (nextMuted) {
-      if (this.activeCascadedAsrMode === 'gemini_transcribe_live' && this.geminiTranscribeAsr.isRunning()) {
-        this.geminiTranscribeAsr.pauseListening();
-      } else {
+      if (this.activeCascadedAsrMode === 'system') {
         this.asr.stop();
       }
     } else if (this.callEstablished) {
@@ -516,32 +512,39 @@ export class VoiceCallController {
     }
   }
 
+  usesCascadedHoldToTalk(): boolean {
+    return this.engineMode === 'cascaded' && this.settings.asrMode === 'gemini_transcribe_live'
+      && this.settings.callInterruptMode === 'push_to_talk';
+  }
+
+  canHoldToTalk(): boolean {
+    return this.usesCascadedHoldToTalk() && this.activeCascadedAsrMode === 'gemini_transcribe_live';
+  }
+
   beginPushToTalk(): void {
-    if (!isVoiceCallPhaseActive(this.phase)) return;
+    if (!this.callEstablished || !isVoiceCallPhaseActive(this.phase) || this.muted) return;
     if (this.settings.callInterruptMode !== 'push_to_talk') return;
+    if (this.usesCascadedHoldToTalk()
+      && (this.phase === 'speaking' || this.phase === 'thinking' || this.phase === 'acting' || this.tts.isPlayingSpeech())) {
+      this.performBargeIn('已打断，请说');
+    }
+    if (this.canHoldToTalk() && !this.geminiTranscribeAsr.resumeListening()) return;
     this.pushToTalkArmed = true;
     this.stateMachine.setStatusLine('请说话…', false);
     this.syncFromStateMachine();
-    if (this.engineMode === 'cascaded' && !this.muted) {
+    if (this.engineMode === 'cascaded' && !this.canHoldToTalk()) {
       const epoch: number = this.callEpoch;
-      if (this.activeCascadedAsrMode === 'gemini_transcribe_live' && this.geminiTranscribeAsr.isRunning()) {
-        this.geminiTranscribeAsr.resumeListening();
-      } else {
-        this.startCascadedAsr(epoch).catch((err: Error): void => {
-          this.handleTransportDisconnect(epoch, err.message);
-        });
-      }
+      this.startCascadedAsr(epoch).catch((err: Error): void => {
+        this.handleTransportDisconnect(epoch, err.message);
+      });
     }
   }
 
   commitPushToTalk(): void {
-    if (this.settings.callInterruptMode !== 'push_to_talk') return;
+    if (!this.canHoldToTalk() || !this.pushToTalkArmed) return;
     this.pushToTalkArmed = false;
-    this.lastGeminiGateKey = '';
-    if (this.engineMode === 'cascaded' && this.activeCascadedAsrMode === 'gemini_transcribe_live'
-      && this.geminiTranscribeAsr.isRunning()) {
-      this.geminiTranscribeAsr.commitNow();
-    }
+    this.geminiTranscribeAsr.commitNow();
+    this.stateMachine.setStatusLine('', false);
     this.syncFromStateMachine();
   }
 
@@ -552,11 +555,7 @@ export class VoiceCallController {
       return;
     }
     if (this.settings.callInterruptMode === 'push_to_talk') {
-      if (this.pushToTalkArmed) {
-        this.commitPushToTalk();
-      } else {
-        this.beginPushToTalk();
-      }
+      this.beginPushToTalk();
     }
   }
 
@@ -1020,6 +1019,7 @@ export class VoiceCallController {
         userNickname: this.ports !== null && this.ports.userNickname !== undefined ? this.ports.userNickname() : '',
       });
       const isPtt: boolean = this.settings.callInterruptMode === 'push_to_talk';
+      this.geminiHeadwornOutput = false;
       const startOpts: HarmonyGeminiTranscribeStartOptions = {
         preferredProviderId: this.settings.geminiLiveProviderId,
         customVocabulary: vocab,
@@ -1042,6 +1042,11 @@ export class VoiceCallController {
           if (this.callEpoch !== epoch || this.muted) return;
           this.performBargeIn('已打断，请说');
         },
+        onHeadwornOutputChanged: (headworn: boolean): void => {
+          if (this.callEpoch !== epoch) return;
+          this.geminiHeadwornOutput = headworn;
+          this.syncGeminiTranscribeGateForPhase(this.stateMachine.snapshot());
+        },
         onFallbackToSystem: (reason: string): void => {
           if (this.callEpoch !== epoch) return;
           if (inStartup) {
@@ -1058,6 +1063,10 @@ export class VoiceCallController {
       if (started) {
         this.activeCascadedAsrMode = 'gemini_transcribe_live';
         this.lastGeminiGateKey = '';
+        this.unsubscribeGeminiTts = this.tts.subscribe((): void => {
+          if (this.callEpoch === epoch) this.syncGeminiTranscribeGateForPhase(this.stateMachine.snapshot());
+        });
+        this.syncGeminiTranscribeGateForPhase(this.stateMachine.snapshot());
         return;
       }
       this.cascadedFallbackLockedToSystem = true;
@@ -1070,10 +1079,14 @@ export class VoiceCallController {
     }
 
     this.activeCascadedAsrMode = 'system';
-    await this.startSystemCascadedAsr(epoch, false);
+    await this.startSystemCascadedAsr(epoch, this.cascadedFallbackLockedToSystem);
   }
 
   private async startSystemCascadedAsr(epoch: number, fromFallback: boolean): Promise<void> {
+    if (fromFallback) {
+      await this.geminiTranscribeAsr.teardown();
+      if (this.callEpoch !== epoch || this.muted) return;
+    }
     try {
       await this.asr.start({
         onPartialResult: (text: string): void => {
@@ -1095,7 +1108,8 @@ export class VoiceCallController {
       });
     } catch (err) {
       if (fromFallback) {
-        throw new Error(GEMINI_TRANSCRIBE_SYSTEM_UNAVAILABLE_NOTICE);
+        this.failCall(epoch, GEMINI_TRANSCRIBE_SYSTEM_UNAVAILABLE_NOTICE);
+        return;
       }
       throw err as Error;
     }
@@ -1106,14 +1120,13 @@ export class VoiceCallController {
     this.cascadedFallbackLockedToSystem = true;
     this.activeCascadedAsrMode = 'system';
     this.lastGeminiGateKey = '';
-    this.geminiTranscribeAsr.teardown().catch((): void => {});
+    this.unsubscribeGeminiTts?.();
+    this.unsubscribeGeminiTts = null;
+    this.pendingPartialText = '';
+    this.cascadedInteractionAtSpeechStart = undefined;
     this.showTransientFallbackNotice(epoch, reason);
     if (!this.muted) {
-      this.startSystemCascadedAsr(epoch, true).catch((): void => {
-        if (this.callEpoch === epoch) {
-          this.failCall(epoch, GEMINI_TRANSCRIBE_SYSTEM_UNAVAILABLE_NOTICE);
-        }
-      });
+      this.startSystemCascadedAsr(epoch, true);
     }
   }
 
@@ -2643,6 +2656,8 @@ export class VoiceCallController {
     this.completedRealtimeTurns.clear();
     this.realtimeUserFinalized = false;
     this.asr.stop();
+    this.unsubscribeGeminiTts?.();
+    this.unsubscribeGeminiTts = null;
     this.geminiTranscribeAsr.teardown().catch((): void => {});
     this.lastGeminiGateKey = '';
     if (!voiceCallOwnedByAnotherPage(this)) this.tts.stop();
