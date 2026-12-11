@@ -277,4 +277,18 @@ class ProactiveCardPresentationTest {
             ),
         )
     }
+
+    @Test
+    fun resolvesActButtonLabelFromPersonaNameWithSafeFallback() {
+        val fallback = "让 Amber 处理"
+        val template: (String) -> String = { "交给${it}处理" }
+
+        assertEquals("交给赵匡胤处理", resolveProactiveActLabel("赵匡胤", fallback, template))
+        assertEquals("交给赵匡胤处理", resolveProactiveActLabel("  赵匡胤  ", fallback, template))
+        assertEquals(fallback, resolveProactiveActLabel(null, fallback, template))
+        assertEquals(fallback, resolveProactiveActLabel("", fallback, template))
+        assertEquals(fallback, resolveProactiveActLabel("   ", fallback, template))
+        assertEquals(fallback, resolveProactiveActLabel("Amber", fallback, template))
+        assertEquals(fallback, resolveProactiveActLabel("amber", fallback, template))
+    }
 }

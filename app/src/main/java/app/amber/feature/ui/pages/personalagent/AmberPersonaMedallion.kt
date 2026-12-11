@@ -58,7 +58,7 @@ import app.amber.feature.prompts.PersonaAvatarStatePack
 import app.amber.feature.ui.theme.LocalAmberTokens
 import coil3.compose.AsyncImage
 import kotlin.math.roundToInt
-import org.koin.compose.koinInject
+import org.koin.core.context.GlobalContext
 
 private class DecodedPersonaAvatarCache(
     val bytes: ByteArray,
@@ -83,8 +83,8 @@ internal fun decodeCachedPersonaAvatar(bytes: ByteArray?): ImageBitmap? {
 
 @Composable
 private fun savedPersonaAvatarPack(): PersonaAvatarStatePack {
-    val store: AgentPersonaAvatarStore = koinInject()
-    return store.statePack.collectAsStateWithLifecycle().value
+    val store = remember { GlobalContext.getOrNull()?.getOrNull<AgentPersonaAvatarStore>() }
+    return store?.statePack?.collectAsStateWithLifecycle()?.value ?: PersonaAvatarStatePack()
 }
 
 private sealed interface MedallionAvatarRenderTarget {

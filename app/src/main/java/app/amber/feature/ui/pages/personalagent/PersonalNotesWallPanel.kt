@@ -64,6 +64,7 @@ import app.amber.agent.R
 import app.amber.feature.bot.SpecialistBot
 import app.amber.feature.bot.SpecialistBotStore
 import app.amber.feature.macgateway.ProactiveCard
+import app.amber.feature.macgateway.ProactiveEventMeta
 import app.amber.feature.notes.AgentNoteSourceKind
 import app.amber.feature.notes.AgentNotesState
 import app.amber.feature.prompts.AgentSoulStore
@@ -498,12 +499,357 @@ private fun String?.validNoteConvId(): String? {
     return if (runCatching { Uuid.parse(clean) }.isSuccess) clean else null
 }
 
+internal const val NOTES_WALL_INSIGHT_RETENTION_MS: Long = 72L * 3_600_000L
+internal const val NOTES_WALL_PREP_CARD_TTL_MS: Long = 2L * 3_600_000L
+internal const val NOTES_WALL_CLOUD_MAX_AGE_MS: Long = 7L * 86_400_000L
+internal const val NOTES_WALL_MAX_GRID_NOTES: Int = 12
+
+private val COUNTDOWN_MINUTES_REGEX = Regex("(?:约\\s*)?(\\d{1,3})\\s*分钟后(?:开始)?")
+private val COUNTDOWN_TITLE_TAIL_REGEX = Regex("\\s*(?:\\d{1,3}\\s*分钟后开始|即将开始|马上开始).*$")
+private val SCHEDULE_BODY_TIME_REGEX = Regex("将在\\s*\\d{1,2}:\\d{2}.*$")
+private val DATE_MONTH_DAY_REGEX = Regex("(\\d{1,2})\\s*月\\s*(\\d{1,2})\\s*[日号]")
+private val DATE_DAY_ONLY_REGEX = Regex("(?<!\\d)(\\d{1,2})\\s*[日号]")
+private val WEEKDAY_REGEX = Regex("(?:周|星期|礼拜)([一二三四五六日天])")
+private val ASCII_WORD_REGEX = Regex("[a-z0-9]{2,}")
+private val CJK_RUN_REGEX = Regex("[\\u4E00-\\u9FFF]{2,}")
+private val NON_ALNUM_CJK_REGEX = Regex("[^\\u4E00-\\u9FFFa-zA-Z0-9]+")
+
+private val INSIGHT_SOURCE_LABELS = setOf("洞察留言", "主动关怀")
+private val INSIGHT_CATEGORIES = setOf(
+    "PROACTIVE_INSIGHT",
+    "INSIGHT_CHECKIN",
+    "CARE_CHECKIN",
+    "INSIGHT",
+    "CARE",
+)
+private val SCHEDULE_SOURCE_LABELS = setOf("日程提醒", "日程冲突", "会前准备", "约定提醒")
+private val SCHEDULE_CATEGORIES = setOf("CALENDAR", "SCHEDULE", "PREP", "COMMITMENT", "REMINDER")
+
+private val CONVERSATIONAL_FILLERS: List<String> = listOf(
+    "就剩两天了", "就剩一天了", "头天晚上", "可甭忘了", "可别忘了", "别耽误了",
+    "今儿个", "今黑儿", "甭忘了", "别忘了", "别耽误", "有两样", "这几样",
+    "宝宝", "恁那", "甭忘", "别忘", "还得", "这周", "本周", "今晚", "明晚",
+    "今早", "明早", "两样", "几样", "记得", "提醒", "注意", "千万", "不要",
+    "可别", "可甭", "一下", "一点", "咧", "啊", "呢", "吧", "呀", "嘛", "哈",
+)
+
+private val GENERIC_CJK_STOP_BIGRAMS: Set<String> = setOf(
+    "今天", "明天", "昨天", "晚上", "下午", "上午", "早上", "凌晨", "时候", "时间",
+    "东西", "事情", "情况", "方面", "下来", "起来", "出去", "回来", "还有", "还是",
+    "就是", "这个", "那个", "这些", "那些", "可以", "已经", "应该", "容易", "比较",
+    "可能", "目前", "现在", "最近", "准备", "安排", "开始", "结束", "分钟", "小时",
+    "两场", "一遍", "再来", "连着", "怕是", "后半", "半夜", "往后", "见着", "摆出",
+    "出来", "别漏", "揣上", "剩下", "两天", "一天", "有点", "一些", "一个", "一样",
+    "消息", "动态", "留言", "发现", "提醒", "建议", "关注", "留意",
+)
+
+internal fun isInsightCloudMeta(meta: ProactiveEventMeta?): Boolean {
+    if (meta == null) return false
+    val label = meta.sourceLabel.trim()
+    if (label in INSIGHT_SOURCE_LABELS) return true
+    val category = meta.category.trim().uppercase()
+    if (category in INSIGHT_CATEGORIES) return true
+    val topic = meta.topicKey.trim().lowercase()
+    return topic.startsWith("insight:") || topic.startsWith("care:")
+}
+
+internal fun isCountdownPrepCloudCard(
+    card: ProactiveCard,
+    cleanTitle: String,
+    cleanBody: String,
+): Boolean {
+    val topic = card.meta.topicKey.trim().lowercase()
+    if (topic.startsWith("prep:event:")) return true
+    return COUNTDOWN_MINUTES_REGEX.containsMatchIn(cleanTitle) ||
+        COUNTDOWN_MINUTES_REGEX.containsMatchIn(cleanBody)
+}
+
+private fun extractCountdownMinutes(title: String, body: String): Int? {
+    val match = COUNTDOWN_MINUTES_REGEX.find(title) ?: COUNTDOWN_MINUTES_REGEX.find(body)
+    return match?.groupValues?.getOrNull(1)?.toIntOrNull()
+}
+
+private fun isScheduleReminderEntry(entry: NotesWallEntry): Boolean {
+    val card = entry.cloudCard ?: return false
+    val topic = card.meta.topicKey.trim().lowercase()
+    if (topic.startsWith("prep:event:") ||
+        topic.startsWith("calendar:") ||
+        topic.startsWith("schedule:") ||
+        topic.startsWith("reminder:")
+    ) {
+        return true
+    }
+    if (card.meta.sourceLabel.trim() in SCHEDULE_SOURCE_LABELS) return true
+    if (card.meta.category.trim().uppercase() in SCHEDULE_CATEGORIES) return true
+    return COUNTDOWN_MINUTES_REGEX.containsMatchIn(entry.title) ||
+        COUNTDOWN_MINUTES_REGEX.containsMatchIn(entry.body)
+}
+
+private fun isInsightLikeEntry(entry: NotesWallEntry): Boolean =
+    isInsightCloudMeta(entry.cloudCard?.meta)
+
+private fun isCloudCardExpired(
+    card: ProactiveCard,
+    cleanTitle: String,
+    cleanBody: String,
+    createdAtMs: Long,
+    nowMs: Long,
+): Boolean {
+    if (nowMs <= 0L) return false
+    val expiresAtMs = card.meta.expiresAtMs?.takeIf { it > 0L }
+    if (isInsightCloudMeta(card.meta)) {
+        val floorExpiry = if (createdAtMs > 0L) createdAtMs + NOTES_WALL_INSIGHT_RETENTION_MS else null
+        val effectiveExpiry = when {
+            expiresAtMs != null && floorExpiry != null -> maxOf(expiresAtMs, floorExpiry)
+            expiresAtMs != null -> expiresAtMs
+            else -> floorExpiry
+        }
+        if (effectiveExpiry != null && nowMs >= effectiveExpiry) return true
+        return createdAtMs > 0L && nowMs > createdAtMs + NOTES_WALL_CLOUD_MAX_AGE_MS
+    }
+
+    if (isCountdownPrepCloudCard(card, cleanTitle, cleanBody)) {
+        if (expiresAtMs != null && nowMs >= expiresAtMs) return true
+        if (createdAtMs > 0L) {
+            val countdownMin = extractCountdownMinutes(cleanTitle, cleanBody)
+            val ttlMs = if (countdownMin != null) {
+                ((countdownMin.coerceAtLeast(0) + 15L) * 60_000L)
+                    .coerceIn(30L * 60_000L, NOTES_WALL_PREP_CARD_TTL_MS)
+            } else {
+                NOTES_WALL_PREP_CARD_TTL_MS
+            }
+            if (nowMs >= createdAtMs + ttlMs) return true
+        }
+        return createdAtMs > 0L && nowMs > createdAtMs + NOTES_WALL_CLOUD_MAX_AGE_MS
+    }
+
+    if (expiresAtMs != null && nowMs >= expiresAtMs) return true
+    return createdAtMs > 0L && nowMs > createdAtMs + NOTES_WALL_CLOUD_MAX_AGE_MS
+}
+
+private fun stripConversationalFillers(raw: String): String {
+    var text = raw
+    for (filler in CONVERSATIONAL_FILLERS) {
+        if (text.contains(filler)) {
+            text = text.replace(filler, " ")
+        }
+    }
+    return text
+}
+
+private fun extractDayAnchors(raw: String): Set<String> {
+    val anchors = LinkedHashSet<String>()
+    DATE_MONTH_DAY_REGEX.findAll(raw).forEach { match ->
+        val month = match.groupValues[1].toIntOrNull()
+        val day = match.groupValues[2].toIntOrNull()
+        if (month != null && day != null && month in 1..12 && day in 1..31) {
+            anchors.add("m:$month-$day")
+            anchors.add("d:$day")
+        }
+    }
+    DATE_DAY_ONLY_REGEX.findAll(raw).forEach { match ->
+        val day = match.groupValues[1].toIntOrNull()
+        if (day != null && day in 1..31) {
+            anchors.add("d:$day")
+        }
+    }
+    WEEKDAY_REGEX.findAll(raw).forEach { match ->
+        val rawDay = match.groupValues[1]
+        val normalized = if (rawDay == "天") "日" else rawDay
+        anchors.add("w:$normalized")
+    }
+    return anchors
+}
+
+private fun stripDayAnchorWords(raw: String): String = raw
+    .replace(DATE_MONTH_DAY_REGEX, " ")
+    .replace(DATE_DAY_ONLY_REGEX, " ")
+    .replace(WEEKDAY_REGEX, " ")
+
+private fun normalizeCompactTitle(raw: String): String =
+    NON_ALNUM_CJK_REGEX.replace(stripConversationalFillers(raw).lowercase(), "")
+
+private fun normalizeScheduleTitleCore(raw: String): String {
+    val noTail = COUNTDOWN_TITLE_TAIL_REGEX.replace(raw, "")
+        .replace(SCHEDULE_BODY_TIME_REGEX, "")
+    return NON_ALNUM_CJK_REGEX.replace(noTail.lowercase(), "")
+}
+
+private fun extractSalientTokens(raw: String, dropDayAnchors: Boolean = false): Set<String> {
+    var cleaned = stripConversationalFillers(raw)
+    if (dropDayAnchors) {
+        cleaned = stripDayAnchorWords(cleaned)
+    }
+    val tokens = LinkedHashSet<String>()
+    ASCII_WORD_REGEX.findAll(cleaned.lowercase()).forEach { match ->
+        tokens.add(match.value)
+    }
+    CJK_RUN_REGEX.findAll(cleaned).forEach { match ->
+        val run = match.value
+        for (i in 0 until run.length - 1) {
+            val bigram = run.substring(i, i + 2)
+            if (bigram !in GENERIC_CJK_STOP_BIGRAMS) {
+                tokens.add(bigram)
+            }
+        }
+    }
+    return tokens
+}
+
+private fun countNonOverlappingSharedTokens(
+    sharedTokens: Set<String>,
+    sourceText: String,
+): Int {
+    if (sharedTokens.isEmpty()) return 0
+    val lower = sourceText.lowercase()
+    val spans = mutableListOf<IntRange>()
+    for (token in sharedTokens.sortedByDescending { it.length }) {
+        var idx = lower.indexOf(token)
+        while (idx >= 0) {
+            val range = idx until (idx + token.length)
+            if (spans.none { it.first <= range.last && range.first <= it.last }) {
+                spans.add(range)
+                break
+            }
+            idx = lower.indexOf(token, idx + 1)
+        }
+    }
+    return spans.size
+}
+
+private fun commonPrefixLength(a: String, b: String): Int {
+    val limit = minOf(a.length, b.length)
+    var i = 0
+    while (i < limit && a[i] == b[i]) i++
+    return i
+}
+
+private fun diceCoefficient(a: Set<String>, b: Set<String>): Double {
+    if (a.isEmpty() || b.isEmpty()) return 0.0
+    val intersection = a.count { it in b }
+    return (2.0 * intersection) / (a.size + b.size)
+}
+
+internal fun isNearDuplicateNotesWallEntry(
+    existing: NotesWallEntry,
+    candidate: NotesWallEntry,
+): Boolean {
+    val existingTopic = existing.cloudCard?.meta?.topicKey?.trim()?.lowercase().orEmpty()
+    val candidateTopic = candidate.cloudCard?.meta?.topicKey?.trim()?.lowercase().orEmpty()
+    if (existingTopic.isNotEmpty() && existingTopic == candidateTopic) {
+        return true
+    }
+
+    // Schedule / countdown meeting reminder core-title dedup (e.g. "VENICE项目口碑运营会" vs "VENICE项目口碑运营会KO").
+    if (isScheduleReminderEntry(existing) && isScheduleReminderEntry(candidate)) {
+        val coreA = normalizeScheduleTitleCore(existing.title)
+        val coreB = normalizeScheduleTitleCore(candidate.title)
+        if (coreA.isNotEmpty() && coreB.isNotEmpty()) {
+            if (coreA == coreB) return true
+            val shorter = minOf(coreA.length, coreB.length)
+            if (shorter >= 5 && (coreA.contains(coreB) || coreB.contains(coreA))) return true
+            val coreTokensA = extractSalientTokens(coreA)
+            val coreTokensB = extractSalientTokens(coreB)
+            if (diceCoefficient(coreTokensA, coreTokensB) >= 0.70) return true
+        }
+    }
+
+    val normTitleA = normalizeCompactTitle(existing.title)
+    val normTitleB = normalizeCompactTitle(candidate.title)
+    if (normTitleA.isNotEmpty() && normTitleB.isNotEmpty()) {
+        if (normTitleA == normTitleB) return true
+        val minLen = minOf(normTitleA.length, normTitleB.length)
+        if (minLen >= 4 && (normTitleA.contains(normTitleB) || normTitleB.contains(normTitleA))) {
+            return true
+        }
+    }
+
+    val titleTokensA = extractSalientTokens(existing.title, dropDayAnchors = true)
+    val titleTokensB = extractSalientTokens(candidate.title, dropDayAnchors = true)
+    if (diceCoefficient(titleTokensA, titleTokensB) >= 0.55) {
+        return true
+    }
+
+    val fullTextA = "${existing.title} ${existing.body}"
+    val fullTextB = "${candidate.title} ${candidate.body}"
+    val fullTokensA = extractSalientTokens(fullTextA, dropDayAnchors = true)
+    val fullTokensB = extractSalientTokens(fullTextB, dropDayAnchors = true)
+    if (fullTokensA.isEmpty() || fullTokensB.isEmpty()) return false
+
+    val fullIntersection = fullTokensA.intersect(fullTokensB)
+    val fullDice = (2.0 * fullIntersection.size) / (fullTokensA.size + fullTokensB.size)
+    val minFullTokens = minOf(fullTokensA.size, fullTokensB.size)
+    val fullOverlap = fullIntersection.size.toDouble() / minFullTokens
+    val titlePrefix = commonPrefixLength(normTitleA, normTitleB)
+
+    if (titlePrefix >= 4 && (fullDice >= 0.20 || fullOverlap >= 0.26)) return true
+    if (fullDice >= 0.34) return true
+    if (minFullTokens >= 8 && fullOverlap >= 0.42) return true
+
+    val sharedTitleTokens = titleTokensA.intersect(titleTokensB)
+    val sharedTitleNonOverlapping = countNonOverlappingSharedTokens(sharedTitleTokens, existing.title)
+
+    // Date / weekday anchors (e.g. "13号" / "周日") + shared salient topic entity.
+    val anchorsA = extractDayAnchors(fullTextA)
+    val anchorsB = extractDayAnchors(fullTextB)
+    val sharesDayAnchor = anchorsA.any { it in anchorsB }
+    if (sharesDayAnchor) {
+        if (sharedTitleTokens.isNotEmpty()) return true
+        val titleMeetsBody = titleTokensA.any { it in fullTokensB } || titleTokensB.any { it in fullTokensA }
+        if (titleMeetsBody && countNonOverlappingSharedTokens(fullIntersection, fullTextA) >= 2) {
+            return true
+        }
+        if (fullDice >= 0.18 || fullOverlap >= 0.24) return true
+    }
+
+    // Without identical day anchor: two distinct shared title entities (e.g. "连轴" + "体检"),
+    // or a shared title entity backed by additional shared body entities (e.g. "体检" + "彩排"/"犯困乏力").
+    if (sharedTitleNonOverlapping >= 2) return true
+    if (sharedTitleTokens.isNotEmpty() && countNonOverlappingSharedTokens(fullIntersection, fullTextA) >= 2) {
+        return true
+    }
+    return false
+}
+
+private fun collapseNearDuplicateWallEntries(sorted: List<NotesWallEntry>): List<NotesWallEntry> {
+    val kept = ArrayList<NotesWallEntry>(sorted.size)
+    for (candidate in sorted) {
+        if (candidate.pinned) {
+            kept.add(candidate)
+            continue
+        }
+        val candidateIsInsight = isInsightLikeEntry(candidate)
+        val candidateIsSchedule = !candidateIsInsight && isScheduleReminderEntry(candidate)
+        if (!candidateIsInsight && !candidateIsSchedule) {
+            kept.add(candidate)
+            continue
+        }
+        val hasWinner = kept.any { existing ->
+            val sameBucket = if (candidateIsInsight) {
+                isInsightLikeEntry(existing)
+            } else {
+                isScheduleReminderEntry(existing)
+            }
+            if (!sameBucket) return@any false
+            val withinWindow = existing.createdAtMs == 0L ||
+                candidate.createdAtMs == 0L ||
+                abs(existing.createdAtMs - candidate.createdAtMs) < NOTES_WALL_INSIGHT_RETENTION_MS
+            withinWindow && isNearDuplicateNotesWallEntry(existing, candidate)
+        }
+        if (!hasWinner) {
+            kept.add(candidate)
+        }
+    }
+    return kept
+}
+
 /**
  * Projects persisted agent notes (Cron / Heartbeat / `leave_note`) and Cloud Proactive cards
  * into a unified, warm human-readable Notes wall:
+ * - Expires stale insight (72h), countdown prep (2h / event start), and regular cloud cards (7d); pinned items exempt
+ * - Collapses near-duplicate insight & schedule reminder cards (pinned > unread > newest wins)
  * - Promotes the top pinned or unread note to [NotesWallProjection.focusNote] (full-width postcard)
- * - Flows all remaining notes in [NotesWallProjection.gridNotes] (2-column staggered waterfall)
- * - Strictly excludes archived / dismissed items and strips raw UUID noise
+ * - Caps [NotesWallProjection.gridNotes] at [NOTES_WALL_MAX_GRID_NOTES] and keeps [NotesWallProjection.unreadCount] in sync
  */
 internal fun buildNotesWallProjection(
     notesState: AgentNotesState,
@@ -511,6 +857,7 @@ internal fun buildNotesWallProjection(
     mainConversationId: String = "",
     mainPersonaName: String = AgentSoulStore.DEFAULT_DISPLAY_NAME,
     specialistBots: List<SpecialistBot> = emptyList(),
+    nowMs: Long = System.currentTimeMillis(),
 ): NotesWallProjection {
     val resolvedMainName = mainPersonaName.trim().ifEmpty { AgentSoulStore.DEFAULT_DISPLAY_NAME }
     val botsById = specialistBots.associateBy { it.id }
@@ -561,8 +908,18 @@ internal fun buildNotesWallProjection(
         )
     }
 
-    // 2. Cloud Proactive cards projected directly onto the wall.
+    // 2. Cloud Proactive cards projected directly onto the wall (deduplicated by signalId, latest wins).
+    val latestBySignalId = LinkedHashMap<String, ProactiveCard>()
     cloudCards.forEach { card ->
+        val sid = card.signalId.trim()
+        if (sid.isEmpty()) return@forEach
+        val prev = latestBySignalId[sid]
+        if (prev == null || card.receivedAt > prev.receivedAt || (card.receivedAt == prev.receivedAt && card.seq >= prev.seq)) {
+            latestBySignalId[sid] = card
+        }
+    }
+
+    latestBySignalId.values.forEach { card ->
         val feedback = card.feedbackState?.trim()?.lowercase()
         if (feedback == "dismiss" || feedback == "mute_topic") return@forEach
         if (card.signalId in notesState.archivedCloudSignalIds) return@forEach
@@ -573,6 +930,10 @@ internal fun buildNotesWallProjection(
 
         val isRead = feedback != null || card.signalId in notesState.readCloudSignalIds
         val isPinned = card.signalId in notesState.pinnedCloudSignalIds
+        if (!isPinned && isCloudCardExpired(card, cleanTitle, cleanBody, card.receivedAt, nowMs)) {
+            return@forEach
+        }
+
         val previewBody = if (cleanBody.isNotBlank()) formatNotePreviewMarkdown(cleanBody) else AnnotatedString("")
         val bodyDiffersFromTitle = cleanBody.isNotBlank() &&
             stripFormattedPreviewToSingleLine(previewBody.text) != cleanTitle
@@ -598,19 +959,27 @@ internal fun buildNotesWallProjection(
 
     val sorted = allEntries.sortedWith(
         compareByDescending<NotesWallEntry> { it.pinned }
-            .thenByDescending { it.createdAtMs },
+            .thenByDescending { !it.read }
+            .thenByDescending { it.createdAtMs }
+            .thenByDescending { it.cloudCard?.seq ?: 0L }
+            .thenBy { it.id },
     )
-    val focusIndex = sorted.indexOfFirst { it.pinned || !it.read }
-    val focusNote = if (focusIndex >= 0) sorted[focusIndex] else null
-    val gridNotes = if (focusIndex >= 0) {
-        sorted.filterIndexed { index, _ -> index != focusIndex }
+    val deduplicated = collapseNearDuplicateWallEntries(sorted)
+
+    val focusIndex = deduplicated.indexOfFirst { it.pinned || !it.read }
+    val focusNote = if (focusIndex >= 0) deduplicated[focusIndex] else null
+    val remainingNotes = if (focusIndex >= 0) {
+        deduplicated.filterIndexed { index, _ -> index != focusIndex }
     } else {
-        sorted
+        deduplicated
     }
+    val gridNotes = remainingNotes.take(NOTES_WALL_MAX_GRID_NOTES)
+    val displayedUnreadCount = (if (focusNote != null && !focusNote.read) 1 else 0) +
+        gridNotes.count { !it.read }
     return NotesWallProjection(
         focusNote = focusNote,
         gridNotes = gridNotes,
-        unreadCount = sorted.count { !it.read },
+        unreadCount = displayedUnreadCount,
     )
 }
 

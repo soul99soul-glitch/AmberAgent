@@ -2,6 +2,9 @@
 <resources>
     <string name="proactive_card_urgent_badge">緊急</string>
     <string name="proactive_card_action_act">讓 Amber 處理</string>
+    <string name="proactive_card_action_act_persona">交給%1$s處理</string>
+    <string name="proactive_card_messenger_brought">捎來訊息</string>
+    <string name="proactive_card_more_actions_a11y">更多操作</string>
     <string name="proactive_card_action_snooze">1 小時後</string>
     <string name="proactive_card_action_mute">減少此類</string>
     <string name="proactive_card_view_detail">檢視詳情</string>

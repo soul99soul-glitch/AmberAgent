@@ -757,12 +757,14 @@ internal fun PersonalAgentNotesWallPanelBody(
     }
     val cloudCards by cloudCardsFlow.collectAsStateWithLifecycle(initialValue = emptyList())
 
+    val nowMs = rememberMinuteAlignedNowMs()
     val projection = remember(
         notesState,
         cloudCards,
         mainConversationId,
         soulState.displayName,
         specialistBots,
+        nowMs,
     ) {
         buildNotesWallProjection(
             notesState = notesState,
@@ -770,12 +772,14 @@ internal fun PersonalAgentNotesWallPanelBody(
             mainConversationId = mainConversationId,
             mainPersonaName = soulState.displayName,
             specialistBots = specialistBots,
+            nowMs = nowMs,
         )
     }
 
     PersonalNotesWallContent(
         projection = projection,
         personaAvatar = personaAvatar,
+        nowMs = nowMs,
         onMarkRead = { entry ->
             if (entry.isCloudCard) {
                 notesStore.markCloudCardRead(entry.rawId)

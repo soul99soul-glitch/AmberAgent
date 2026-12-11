@@ -2,24 +2,26 @@ package app.amber.feature.ui.pages.proactive
 
 import android.text.format.DateUtils
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.defaultMinSize
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -34,13 +36,21 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.PathEffect
+import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import app.amber.agent.R
@@ -49,16 +59,20 @@ import app.amber.feature.macgateway.ProactiveCard
 import app.amber.feature.macgateway.ProactiveDetailRequest
 import app.amber.feature.macgateway.ProactiveFeedbackAction
 import app.amber.feature.proactive.ProactivePixelHelperStore
+import app.amber.feature.prompts.AgentSoulStore
 import app.amber.feature.subagent.SubAgentPixelSpriteCatalog
 import app.amber.feature.ui.components.ui.SubAgentAvatar
 import app.amber.feature.ui.pages.chat.LocalChatTheme
 import app.amber.feature.ui.theme.LocalAmberTokens
+import com.composables.icons.lucide.ChevronRight
 import com.composables.icons.lucide.CircleAlert
 import com.composables.icons.lucide.CircleCheck
 import com.composables.icons.lucide.Clock
+import com.composables.icons.lucide.Ellipsis
 import com.composables.icons.lucide.EyeOff
 import com.composables.icons.lucide.Lucide
-import com.composables.icons.lucide.Sparkles
+import com.composables.icons.lucide.ThumbsDown
+import com.composables.icons.lucide.ThumbsUp
 import com.composables.icons.lucide.Zap
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
@@ -265,12 +279,25 @@ internal fun TimelineProactiveCardItem(
     }
 }
 
+internal fun resolveProactiveActLabel(
+    personaName: String?,
+    fallbackLabel: String,
+    personaTemplate: (String) -> String,
+): String {
+    val clean = personaName?.trim().orEmpty()
+    if (clean.isEmpty() || clean.equals(AgentSoulStore.DEFAULT_DISPLAY_NAME, ignoreCase = true)) {
+        return fallbackLabel
+    }
+    return personaTemplate(clean)
+}
+
 @Composable
 fun ProactiveCardView(
     card: ProactiveCard,
     modifier: Modifier = Modifier,
     maxBodyLines: Int = 6,
     showDetailHint: Boolean = true,
+    mainPersonaName: String? = null,
     onOpenDetail: ((ProactiveCard) -> Unit)? = null,
     onAct: (suspend (ProactiveCard) -> Boolean)? = null,
     onSnooze: (suspend (ProactiveCard) -> Boolean)? = null,
@@ -286,6 +313,12 @@ fun ProactiveCardView(
     val helperStore = remember {
         GlobalContext.getOrNull()?.getOrNull<ProactivePixelHelperStore>()
     }
+    val soulStore = remember {
+        GlobalContext.getOrNull()?.getOrNull<AgentSoulStore>()
+    }
+    val soulState by (soulStore?.state?.collectAsState() ?: remember { mutableStateOf(null) })
+    val resolvedPersonaName = mainPersonaName ?: soulState?.displayName
+
     val helperBindingKey = remember(card.meta.topicKey, card.meta.category, card.meta.title, card.signalId) {
         ProactivePixelHelperStore.bindingKeyForCard(card)
     }
@@ -306,6 +339,7 @@ fun ProactiveCardView(
     var reactionPending by remember(card.gatewayId, card.deviceId, card.signalId) { mutableStateOf(false) }
     var reactionFailed by remember(card.gatewayId, card.deviceId, card.signalId) { mutableStateOf(false) }
     var reactionWithdrawnNoteVisible by remember(card.gatewayId, card.deviceId, card.signalId) { mutableStateOf(false) }
+    var overflowMenuExpanded by remember(card.eventId) { mutableStateOf(false) }
 
     fun react(emoji: String, submit: suspend (ProactiveCard) -> Boolean) {
         if (reactionPending) return
@@ -332,10 +366,20 @@ fun ProactiveCardView(
     }
 
     val sourceBadgeText = localizedSourceLabel(presentation)
-    val borderColor = if (presentation.isUrgent) {
-        scheme.error.copy(alpha = 0.5f)
+    val cardBackground = if (tokens.isDark) {
+        lerp(tokens.surface, tokens.raised, 0.36f)
     } else {
-        chatTheme.surfaceEdge
+        lerp(tokens.surface, Color(0xFFFAF6EE), 0.48f)
+    }
+    val borderColor = if (presentation.isUrgent) {
+        scheme.error.copy(alpha = 0.48f)
+    } else {
+        tokens.line.copy(alpha = if (tokens.isDark) 0.9f else 0.85f)
+    }
+    val helperBadgeBg = if (tokens.isDark) {
+        lerp(tokens.raised, tokens.accent, 0.14f)
+    } else {
+        lerp(Color(0xFFF6EFE2), tokens.accent, 0.06f)
     }
 
     fun execute(action: ProactiveCardActionKind, handler: (suspend (ProactiveCard) -> Boolean)?) {
@@ -361,9 +405,35 @@ fun ProactiveCardView(
         }
     }
 
+    val hasAct = ProactiveCardActionKind.ACT in presentation.actions
+    val secondaryActions = remember(presentation.actions) {
+        presentation.actions.filter { it != ProactiveCardActionKind.ACT }
+    }
+    val leadingSecondary = if (!hasAct) secondaryActions.firstOrNull() else null
+    val overflowActions = remember(hasAct, secondaryActions) {
+        if (hasAct) secondaryActions else secondaryActions.drop(1)
+    }
+    val hasFooterControls = hasAct ||
+        leadingSecondary != null ||
+        overflowActions.isNotEmpty() ||
+        onPositiveReaction != null ||
+        onNegativeReaction != null
+
+    val fallbackActLabel = stringResource(R.string.proactive_card_action_act)
+    val actPersonaTemplate = stringResource(R.string.proactive_card_action_act_persona, "%s")
+    val actButtonLabel = remember(resolvedPersonaName, fallbackActLabel, actPersonaTemplate) {
+        resolveProactiveActLabel(
+            personaName = resolvedPersonaName,
+            fallbackLabel = fallbackActLabel,
+            personaTemplate = { persona -> actPersonaTemplate.replace("%s", persona) },
+        )
+    }
+    val messengerBroughtText = stringResource(R.string.proactive_card_messenger_brought)
+
     Surface(
         modifier = modifier
             .fillMaxWidth()
+            .clip(RoundedCornerShape(18.dp))
             .testTag("proactive-card-${card.signalId}")
             .then(
                 if (onOpenDetail != null) {
@@ -372,48 +442,78 @@ fun ProactiveCardView(
                     Modifier
                 },
             ),
-        shape = RoundedCornerShape(16.dp),
-        color = chatTheme.surface,
-        contentColor = chatTheme.ink,
-        border = BorderStroke(if (presentation.isUrgent) 1.5.dp else 1.dp, borderColor),
+        shape = RoundedCornerShape(18.dp),
+        color = cardBackground,
+        contentColor = tokens.ink,
+        border = BorderStroke(if (presentation.isUrgent) 1.dp else 0.75.dp, borderColor),
+        tonalElevation = 0.dp,
+        shadowElevation = 0.dp,
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(horizontal = 14.dp, vertical = 12.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
+            verticalArrangement = Arrangement.spacedBy(9.dp),
         ) {
-            // Header: Source label + Urgent badge + Relative time
+            // Header: Playful pixel messenger head ("独眼巨人 捎来消息") + subtle category chip + time & chevron
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                FlowRow(
+                Box(
+                    modifier = Modifier
+                        .size(28.dp)
+                        .clip(RoundedCornerShape(9.dp))
+                        .background(helperBadgeBg)
+                        .border(0.5.dp, tokens.line.copy(alpha = 0.85f), RoundedCornerShape(9.dp)),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    SubAgentAvatar(
+                        id = "dq:$pixelHelperName|$helperBindingKey",
+                        name = pixelHelperName,
+                        avatarSize = 22.dp,
+                    )
+                }
+
+                Row(
                     modifier = Modifier.weight(1f),
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Surface(
-                        shape = RoundedCornerShape(999.dp),
-                        color = chatTheme.accentTint,
-                        contentColor = chatTheme.accent,
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
-                            horizontalArrangement = Arrangement.spacedBy(4.dp),
-                            verticalAlignment = Alignment.CenterVertically,
+                    Text(
+                        text = buildAnnotatedString {
+                            withStyle(SpanStyle(fontWeight = FontWeight.SemiBold, color = tokens.ink)) {
+                                append(pixelHelperName)
+                            }
+                            append(' ')
+                            withStyle(SpanStyle(fontWeight = FontWeight.Normal, color = tokens.ink3)) {
+                                append(messengerBroughtText)
+                            }
+                        },
+                        style = MaterialTheme.typography.labelMedium.copy(fontSize = 12.5.sp),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false),
+                    )
+
+                    if (sourceBadgeText.isNotBlank()) {
+                        Surface(
+                            shape = RoundedCornerShape(6.dp),
+                            color = tokens.ink.copy(alpha = if (tokens.isDark) 0.09f else 0.05f),
+                            contentColor = tokens.ink3,
+                            tonalElevation = 0.dp,
+                            shadowElevation = 0.dp,
                         ) {
-                            SubAgentAvatar(
-                                id = "dq:$pixelHelperName|$helperBindingKey",
-                                name = pixelHelperName,
-                                avatarSize = 16.dp,
-                            )
                             Text(
-                                text = "$pixelHelperName · $sourceBadgeText",
-                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Medium),
+                                text = sourceBadgeText,
+                                style = MaterialTheme.typography.labelSmall.copy(
+                                    fontSize = 10.5.sp,
+                                    fontWeight = FontWeight.Medium,
+                                ),
+                                color = tokens.ink3,
                                 maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
                             )
                         }
                     }
@@ -421,24 +521,27 @@ fun ProactiveCardView(
                     if (presentation.isUrgent) {
                         Surface(
                             modifier = Modifier.testTag("proactive-card-urgent-badge"),
-                            shape = RoundedCornerShape(999.dp),
+                            shape = RoundedCornerShape(6.dp),
                             color = scheme.errorContainer,
                             contentColor = scheme.onErrorContainer,
-                            border = BorderStroke(1.dp, scheme.error.copy(alpha = 0.35f)),
+                            border = BorderStroke(0.5.dp, scheme.error.copy(alpha = 0.35f)),
                         ) {
                             Row(
-                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
-                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp),
+                                horizontalArrangement = Arrangement.spacedBy(2.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
                                 Icon(
                                     imageVector = Lucide.Zap,
                                     contentDescription = null,
-                                    modifier = Modifier.size(12.dp),
+                                    modifier = Modifier.size(10.dp),
                                 )
                                 Text(
                                     text = stringResource(R.string.proactive_card_urgent_badge),
-                                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                                    style = MaterialTheme.typography.labelSmall.copy(
+                                        fontSize = 10.5.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                    ),
                                     maxLines = 1,
                                 )
                             }
@@ -446,42 +549,74 @@ fun ProactiveCardView(
                     }
                 }
 
-                if (presentation.receivedAtMs > 0L) {
-                    Text(
-                        text = formatProactiveRelativeTime(presentation.receivedAtMs),
-                        style = MaterialTheme.typography.labelSmall,
-                        color = tokens.ink3,
-                        maxLines = 1,
-                    )
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(2.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    if (presentation.receivedAtMs > 0L) {
+                        Text(
+                            text = formatProactiveRelativeTime(presentation.receivedAtMs),
+                            style = MaterialTheme.typography.labelSmall.copy(fontSize = 11.sp),
+                            color = tokens.ink4,
+                            maxLines = 1,
+                        )
+                    }
+                    if (showDetailHint && onOpenDetail != null) {
+                        Icon(
+                            imageVector = Lucide.ChevronRight,
+                            contentDescription = null,
+                            tint = tokens.ink4,
+                            modifier = Modifier.size(13.dp),
+                        )
+                    }
                 }
             }
 
-            // Title
-            if (presentation.title.isNotEmpty()) {
-                Text(
-                    text = presentation.title,
-                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
-                    color = chatTheme.ink,
+            // Delicate stationery dashed divider separating messenger header from the note body
+            val dividerColor = tokens.line.copy(alpha = if (tokens.isDark) 0.72f else 0.80f)
+            Canvas(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(1.dp),
+            ) {
+                drawLine(
+                    color = dividerColor,
+                    start = Offset(0f, size.height / 2f),
+                    end = Offset(size.width, size.height / 2f),
+                    strokeWidth = size.height,
+                    pathEffect = PathEffect.dashPathEffect(floatArrayOf(7f, 6f), 0f),
                 )
             }
 
-            // Body
-            if (presentation.body.isNotBlank()) {
-                Text(
-                    text = presentation.body,
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = chatTheme.inkSoft,
-                    maxLines = maxBodyLines,
-                    overflow = if (maxBodyLines == Int.MAX_VALUE) TextOverflow.Clip else TextOverflow.Ellipsis,
-                )
-            }
+            // Note body block
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(5.dp),
+            ) {
+                if (presentation.title.isNotEmpty()) {
+                    Text(
+                        text = presentation.title,
+                        style = MaterialTheme.typography.titleMedium.copy(
+                            fontSize = 15.sp,
+                            lineHeight = 21.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        ),
+                        color = tokens.ink,
+                    )
+                }
 
-            if (showDetailHint && onOpenDetail != null) {
-                Text(
-                    text = stringResource(R.string.proactive_card_view_detail),
-                    style = MaterialTheme.typography.labelMedium,
-                    color = chatTheme.accent,
-                )
+                if (presentation.body.isNotBlank()) {
+                    Text(
+                        text = presentation.body,
+                        style = MaterialTheme.typography.bodyMedium.copy(
+                            fontSize = 13.5.sp,
+                            lineHeight = 20.sp,
+                        ),
+                        color = tokens.ink2,
+                        maxLines = maxBodyLines,
+                        overflow = if (maxBodyLines == Int.MAX_VALUE) TextOverflow.Clip else TextOverflow.Ellipsis,
+                    )
+                }
             }
 
             // Execution outcome or persisted feedback status
@@ -490,112 +625,308 @@ fun ProactiveCardView(
                 persistedBadge = presentation.feedbackBadge,
             )
 
-            // Action buttons strictly filtered by meta.actions
-            if (presentation.actions.isNotEmpty()) {
-                FlowRow(
-                    modifier = Modifier.fillMaxWidth(),
+            // Compact single-row footer: primary persona CTA on the left, lightweight linear tools on the right
+            if (hasFooterControls) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 2.dp),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    presentation.actions.forEach { action ->
-                        val isRunning = pendingAction == action
+                    if (hasAct) {
+                        val isRunning = pendingAction == ProactiveCardActionKind.ACT
                         val enabled = pendingAction == null
-                        when (action) {
-                            ProactiveCardActionKind.ACT -> {
-                                Button(
-                                    onClick = { execute(ProactiveCardActionKind.ACT, onAct) },
-                                    enabled = enabled,
-                                    modifier = Modifier
-                                        .defaultMinSize(minHeight = 48.dp)
-                                        .heightIn(min = 48.dp)
-                                        .testTag("proactive-card-action-act"),
-                                    shape = RoundedCornerShape(12.dp),
-                                    colors = ButtonDefaults.buttonColors(
-                                        containerColor = scheme.primary,
-                                        contentColor = scheme.onPrimary,
+                        Surface(
+                            modifier = Modifier
+                                .height(34.dp)
+                                .clip(RoundedCornerShape(999.dp))
+                                .testTag("proactive-card-action-act")
+                                .clickable(enabled = enabled, role = Role.Button) {
+                                    execute(ProactiveCardActionKind.ACT, onAct)
+                                },
+                            shape = RoundedCornerShape(999.dp),
+                            color = if (enabled) tokens.accent else tokens.accent.copy(alpha = 0.55f),
+                            contentColor = tokens.accentInk,
+                            tonalElevation = 0.dp,
+                            shadowElevation = 0.dp,
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 14.dp),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                if (isRunning) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(12.dp),
+                                        strokeWidth = 1.8.dp,
+                                        color = tokens.accentInk,
+                                    )
+                                }
+                                Text(
+                                    text = actButtonLabel,
+                                    style = MaterialTheme.typography.labelMedium.copy(
+                                        fontSize = 12.5.sp,
+                                        fontWeight = FontWeight.Medium,
                                     ),
-                                ) {
-                                    if (isRunning) {
-                                        CircularProgressIndicator(
-                                            modifier = Modifier
-                                                .padding(end = 6.dp)
-                                                .size(14.dp),
-                                            strokeWidth = 2.dp,
-                                            color = scheme.onPrimary,
-                                        )
-                                    }
-                                    Text(
-                                        text = stringResource(R.string.proactive_card_action_act),
-                                        style = MaterialTheme.typography.labelLarge,
+                                    color = tokens.accentInk,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
+                    } else if (leadingSecondary != null) {
+                        val isRunning = pendingAction == leadingSecondary
+                        val enabled = pendingAction == null
+                        val (labelRes, icon, tag, handler) = when (leadingSecondary) {
+                            ProactiveCardActionKind.SNOOZE -> QuadActionSpec(
+                                labelRes = R.string.proactive_card_action_snooze,
+                                icon = Lucide.Clock,
+                                tag = "proactive-card-action-snooze",
+                                handler = onSnooze,
+                            )
+                            ProactiveCardActionKind.MUTE -> QuadActionSpec(
+                                labelRes = R.string.proactive_card_action_mute,
+                                icon = Lucide.EyeOff,
+                                tag = "proactive-card-action-mute",
+                                handler = onMute,
+                            )
+                            ProactiveCardActionKind.ACT -> QuadActionSpec(
+                                labelRes = R.string.proactive_card_action_act,
+                                icon = Lucide.Zap,
+                                tag = "proactive-card-action-act",
+                                handler = onAct,
+                            )
+                        }
+                        Surface(
+                            modifier = Modifier
+                                .height(32.dp)
+                                .clip(RoundedCornerShape(999.dp))
+                                .testTag(tag)
+                                .clickable(enabled = enabled, role = Role.Button) {
+                                    execute(leadingSecondary, handler)
+                                },
+                            shape = RoundedCornerShape(999.dp),
+                            color = tokens.surface,
+                            contentColor = tokens.ink2,
+                            border = BorderStroke(0.75.dp, tokens.line),
+                            tonalElevation = 0.dp,
+                            shadowElevation = 0.dp,
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 12.dp),
+                                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                if (isRunning) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(12.dp),
+                                        strokeWidth = 1.8.dp,
+                                        color = tokens.ink2,
+                                    )
+                                } else {
+                                    Icon(
+                                        imageVector = icon,
+                                        contentDescription = null,
+                                        tint = tokens.ink3,
+                                        modifier = Modifier.size(13.dp),
                                     )
                                 }
+                                Text(
+                                    text = stringResource(labelRes),
+                                    style = MaterialTheme.typography.labelMedium.copy(
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.Medium,
+                                    ),
+                                    color = tokens.ink2,
+                                    maxLines = 1,
+                                )
                             }
+                        }
+                    }
 
-                            ProactiveCardActionKind.SNOOZE -> {
-                                OutlinedButton(
-                                    onClick = { execute(ProactiveCardActionKind.SNOOZE, onSnooze) },
-                                    enabled = enabled,
+                    Spacer(modifier = Modifier.weight(1f))
+
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        val thumbsUpA11y = stringResource(R.string.proactive_reaction_positive_a11y)
+                        val thumbsDownA11y = stringResource(R.string.proactive_reaction_negative_a11y)
+
+                        if (onPositiveReaction != null) {
+                            val selected = selectedReactionEmoji == "👍"
+                            Box(
+                                modifier = Modifier
+                                    .size(32.dp)
+                                    .clip(CircleShape)
+                                    .background(
+                                        if (selected) {
+                                            tokens.accent.copy(alpha = if (tokens.isDark) 0.22f else 0.12f)
+                                        } else {
+                                            Color.Transparent
+                                        },
+                                    )
+                                    .then(
+                                        if (selected) {
+                                            Modifier.border(
+                                                width = 0.75.dp,
+                                                color = tokens.accent.copy(alpha = 0.35f),
+                                                shape = CircleShape,
+                                            )
+                                        } else {
+                                            Modifier
+                                        },
+                                    )
+                                    .semantics { contentDescription = thumbsUpA11y }
+                                    .testTag("proactive-card-react-up")
+                                    .clickable(enabled = !reactionPending, role = Role.Button) {
+                                        react("👍", onPositiveReaction)
+                                    },
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Icon(
+                                    imageVector = Lucide.ThumbsUp,
+                                    contentDescription = null,
+                                    tint = if (selected) tokens.accent else tokens.ink3,
+                                    modifier = Modifier.size(15.dp),
+                                )
+                            }
+                        }
+
+                        if (onNegativeReaction != null) {
+                            val selected = selectedReactionEmoji == "👎"
+                            Box(
+                                modifier = Modifier
+                                    .size(32.dp)
+                                    .clip(CircleShape)
+                                    .background(
+                                        if (selected) {
+                                            scheme.errorContainer.copy(alpha = 0.85f)
+                                        } else {
+                                            Color.Transparent
+                                        },
+                                    )
+                                    .then(
+                                        if (selected) {
+                                            Modifier.border(
+                                                width = 0.75.dp,
+                                                color = scheme.error.copy(alpha = 0.38f),
+                                                shape = CircleShape,
+                                            )
+                                        } else {
+                                            Modifier
+                                        },
+                                    )
+                                    .semantics { contentDescription = thumbsDownA11y }
+                                    .testTag("proactive-card-react-down")
+                                    .clickable(enabled = !reactionPending, role = Role.Button) {
+                                        react("👎", onNegativeReaction)
+                                    },
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Icon(
+                                    imageVector = Lucide.ThumbsDown,
+                                    contentDescription = null,
+                                    tint = if (selected) scheme.error else tokens.ink3,
+                                    modifier = Modifier.size(15.dp),
+                                )
+                            }
+                        }
+
+                        if (overflowActions.isNotEmpty()) {
+                            val moreA11y = stringResource(R.string.proactive_card_more_actions_a11y)
+                            val overflowRunning = pendingAction in overflowActions
+                            Box {
+                                Box(
                                     modifier = Modifier
-                                        .defaultMinSize(minHeight = 48.dp)
-                                        .heightIn(min = 48.dp)
-                                        .testTag("proactive-card-action-snooze"),
-                                    shape = RoundedCornerShape(12.dp),
-                                    border = BorderStroke(1.dp, chatTheme.surfaceEdge),
+                                        .size(32.dp)
+                                        .clip(CircleShape)
+                                        .semantics { contentDescription = moreA11y }
+                                        .testTag("proactive-card-more-actions")
+                                        .clickable(enabled = pendingAction == null, role = Role.Button) {
+                                            overflowMenuExpanded = true
+                                        },
+                                    contentAlignment = Alignment.Center,
                                 ) {
-                                    if (isRunning) {
+                                    if (overflowRunning) {
                                         CircularProgressIndicator(
-                                            modifier = Modifier
-                                                .padding(end = 6.dp)
-                                                .size(14.dp),
-                                            strokeWidth = 2.dp,
+                                            modifier = Modifier.size(13.dp),
+                                            strokeWidth = 1.8.dp,
+                                            color = tokens.ink3,
                                         )
                                     } else {
                                         Icon(
-                                            imageVector = Lucide.Clock,
+                                            imageVector = Lucide.Ellipsis,
                                             contentDescription = null,
-                                            modifier = Modifier
-                                                .padding(end = 6.dp)
-                                                .size(15.dp),
+                                            tint = tokens.ink3,
+                                            modifier = Modifier.size(16.dp),
                                         )
                                     }
-                                    Text(
-                                        text = stringResource(R.string.proactive_card_action_snooze),
-                                        style = MaterialTheme.typography.labelLarge,
-                                    )
                                 }
-                            }
 
-                            ProactiveCardActionKind.MUTE -> {
-                                OutlinedButton(
-                                    onClick = { execute(ProactiveCardActionKind.MUTE, onMute) },
-                                    enabled = enabled,
-                                    modifier = Modifier
-                                        .defaultMinSize(minHeight = 48.dp)
-                                        .heightIn(min = 48.dp)
-                                        .testTag("proactive-card-action-mute"),
-                                    shape = RoundedCornerShape(12.dp),
-                                    border = BorderStroke(1.dp, chatTheme.surfaceEdge),
+                                DropdownMenu(
+                                    expanded = overflowMenuExpanded,
+                                    onDismissRequest = { overflowMenuExpanded = false },
+                                    containerColor = tokens.raised,
                                 ) {
-                                    if (isRunning) {
-                                        CircularProgressIndicator(
-                                            modifier = Modifier
-                                                .padding(end = 6.dp)
-                                                .size(14.dp),
-                                            strokeWidth = 2.dp,
-                                        )
-                                    } else {
-                                        Icon(
-                                            imageVector = Lucide.EyeOff,
-                                            contentDescription = null,
-                                            modifier = Modifier
-                                                .padding(end = 6.dp)
-                                                .size(15.dp),
-                                        )
+                                    overflowActions.forEach { action ->
+                                        when (action) {
+                                            ProactiveCardActionKind.SNOOZE -> {
+                                                DropdownMenuItem(
+                                                    modifier = Modifier.testTag("proactive-card-action-snooze"),
+                                                    text = {
+                                                        Text(
+                                                            text = stringResource(R.string.proactive_card_action_snooze),
+                                                            style = MaterialTheme.typography.bodyMedium,
+                                                            color = tokens.ink,
+                                                        )
+                                                    },
+                                                    leadingIcon = {
+                                                        Icon(
+                                                            imageVector = Lucide.Clock,
+                                                            contentDescription = null,
+                                                            tint = tokens.ink2,
+                                                            modifier = Modifier.size(15.dp),
+                                                        )
+                                                    },
+                                                    enabled = pendingAction == null,
+                                                    onClick = {
+                                                        overflowMenuExpanded = false
+                                                        execute(ProactiveCardActionKind.SNOOZE, onSnooze)
+                                                    },
+                                                )
+                                            }
+
+                                            ProactiveCardActionKind.MUTE -> {
+                                                DropdownMenuItem(
+                                                    modifier = Modifier.testTag("proactive-card-action-mute"),
+                                                    text = {
+                                                        Text(
+                                                            text = stringResource(R.string.proactive_card_action_mute),
+                                                            style = MaterialTheme.typography.bodyMedium,
+                                                            color = tokens.ink,
+                                                        )
+                                                    },
+                                                    leadingIcon = {
+                                                        Icon(
+                                                            imageVector = Lucide.EyeOff,
+                                                            contentDescription = null,
+                                                            tint = tokens.ink2,
+                                                            modifier = Modifier.size(15.dp),
+                                                        )
+                                                    },
+                                                    enabled = pendingAction == null,
+                                                    onClick = {
+                                                        overflowMenuExpanded = false
+                                                        execute(ProactiveCardActionKind.MUTE, onMute)
+                                                    },
+                                                )
+                                            }
+
+                                            ProactiveCardActionKind.ACT -> Unit
+                                        }
                                     }
-                                    Text(
-                                        text = stringResource(R.string.proactive_card_action_mute),
-                                        style = MaterialTheme.typography.labelLarge,
-                                    )
                                 }
                             }
                         }
@@ -603,85 +934,31 @@ fun ProactiveCardView(
                 }
             }
 
-            // Explicit 👍 / 👎 quick feedback reactions (idempotent once per signalId; withdrawing only updates display).
-            if (onPositiveReaction != null || onNegativeReaction != null) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    val thumbsUpA11y = stringResource(R.string.proactive_reaction_positive_a11y)
-                    val thumbsDownA11y = stringResource(R.string.proactive_reaction_negative_a11y)
-                    if (onPositiveReaction != null) {
-                        val selected = selectedReactionEmoji == "👍"
-                        Surface(
-                            modifier = Modifier
-                                .defaultMinSize(minWidth = 44.dp, minHeight = 36.dp)
-                                .semantics { contentDescription = thumbsUpA11y }
-                                .testTag("proactive-card-react-up")
-                                .clickable(enabled = !reactionPending, role = Role.Button) {
-                                    react("👍", onPositiveReaction)
-                                },
-                            shape = RoundedCornerShape(999.dp),
-                            color = if (selected) chatTheme.accentTint else chatTheme.surface,
-                            border = BorderStroke(
-                                width = 0.8.dp,
-                                color = if (selected) chatTheme.accent else chatTheme.surfaceEdge,
-                            ),
-                        ) {
-                            Box(
-                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
-                                contentAlignment = Alignment.Center,
-                            ) {
-                                Text(text = "👍", fontSize = 14.sp)
-                            }
-                        }
-                    }
-                    if (onNegativeReaction != null) {
-                        val selected = selectedReactionEmoji == "👎"
-                        Surface(
-                            modifier = Modifier
-                                .defaultMinSize(minWidth = 44.dp, minHeight = 36.dp)
-                                .semantics { contentDescription = thumbsDownA11y }
-                                .testTag("proactive-card-react-down")
-                                .clickable(enabled = !reactionPending, role = Role.Button) {
-                                    react("👎", onNegativeReaction)
-                                },
-                            shape = RoundedCornerShape(999.dp),
-                            color = if (selected) scheme.errorContainer else chatTheme.surface,
-                            border = BorderStroke(
-                                width = 0.8.dp,
-                                color = if (selected) scheme.error.copy(alpha = 0.5f) else chatTheme.surfaceEdge,
-                            ),
-                        ) {
-                            Box(
-                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
-                                contentAlignment = Alignment.Center,
-                            ) {
-                                Text(text = "👎", fontSize = 14.sp)
-                            }
-                        }
-                    }
-                }
-                if (reactionFailed) {
-                    Text(
-                        text = stringResource(R.string.chat_reaction_failed),
-                        style = MaterialTheme.typography.labelSmall,
-                        color = scheme.error,
-                    )
-                }
-                if (reactionWithdrawnNoteVisible) {
-                    Text(
-                        text = stringResource(R.string.proactive_reaction_withdrawn_note),
-                        style = MaterialTheme.typography.labelSmall,
-                        color = tokens.ink3,
-                        modifier = Modifier.testTag("proactive-card-react-withdrawn-note"),
-                    )
-                }
+            if (reactionFailed) {
+                Text(
+                    text = stringResource(R.string.chat_reaction_failed),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = scheme.error,
+                )
+            }
+            if (reactionWithdrawnNoteVisible) {
+                Text(
+                    text = stringResource(R.string.proactive_reaction_withdrawn_note),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = tokens.ink3,
+                    modifier = Modifier.testTag("proactive-card-react-withdrawn-note"),
+                )
             }
         }
     }
 }
+
+private data class QuadActionSpec(
+    val labelRes: Int,
+    val icon: androidx.compose.ui.graphics.vector.ImageVector,
+    val tag: String,
+    val handler: (suspend (ProactiveCard) -> Boolean)?,
+)
 
 @Composable
 private fun ProactiveCardStatusBanner(

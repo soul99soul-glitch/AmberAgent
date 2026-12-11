@@ -213,6 +213,7 @@ data class ProactiveEventMeta(
     val checkPrompt: String? = null,
     val wakeupId: String? = null,
     val originSignalId: String? = null,
+    val expiresAtMs: Long? = null,
 )
 
 /**

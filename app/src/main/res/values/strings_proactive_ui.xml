@@ -2,6 +2,9 @@
 <resources>
     <string name="proactive_card_urgent_badge">Urgent</string>
     <string name="proactive_card_action_act">Let Amber handle</string>
+    <string name="proactive_card_action_act_persona">Let %1$s handle</string>
+    <string name="proactive_card_messenger_brought">brought a note</string>
+    <string name="proactive_card_more_actions_a11y">More actions</string>
     <string name="proactive_card_action_snooze">In 1 hour</string>
     <string name="proactive_card_action_mute">Fewer like this</string>
     <string name="proactive_card_view_detail">View details</string>

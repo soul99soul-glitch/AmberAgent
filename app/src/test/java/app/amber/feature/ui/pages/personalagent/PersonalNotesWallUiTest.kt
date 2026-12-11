@@ -13,7 +13,10 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import app.amber.core.settings.Settings
+import app.amber.feature.macgateway.ProactiveCard
+import app.amber.feature.macgateway.ProactiveEventMeta
 import app.amber.feature.notes.AgentNoteSourceKind
+import app.amber.feature.notes.AgentNotesState
 import app.amber.feature.notes.AgentNotesStore
 import app.amber.feature.ui.context.LocalSettings
 import kotlin.uuid.Uuid
@@ -259,5 +262,210 @@ class PersonalNotesWallUiTest {
         assertTrue(distinctBody.previewBody.text.contains("关键项: 补齐 previewBody 预计算"))
         assertTrue(distinctBody.previewBody.spanStyles.any { it.item.fontWeight == FontWeight.SemiBold })
         assertTrue(distinctBody.previewBody.spanStyles.any { it.item.fontFamily == FontFamily.Monospace })
+    }
+
+    private fun cloudCard(
+        signalId: String,
+        title: String,
+        text: String,
+        receivedAt: Long,
+        topicKey: String = "insight:$signalId",
+        category: String = "PROACTIVE_INSIGHT",
+        sourceLabel: String = "洞察留言",
+        expiresAtMs: Long? = null,
+        seq: Long = 1L,
+    ): ProactiveCard = ProactiveCard(
+        gatewayId = "gw-1",
+        deviceId = "dev-1",
+        eventId = "proactive:$signalId",
+        signalId = signalId,
+        seq = seq,
+        text = text,
+        meta = ProactiveEventMeta(
+            signalId = signalId,
+            topicKey = topicKey,
+            category = category,
+            title = title,
+            sourceLabel = sourceLabel,
+            expiresAtMs = expiresAtMs,
+        ),
+        receivedAt = receivedAt,
+    )
+
+    @Test
+    fun buildNotesWallProjectionCollapsesCrossDayNearDuplicateInsightsAndMeetingsWithoutFalsePositives() {
+        val nowMs = 1_765_000_000_000L
+        val hour = 3_600_000L
+        val day = 24L * hour
+
+        val cards = listOf(
+            cloudCard(
+                signalId = "sig_checkup_latest",
+                title = "13号体检，有两样甭忘",
+                text = "宝宝，13号周日京东门诊体检，就剩两天了。头天晚上22点往后甭吃东西喝水，身份证得揣上。见着医生把下午犯困乏力、心里容易发急、在吃苏糖酸镁这几样都摆出来，别漏。",
+                receivedAt = nowMs - 32 * 60_000L,
+                topicKey = "insight:health_1",
+            ),
+            cloudCard(
+                signalId = "sig_checkup_old_1",
+                title = "今晚连轴，13号体检别耽误",
+                text = "宝宝，今儿个18点彩排、19点还有影像专项，两场连着下来，怕是要熬到后半夜。恁那犯困乏力，记得提前休息。",
+                receivedAt = nowMs - 2 * day,
+                topicKey = "insight:health_2",
+            ),
+            cloudCard(
+                signalId = "sig_checkup_old_2",
+                title = "彩排连轴，周日还得体检",
+                text = "宝宝，今黑儿18点内容彩排，明晚全流程再来一遍，这周是连轴转咧，可别把周日体检耽误了。",
+                receivedAt = nowMs - 2 * day - hour,
+                topicKey = "insight:health_3",
+            ),
+            // Same date anchor ("13号") but completely different topic -> must NOT collapse.
+            cloudCard(
+                signalId = "sig_airport",
+                title = "13号下午去机场接朋友",
+                text = "航班预计16:20落地T3航站楼，提前看一眼高速路况。",
+                receivedAt = nowMs - 3 * hour,
+                topicKey = "insight:airport",
+            ),
+            // Two active schedule reminders for the same meeting -> keep latest only.
+            cloudCard(
+                signalId = "sig_venice_new",
+                title = "「VENICE项目口碑运营会」29 分钟后开始",
+                text = "「VENICE项目口碑运营会」将在 11:00（约 29 分钟后）开始。",
+                receivedAt = nowMs - 10 * 60_000L,
+                topicKey = "prep:event:venice_1",
+                category = "SCHEDULE",
+                sourceLabel = "日程提醒",
+            ),
+            cloudCard(
+                signalId = "sig_venice_ko",
+                title = "「VENICE项目口碑运营会KO」30 分钟后开始",
+                text = "「VENICE项目口碑运营会KO」将在 11:00（约 30 分钟后）开始。",
+                receivedAt = nowMs - 15 * 60_000L,
+                topicKey = "prep:event:venice_2",
+                category = "SCHEDULE",
+                sourceLabel = "日程提醒",
+            ),
+        )
+
+        val projection = buildNotesWallProjection(
+            notesState = AgentNotesState(),
+            cloudCards = cards,
+            mainPersonaName = "赵匡胤",
+            nowMs = nowMs,
+        )
+
+        val allIds = (listOfNotNull(projection.focusNote) + projection.gridNotes).map { it.rawId }
+        assertEquals(listOf("sig_venice_new", "sig_checkup_latest", "sig_airport"), allIds)
+        assertEquals(3, projection.unreadCount)
+    }
+
+    @Test
+    fun buildNotesWallProjectionExpiresStaleCountdownsInsightsAndCapsGridAtTwelveWithPinnedExempt() {
+        val nowMs = 1_765_000_000_000L
+        val hour = 3_600_000L
+        val day = 24L * hour
+
+        val cards = mutableListOf(
+            // 1 hour ago "29 分钟后开始" -> already started > 15m ago -> expired.
+            cloudCard(
+                signalId = "sig_expired_countdown",
+                title = "「VENICE项目口碑运营会」29 分钟后开始",
+                text = "「VENICE项目口碑运营会」将在 11:00（约 29 分钟后）开始。",
+                receivedAt = nowMs - hour,
+                topicKey = "prep:event:old_meeting",
+                category = "SCHEDULE",
+                sourceLabel = "日程提醒",
+            ),
+            // 2 days ago prep event -> expired.
+            cloudCard(
+                signalId = "sig_expired_prep_2d",
+                title = "「VENICE项目口碑运营会KO」30 分钟后开始",
+                text = "「VENICE项目口碑运营会KO」将在 11:00（约 30 分钟后）开始。",
+                receivedAt = nowMs - 2 * day,
+                topicKey = "prep:event:old_meeting_ko",
+                category = "SCHEDULE",
+                sourceLabel = "日程提醒",
+            ),
+            // Insight older than 72h -> expired unless pinned or extended by expiresAtMs.
+            cloudCard(
+                signalId = "sig_expired_insight",
+                title = "过期洞察卡片",
+                text = "这是一条超过 72 小时的历史洞察。",
+                receivedAt = nowMs - 73 * hour,
+                topicKey = "insight:old_1",
+            ),
+            // Insight older than 72h but explicitly extended by later expiresAtMs -> kept.
+            cloudCard(
+                signalId = "sig_extended_insight",
+                title = "延期有效洞察",
+                text = "服务端显式指定了更晚的过期时间，应继续展示。",
+                receivedAt = nowMs - 75 * hour,
+                topicKey = "insight:extended_1",
+                expiresAtMs = nowMs + 5 * hour,
+            ),
+            // Pinned old card (> 7 days) -> exempt from expiry and promoted first.
+            cloudCard(
+                signalId = "sig_pinned_old",
+                title = "长期置顶备忘",
+                text = "置顶的卡片不受过期窗口影响。",
+                receivedAt = nowMs - 10 * day,
+                topicKey = "insight:pinned_1",
+            ),
+            // Regular cloud card > 7 days -> expired.
+            cloudCard(
+                signalId = "sig_expired_regular",
+                title = "八天前的普通通知",
+                text = "超过七天应自动退场。",
+                receivedAt = nowMs - 8 * day,
+                topicKey = "watchtower:old",
+                category = "WATCHTOWER",
+                sourceLabel = "网页监控",
+            ),
+        )
+
+        // Add 14 distinct fresh regular cloud cards to test maxGridNotes = 12 cap and synced unreadCount.
+        for (i in 1..14) {
+            cards += cloudCard(
+                signalId = "sig_fresh_$i",
+                title = "独立项目动态编号 $i",
+                text = "第 $i 项独立追踪事项进展更新。",
+                receivedAt = nowMs - i * 60_000L,
+                topicKey = "watchtower:item_$i",
+                category = "WATCHTOWER",
+                sourceLabel = "网页监控",
+            )
+        }
+
+        val projection = buildNotesWallProjection(
+            notesState = AgentNotesState(
+                pinnedCloudSignalIds = setOf("sig_pinned_old"),
+                readCloudSignalIds = setOf("sig_pinned_old"),
+            ),
+            cloudCards = cards,
+            mainPersonaName = "赵匡胤",
+            nowMs = nowMs,
+        )
+
+        assertEquals("sig_pinned_old", projection.focusNote?.rawId)
+        assertEquals(NOTES_WALL_MAX_GRID_NOTES, projection.gridNotes.size)
+        val visibleIds = (listOfNotNull(projection.focusNote) + projection.gridNotes).map { it.rawId }.toSet()
+        assertFalse("sig_expired_countdown" in visibleIds)
+        assertFalse("sig_expired_prep_2d" in visibleIds)
+        assertFalse("sig_expired_insight" in visibleIds)
+        assertFalse("sig_expired_regular" in visibleIds)
+        // focusNote is read, all 12 grid notes are unread -> unreadCount must match displayed unread (12), not 15.
+        assertEquals(12, projection.unreadCount)
+
+        // Verify extended insight survives when grid is not saturated.
+        val smallProjection = buildNotesWallProjection(
+            notesState = AgentNotesState(pinnedCloudSignalIds = setOf("sig_pinned_old")),
+            cloudCards = cards.take(6),
+            mainPersonaName = "赵匡胤",
+            nowMs = nowMs,
+        )
+        val smallIds = (listOfNotNull(smallProjection.focusNote) + smallProjection.gridNotes).map { it.rawId }
+        assertEquals(listOf("sig_pinned_old", "sig_extended_insight"), smallIds)
     }
 }
