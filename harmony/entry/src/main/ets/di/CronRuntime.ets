@@ -5,7 +5,7 @@ import { createEntryAbortController } from '../platform_impl/EntryAbortControlle
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import type { Assistant, Conversation, ConversationRepository, KeyValueStore, TextGenerationParams, AgentTool, ChatStreamProvider, ChatToolDefinition, ChatTurnDeps, MessageNode, SpecialistBot, UIMessage } from '@amber/chat-domain';
 import {
-    AGENT_SOUL_STORAGE_KEY, parseAgentSoulState, buildAgentSoulPrompt, AgentToolDispatcher, defaultToolInvocationHooks,
+    AGENT_SOUL_STORAGE_KEY, parseAgentSoulState, buildAgentSoulPrompt, DEFAULT_PROMPT_RENDERER_VERSION, AgentToolDispatcher, defaultToolInvocationHooks,
     makeTextGenerationParams, McpManager, AgentToolActivityStore, PosixWorkspaceManager, AgentTaskStore, AgentCronManager, asChatStreamProvider, AgentCronTools, runChatTurnWithTools, conversationHasPendingOrUnexecutedTools, createTimeTool, createWorkspaceTools, createSearchTools, loadSearchPrefs, createToolRegistry, filterToolProfile, createMcpServerTools, thinkTagTransformer, regexOutputTransformer,
     formatRecentConversationContext, resolveCronRoutingTarget, extractProactiveRunReplyText,
     projectLocalProactiveResultToConversation, currentMessages, isSilentProactiveReply, patchConversation,
@@ -117,6 +117,7 @@ export const createCronRuntime = (ports: CronRuntimePorts): CronRuntime => {
                     mainSoul,
                     false,
                     routingTarget !== null ? routingTarget.specialistBot : null,
+                    DEFAULT_PROMPT_RENDERER_VERSION,
                 );
                 // Preserve the old run archive without feeding a deleted Bot's
                 // messages to the main persona. Isolate before role normalization.

@@ -13,6 +13,7 @@ import type {
 } from '@amber/chat-domain';
 import {
   AGENT_SOUL_STORAGE_KEY, defaultAgentSoulState, parseAgentSoulState,
+  DEFAULT_PROMPT_RENDERER_VERSION,
   asChatStreamProvider, buildAgentSoulPrompt, buildMemoryContext, resolveGenerativeWidgetInstruction,
   buildRecentChatsPrompt, conversationWithMessagesAsNodes, createDocumentTransformer,
   createMiniAppOutputTransformer, createMiniAppPromptTransformer,
@@ -429,6 +430,7 @@ export const buildConversationTurnDeps = (ctx: DetachedConversationContext, port
       seed.agentSoulPersona ?? defaultAgentSoulState(),
       true,
       seed.specialistBot ?? null,
+      DEFAULT_PROMPT_RENDERER_VERSION,
     ),
     inputTransformers: inputTransformers(ctx, ports),
     modelSupportsImageInput: rt.modelSupportsImageInput,

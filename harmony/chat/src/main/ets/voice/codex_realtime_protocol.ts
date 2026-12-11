@@ -5,6 +5,9 @@
 //   Step 3: 7 类 Frameless Bidi 事件解析 + 500 字节 UTF-8 字符边界安全分块 + session.close
 
 import type { UIMessage } from '../chat/message.ts';
+import type { PromptRendererVersion } from '../chat/soul_prompt_v2.ts';
+import { DEFAULT_PROMPT_RENDERER_VERSION } from '../chat/soul_prompt_v2.ts';
+import { resolveVoiceSoulMarkdownReadOnly } from '../chat/agent_soul_defaults.ts';
 import { stripAssistantBubbleSplitMarkers } from '../chat/assistant_bubble_split.ts';
 import { VOICE_CALL_SPOKEN_STYLE_PROMPT } from './voice_call_state.ts';
 import { isVoiceCallSummaryMessage } from './voice_call_record.ts';
@@ -724,6 +727,7 @@ export interface BuildCodexRealtimeInstructionsOptions {
   reconnectRecentTranscript?: string;
   macPaired?: boolean;
   cloudPaired?: boolean;
+  rendererVersion?: PromptRendererVersion;
 }
 
 export const buildCodexRealtimeInstructions = (
@@ -757,7 +761,10 @@ export const buildCodexRealtimeInstructions = (
       '- 除结束通话外，收到主脑回传的结果后，立即用 1–2 句自然口语提炼重点播报；如果主脑提示权限未开启、需要屏幕确认或执行失败，必须第一时间据实告诉用户并提醒按文字记录中的步骤处理。',
     ].join('\n'),
   ];
-  const soul: string = soulMarkdown.trim();
+  const soul: string = resolveVoiceSoulMarkdownReadOnly(
+    soulMarkdown,
+    options?.rendererVersion ?? DEFAULT_PROMPT_RENDERER_VERSION,
+  );
   if (soul.length > 0) {
     sections.push(`【人设要点（精简）】\n${soul.substring(0, 600)}`);
   }

@@ -1,0 +1,28 @@
+{
+  "version": "2.0.0",
+  "revision": "2026-12-11.1",
+  "encoding": "utf-8",
+  "newline": "lf",
+  "files": {
+    "layer1_host_core_discipline.md": {
+      "sha256": "752f5a33986e19be4c174cf8e0b33897b46a7a8fe87fa849f9094d96c7f7e7be",
+      "bytes": 1963
+    },
+    "layer3_default_soul.md": {
+      "sha256": "ab331f439829024602cf6fb97cd3cbc7d229e9eeff21b03acce57d8333d36e40",
+      "bytes": 1002
+    },
+    "layer4a_operating_guide.md": {
+      "sha256": "cddcdcccc72d79d9066006b53faafba025343f33d9a96e128a496de67a90e520",
+      "bytes": 2255
+    },
+    "layer4b_delegation.md": {
+      "sha256": "5396d05d52ce08d7b50d3621957fb1d0364d2373c44b40d2fc49cef813bf3c2b",
+      "bytes": 794
+    },
+    "layer4b_voice_boundary.md": {
+      "sha256": "981ca7f8355a52f63aa8a92db4ab02b86ae3aa6dc4ccefac0c9747469ea203ee",
+      "bytes": 379
+    }
+  }
+}

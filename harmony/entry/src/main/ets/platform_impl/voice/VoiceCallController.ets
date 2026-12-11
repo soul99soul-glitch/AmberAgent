@@ -32,6 +32,7 @@ import {
   sharedVoiceCallPromptRegistry,
   CodexRealtimeSignalingClient, buildCodexRealtimeInstructions, buildCodexRealtimeInitialItems,
   localizeCodexRealtimeServerError,
+  DEFAULT_PROMPT_RENDERER_VERSION, resolveVoiceSoulMarkdownReadOnly,
   GeminiLiveVoiceTransport, GEMINI_LIVE_DELEGATE_TOOL_NAME,
   buildGeminiLiveInstructions, localizeGeminiLiveError,
   isRealtimeVoiceEngineMode,
@@ -1289,7 +1290,8 @@ export class VoiceCallController {
       this.syncFromStateMachine();
 
       const agentName: string = this.ports !== null ? this.ports.agentDisplayName() : 'Amber';
-      const soulMd: string = this.ports !== null ? this.ports.agentSoulMarkdown() : '';
+      const rawSoulMd: string = this.ports !== null ? this.ports.agentSoulMarkdown() : '';
+      const soulMd: string = resolveVoiceSoulMarkdownReadOnly(rawSoulMd, DEFAULT_PROMPT_RENDERER_VERSION);
       const userNickname: string = this.ports !== null && this.ports.userNickname !== undefined
         ? this.ports.userNickname() : '';
       const coreMemories: string[] = await memoriesPromise;
@@ -1302,6 +1304,7 @@ export class VoiceCallController {
         recentContextSummary: recentContextSummary,
         isReconnect: isReconnect,
         reconnectRecentTranscript: reconnectRecentTranscript,
+        rendererVersion: DEFAULT_PROMPT_RENDERER_VERSION,
       };
       const instructions: string = buildCodexRealtimeInstructions(agentName, soulMd, instructionOptions);
       const initialItems: CodexRealtimeInitialItem[] = buildCodexRealtimeInitialItems(messages);
@@ -1529,7 +1532,8 @@ export class VoiceCallController {
       this.syncFromStateMachine();
 
       const agentName: string = this.ports !== null ? this.ports.agentDisplayName() : 'Amber';
-      const soulMd: string = this.ports !== null ? this.ports.agentSoulMarkdown() : '';
+      const rawSoulMd: string = this.ports !== null ? this.ports.agentSoulMarkdown() : '';
+      const soulMd: string = resolveVoiceSoulMarkdownReadOnly(rawSoulMd, DEFAULT_PROMPT_RENDERER_VERSION);
       const userNickname: string = this.ports !== null && this.ports.userNickname !== undefined
         ? this.ports.userNickname() : '';
       const coreMemories: string[] = await memoriesPromise;
@@ -1542,6 +1546,7 @@ export class VoiceCallController {
         recentContextSummary: recentContextSummary,
         isReconnect: isReconnect,
         reconnectRecentTranscript: reconnectRecentTranscript,
+        rendererVersion: DEFAULT_PROMPT_RENDERER_VERSION,
       };
       const instructions: string = buildGeminiLiveInstructions(agentName, soulMd, instructionOptions);
       const initialItems: CodexRealtimeInitialItem[] = buildCodexRealtimeInitialItems(messages);

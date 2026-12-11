@@ -8,6 +8,8 @@
 import type { UIMessage } from '../chat/message.ts';
 import type { GeminiLiveModelId, GeminiLiveVoice } from './voice_settings.ts';
 import { DEFAULT_GEMINI_LIVE_MODEL, DEFAULT_GEMINI_LIVE_VOICE } from './voice_settings.ts';
+import { DEFAULT_PROMPT_RENDERER_VERSION } from '../chat/soul_prompt_v2.ts';
+import { resolveVoiceSoulMarkdownReadOnly } from '../chat/agent_soul_defaults.ts';
 import { VOICE_CALL_SPOKEN_STYLE_PROMPT } from './voice_call_state.ts';
 import type {
   BuildCodexRealtimeInstructionsOptions,
@@ -403,7 +405,10 @@ export const buildGeminiLiveInstructions = (
     '3. 调用工具后先用一句简短口语告知用户“我这就帮你查/办”，同时继续自然接话陪聊；收到工具返回结果后，用 1–2 句自然口语把核心结论播报给用户。',
   ].join('\n'));
 
-  const soul: string = soulMarkdown.trim();
+  const soul: string = resolveVoiceSoulMarkdownReadOnly(
+    soulMarkdown,
+    options?.rendererVersion ?? DEFAULT_PROMPT_RENDERER_VERSION,
+  );
   if (soul.length > 0) {
     const trimmedSoul: string = soul.length > 2200 ? `${soul.substring(0, 2200)}…` : soul;
     blocks.push(`【人设与相处风格】\n${trimmedSoul}`);

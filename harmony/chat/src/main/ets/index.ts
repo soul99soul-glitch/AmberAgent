@@ -1036,6 +1036,24 @@ export {
   buildAgentSoulPrompt, buildAgentPersonaPrompt,
   DEFAULT_AGENT_SOUL_MARKDOWN, AGENT_SOUL_SELF_SHAPING_RULE,
 } from './chat/agent_soul_prompt.ts';
+export {
+  DEFAULT_PROMPT_RENDERER_VERSION, normalizePromptRendererVersion, MANIFEST_REVISION,
+  HOST_CORE_DISCIPLINE, DEFAULT_PERSONA_SOUL, OPERATING_GUIDE,
+  DELEGATION_MODULE, VOICE_BOUNDARY_MODULE, SOUL_PROMPT_V2_CATALOG,
+} from './chat/soul_prompt_v2.ts';
+export type {
+  PromptRendererVersion, SoulPromptV2CatalogEntry,
+} from './chat/soul_prompt_v2.ts';
+export {
+  HARMONY_FROZEN_FACTORY_SOUL_V3_CURRENT, HARMONY_FROZEN_FACTORY_SOUL_V2_PRE_P01,
+  HARMONY_FROZEN_FACTORY_SOUL_V1_ANDROID_PORT, HARMONY_FROZEN_FACTORY_SOUL_SNAPSHOTS,
+  normalizeSoulSnapshotForExactMatch, matchFrozenFactoryAgentSoulSnapshotId,
+  isFactoryDefaultAgentSoulMarkdown, resolveAgentSoulMarkdownReadOnly,
+  resolveVoiceSoulMarkdownReadOnly, isAgentSoulPersonaDefaultReadOnly,
+} from './chat/agent_soul_defaults.ts';
+export type {
+  FrozenFactorySoulSnapshot, AgentSoulMarkdownKind, ResolvedAgentSoulMarkdown,
+} from './chat/agent_soul_defaults.ts';
 
 // ===== D-086:FilesRepository 跟踪(managed_files) =====
 export {

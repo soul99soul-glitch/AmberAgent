@@ -12,6 +12,10 @@ import { DEFAULT_AGENT_SOUL_NAME } from './agent_soul.ts';
 import type { SpecialistBot } from './specialist_bot.ts';
 import { buildSpecialistBotSystemPrompt } from './specialist_bot.ts';
 import { ASSISTANT_BUBBLE_SPLIT_PROMPT } from './assistant_bubble_split.ts';
+import type { PromptRendererVersion } from './soul_prompt_v2.ts';
+import { DEFAULT_PROMPT_RENDERER_VERSION } from './soul_prompt_v2.ts';
+import type { ResolvedAgentSoulMarkdown } from './agent_soul_defaults.ts';
+import { resolveAgentSoulMarkdownReadOnly } from './agent_soul_defaults.ts';
 
 // PreferencesStore.kt:272-300 DEFAULT_AGENT_SOUL_MARKDOWN(Kotlin raw string 逐字,
 //   开头 """ 后换行与结尾 """ 前换行均属值)
@@ -94,13 +98,16 @@ export const buildAgentPersonaPrompt = (persona?: AgentSoulState | null): string
 
 // GenerationPrompts.kt:15-28 — 底层执行守则(<agents_md>)与自定义形象人设(<agent_persona>)解耦拼装；
 // 专职 Bot 会话使用独立 rolePrompt 替换主化身人设，并保留底层执行守则与全局记忆/工具能力。
+// Phase 0：统一收敛至 resolveAgentSoulMarkdownReadOnly 纯只读判定器；默认 v1 渲染行为保持零变更。
 export const buildAgentSoulPrompt = (
   soulMarkdown: string,
   persona?: AgentSoulState | null,
   includeConversationalProgress: boolean = false,
   specialistBot?: SpecialistBot | null,
+  rendererVersion: PromptRendererVersion = DEFAULT_PROMPT_RENDERER_VERSION,
 ): string => {
-  const soul: string = soulMarkdown.trim();
+  const resolved: ResolvedAgentSoulMarkdown = resolveAgentSoulMarkdownReadOnly(soulMarkdown, rendererVersion);
+  const soul: string = resolved.effectiveMarkdown.trim();
   const baseBlock: string = soul.length === 0
     ? ''
     : '\n**AmberAgent Soul / agents.md**\n'

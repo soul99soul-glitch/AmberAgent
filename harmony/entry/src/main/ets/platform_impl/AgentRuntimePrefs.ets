@@ -12,7 +12,7 @@ import type {
 } from '@amber/chat-domain';
 import {
   DEFAULT_AUTO_MODEL_ID, DEFAULT_AGENT_MAX_TOOL_LOOP_STEPS, normalizeAgentToolLoopSteps,
-  DEFAULT_AGENT_SOUL_MARKDOWN, DEFAULT_MEMORY_RECALL_SETTING,
+  DEFAULT_MEMORY_RECALL_SETTING, DEFAULT_PROMPT_RENDERER_VERSION, resolveAgentSoulMarkdownReadOnly,
   resolveExecutionMode, executionModeToFlags,
 } from '@amber/chat-domain';
 
@@ -202,7 +202,7 @@ export const defaultAgentRuntimeSnapshot = (): AgentRuntimeSnapshot => ({
   memoryRecall: defaultMemoryRecall(),
   // :158 默认 ALWAYS
   operationPreviewMode: 'always',
-  agentSoulMarkdown: DEFAULT_AGENT_SOUL_MARKDOWN,
+  agentSoulMarkdown: resolveAgentSoulMarkdownReadOnly(undefined, DEFAULT_PROMPT_RENDERER_VERSION).effectiveMarkdown,
   // :235-240 默认 true/false/0.70/0.85/8/2000
   contextCompaction: {
     enabled: true, notifyOnly: false,
@@ -352,8 +352,11 @@ export const loadAgentRuntimeSnapshot = async (kv: KeyValueStore): Promise<Agent
         parsed.operationPreviewMode === 'hidden'
         ? parsed.operationPreviewMode : 'always',
       // kotlinx 缺省→默认(:157);用户显式空串保留(空串 → 不注入,合法意图)
-      agentSoulMarkdown: typeof parsed.agentSoulMarkdown === 'string'
-        ? parsed.agentSoulMarkdown : DEFAULT_AGENT_SOUL_MARKDOWN,
+      // Phase 0：统一收敛到只读默认判定器，默认 v1 行为零变更且绝不写回 KV
+      agentSoulMarkdown: resolveAgentSoulMarkdownReadOnly(
+        typeof parsed.agentSoulMarkdown === 'string' ? parsed.agentSoulMarkdown : undefined,
+        DEFAULT_PROMPT_RENDERER_VERSION,
+      ).effectiveMarkdown,
       contextCompaction: parseContextCompaction(parsed.contextCompaction),
       executionMode,
       autoApproveAllToolCalls: modeFlags.autoApproveTools,
