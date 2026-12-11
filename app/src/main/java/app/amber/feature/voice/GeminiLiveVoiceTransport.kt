@@ -511,7 +511,11 @@ internal class OkHttpGeminiLiveWebSocketConnector(
                         else -> "Gemini Live WebSocket 连接失败"
                     }
                     val recoverable = httpCode != 401 && httpCode != 403 && httpCode != 404
-                    val mapped = CodexRealtimeException.Disconnected(errorMsg, recoverable = recoverable)
+                    val mapped = CodexRealtimeException.Disconnected(
+                        reason = errorMsg,
+                        recoverable = recoverable,
+                        httpStatusCode = httpCode,
+                    )
                     if (!opened.isCompleted) {
                         opened.completeExceptionally(mapped)
                     } else {

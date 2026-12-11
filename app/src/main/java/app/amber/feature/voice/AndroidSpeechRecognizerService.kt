@@ -22,7 +22,7 @@ class AndroidSpeechRecognizerService(
     private val onFinalResult: (String) -> Unit,
     private val onAudioLevelChanged: (Float) -> Unit,
     private val onError: (String, Boolean) -> Unit,
-) {
+) : CascadedSpeechRecognizer {
     private val appContext = context.applicationContext
     private val mainHandler = Handler(Looper.getMainLooper())
 
@@ -33,7 +33,7 @@ class AndroidSpeechRecognizerService(
 
     private val restartRecognition = Runnable { startRecognitionInternal() }
 
-    fun startListening(initiallyPaused: Boolean = false) {
+    override fun startListening(initiallyPaused: Boolean) {
         mainHandler.post {
             if (!SpeechRecognizer.isRecognitionAvailable(appContext)) {
                 onError("当前设备不支持系统语音识别服务。", true)
@@ -45,7 +45,7 @@ class AndroidSpeechRecognizerService(
         }
     }
 
-    fun pauseListening() {
+    override fun pauseListening() {
         mainHandler.post {
             mainHandler.removeCallbacks(restartRecognition)
             paused = true
@@ -55,7 +55,7 @@ class AndroidSpeechRecognizerService(
         }
     }
 
-    fun resumeListening() {
+    override fun resumeListening() {
         mainHandler.post {
             if (!listening || !paused) return@post
             paused = false
@@ -63,7 +63,7 @@ class AndroidSpeechRecognizerService(
         }
     }
 
-    fun stopAndRelease() {
+    override fun stopAndRelease() {
         mainHandler.post {
             mainHandler.removeCallbacks(restartRecognition)
             listening = false

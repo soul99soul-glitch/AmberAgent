@@ -3602,8 +3602,12 @@ My task:</string>
   <string name="voice_settings_interrupt_ptt_desc">Hold to talk, best in noisy places</string>
   <string name="voice_settings_asr_label">Speech Recognition</string>
   <string name="voice_settings_asr_picker_title">Speech Recognition</string>
-  <string name="voice_settings_asr_system">On-device</string>
-  <string name="voice_settings_asr_system_desc">Built-in recognition for faster response</string>
+  <string name="voice_settings_asr_system">System Recognition</string>
+  <string name="voice_settings_asr_system_desc">On-device real-time recognition, default</string>
+  <string name="voice_settings_asr_gemini_transcribe">Gemini Transcribe Live 1</string>
+  <string name="voice_settings_asr_gemini_transcribe_desc">High-accuracy multilingual streaming recognition</string>
+  <string name="voice_settings_asr_gemini_key_reused">Reusing Gemini API Key</string>
+  <string name="voice_settings_asr_gemini_key_reused_provider">Reusing key from %1$s</string>
   <string name="voice_settings_asr_cloud">Cloud</string>
   <string name="voice_settings_asr_cloud_desc">Cloud transcription for higher accuracy</string>
   <string name="voice_settings_live_captions">Live Captions</string>

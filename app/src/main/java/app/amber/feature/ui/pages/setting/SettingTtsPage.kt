@@ -164,6 +164,7 @@ fun SettingTtsPage() {
 
     val appSettings by settingsStore.settingsFlow.collectAsStateWithLifecycle()
     val voiceSettings by voiceSettingsStore.settings.collectAsStateWithLifecycle()
+    val geminiVoiceKeyRevision by voiceSettingsStore.geminiVoiceKeyRevision.collectAsStateWithLifecycle()
     val playbackState by ttsPlayer.state.collectAsStateWithLifecycle()
 
     val codexAuthStore = remember(context) { OpenAICodexAuthStore(context) }
@@ -176,6 +177,7 @@ fun SettingTtsPage() {
     var editingProfile by remember { mutableStateOf<TtsEngineProfile?>(null) }
     var creatingProfile by remember { mutableStateOf(false) }
     var activePickerSheet by remember { mutableStateOf<VoiceOptionSheetKind?>(null) }
+    var asrGeminiKeyFocused by remember { mutableStateOf(false) }
 
     LaunchedEffect(appSettings.providers, authRefreshNonce) {
         val (codex, siwc) = withContext(Dispatchers.IO) {
@@ -199,6 +201,14 @@ fun SettingTtsPage() {
     }
     val resolvedGeminiProvider = remember(appSettings.providers, voiceSettings.geminiLiveLinkedProviderId) {
         GeminiLiveCredentialResolver.resolve(appSettings.providers, voiceSettings.geminiLiveLinkedProviderId)
+    }
+    val resolvedGeminiVoiceCredential = remember(
+        appSettings.providers,
+        voiceSettings.geminiLiveLinkedProviderId,
+        voiceSettings.geminiVoiceBaseUrl,
+        geminiVoiceKeyRevision,
+    ) {
+        voiceSettingsStore.resolvedGeminiVoiceCredential(appSettings.providers)
     }
     val editableGeminiProvider = remember(appSettings.providers, voiceSettings.geminiLiveLinkedProviderId) {
         GeminiLiveCredentialResolver.editableProvider(appSettings.providers, voiceSettings.geminiLiveLinkedProviderId)
@@ -247,7 +257,7 @@ fun SettingTtsPage() {
                 }
                 val geminiProviderValue = editableGeminiProvider?.name
                     ?: stringResource(R.string.voice_settings_gemini_provider_missing)
-                val geminiProviderColor = if (resolvedGeminiProvider == null) {
+                val geminiProviderColor = if (resolvedGeminiVoiceCredential == null) {
                     colors.amber
                 } else {
                     colors.muted
@@ -475,6 +485,14 @@ fun SettingTtsPage() {
 
             // Section 3: 通话偏好
             item(key = "call_preferences") {
+                val isGeminiTranscribeAsr = voiceSettings.asrMode == VoiceAsrMode.GEMINI_TRANSCRIBE_LIVE
+                val showingTopGeminiKeyField =
+                    voiceSettings.callEngineMode == VoiceCallEngineMode.GEMINI_LIVE && !appSettings.init
+                LaunchedEffect(isGeminiTranscribeAsr, showingTopGeminiKeyField) {
+                    if (!isGeminiTranscribeAsr || showingTopGeminiKeyField) {
+                        asrGeminiKeyFocused = false
+                    }
+                }
                 VoiceSettingGroup(title = stringResource(R.string.voice_settings_section_preferences)) {
                     VoiceValueRow(
                         title = stringResource(R.string.voice_settings_interrupt_label),
@@ -487,6 +505,35 @@ fun SettingTtsPage() {
                         value = stringResource(voiceSettings.asrMode.shortLabelRes()),
                         onClick = { activePickerSheet = VoiceOptionSheetKind.ASR_MODE },
                     )
+                    if (isGeminiTranscribeAsr) {
+                        val showInlineAsrKeyField = !showingTopGeminiKeyField &&
+                            !appSettings.init &&
+                            (resolvedGeminiVoiceCredential == null || asrGeminiKeyFocused)
+                        if (showInlineAsrKeyField) {
+                            val provider = editableGeminiProvider ?: newGeminiProvider
+                            key(provider.id) {
+                                GeminiApiKeyField(
+                                    provider = provider,
+                                    createIfMissing = editableGeminiProvider == null,
+                                    settingsStore = settingsStore,
+                                    onFocusChange = { asrGeminiKeyFocused = it },
+                                )
+                            }
+                        } else if (resolvedGeminiVoiceCredential != null) {
+                            val reuseHint = resolvedGeminiVoiceCredential.sourceProviderName
+                                ?.takeIf { it.isNotBlank() }
+                                ?.let { stringResource(R.string.voice_settings_asr_gemini_key_reused_provider, it) }
+                                ?: stringResource(R.string.voice_settings_asr_gemini_key_reused)
+                            Text(
+                                text = reuseHint,
+                                style = type.secondary,
+                                color = colors.muted,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.padding(start = 16.dp, end = 16.dp, bottom = 10.dp),
+                            )
+                        }
+                    }
                     VoiceRowDivider()
                     VoiceSwitchRow(
                         title = stringResource(R.string.voice_settings_live_captions),
@@ -616,7 +663,7 @@ fun SettingTtsPage() {
         VoiceOptionSheetKind.ASR_MODE -> {
             VoiceOptionPickerSheet(
                 title = stringResource(R.string.voice_settings_asr_picker_title),
-                options = VoiceAsrMode.entries,
+                options = VoiceAsrMode.selectableModes,
                 selected = voiceSettings.asrMode,
                 optionTitle = { stringResource(it.shortLabelRes()) },
                 optionSubtitle = { stringResource(it.descriptionRes()) },
@@ -814,6 +861,7 @@ private fun GeminiApiKeyField(
     provider: ProviderSetting.Google,
     createIfMissing: Boolean,
     settingsStore: SettingsAggregator,
+    onFocusChange: (Boolean) -> Unit = {},
 ) {
     val appScope: AppScope = koinInject()
     val toaster = LocalToaster.current
@@ -880,6 +928,7 @@ private fun GeminiApiKeyField(
             .onFocusChanged {
                 if (focused && !it.isFocused) save()
                 focused = it.isFocused
+                onFocusChange(it.isFocused)
             },
     )
 }
@@ -1898,12 +1947,14 @@ private fun VoiceCallInterruptMode.descriptionRes(): Int = when (this) {
 @StringRes
 private fun VoiceAsrMode.shortLabelRes(): Int = when (this) {
     VoiceAsrMode.ON_DEVICE_PREFERRED -> R.string.voice_settings_asr_system
+    VoiceAsrMode.GEMINI_TRANSCRIBE_LIVE -> R.string.voice_settings_asr_gemini_transcribe
     VoiceAsrMode.CLOUD_OPENAI -> R.string.voice_settings_asr_cloud
 }
 
 @StringRes
 private fun VoiceAsrMode.descriptionRes(): Int = when (this) {
     VoiceAsrMode.ON_DEVICE_PREFERRED -> R.string.voice_settings_asr_system_desc
+    VoiceAsrMode.GEMINI_TRANSCRIBE_LIVE -> R.string.voice_settings_asr_gemini_transcribe_desc
     VoiceAsrMode.CLOUD_OPENAI -> R.string.voice_settings_asr_cloud_desc
 }
 

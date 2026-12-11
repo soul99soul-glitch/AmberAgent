@@ -164,15 +164,28 @@ enum class VoiceCallInterruptMode(val title: String, val detail: String) {
 enum class VoiceAsrMode(val title: String, val detail: String) {
     @SerialName("on_device_preferred")
     ON_DEVICE_PREFERRED(
-        title = "系统实时识别（端侧优先）",
-        detail = "零费用、零首字延迟，支持实时字幕与离线优先",
+        title = "系统识别",
+        detail = "本机实时识别，默认",
+    ),
+
+    @SerialName("gemini_transcribe_live")
+    GEMINI_TRANSCRIBE_LIVE(
+        title = "Gemini Transcribe Live 1",
+        detail = "高精度多语种流式识别",
     ),
 
     @SerialName("cloud_openai")
     CLOUD_OPENAI(
         title = "云端高精度转写（Whisper）",
         detail = "停顿切段后上传 /v1/audio/transcriptions，中英混读更准",
-    ),
+    );
+
+    companion object {
+        val selectableModes: List<VoiceAsrMode> = listOf(
+            ON_DEVICE_PREFERRED,
+            GEMINI_TRANSCRIBE_LIVE,
+        )
+    }
 }
 
 @Serializable
@@ -270,6 +283,13 @@ data class GeminiLiveProviderSummary(
     val enabled: Boolean,
 )
 
+data class ResolvedGeminiVoiceCredential(
+    val apiKey: String,
+    val baseUrl: String,
+    val sourceProviderName: String? = null,
+    val isDedicatedVoiceSlot: Boolean = false,
+)
+
 /**
  * Resolves a reusable Gemini API Key & Base URL from the user's configured [ProviderSetting.Google]
  * providers (supporting official Google endpoint and custom proxies).
@@ -342,6 +362,40 @@ object GeminiLiveCredentialResolver {
         raw.split(',', '\n', ';')
             .map { it.trim() }
             .firstOrNull { it.isNotEmpty() && !it.startsWith("••") && !it.startsWith("***") }
+
+    /**
+     * Resolves Gemini voice credentials (shared by Gemini Live & Gemini Transcribe Live 1):
+     * 1. Dedicated voice SecretStore slot (`voice_tts/gemini_live/api_key`) if present.
+     * 2. Fallback to configured Google API-key chat provider (skipping Vertex AI / OAuth).
+     */
+    fun resolveVoiceCredential(
+        dedicatedApiKey: String?,
+        dedicatedBaseUrl: String?,
+        providers: List<ProviderSetting>,
+        preferredProviderId: String? = null,
+    ): ResolvedGeminiVoiceCredential? {
+        val cleanDedicatedKey = dedicatedApiKey?.let(::firstUsableApiKey)
+        val fallbackProvider = resolve(providers, preferredProviderId)
+        if (cleanDedicatedKey != null) {
+            val baseUrl = dedicatedBaseUrl?.trim().orEmpty()
+                .ifEmpty { fallbackProvider?.baseUrl.orEmpty() }
+                .ifEmpty { DEFAULT_BASE_URL }
+            return ResolvedGeminiVoiceCredential(
+                apiKey = cleanDedicatedKey,
+                baseUrl = baseUrl,
+                sourceProviderName = null,
+                isDedicatedVoiceSlot = true,
+            )
+        }
+        return fallbackProvider?.let { provider ->
+            ResolvedGeminiVoiceCredential(
+                apiKey = provider.apiKey,
+                baseUrl = provider.baseUrl,
+                sourceProviderName = provider.name,
+                isDedicatedVoiceSlot = false,
+            )
+        }
+    }
 }
 
 @Serializable
@@ -416,8 +470,10 @@ data class AndroidVoiceSettings(
     val geminiLiveModel: GeminiLiveModel = GeminiLiveModel.DEFAULT,
     val geminiLiveVoice: GeminiLiveVoice = GeminiLiveVoice.DEFAULT,
     val geminiLiveLinkedProviderId: String? = null,
+    val geminiVoiceBaseUrl: String = "",
     val callInterruptMode: VoiceCallInterruptMode = VoiceCallInterruptMode.AUTO,
     val asrMode: VoiceAsrMode = VoiceAsrMode.ON_DEVICE_PREFERRED,
+    val customVocabulary: List<String> = emptyList(),
     val cloudAsrBaseUrl: String = "",
     val cloudAsrModel: String = "whisper-1",
     val cloudAsrLinkedProviderId: String? = null,
@@ -552,10 +608,14 @@ class VoiceSettingsStore(
     private val json = Json {
         ignoreUnknownKeys = true
         encodeDefaults = true
+        coerceInputValues = true
     }
 
     private val _settings = MutableStateFlow(loadFromPrefs())
     val settings: StateFlow<AndroidVoiceSettings> = _settings.asStateFlow()
+
+    private val _geminiVoiceKeyRevision = MutableStateFlow(0)
+    val geminiVoiceKeyRevision: StateFlow<Int> = _geminiVoiceKeyRevision.asStateFlow()
 
     val current: AndroidVoiceSettings
         get() = _settings.value
@@ -679,6 +739,35 @@ class VoiceSettingsStore(
         return explicit.ifEmpty { profile.provider.defaultBaseUrl }
     }
 
+    fun storedGeminiVoiceApiKey(): String? {
+        val loaded = secretStore.read(geminiVoiceSecretDescriptor())?.trim()
+        return loaded?.takeIf { it.isNotEmpty() && !isMaskedSecret(it) }
+    }
+
+    fun setGeminiVoiceApiKey(apiKey: String?, baseUrl: String? = null) {
+        val descriptor = geminiVoiceSecretDescriptor()
+        val trimmed = apiKey?.trim().orEmpty()
+        if (trimmed.isNotEmpty()) {
+            secretStore.update(descriptor, trimmed)
+        } else {
+            secretStore.delete(descriptor)
+        }
+        if (baseUrl != null) {
+            update { it.copy(geminiVoiceBaseUrl = baseUrl.trim()) }
+        }
+        _geminiVoiceKeyRevision.value += 1
+    }
+
+    fun resolvedGeminiVoiceCredential(providers: List<ProviderSetting>): ResolvedGeminiVoiceCredential? {
+        val s = _settings.value
+        return GeminiLiveCredentialResolver.resolveVoiceCredential(
+            dedicatedApiKey = storedGeminiVoiceApiKey(),
+            dedicatedBaseUrl = s.geminiVoiceBaseUrl,
+            providers = providers,
+            preferredProviderId = s.geminiLiveLinkedProviderId,
+        )
+    }
+
     fun setCloudAsrApiKey(apiKey: String?) {
         val descriptor = asrSecretDescriptor()
         val trimmed = apiKey?.trim().orEmpty()
@@ -769,5 +858,8 @@ class VoiceSettingsStore(
 
         fun asrSecretDescriptor(): SecretDescriptor =
             SecretDescriptor(scope = SECRET_SCOPE_VOICE, ownerId = "cloud_asr", fieldName = "api_key")
+
+        fun geminiVoiceSecretDescriptor(): SecretDescriptor =
+            SecretDescriptor(scope = SECRET_SCOPE_VOICE, ownerId = "gemini_live", fieldName = "api_key")
     }
 }

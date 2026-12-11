@@ -106,7 +106,11 @@ sealed class CodexRealtimeException(message: String) : Exception(message) {
 
     class SidebandNotConnected : CodexRealtimeException("实时语音控制通道尚未连接。")
 
-    class Disconnected(reason: String, val recoverable: Boolean) : CodexRealtimeException(reason)
+    class Disconnected(
+        reason: String,
+        val recoverable: Boolean,
+        val httpStatusCode: Int? = null,
+    ) : CodexRealtimeException(reason)
 
     class WebRtcFailure(reason: String) : CodexRealtimeException("实时语音网络通道建立失败：$reason") {
         override val shouldRetryDirectWebRtc: Boolean get() = true

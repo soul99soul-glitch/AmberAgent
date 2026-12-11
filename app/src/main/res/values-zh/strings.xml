@@ -3601,7 +3601,11 @@
   <string name="voice_settings_asr_label">语音识别</string>
   <string name="voice_settings_asr_picker_title">语音识别</string>
   <string name="voice_settings_asr_system">系统识别</string>
-  <string name="voice_settings_asr_system_desc">使用本机自带识别，响应更快</string>
+  <string name="voice_settings_asr_system_desc">本机实时识别，默认</string>
+  <string name="voice_settings_asr_gemini_transcribe">Gemini Transcribe Live 1</string>
+  <string name="voice_settings_asr_gemini_transcribe_desc">高精度多语种流式识别</string>
+  <string name="voice_settings_asr_gemini_key_reused">已复用 Gemini API Key</string>
+  <string name="voice_settings_asr_gemini_key_reused_provider">已复用「%1$s」密钥</string>
   <string name="voice_settings_asr_cloud">云端识别</string>
   <string name="voice_settings_asr_cloud_desc">使用云端转写，中英混说更准</string>
   <string name="voice_settings_live_captions">实时字幕</string>
