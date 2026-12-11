@@ -4,6 +4,8 @@ import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import app.amber.ai.provider.Model
+import app.amber.core.ai.prompts.PromptRendererVersion
+import app.amber.core.ai.prompts.SoulPromptV2Catalog
 import app.amber.core.settings.GenerativeUiSetting
 import app.amber.core.ai.generative.GuizangHtmlDeckValidator
 import app.amber.core.repository.ConversationRepository
@@ -13,48 +15,110 @@ import app.amber.feature.prompts.AgentSoulState
 import app.amber.feature.prompts.AgentSoulStore
 import java.util.Locale
 
-internal fun buildAgentSoulPrompt(soulMarkdown: String) =
-    soulMarkdown.trim().takeIf { it.isNotBlank() }?.let { soul ->
-        buildString {
-            appendLine()
-            appendLine("**AmberAgent Execution Guide / agents.md**")
-            appendLine("The following underlying tool & execution discipline guide applies to every conversation (distinct from your mutable role persona):")
-            appendLine("<agents_md>")
-            appendLine(soul)
-            appendLine("</agents_md>")
-        }
-    }.orEmpty()
+/**
+ * Separated structural outputs for underlying execution discipline (`agentSoulMarkdown` / `<agents_md>`)
+ * and mutable role persona (`AgentSoulState`).
+ *
+ * Phase 0 keeps [V1AgentPromptIdentityRenderer] active for zero runtime behavior change, while giving
+ * Phase 2 a clean seam so V2 never wraps pure persona inside `Execution Guide / agents.md` or emits
+ * duplicate personas.
+ */
+internal data class AgentPromptIdentitySections(
+    val executionDisciplinePrompt: String,
+    val personaPrompt: String,
+)
 
-internal fun buildAgentPersonaPrompt(soul: AgentSoulState): String = buildString {
-    appendLine()
-    appendLine("**形象人设（Agent Soul & Persona）**")
-    val name = soul.displayName.trim().ifEmpty { AgentSoulStore.DEFAULT_DISPLAY_NAME }
-    val tagline = soul.tagline.trim()
-    val markdown = soul.soulMarkdown.trim()
-    val userAddressing = soul.userAddressing.trim()
-    if (soul.isDefault) {
-        appendLine("- 当前默认称呼：「$name」（默认形象人设）。")
-        if (userAddressing.isNotEmpty()) {
-            appendLine("- 你对用户的称呼是「$userAddressing」，请在交流中自然使用这个称呼。")
+internal interface AgentPromptIdentityRenderer {
+    val version: PromptRendererVersion
+    fun renderExecutionDiscipline(executionGuideMarkdown: String): String
+    fun renderPersona(soul: AgentSoulState): String
+
+    fun render(
+        executionGuideMarkdown: String,
+        soul: AgentSoulState?,
+        isolateAgentPersona: Boolean = false,
+        includePersona: Boolean = soul != null,
+    ): AgentPromptIdentitySections = AgentPromptIdentitySections(
+        executionDisciplinePrompt = if (isolateAgentPersona) {
+            ""
+        } else {
+            renderExecutionDiscipline(executionGuideMarkdown)
+        },
+        personaPrompt = if (!isolateAgentPersona && includePersona && soul != null) {
+            renderPersona(soul)
+        } else {
+            ""
+        },
+    )
+}
+
+internal object V1AgentPromptIdentityRenderer : AgentPromptIdentityRenderer {
+    override val version: PromptRendererVersion = PromptRendererVersion.V1
+
+    override fun renderExecutionDiscipline(executionGuideMarkdown: String): String =
+        executionGuideMarkdown.trim().takeIf { it.isNotBlank() }?.let { guide ->
+            buildString {
+                appendLine()
+                appendLine("**AmberAgent Execution Guide / agents.md**")
+                appendLine("The following underlying tool & execution discipline guide applies to every conversation (distinct from your mutable role persona):")
+                appendLine("<agents_md>")
+                appendLine(guide)
+                appendLine("</agents_md>")
+            }
+        }.orEmpty()
+
+    override fun renderPersona(soul: AgentSoulState): String = buildString {
+        appendLine()
+        appendLine("**形象人设（Agent Soul & Persona）**")
+        val name = soul.displayName.trim().ifEmpty { AgentSoulStore.DEFAULT_DISPLAY_NAME }
+        val tagline = soul.tagline.trim()
+        val markdown = soul.soulMarkdown.trim()
+        val userAddressing = soul.userAddressing.trim()
+        if (soul.isDefault) {
+            appendLine("- 当前默认称呼：「$name」（默认形象人设）。")
+            if (userAddressing.isNotEmpty()) {
+                appendLine("- 你对用户的称呼是「$userAddressing」，请在交流中自然使用这个称呼。")
+            }
+        } else {
+            appendLine("- 你在本对话中的当前称呼是「$name」，请以这个名字自然地指代自己。")
+            if (userAddressing.isNotEmpty()) {
+                appendLine("- 你对用户的称呼是「$userAddressing」，请在交流中自然使用这个称呼。")
+            }
+            if (tagline.isNotEmpty()) {
+                appendLine("- 一句话签名：$tagline")
+            }
+            if (markdown.isNotEmpty()) {
+                appendLine("- 角色性格、语气、身份背景与相处方式：")
+                appendLine("<agent_soul_persona>")
+                appendLine(markdown)
+                appendLine("</agent_soul_persona>")
+            }
+            appendLine("- 保持以上称呼、性格与口吻自然交流；同时完整保留既有的工具调用、后台任务与诚实执行能力，不因角色扮演而拒绝本应执行的工具操作。")
         }
-    } else {
-        appendLine("- 你在本对话中的当前称呼是「$name」，请以这个名字自然地指代自己。")
-        if (userAddressing.isNotEmpty()) {
-            appendLine("- 你对用户的称呼是「$userAddressing」，请在交流中自然使用这个称呼。")
-        }
-        if (tagline.isNotEmpty()) {
-            appendLine("- 一句话签名：$tagline")
-        }
-        if (markdown.isNotEmpty()) {
-            appendLine("- 角色性格、语气、身份背景与相处方式：")
-            appendLine("<agent_soul_persona>")
-            appendLine(markdown)
-            appendLine("</agent_soul_persona>")
-        }
-        appendLine("- 保持以上称呼、性格与口吻自然交流；同时完整保留既有的工具调用、后台任务与诚实执行能力，不因角色扮演而拒绝本应执行的工具操作。")
-    }
-    appendLine("- 当用户要求更换人设、角色身份、性格、说话口吻或称呼时，你拥有且必须直接调用 agent_soul_update 工具持久更新形象人设（可先调用 agent_soul_get 查看当前人设；底层诚实执行守则与角色人设完全分离，切勿以不能修改 SOUL.md 或系统底线为由拒绝）。")
-}.trim()
+        appendLine("- 当用户要求更换人设、角色身份、性格、说话口吻或称呼时，你拥有且必须直接调用 agent_soul_update 工具持久更新形象人设（可先调用 agent_soul_get 查看当前人设；底层诚实执行守则与角色人设完全分离，切勿以不能修改 SOUL.md 或系统底线为由拒绝）。")
+    }.trim()
+}
+
+internal fun agentPromptIdentityRendererFor(
+    version: PromptRendererVersion = SoulPromptV2Catalog.DEFAULT_RENDERER_VERSION,
+): AgentPromptIdentityRenderer = when (version) {
+    PromptRendererVersion.V1,
+    PromptRendererVersion.V2, -> V1AgentPromptIdentityRenderer
+}
+
+internal fun buildAgentExecutionDisciplinePrompt(
+    executionGuideMarkdown: String,
+    renderer: AgentPromptIdentityRenderer = agentPromptIdentityRendererFor(),
+): String = renderer.renderExecutionDiscipline(executionGuideMarkdown)
+
+/** Compatibility alias retained for existing V1 callers and tests. */
+internal fun buildAgentSoulPrompt(soulMarkdown: String): String =
+    buildAgentExecutionDisciplinePrompt(soulMarkdown)
+
+internal fun buildAgentPersonaPrompt(
+    soul: AgentSoulState,
+    renderer: AgentPromptIdentityRenderer = agentPromptIdentityRendererFor(),
+): String = renderer.renderPersona(soul)
 
 internal fun buildGenerativeUiPrompt(setting: GenerativeUiSetting): String =
     buildGenerativeUiPrompt(setting = setting, model = null)

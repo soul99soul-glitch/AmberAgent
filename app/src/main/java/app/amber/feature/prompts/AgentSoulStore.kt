@@ -3,6 +3,9 @@ package app.amber.feature.prompts
 import android.content.Context
 import android.util.Log
 import androidx.compose.runtime.Immutable
+import app.amber.core.ai.prompts.SoulPromptV2Catalog
+import app.amber.core.settings.isFactoryDefaultAgentSoulMarkdown
+import app.amber.core.settings.normalizeFactoryPromptSnapshot
 import java.io.File
 import java.util.UUID
 import kotlinx.coroutines.CancellationException
@@ -989,6 +992,40 @@ class AgentSoulStore(
                 soulMarkdown.trim().isEmpty() &&
                 userAddressing.trim().isEmpty() &&
                 avatarPresetId.trim().isEmpty()
+        }
+
+        /**
+         * Pure read-only factory default check for persona markdown (shared by text and voice).
+         * Normalizes only CRLF/CR and leading/trailing whitespace; editing even a single character
+         * returns `false`. Never writes to disk, never triggers `PUT /v2/soul`, and never truncates.
+         */
+        fun isFactoryDefaultPersonaMarkdown(
+            soulMarkdown: String,
+            displayName: String = DEFAULT_DISPLAY_NAME,
+        ): Boolean {
+            val normalized = normalizeFactoryPromptSnapshot(soulMarkdown)
+            if (normalized.isEmpty()) return true
+            if (isFactoryDefaultAgentSoulMarkdown(normalized)) return true
+            if (normalized == normalizeFactoryPromptSnapshot(SoulPromptV2Catalog.DEFAULT_PERSONA_SOUL)) {
+                return true
+            }
+            val renderedDefault = normalizeFactoryPromptSnapshot(
+                SoulPromptV2Catalog.renderDefaultPersonaSoul(displayName = displayName)
+            )
+            return normalized == renderedDefault
+        }
+
+        /**
+         * Pure read-only factory default check for an [AgentSoulState] (shared by text and voice).
+         * Never mutates store state, never triggers disk write or `PUT /v2/soul`, and never truncates.
+         */
+        fun isFactoryDefaultPersona(state: AgentSoulState): Boolean {
+            val normalizedName = state.displayName.trim().ifEmpty { DEFAULT_DISPLAY_NAME }
+            if (normalizedName != DEFAULT_DISPLAY_NAME) return false
+            if (state.tagline.trim().isNotEmpty()) return false
+            if (state.userAddressing.trim().isNotEmpty()) return false
+            if (state.avatarPresetId.trim().isNotEmpty()) return false
+            return isFactoryDefaultPersonaMarkdown(state.soulMarkdown, displayName = normalizedName)
         }
 
         fun contentEquals(a: AgentSoulState, b: AgentSoulState): Boolean =

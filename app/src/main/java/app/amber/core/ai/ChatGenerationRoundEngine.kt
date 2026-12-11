@@ -394,8 +394,17 @@ class ChatGenerationRoundEngine(
         continuityContextPrompt: String = "",
         extraSystemPrompt: String = "",
     ): List<UIMessagePart> {
+        val identitySections = agentPromptIdentityRendererFor().render(
+            executionGuideMarkdown = settings.agentSoulMarkdown,
+            soul = agentSoulStore?.state?.value,
+            isolateAgentPersona = settings.isolateAgentPersona,
+            includePersona = settings.specialistBotPrompt == null &&
+                agentSoulStore != null &&
+                (settings.agentSoulMarkdown.isNotBlank() || tools.any { it.name == "agent_soul_update" }),
+        )
+
         val staticPrompt = listOf(
-            if (settings.isolateAgentPersona) "" else buildAgentSoulPrompt(settings.agentSoulMarkdown),
+            identitySections.executionDisciplinePrompt,
             settings.systemPrompt,
             settings.specialistBotPrompt.orEmpty(),
             "可播放的 HTTP(S) 视频直链（mp4、mov、m4v、m3u8）可单独成段，用 [视频说明](视频直链) 展示播放卡片。视频网页保留普通链接，遵守用户要求的输出格式。",
@@ -403,14 +412,7 @@ class ChatGenerationRoundEngine(
         ).filter { it.isNotBlank() }.joinToString("\n\n")
 
         val dynamicPrompt = buildList {
-            if (
-                !settings.isolateAgentPersona &&
-                settings.specialistBotPrompt == null &&
-                agentSoulStore != null &&
-                (settings.agentSoulMarkdown.isNotBlank() || tools.any { it.name == "agent_soul_update" })
-            ) {
-                add(buildAgentPersonaPrompt(agentSoulStore.state.value))
-            }
+            identitySections.personaPrompt.takeIf { it.isNotBlank() }?.let(::add)
             if (memoryContextPrompt.isNotBlank()) add(memoryContextPrompt)
             if (continuityContextPrompt.isNotBlank()) add(continuityContextPrompt)
             if (extraSystemPrompt.isNotBlank()) add(extraSystemPrompt)

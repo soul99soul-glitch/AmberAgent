@@ -2,7 +2,13 @@ package app.amber.core.ai
 
 import app.amber.ai.provider.Model
 import app.amber.core.ai.generative.GuizangHtmlDeckValidator
+import app.amber.core.ai.prompts.PromptRendererVersion
+import app.amber.core.ai.prompts.SoulPromptV2Catalog
+import app.amber.core.settings.DEFAULT_AGENT_SOUL_MARKDOWN
 import app.amber.core.settings.GenerativeUiSetting
+import app.amber.feature.prompts.AgentSoulState
+import app.amber.feature.prompts.AgentSoulStore
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -15,6 +21,88 @@ class GenerationPromptsTest {
         assertTrue(prompt.contains("<agents_md>"))
         assertTrue(prompt.contains("Stay agentic."))
         assertTrue(prompt.contains("</agents_md>"))
+        assertEquals(prompt, buildAgentExecutionDisciplinePrompt("# agents.md\n\nStay agentic."))
+    }
+
+    @Test
+    fun promptIdentityRendererSeparatesExecutionDisciplineAndPersonaWhilePreservingV1Default() {
+        assertEquals(PromptRendererVersion.V1, agentPromptIdentityRendererFor().version)
+
+        val soul = AgentSoulState(
+            displayName = "小琥珀",
+            tagline = "克制直接",
+            soulMarkdown = "短句直说。",
+            isDefault = false,
+        )
+        val sections = V1AgentPromptIdentityRenderer.render(
+            executionGuideMarkdown = "# Android tool guidance\nUse tools.",
+            soul = soul,
+        )
+        assertEquals(buildAgentSoulPrompt("# Android tool guidance\nUse tools."), sections.executionDisciplinePrompt)
+        assertEquals(buildAgentPersonaPrompt(soul), sections.personaPrompt)
+        assertFalse(sections.executionDisciplinePrompt.contains("小琥珀"))
+        assertFalse(sections.personaPrompt.contains("<agents_md>"))
+
+        val isolated = V1AgentPromptIdentityRenderer.render(
+            executionGuideMarkdown = "# Android tool guidance",
+            soul = soul,
+            isolateAgentPersona = true,
+        )
+        assertEquals("", isolated.executionDisciplinePrompt)
+        assertEquals("", isolated.personaPrompt)
+
+        val customRenderer = object : AgentPromptIdentityRenderer {
+            override val version: PromptRendererVersion = PromptRendererVersion.V2
+            override fun renderExecutionDiscipline(executionGuideMarkdown: String): String = ""
+            override fun renderPersona(soul: AgentSoulState): String = "<agent-soul>${soul.soulMarkdown}</agent-soul>"
+        }
+        val v2Sections = customRenderer.render(
+            executionGuideMarkdown = DEFAULT_AGENT_SOUL_MARKDOWN,
+            soul = soul,
+        )
+        assertEquals("", v2Sections.executionDisciplinePrompt)
+        assertEquals("<agent-soul>短句直说。</agent-soul>", v2Sections.personaPrompt)
+        assertFalse(v2Sections.personaPrompt.contains("Execution Guide / agents.md"))
+    }
+
+    @Test
+    fun agentSoulFactoryDefaultCheckIsPureReadOnlyAndDetectsSingleCharEdits() {
+        var mutations = 0
+        val store = AgentSoulStore(
+            storageFile = null,
+            onLocalMutation = { mutations += 1 },
+        )
+        assertTrue(AgentSoulStore.isFactoryDefaultPersona(store.state.value))
+
+        val renderedV2 = SoulPromptV2Catalog.renderDefaultPersonaSoul(displayName = "Amber")
+        assertTrue(
+            AgentSoulStore.isFactoryDefaultPersona(
+                AgentSoulState(soulMarkdown = " \r\n" + renderedV2.replace("\n", "\r\n") + " ")
+            )
+        )
+        assertTrue(
+            AgentSoulStore.isFactoryDefaultPersona(
+                AgentSoulState(soulMarkdown = DEFAULT_AGENT_SOUL_MARKDOWN)
+            )
+        )
+        assertFalse(
+            AgentSoulStore.isFactoryDefaultPersona(
+                AgentSoulState(soulMarkdown = renderedV2.trim() + "。")
+            )
+        )
+        assertFalse(
+            AgentSoulStore.isFactoryDefaultPersona(
+                AgentSoulState(displayName = "小琥珀")
+            )
+        )
+
+        val largeLegacyImport = "x".repeat(64_000)
+        val largeState = AgentSoulState(soulMarkdown = largeLegacyImport, isDefault = false)
+        assertFalse(AgentSoulStore.isFactoryDefaultPersona(largeState))
+        assertEquals(64_000, largeState.soulMarkdown.length)
+        assertEquals(0, mutations)
+        assertEquals(0L, store.localRevision)
+        assertFalse(store.pendingPush)
     }
 
     @Test
