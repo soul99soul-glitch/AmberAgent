@@ -10,9 +10,15 @@ import androidx.core.net.toUri
 import app.amber.ai.ui.UIMessagePart
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.net.URI
+import java.util.Locale
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.doubleOrNull
+import kotlinx.serialization.json.longOrNull
 import okhttp3.Call
 import okhttp3.Callback
 import okhttp3.Request
@@ -20,6 +26,17 @@ import okhttp3.Response
 import java.io.IOException
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
+import kotlin.math.ceil
+
+const val MAX_INLINE_MEDIA_BYTES: Long = 15L * 1024L * 1024L
+const val MAX_CLOUD_RELAY_MEDIA_BYTES: Long = 8L * 1024L * 1024L
+
+const val MEDIA_METADATA_FILE_NAME = "fileName"
+const val MEDIA_METADATA_FILE_SIZE_BYTES = "fileSizeBytes"
+const val MEDIA_METADATA_DURATION_SECONDS = "durationSeconds"
+const val MEDIA_METADATA_THUMBNAIL_PATH = "thumbnailPath"
+
+val OFFICIAL_OPENAI_AUDIO_FORMATS: Set<String> = setOf("wav", "mp3")
 
 /** ISO BMFF ftyp brands for HEIC/HEIF containers (HEVC codec, Android 9+ / API 28). */
 private val HEIF_BRANDS = setOf(
@@ -39,6 +56,11 @@ class ImageEncodingException(
     val imageUrl: String,
     cause: Throwable
 ) : IllegalArgumentException("Failed to encode image: ${cause.message}", cause)
+
+class MediaEncodingException(
+    val mediaUrl: String,
+    cause: Throwable
+) : IllegalArgumentException("Failed to encode media: ${cause.message}", cause)
 
 /** Gemini inlineData needs bytes; unlike OpenAI it cannot accept a URL in its base64 field. */
 internal suspend fun UIMessagePart.Image.resolveRemoteImage(client: Call.Factory): UIMessagePart.Image {
@@ -222,38 +244,211 @@ fun UIMessagePart.Image.encodeBase64(withPrefix: Boolean = true): Result<Encoded
     throw if (error is ImageEncodingException) error else ImageEncodingException(url, error)
 }
 
-fun UIMessagePart.Video.encodeBase64(withPrefix: Boolean = true): Result<String> = runCatching {
-    when {
-        this.url.startsWith("file://") -> {
-            val filePath =
-                this.url.toUri().path ?: throw IllegalArgumentException("Invalid file URI: ${this.url}")
-            val file = File(filePath)
-            if (!file.exists()) {
-                throw IllegalArgumentException("File does not exist: ${this.url}")
-            }
-            val encoded = file.encodeToBase64Streaming()
-            if (withPrefix) "data:video/mp4;base64,$encoded" else encoded
-        }
+fun localFileFromUrl(url: String): File? {
+    if (!url.startsWith("file:", ignoreCase = true)) return null
+    val uriPath = runCatching { URI(url).path }.getOrNull()?.takeIf { it.isNotBlank() }
+    val rawPath = uriPath ?: url
+        .removePrefix("file://")
+        .removePrefix("file:")
+        .substringBefore('?')
+        .substringBefore('#')
+    return rawPath.takeIf { it.isNotBlank() }?.let(::File)
+}
 
-        else -> throw IllegalArgumentException("Unsupported URL format: $url")
+fun isOfficialOpenAIHost(host: String): Boolean =
+    host.trim().equals("api.openai.com", ignoreCase = true)
+
+fun isOfficialOpenAIBaseUrl(baseUrl: String): Boolean {
+    val host = runCatching { URI(baseUrl.trim()).host }.getOrNull().orEmpty()
+    return isOfficialOpenAIHost(host)
+}
+
+fun resolveOpenAIAudioFormatOrNull(
+    mime: String,
+    fileName: String = "",
+    url: String = "",
+): String? {
+    val normalizedMime = mime.lowercase(Locale.ROOT).substringBefore(';').trim()
+    when (normalizedMime) {
+        "audio/wav", "audio/x-wav", "audio/wave", "audio/vnd.wave" -> return "wav"
+        "audio/mpeg", "audio/mp3" -> return "mp3"
+        "audio/mp4", "audio/m4a", "audio/x-m4a" -> return "m4a"
+        "audio/aac", "audio/x-aac" -> return "aac"
+        "audio/ogg", "application/ogg" -> return "ogg"
+        "audio/flac", "audio/x-flac" -> return "flac"
+        "audio/webm" -> return "webm"
+    }
+    val extCandidate = sequenceOf(fileName, url.substringBefore('?').substringBefore('#'))
+        .map { it.substringAfterLast('/', it) }
+        .mapNotNull { name ->
+            val ext = name.substringAfterLast('.', "")
+            ext.takeIf { it.isNotBlank() && ext != name }?.lowercase(Locale.ROOT)
+        }
+        .firstOrNull()
+    return when (extCandidate) {
+        "wav", "wave" -> "wav"
+        "mp3" -> "mp3"
+        "m4a" -> "m4a"
+        "aac" -> "aac"
+        "ogg", "oga", "opus" -> "ogg"
+        "flac" -> "flac"
+        "webm" -> "webm"
+        else -> extCandidate
     }
 }
 
-fun UIMessagePart.Audio.encodeBase64(withPrefix: Boolean = true): Result<String> = runCatching {
+fun UIMessagePart.Video.mediaDisplayName(): String {
+    val fromMeta = (metadata?.get(MEDIA_METADATA_FILE_NAME) as? JsonPrimitive)?.contentOrNull?.trim()
+        ?.takeIf { it.isNotEmpty() }
+        ?: (metadata?.get("app.amber.media.title") as? JsonPrimitive)?.contentOrNull?.trim()
+            ?.takeIf { it.isNotEmpty() }
+    if (fromMeta != null) return fromMeta
+    val fromUrl = localFileFromUrl(url)?.name
+        ?: url.substringBefore('?').substringBefore('#').substringAfterLast('/').takeIf { it.isNotBlank() && !it.startsWith("data:") }
+    return fromUrl ?: "video"
+}
+
+fun UIMessagePart.Audio.mediaDisplayName(): String {
+    fileName.trim().takeIf { it.isNotEmpty() }?.let { return it }
+    val fromMeta = (metadata?.get(MEDIA_METADATA_FILE_NAME) as? JsonPrimitive)?.contentOrNull?.trim()
+        ?.takeIf { it.isNotEmpty() }
+    if (fromMeta != null) return fromMeta
+    val fromUrl = localFileFromUrl(url)?.name
+        ?: url.substringBefore('?').substringBefore('#').substringAfterLast('/').takeIf { it.isNotBlank() && !it.startsWith("data:") }
+    return fromUrl ?: "audio"
+}
+
+fun UIMessagePart.Video.mediaDurationSeconds(): Double? {
+    val direct = (metadata?.get(MEDIA_METADATA_DURATION_SECONDS) as? JsonPrimitive)?.doubleOrNull
+        ?: (metadata?.get(MEDIA_METADATA_DURATION_SECONDS) as? JsonPrimitive)?.contentOrNull?.toDoubleOrNull()
+    val legacy = (metadata?.get("app.amber.media.duration") as? JsonPrimitive)?.doubleOrNull
+        ?: (metadata?.get("app.amber.media.duration") as? JsonPrimitive)?.contentOrNull?.toDoubleOrNull()
+    return (direct ?: legacy)?.takeIf { it.isFinite() && it > 0.0 }
+}
+
+fun UIMessagePart.Audio.mediaDurationSeconds(): Double? {
+    val direct = (metadata?.get(MEDIA_METADATA_DURATION_SECONDS) as? JsonPrimitive)?.doubleOrNull
+        ?: (metadata?.get(MEDIA_METADATA_DURATION_SECONDS) as? JsonPrimitive)?.contentOrNull?.toDoubleOrNull()
+    val legacy = (metadata?.get("app.amber.media.duration") as? JsonPrimitive)?.doubleOrNull
+        ?: (metadata?.get("app.amber.media.duration") as? JsonPrimitive)?.contentOrNull?.toDoubleOrNull()
+    return (direct ?: legacy)?.takeIf { it.isFinite() && it > 0.0 }
+}
+
+fun UIMessagePart.Video.mediaFileSizeBytes(): Long? {
+    val fromMeta = (metadata?.get(MEDIA_METADATA_FILE_SIZE_BYTES) as? JsonPrimitive)?.longOrNull
+        ?: (metadata?.get(MEDIA_METADATA_FILE_SIZE_BYTES) as? JsonPrimitive)?.contentOrNull?.toLongOrNull()
+    if (fromMeta != null && fromMeta > 0L) return fromMeta
+    return localFileFromUrl(url)?.takeIf { it.isFile }?.length()?.takeIf { it > 0L }
+}
+
+fun UIMessagePart.Audio.mediaFileSizeBytes(): Long? {
+    val fromMeta = (metadata?.get(MEDIA_METADATA_FILE_SIZE_BYTES) as? JsonPrimitive)?.longOrNull
+        ?: (metadata?.get(MEDIA_METADATA_FILE_SIZE_BYTES) as? JsonPrimitive)?.contentOrNull?.toLongOrNull()
+    if (fromMeta != null && fromMeta > 0L) return fromMeta
+    return localFileFromUrl(url)?.takeIf { it.isFile }?.length()?.takeIf { it > 0L }
+}
+
+fun UIMessagePart.Video.mediaThumbnailPath(): String? =
+    (metadata?.get(MEDIA_METADATA_THUMBNAIL_PATH) as? JsonPrimitive)?.contentOrNull?.trim()
+        ?.takeIf { it.isNotEmpty() }
+        ?: (metadata?.get("app.amber.media.posterURL") as? JsonPrimitive)?.contentOrNull?.trim()
+            ?.takeIf { it.isNotEmpty() }
+
+fun formatMediaDurationLabel(seconds: Double): String {
+    val totalSeconds = ceil(seconds).toLong().coerceAtLeast(0L)
+    return if (totalSeconds >= 3600L) {
+        String.format(Locale.ROOT, "%d:%02d:%02d", totalSeconds / 3600L, (totalSeconds / 60L) % 60L, totalSeconds % 60L)
+    } else {
+        String.format(Locale.ROOT, "%d:%02d", totalSeconds / 60L, totalSeconds % 60L)
+    }
+}
+
+fun UIMessagePart.Video.historicalMediaPlaceholder(): String =
+    "[历史视频附件: ${mediaDisplayName()}]"
+
+fun UIMessagePart.Audio.historicalMediaPlaceholder(): String =
+    "[历史音频附件: ${mediaDisplayName()}]"
+
+fun UIMessagePart.Video.earlierTurnMediaPlaceholder(): String {
+    val name = mediaDisplayName()
+    val duration = mediaDurationSeconds()?.let(::formatMediaDurationLabel)
+    return if (duration != null) "[早期视频附件: $name, $duration]" else "[早期视频附件: $name]"
+}
+
+fun UIMessagePart.Audio.earlierTurnMediaPlaceholder(): String {
+    val name = mediaDisplayName()
+    val duration = mediaDurationSeconds()?.let(::formatMediaDurationLabel)
+    return if (duration != null) "[早期音频附件: $name, $duration]" else "[早期音频附件: $name]"
+}
+
+fun UIMessagePart.Video.encodeBase64(withPrefix: Boolean = true): Result<String> = runCatching {
+    val normalizedMime = mime.takeIf { it.startsWith("video/", ignoreCase = true) } ?: "video/mp4"
     when {
-        this.url.startsWith("file://") -> {
-            val filePath =
-                this.url.toUri().path ?: throw IllegalArgumentException("Invalid file URI: ${this.url}")
-            val file = File(filePath)
-            if (!file.exists()) {
+        this.url.startsWith("file:", ignoreCase = true) -> {
+            val file = localFileFromUrl(this.url)
+                ?: throw IllegalArgumentException("Invalid file URI: ${this.url}")
+            if (!file.exists() || !file.isFile) {
                 throw IllegalArgumentException("File does not exist: ${this.url}")
             }
-            val encoded = file.encodeToBase64Streaming()
-            if (withPrefix) "data:audio/mp3;base64,$encoded" else encoded
+            val fileLength = file.length()
+            if (fileLength > MAX_INLINE_MEDIA_BYTES) {
+                throw IllegalArgumentException(
+                    "Media file exceeds 15 MB limit (${fileLength} bytes): ${this.url}"
+                )
+            }
+            val encoded = file.encodeToBase64Streaming(maxBytes = MAX_INLINE_MEDIA_BYTES)
+            if (withPrefix) "data:$normalizedMime;base64,$encoded" else encoded
+        }
+
+        this.url.startsWith("data:", ignoreCase = true) -> {
+            val rawBase64 = this.url.substringAfter("base64,", "")
+            require(rawBase64.isNotBlank()) { "Invalid data URL: ${this.url}" }
+            val estimatedBytes = (rawBase64.length.toLong() * 3L) / 4L
+            require(estimatedBytes <= MAX_INLINE_MEDIA_BYTES) {
+                "Media data URL exceeds 15 MB limit ($estimatedBytes bytes)"
+            }
+            if (withPrefix) this.url else rawBase64
         }
 
         else -> throw IllegalArgumentException("Unsupported URL format: $url")
     }
+}.recoverCatching { error ->
+    throw if (error is MediaEncodingException) error else MediaEncodingException(url, error)
+}
+
+fun UIMessagePart.Audio.encodeBase64(withPrefix: Boolean = true): Result<String> = runCatching {
+    val normalizedMime = mime.takeIf { it.startsWith("audio/", ignoreCase = true) } ?: "audio/mpeg"
+    when {
+        this.url.startsWith("file:", ignoreCase = true) -> {
+            val file = localFileFromUrl(this.url)
+                ?: throw IllegalArgumentException("Invalid file URI: ${this.url}")
+            if (!file.exists() || !file.isFile) {
+                throw IllegalArgumentException("File does not exist: ${this.url}")
+            }
+            val fileLength = file.length()
+            if (fileLength > MAX_INLINE_MEDIA_BYTES) {
+                throw IllegalArgumentException(
+                    "Media file exceeds 15 MB limit (${fileLength} bytes): ${this.url}"
+                )
+            }
+            val encoded = file.encodeToBase64Streaming(maxBytes = MAX_INLINE_MEDIA_BYTES)
+            if (withPrefix) "data:$normalizedMime;base64,$encoded" else encoded
+        }
+
+        this.url.startsWith("data:", ignoreCase = true) -> {
+            val rawBase64 = this.url.substringAfter("base64,", "")
+            require(rawBase64.isNotBlank()) { "Invalid data URL: ${this.url}" }
+            val estimatedBytes = (rawBase64.length.toLong() * 3L) / 4L
+            require(estimatedBytes <= MAX_INLINE_MEDIA_BYTES) {
+                "Media data URL exceeds 15 MB limit ($estimatedBytes bytes)"
+            }
+            if (withPrefix) this.url else rawBase64
+        }
+
+        else -> throw IllegalArgumentException("Unsupported URL format: $url")
+    }
+}.recoverCatching { error ->
+    throw if (error is MediaEncodingException) error else MediaEncodingException(url, error)
 }
 
 private fun File.compressAndEncode(
@@ -358,11 +553,30 @@ private fun applyExifTransform(bitmap: Bitmap, transform: ExifTransformType): Bi
     }.getOrElse { bitmap }
 }
 
-private fun File.encodeToBase64Streaming(): String {
-    val byteArrayOutputStream = ByteArrayOutputStream()
-    Base64OutputStream(byteArrayOutputStream, Base64.NO_WRAP).use { base64Stream ->
+private fun File.encodeToBase64Streaming(maxBytes: Long? = null): String {
+    val fileLen = length()
+    if (maxBytes != null && fileLen > maxBytes) {
+        throw IllegalArgumentException("Media file exceeds $maxBytes byte limit ($fileLen bytes): $absolutePath")
+    }
+    val initialCapacity = ((fileLen.coerceAtMost(MAX_INLINE_MEDIA_BYTES) * 4L) / 3L + 64L)
+        .coerceIn(256L, Int.MAX_VALUE.toLong())
+        .toInt()
+    val byteArrayOutputStream = ByteArrayOutputStream(initialCapacity)
+    java.util.Base64.getEncoder().wrap(byteArrayOutputStream).use { base64Stream ->
         inputStream().use { input ->
-            input.copyTo(base64Stream, bufferSize = 8 * 1024)
+            val buffer = ByteArray(8 * 1024)
+            var totalRead = 0L
+            while (true) {
+                val read = input.read(buffer)
+                if (read < 0) break
+                totalRead += read
+                if (maxBytes != null && totalRead > maxBytes) {
+                    throw IllegalArgumentException(
+                        "Media file exceeds $maxBytes byte limit (read $totalRead bytes): $absolutePath"
+                    )
+                }
+                base64Stream.write(buffer, 0, read)
+            }
         }
     }
     return byteArrayOutputStream.toString(Charsets.ISO_8859_1.name())

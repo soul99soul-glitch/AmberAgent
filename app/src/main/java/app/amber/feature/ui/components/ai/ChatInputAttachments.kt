@@ -1,7 +1,9 @@
 package app.amber.feature.ui.components.ai
 
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.LocalIndication
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -55,6 +57,11 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import app.amber.ai.provider.ProviderSetting
 import app.amber.ai.ui.UIMessagePart
+import app.amber.ai.util.formatMediaDurationLabel
+import app.amber.ai.util.mediaDisplayName
+import app.amber.ai.util.mediaDurationSeconds
+import app.amber.ai.util.mediaFileSizeBytes
+import app.amber.ai.util.mediaThumbnailPath
 import com.composables.icons.lucide.Lucide
 import com.composables.icons.lucide.Camera
 import com.composables.icons.lucide.X
@@ -62,6 +69,7 @@ import com.composables.icons.lucide.FileText
 import com.composables.icons.lucide.Files
 import com.composables.icons.lucide.Image
 import com.composables.icons.lucide.Music
+import com.composables.icons.lucide.Play
 import com.composables.icons.lucide.Video
 import com.composables.icons.lucide.RefreshCw
 import app.amber.agent.R
@@ -69,6 +77,7 @@ import app.amber.core.ai.vision.ImageAttachmentStatus
 import app.amber.core.ai.vision.ImageAttachmentStatusKind
 import app.amber.core.ai.vision.ImageAttachmentStrings
 import app.amber.core.ai.vision.ImageAttachmentValidator
+import app.amber.feature.ui.components.media.rememberVideoCover
 import app.amber.core.settings.findProvider
 import app.amber.core.settings.getCurrentChatModel
 import app.amber.core.files.FilesManager
@@ -99,6 +108,7 @@ import org.koin.compose.koinInject
 @Composable
 internal fun MediaFileInputRow(
     state: ChatInputState,
+    isCloudOrMacTarget: Boolean = false,
     onRetryAttachment: (ChatInputAttachmentImport) -> Unit = {},
 ) {
     val filesManager: FilesManager = koinInject()
@@ -159,6 +169,7 @@ internal fun MediaFileInputRow(
                                 part = part,
                                 imported = import,
                                 settings = settings,
+                                isCloudOrMacTarget = isCloudOrMacTarget,
                                 displayNameByRelativePath = displayNameByRelativePath,
                                 displayNameByFileName = displayNameByFileName,
                                 toaster = toaster,
@@ -176,6 +187,7 @@ internal fun MediaFileInputRow(
                     part = part,
                     imported = null,
                     settings = settings,
+                    isCloudOrMacTarget = isCloudOrMacTarget,
                     displayNameByRelativePath = displayNameByRelativePath,
                     displayNameByFileName = displayNameByFileName,
                     toaster = toaster,
@@ -192,6 +204,7 @@ private fun AttachmentPartChip(
     part: UIMessagePart,
     imported: ChatInputAttachmentImport?,
     settings: app.amber.core.settings.Settings,
+    isCloudOrMacTarget: Boolean,
     displayNameByRelativePath: Map<String, String>,
     displayNameByFileName: Map<String, String>,
     toaster: ToasterState,
@@ -256,23 +269,123 @@ private fun AttachmentPartChip(
             )
         }
 
-        is UIMessagePart.Video -> AttachmentChip(
-            title = titleFor("video"),
-            leading = { AttachmentLeadingIcon(icon = Lucide.Video) },
-            statusText = importedStatus,
-            statusColor = importedStatusColor,
-            onStatusClick = onStatusClick,
-            onRemove = onRemove,
-        )
+        is UIMessagePart.Video -> {
+            val status by produceState(
+                ImageAttachmentValidator.checking(attachmentStrings),
+                part.url,
+                part.mime,
+                isCloudOrMacTarget,
+                settings.chatModelId,
+                settings.providers,
+            ) {
+                value = withContext(Dispatchers.IO) {
+                    ImageAttachmentValidator.inspectVideo(
+                        video = part,
+                        settings = settings,
+                        isCloudOrMacTarget = isCloudOrMacTarget,
+                        strings = attachmentStrings,
+                    )
+                }
+            }
+            val durationLabel = remember(part.metadata) {
+                part.mediaDurationSeconds()?.let(::formatMediaDurationLabel)
+            }
+            val sizeLabel = remember(imported?.sizeBytes, part.metadata, part.url) {
+                (imported?.sizeBytes ?: part.mediaFileSizeBytes())?.let(::formatAttachmentSize)
+            }
+            val mediaMetaText = listOfNotNull(durationLabel, sizeLabel)
+                .joinToString(" · ")
+                .ifBlank { importedStatus.orEmpty() }
+                .ifBlank { null }
+            val effectiveStatusColor = if (status.blocksSend) {
+                MaterialTheme.colorScheme.error
+            } else {
+                importedStatusColor
+            }
+            val effectiveStatusClick: (() -> Unit)? = if (status.blocksSend) {
+                { toaster.show(status.message, type = ToastType.Error) }
+            } else {
+                onStatusClick
+            }
+            AttachmentChip(
+                title = titleFor(part.mediaDisplayName()),
+                leading = {
+                    VideoAttachmentPreview(
+                        url = part.url,
+                        thumbnailPath = part.mediaThumbnailPath(),
+                        status = status,
+                        onStatusClick = {
+                            if (status.blocksSend) {
+                                toaster.show(status.message, type = ToastType.Error)
+                            }
+                        },
+                    )
+                },
+                statusText = mediaMetaText,
+                statusColor = effectiveStatusColor,
+                onStatusClick = effectiveStatusClick,
+                onRemove = onRemove,
+            )
+        }
 
-        is UIMessagePart.Audio -> AttachmentChip(
-            title = titleFor("audio"),
-            leading = { AttachmentLeadingIcon(icon = Lucide.Music) },
-            statusText = importedStatus,
-            statusColor = importedStatusColor,
-            onStatusClick = onStatusClick,
-            onRemove = onRemove,
-        )
+        is UIMessagePart.Audio -> {
+            val status by produceState(
+                ImageAttachmentValidator.checking(attachmentStrings),
+                part.url,
+                part.mime,
+                part.fileName,
+                isCloudOrMacTarget,
+                settings.chatModelId,
+                settings.providers,
+            ) {
+                value = withContext(Dispatchers.IO) {
+                    ImageAttachmentValidator.inspectAudio(
+                        audio = part,
+                        settings = settings,
+                        isCloudOrMacTarget = isCloudOrMacTarget,
+                        strings = attachmentStrings,
+                    )
+                }
+            }
+            val durationLabel = remember(part.metadata) {
+                part.mediaDurationSeconds()?.let(::formatMediaDurationLabel)
+            }
+            val sizeLabel = remember(imported?.sizeBytes, part.metadata, part.url) {
+                (imported?.sizeBytes ?: part.mediaFileSizeBytes())?.let(::formatAttachmentSize)
+            }
+            val mediaMetaText = listOfNotNull(durationLabel, sizeLabel)
+                .joinToString(" · ")
+                .ifBlank { importedStatus.orEmpty() }
+                .ifBlank { null }
+            val effectiveStatusColor = if (status.blocksSend) {
+                MaterialTheme.colorScheme.error
+            } else {
+                importedStatusColor
+            }
+            val effectiveStatusClick: (() -> Unit)? = if (status.blocksSend) {
+                { toaster.show(status.message, type = ToastType.Error) }
+            } else {
+                onStatusClick
+            }
+            AttachmentChip(
+                title = titleFor(part.mediaDisplayName()),
+                leading = {
+                    MediaStatusIconPreview(
+                        icon = Lucide.Music,
+                        status = status,
+                        onStatusClick = {
+                            if (status.blocksSend) {
+                                toaster.show(status.message, type = ToastType.Error)
+                            }
+                        },
+                    )
+                },
+                statusText = mediaMetaText,
+                statusColor = effectiveStatusColor,
+                onStatusClick = effectiveStatusClick,
+                onRemove = onRemove,
+            )
+        }
 
         is UIMessagePart.Document -> AttachmentChip(
             title = titleFor(part.fileName),
@@ -383,6 +496,126 @@ private fun ImageAttachmentPreview(
                     shadowElevation = 0.dp,
                 ) {}
             }
+        }
+    }
+}
+
+@Composable
+private fun VideoAttachmentPreview(
+    url: String,
+    thumbnailPath: String?,
+    status: ImageAttachmentStatus,
+    onStatusClick: () -> Unit,
+) {
+    val tokens = LocalAmberTokens.current
+    val coverBitmap = if (thumbnailPath == null) rememberVideoCover(url) else null
+    Box(
+        modifier = Modifier
+            .size(36.dp)
+            .clickable(
+                enabled = status.blocksSend,
+                onClick = onStatusClick,
+            ),
+        contentAlignment = Alignment.Center,
+    ) {
+        Box(modifier = Modifier.size(28.dp)) {
+            Surface(
+                modifier = Modifier.fillMaxSize(),
+                shape = RoundedCornerShape(7.dp),
+                color = MaterialTheme.colorScheme.surfaceContainerHigh,
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    when {
+                        thumbnailPath != null -> {
+                            AsyncImage(
+                                model = thumbnailPath,
+                                contentDescription = stringResource(R.string.video),
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier.fillMaxSize(),
+                            )
+                        }
+                        coverBitmap != null -> {
+                            Image(
+                                bitmap = coverBitmap,
+                                contentDescription = stringResource(R.string.video),
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier.fillMaxSize(),
+                            )
+                        }
+                        else -> {
+                            Icon(
+                                imageVector = Lucide.Video,
+                                contentDescription = null,
+                                tint = tokens.ink2,
+                                modifier = Modifier.size(16.dp),
+                            )
+                        }
+                    }
+                    if (thumbnailPath != null || coverBitmap != null) {
+                        Box(
+                            modifier = Modifier
+                                .size(14.dp)
+                                .clip(CircleShape)
+                                .background(Color.Black.copy(alpha = 0.55f)),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(
+                                imageVector = Lucide.Play,
+                                contentDescription = null,
+                                tint = Color.White,
+                                modifier = Modifier.size(8.dp),
+                            )
+                        }
+                    }
+                }
+            }
+            if (status.kind != ImageAttachmentStatusKind.CHECKING) {
+                Surface(
+                    modifier = Modifier
+                        .size(7.dp)
+                        .align(Alignment.TopEnd),
+                    shape = CircleShape,
+                    color = status.dotColor(),
+                    tonalElevation = 0.dp,
+                    shadowElevation = 0.dp,
+                ) {}
+            }
+        }
+    }
+}
+
+@Composable
+private fun MediaStatusIconPreview(
+    icon: ImageVector,
+    status: ImageAttachmentStatus,
+    onStatusClick: () -> Unit,
+) {
+    val tokens = LocalAmberTokens.current
+    Box(
+        modifier = Modifier
+            .size(28.dp)
+            .clickable(
+                enabled = status.blocksSend,
+                onClick = onStatusClick,
+            ),
+        contentAlignment = Alignment.Center,
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = null,
+            tint = tokens.ink2,
+            modifier = Modifier.size(20.dp),
+        )
+        if (status.kind != ImageAttachmentStatusKind.CHECKING) {
+            Surface(
+                modifier = Modifier
+                    .size(7.dp)
+                    .align(Alignment.TopEnd),
+                shape = CircleShape,
+                color = status.dotColor(),
+                tonalElevation = 0.dp,
+                shadowElevation = 0.dp,
+            ) {}
         }
     }
 }
@@ -542,11 +775,9 @@ internal fun FilesPicker(
 
             ImagePickButton(onClick = onPickImage)
 
-            if (provider != null && provider is ProviderSetting.Google) {
-                VideoPickButton(onClick = onPickVideo)
+            VideoPickButton(onClick = onPickVideo)
 
-                AudioPickButton(onClick = onPickAudio)
-            }
+            AudioPickButton(onClick = onPickAudio)
 
             FilePickButton(onClick = onPickFile)
         }

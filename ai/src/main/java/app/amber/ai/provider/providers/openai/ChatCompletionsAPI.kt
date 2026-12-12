@@ -49,12 +49,16 @@ import app.amber.ai.ui.UIMessagePart
 import app.amber.ai.ui.hasExplicitReasoningContentField
 import app.amber.ai.ui.reasoningContentPresentMetadata
 import app.amber.ai.util.KeyRoulette
+import app.amber.ai.util.OFFICIAL_OPENAI_AUDIO_FORMATS
 import app.amber.ai.util.configureReferHeaders
 import app.amber.ai.util.configureOpenCodeSessionHeader
 import app.amber.ai.util.encodeBase64
+import app.amber.ai.util.historicalMediaPlaceholder
+import app.amber.ai.util.isOfficialOpenAIHost
 import app.amber.ai.util.json
 import app.amber.ai.util.mergeCustomBody
 import app.amber.ai.util.parseErrorDetail
+import app.amber.ai.util.resolveOpenAIAudioFormatOrNull
 import app.amber.ai.util.stringSafe
 import app.amber.ai.util.toHeaders
 import app.amber.ai.util.toProviderHttpException
@@ -363,6 +367,8 @@ class ChatCompletionsAPI(
                     messages = messages,
                     preserveHistoricalReasoningContent = isMiMo,
                     forceReasoningContentForToolCalls = forceReasoningContentForToolCalls,
+                    host = host,
+                    model = params.model,
                 )
             )
 
@@ -565,9 +571,26 @@ class ChatCompletionsAPI(
         messages: List<UIMessage>,
         preserveHistoricalReasoningContent: Boolean,
         forceReasoningContentForToolCalls: Boolean,
+    ): JsonArray = buildMessages(
+        messages = messages,
+        preserveHistoricalReasoningContent = preserveHistoricalReasoningContent,
+        forceReasoningContentForToolCalls = forceReasoningContentForToolCalls,
+        host = "",
+        model = null,
+    )
+
+    private fun buildMessages(
+        messages: List<UIMessage>,
+        preserveHistoricalReasoningContent: Boolean,
+        forceReasoningContentForToolCalls: Boolean,
+        host: String,
+        model: Model?,
     ) = buildJsonArray {
         val filteredMessages = messages.filter { it.isValidToUpload() }
         val lastUserIndex = filteredMessages.indexOfLast { it.role == MessageRole.USER }
+        val isOfficialOpenAI = isOfficialOpenAIHost(host)
+        val modelSupportsAudio = model == null || Modality.AUDIO in model.inputModalities
+        val modelSupportsVideo = model == null || Modality.VIDEO in model.inputModalities
 
         filteredMessages.forEachIndexed { index, message ->
             if (message.role == MessageRole.ASSISTANT) {
@@ -577,7 +600,12 @@ class ChatCompletionsAPI(
                     forceReasoningContentForToolCalls = forceReasoningContentForToolCalls,
                 )
             } else {
-                addNonAssistantMessage(message)
+                addNonAssistantMessage(
+                    message = message,
+                    isOfficialOpenAI = isOfficialOpenAI,
+                    modelSupportsAudio = modelSupportsAudio,
+                    modelSupportsVideo = modelSupportsVideo,
+                )
             }
         }
     }
@@ -645,9 +673,14 @@ class ChatCompletionsAPI(
                             reasoningPart = it
                         }
                     }
-                    group.parts
-                        .filter { it is UIMessagePart.Text || it is UIMessagePart.Image }
-                        .forEach { contentBuffer.add(it) }
+                    group.parts.forEach { part ->
+                        when (part) {
+                            is UIMessagePart.Text, is UIMessagePart.Image -> contentBuffer.add(part)
+                            is UIMessagePart.Video -> contentBuffer.add(UIMessagePart.Text(part.historicalMediaPlaceholder()))
+                            is UIMessagePart.Audio -> contentBuffer.add(UIMessagePart.Text(part.historicalMediaPlaceholder()))
+                            else -> Unit
+                        }
+                    }
                 }
 
                 is PartGroup.Tools -> {
@@ -770,7 +803,12 @@ class ChatCompletionsAPI(
         }
     }
 
-    private fun JsonArrayBuilder.addNonAssistantMessage(message: UIMessage) {
+    private fun JsonArrayBuilder.addNonAssistantMessage(
+        message: UIMessage,
+        isOfficialOpenAI: Boolean,
+        modelSupportsAudio: Boolean,
+        modelSupportsVideo: Boolean,
+    ) {
         add(buildJsonObject {
             put("role", JsonPrimitive(message.role.name.lowercase()))
 
@@ -797,6 +835,50 @@ class ChatCompletionsAPI(
                                         put("url", encodedImage.base64)
                                     })
                                 })
+                            }
+
+                            is UIMessagePart.Audio -> {
+                                val format = resolveOpenAIAudioFormatOrNull(part.mime, part.fileName, part.url)
+                                val officialAllowed = !isOfficialOpenAI || (format != null && format in OFFICIAL_OPENAI_AUDIO_FORMATS)
+                                if (modelSupportsAudio && officialAllowed) {
+                                    val encodedAudio = part.encodeBase64(withPrefix = false).getOrThrow()
+                                    add(buildJsonObject {
+                                        put("type", "input_audio")
+                                        put("input_audio", buildJsonObject {
+                                            put("data", encodedAudio)
+                                            put("format", format ?: "mp3")
+                                        })
+                                    })
+                                } else {
+                                    add(buildJsonObject {
+                                        put("type", "text")
+                                        put("text", part.historicalMediaPlaceholder())
+                                    })
+                                }
+                            }
+
+                            is UIMessagePart.Video -> {
+                                if (!isOfficialOpenAI && modelSupportsVideo) {
+                                    val videoUrl = if (
+                                        part.url.startsWith("https://", ignoreCase = true) ||
+                                        part.url.startsWith("http://", ignoreCase = true)
+                                    ) {
+                                        part.url
+                                    } else {
+                                        part.encodeBase64(withPrefix = true).getOrThrow()
+                                    }
+                                    add(buildJsonObject {
+                                        put("type", "video_url")
+                                        put("video_url", buildJsonObject {
+                                            put("url", videoUrl)
+                                        })
+                                    })
+                                } else {
+                                    add(buildJsonObject {
+                                        put("type", "text")
+                                        put("text", part.historicalMediaPlaceholder())
+                                    })
+                                }
                             }
 
                             else -> {}
@@ -944,7 +1026,12 @@ class ChatCompletionsAPI(
     }
 
     private fun List<UIMessagePart>.isOnlyTextPart(): Boolean {
-        val gonnaSend = filter { it is UIMessagePart.Text || it is UIMessagePart.Image }.size
+        val gonnaSend = filter {
+            it is UIMessagePart.Text ||
+                it is UIMessagePart.Image ||
+                it is UIMessagePart.Video ||
+                it is UIMessagePart.Audio
+        }.size
         val texts = filter { it is UIMessagePart.Text }.size
         return gonnaSend == texts && texts == 1
     }

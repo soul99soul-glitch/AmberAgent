@@ -8,6 +8,10 @@ import app.amber.ai.provider.ProviderSetting
 import app.amber.ai.ui.ToolApprovalState
 import app.amber.ai.ui.UIMessage
 import app.amber.ai.ui.UIMessagePart
+import app.amber.ai.util.MEDIA_METADATA_DURATION_SECONDS
+import app.amber.ai.util.MEDIA_METADATA_FILE_NAME
+import app.amber.ai.util.MEDIA_METADATA_FILE_SIZE_BYTES
+import app.amber.core.context.ContextFootprintEstimator
 import app.amber.core.context.ContextTooLargeException
 import app.amber.core.context.ConversationContextPlanner
 import app.amber.core.context.TokenBudgetFitter
@@ -319,5 +323,121 @@ class TokenBudgetFitterTest {
         } catch (error: ContextTooLargeException) {
             assertEquals(0, error.receipt.budgetTokens)
         }
+    }
+
+    @Test
+    fun audioAndVideoTokenEstimatesFollowContractFormulaAndIgnoreBase64Length() {
+        val video10s = UIMessagePart.Video(
+            url = "data:video/mp4;base64," + "A".repeat(200_000),
+            metadata = buildJsonObject {
+                put(MEDIA_METADATA_DURATION_SECONDS, 10.0)
+                put(MEDIA_METADATA_FILE_NAME, "clip.mp4")
+            },
+        )
+        assertEquals(2_600, ContextFootprintEstimator.estimateVideoTokens(video10s))
+
+        val videoShort = UIMessagePart.Video(
+            url = "file:///tmp/short.mp4",
+            metadata = buildJsonObject { put(MEDIA_METADATA_DURATION_SECONDS, 1.0) },
+        )
+        assertEquals(1_200, ContextFootprintEstimator.estimateVideoTokens(videoShort))
+
+        val videoLong = UIMessagePart.Video(
+            url = "file:///tmp/long.mp4",
+            metadata = buildJsonObject { put(MEDIA_METADATA_DURATION_SECONDS, 500.0) },
+        )
+        assertEquals(32_000, ContextFootprintEstimator.estimateVideoTokens(videoLong))
+
+        val videoSizeFallback = UIMessagePart.Video(
+            url = "file:///tmp/nosize.mp4",
+            metadata = buildJsonObject { put(MEDIA_METADATA_FILE_SIZE_BYTES, 10L * 1024L * 1024L) },
+        )
+        assertEquals(5_120, ContextFootprintEstimator.estimateVideoTokens(videoSizeFallback))
+
+        val audio20s = UIMessagePart.Audio(
+            url = "data:audio/mpeg;base64," + "B".repeat(100_000),
+            fileName = "memo.mp3",
+            metadata = buildJsonObject { put(MEDIA_METADATA_DURATION_SECONDS, 20.0) },
+        )
+        assertEquals(640, ContextFootprintEstimator.estimateAudioTokens(audio20s))
+
+        val audioShort = UIMessagePart.Audio(
+            url = "file:///tmp/short.mp3",
+            metadata = buildJsonObject { put(MEDIA_METADATA_DURATION_SECONDS, 2.0) },
+        )
+        assertEquals(400, ContextFootprintEstimator.estimateAudioTokens(audioShort))
+
+        val audioNoMeta = UIMessagePart.Audio(url = "file:///tmp/default.mp3")
+        assertEquals(1_125, ContextFootprintEstimator.estimateAudioTokens(audioNoMeta))
+
+        // TokenBudgetFitter must preserve Video/Audio formula without applying image-only deltas.
+        val msg = listOf(UIMessage(role = MessageRole.USER, parts = listOf(video10s)))
+        val estimate = TokenBudgetFitter.estimateTokens(msg, ProviderSetting.Google())
+        assertTrue("Expected ~2600 tokens, got $estimate", estimate in 2_600..2_610)
+    }
+
+    @Test
+    fun fitDegradesEarlierTurnMediaWhileKeepingLatestAndRecentOneTurnWhenWithinBudget() {
+        val turn0 = UIMessage(
+            role = MessageRole.USER,
+            parts = listOf(
+                UIMessagePart.Text("turn 0"),
+                UIMessagePart.Video(
+                    url = "file:///tmp/v0.mp4",
+                    metadata = buildJsonObject {
+                        put(MEDIA_METADATA_FILE_NAME, "v0.mp4")
+                        put(MEDIA_METADATA_DURATION_SECONDS, 18.0)
+                    },
+                ),
+            ),
+        )
+        val turn1 = UIMessage(
+            role = MessageRole.USER,
+            parts = listOf(
+                UIMessagePart.Text("turn 1"),
+                UIMessagePart.Audio(
+                    url = "file:///tmp/a1.mp3",
+                    fileName = "a1.mp3",
+                    metadata = buildJsonObject { put(MEDIA_METADATA_DURATION_SECONDS, 15.0) },
+                ),
+            ),
+        )
+        val turn2 = UIMessage(
+            role = MessageRole.USER,
+            parts = listOf(
+                UIMessagePart.Text("turn 2"),
+                UIMessagePart.Video(
+                    url = "file:///tmp/v2.mp4",
+                    metadata = buildJsonObject {
+                        put(MEDIA_METADATA_FILE_NAME, "v2.mp4")
+                        put(MEDIA_METADATA_DURATION_SECONDS, 5.0)
+                    },
+                ),
+            ),
+        )
+        val bigModel = Model(modelId = "gemini-2.5-flash", contextWindowTokens = 100_000)
+        val result = TokenBudgetFitter.fit(
+            messages = listOf(turn0, assistant("ok 0"), turn1, assistant("ok 1"), turn2),
+            tools = emptyList(),
+            model = bigModel,
+            provider = ProviderSetting.Google(),
+            maxTokens = null,
+            json = json,
+            currentUserId = turn2.id,
+        )
+
+        // Turn 0 video is degraded to earlier placeholder; turn 1 audio and turn 2 video remain raw.
+        val outTurn0 = result.messages.first { it.id == turn0.id }
+        assertTrue(outTurn0.parts.none { it is UIMessagePart.Video })
+        assertTrue(outTurn0.parts.filterIsInstance<UIMessagePart.Text>().any { it.text == "[早期视频附件: v0.mp4, 0:18]" })
+
+        val outTurn1 = result.messages.first { it.id == turn1.id }
+        assertTrue(outTurn1.parts.any { it is UIMessagePart.Audio })
+
+        val outTurn2 = result.messages.first { it.id == turn2.id }
+        assertTrue(outTurn2.parts.any { it is UIMessagePart.Video })
+
+        // Original input turn0 is untouched (outbound copy only).
+        assertTrue(turn0.parts.any { it is UIMessagePart.Video })
     }
 }

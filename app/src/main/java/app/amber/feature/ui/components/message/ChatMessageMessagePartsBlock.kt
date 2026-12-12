@@ -70,6 +70,10 @@ import app.amber.ai.core.MessageRole
 import app.amber.ai.provider.Model
 import app.amber.ai.ui.UIMessagePart
 import app.amber.ai.ui.streamToolIndex
+import app.amber.ai.util.formatMediaDurationLabel
+import app.amber.ai.util.localFileFromUrl
+import app.amber.ai.util.mediaDisplayName
+import app.amber.ai.util.mediaDurationSeconds
 import com.composables.icons.lucide.Lucide
 import com.composables.icons.lucide.FileText
 import com.composables.icons.lucide.Music
@@ -915,40 +919,75 @@ internal fun MessagePartsBlock(
                     is UIMessagePart.Video -> ChatVideoCard(part)
 
                     is UIMessagePart.Audio -> {
-                        var showPlayer by remember(part.url) { mutableStateOf(false) }
-                        val displayName = part.fileName.ifBlank {
-                            part.url.toUri().lastPathSegment.orEmpty().ifBlank { "audio" }
+                        val localUnavailable = remember(part.url) {
+                            part.url.startsWith("file:", ignoreCase = true) &&
+                                localFileFromUrl(part.url)?.let { !it.exists() || !it.isFile } != false
                         }
-                        Surface(
-                            onClick = { showPlayer = true },
-                            modifier = Modifier,
-                            shape = RoundedCornerShape(50),
-                            // 配色用 chatTheme.accent 系列, 跟随当前聊天主题
-                            color = app.amber.feature.ui.pages.chat.LocalChatTheme.current.accentSoft,
-                            contentColor = app.amber.feature.ui.pages.chat.LocalChatTheme.current.accent,
-                            border = BorderStroke(1.dp, app.amber.feature.ui.pages.chat.LocalChatTheme.current.accent.copy(alpha = 0.12f)),
-                        ) {
-                            ProvideTextStyle(MaterialTheme.typography.labelSmall) {
-                                Row(
-                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                ) {
-                                    Icon(
-                                        imageVector = Lucide.Music,
-                                        contentDescription = null,
-                                        modifier = Modifier.size(20.dp)
-                                    )
-                                    Text(
-                                        text = displayName,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                        modifier = Modifier.widthIn(max = 200.dp)
-                                    )
+                        if (localUnavailable) {
+                            val chatTheme = app.amber.feature.ui.pages.chat.LocalChatTheme.current
+                            Surface(
+                                shape = RoundedCornerShape(50),
+                                color = chatTheme.surfaceEdge.copy(alpha = 0.6f),
+                                contentColor = chatTheme.inkSoft,
+                            ) {
+                                ProvideTextStyle(MaterialTheme.typography.labelSmall) {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    ) {
+                                        Icon(
+                                            imageVector = Lucide.Music,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(16.dp),
+                                        )
+                                        Text(
+                                            text = androidx.compose.ui.res.stringResource(R.string.chat_media_audio_unavailable),
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
                                 }
                             }
+                        } else {
+                            var showPlayer by remember(part.url) { mutableStateOf(false) }
+                            val displayName = remember(part.fileName, part.url, part.metadata) {
+                                part.mediaDisplayName()
+                            }
+                            val durationSuffix = remember(part.metadata) {
+                                part.mediaDurationSeconds()?.let { " · ${formatMediaDurationLabel(it)}" }.orEmpty()
+                            }
+                            Surface(
+                                onClick = { showPlayer = true },
+                                modifier = Modifier,
+                                shape = RoundedCornerShape(50),
+                                // 配色用 chatTheme.accent 系列, 跟随当前聊天主题
+                                color = app.amber.feature.ui.pages.chat.LocalChatTheme.current.accentSoft,
+                                contentColor = app.amber.feature.ui.pages.chat.LocalChatTheme.current.accent,
+                                border = BorderStroke(1.dp, app.amber.feature.ui.pages.chat.LocalChatTheme.current.accent.copy(alpha = 0.12f)),
+                            ) {
+                                ProvideTextStyle(MaterialTheme.typography.labelSmall) {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        Icon(
+                                            imageVector = Lucide.Music,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(20.dp)
+                                        )
+                                        Text(
+                                            text = "$displayName$durationSuffix",
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.widthIn(max = 220.dp)
+                                        )
+                                    }
+                                }
+                            }
+                            if (showPlayer) ChatAudioPlaybackDialog(part, displayName) { showPlayer = false }
                         }
-                        if (showPlayer) ChatAudioPlaybackDialog(part, displayName) { showPlayer = false }
                     }
 
                     is UIMessagePart.Image -> {

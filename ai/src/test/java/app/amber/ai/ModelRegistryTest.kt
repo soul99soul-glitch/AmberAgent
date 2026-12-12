@@ -127,6 +127,7 @@ class ModelRegistryTest {
         val toolReasoning = listOf(ModelAbility.TOOL, ModelAbility.REASONING)
         val vision = listOf(Modality.TEXT, Modality.IMAGE)
         val audioVision = listOf(Modality.TEXT, Modality.IMAGE, Modality.AUDIO)
+        val fullMultimodal = listOf(Modality.TEXT, Modality.IMAGE, Modality.AUDIO, Modality.VIDEO)
 
         for (id in listOf("gpt-5.4", "gpt-5.5", "gpt-5.6")) {
             assertEquals(1_050_000, ModelRegistry.MODEL_CONTEXT_WINDOW.getData(id))
@@ -150,8 +151,11 @@ class ModelRegistryTest {
 
         for (id in listOf("gemini-4-carbon", "gemini-4-neon", "gemini-3.8-pro", "gemini-3.5-flash", "gemini-3.1-pro", "gemini-3.1-flash")) {
             assertEquals(1_048_576, ModelRegistry.MODEL_CONTEXT_WINDOW.getData(id))
-            assertEquals(audioVision, ModelRegistry.MODEL_INPUT_MODALITIES.getData(id))
+            assertEquals(fullMultimodal, ModelRegistry.MODEL_INPUT_MODALITIES.getData(id))
             assertTrue(ModelRegistry.GEMINI_SERIES.match(id))
+        }
+        for (id in listOf("gemini-2.5-flash", "gemini-2.5-pro", "gemini-3-flash", "gemini-3-pro")) {
+            assertEquals(fullMultimodal, ModelRegistry.MODEL_INPUT_MODALITIES.getData(id))
         }
         assertEquals(256_000, ModelRegistry.MODEL_CONTEXT_WINDOW.getData("gemini-decision-1"))
 

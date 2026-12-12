@@ -22,6 +22,11 @@ import app.amber.ai.ui.handleMessageChunk
 import app.amber.ai.ui.isEphemeralInterjectionMessage
 import app.amber.ai.ui.isVoiceCallSummary
 import app.amber.ai.util.ImageEncodingException
+import app.amber.ai.util.MediaEncodingException
+import app.amber.ai.util.earlierTurnMediaPlaceholder
+import app.amber.ai.util.historicalMediaPlaceholder
+import app.amber.ai.util.localFileFromUrl
+import app.amber.core.ai.vision.ImageAttachmentValidator
 import app.amber.core.ai.transformers.transforms
 import app.amber.core.ai.transformers.OcrStrings
 import app.amber.core.ai.generative.GenerativeUiPlanner
@@ -198,7 +203,15 @@ class ChatGenerationRoundEngine(
         suspend fun prepareInternalMessages(forceImageToText: Boolean = false): List<UIMessage> =
             buildList {
                 if (systemParts.isNotEmpty()) add(UIMessage(role = MessageRole.SYSTEM, parts = systemParts))
-                addAll(observedPrompt)
+                addAll(
+                    prepareOutboundMediaMessages(
+                        messages = observedPrompt,
+                        model = model,
+                        provider = provider,
+                        currentUserId = providerCurrentUserId,
+                        compressionApplied = preparedContext.compressionApplied,
+                    )
+                )
             }.transforms(
                 transformers = transformers,
                 context = context,
@@ -523,6 +536,7 @@ class ChatGenerationRoundEngine(
             ?.any { !it.isExecuted } == true
 
     private fun shouldFallbackToVisionRecognition(error: Throwable): Boolean {
+        if (error is MediaEncodingException) return false
         if (error is ImageEncodingException) return true
         val message = generateSequence(error) { it.cause }
             .mapNotNull { it.message }
@@ -669,6 +683,69 @@ private fun UIMessage.replyContextPart(visible: List<UIMessage>): UIMessagePart.
         })
     }
     return UIMessagePart.Text("\n\n$data", metadata = buildJsonObject { put(LOCAL_REPLY_CONTEXT_METADATA, true) })
+}
+
+internal fun prepareOutboundMediaMessages(
+    messages: List<UIMessage>,
+    model: app.amber.ai.provider.Model,
+    provider: app.amber.ai.provider.ProviderSetting?,
+    currentUserId: Uuid? = null,
+    compressionApplied: Boolean = false,
+): List<UIMessage> {
+    if (messages.none { msg -> msg.parts.any { it is UIMessagePart.Video || it is UIMessagePart.Audio } }) {
+        return messages
+    }
+    val userIndices = messages.indices.filter { messages[it].role == MessageRole.USER }
+    val activeTurnStart = currentUserId
+        ?.let { id -> messages.indexOfFirst { it.id == id }.takeIf { it >= 0 } }
+        ?: userIndices.lastOrNull()
+        ?: messages.size
+    val recentPreviousUserIndex = if (!compressionApplied) {
+        userIndices.lastOrNull { it < activeTurnStart }
+    } else {
+        null
+    }
+    val supportsVideo = ImageAttachmentValidator.supportsOutboundVideo(model, provider)
+
+    return messages.mapIndexed { index, message ->
+        if (message.parts.none { it is UIMessagePart.Video || it is UIMessagePart.Audio }) {
+            return@mapIndexed message
+        }
+        val isLatestTurn = index >= activeTurnStart
+        val isRecentPreviousTurn = recentPreviousUserIndex != null && index == recentPreviousUserIndex
+        message.copy(
+            parts = message.parts.map { part ->
+                when (part) {
+                    is UIMessagePart.Video -> {
+                        val missingLocalFile = part.url.startsWith("file:", ignoreCase = true) &&
+                            localFileFromUrl(part.url)?.let { !it.exists() || !it.isFile } != false
+                        when {
+                            missingLocalFile -> UIMessagePart.Text(part.historicalMediaPlaceholder())
+                            isLatestTurn -> part
+                            !isRecentPreviousTurn -> UIMessagePart.Text(part.earlierTurnMediaPlaceholder())
+                            !supportsVideo -> UIMessagePart.Text(part.historicalMediaPlaceholder())
+                            else -> part
+                        }
+                    }
+
+                    is UIMessagePart.Audio -> {
+                        val missingLocalFile = part.url.startsWith("file:", ignoreCase = true) &&
+                            localFileFromUrl(part.url)?.let { !it.exists() || !it.isFile } != false
+                        when {
+                            missingLocalFile -> UIMessagePart.Text(part.historicalMediaPlaceholder())
+                            isLatestTurn -> part
+                            !isRecentPreviousTurn -> UIMessagePart.Text(part.earlierTurnMediaPlaceholder())
+                            !ImageAttachmentValidator.supportsOutboundAudio(model, provider, part) ->
+                                UIMessagePart.Text(part.historicalMediaPlaceholder())
+                            else -> part
+                        }
+                    }
+
+                    else -> part
+                }
+            }
+        )
+    }
 }
 
 internal fun sanitizeMessagesForModelRound(

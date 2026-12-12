@@ -475,6 +475,7 @@ internal fun ChatPageComposerHost(
                 onLongSendClick = inputActions::longSend,
                 onCompactContext = onCompactContext,
                 onStartVoiceCall = startVoiceCall,
+                isCloudOrMacTarget = activeDialogueRole != null,
                 currentChatModel = currentChatModel,
                 onOpenModelPicker = onOpenModelPicker,
                 modelLabelOverride = modelLabelOverride,

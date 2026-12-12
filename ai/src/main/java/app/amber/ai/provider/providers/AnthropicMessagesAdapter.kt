@@ -16,6 +16,7 @@ import app.amber.ai.ui.UIMessagePart
 import app.amber.ai.ui.withStreamToolIndex
 import app.amber.ai.ui.withStreamReasoningId
 import app.amber.ai.util.encodeBase64
+import app.amber.ai.util.historicalMediaPlaceholder
 import app.amber.ai.util.json
 import app.amber.ai.util.mergeCustomBody
 import app.amber.ai.util.parseErrorDetail
@@ -346,6 +347,16 @@ internal class AnthropicMessagesAdapter(
                     part.metadata?.get("signature")?.let { put("signature", it) }
                 }
             }
+        }
+
+        is UIMessagePart.Video -> buildJsonObject {
+            put("type", "text")
+            put("text", part.historicalMediaPlaceholder())
+        }
+
+        is UIMessagePart.Audio -> buildJsonObject {
+            put("type", "text")
+            put("text", part.historicalMediaPlaceholder())
         }
 
         else -> null

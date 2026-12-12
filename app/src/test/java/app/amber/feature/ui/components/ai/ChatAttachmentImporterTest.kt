@@ -12,6 +12,10 @@ import android.provider.OpenableColumns
 import androidx.core.net.toFile
 import androidx.core.net.toUri
 import app.amber.ai.ui.UIMessagePart
+import app.amber.ai.util.MAX_CLOUD_RELAY_MEDIA_BYTES
+import app.amber.ai.util.MAX_INLINE_MEDIA_BYTES
+import app.amber.ai.util.mediaDisplayName
+import app.amber.ai.util.mediaFileSizeBytes
 import app.amber.agent.data.db.dao.ManagedFileDAO
 import app.amber.agent.data.db.entity.ManagedFileEntity
 import app.amber.core.files.FileFolders
@@ -318,6 +322,91 @@ class ChatAttachmentImporterTest : DurableRuntimeTestBase() {
         }
     }
 
+    @Test
+    fun autoRoutesVideoAudioImageAndDocumentByMimeAndExtension() {
+        assertEquals(ChatInputAttachmentKind.VIDEO, resolveAttachmentKindFromMimeOrName("video/mp4", "a.bin"))
+        assertEquals(ChatInputAttachmentKind.AUDIO, resolveAttachmentKindFromMimeOrName("audio/m4a", "a.bin"))
+        assertEquals(ChatInputAttachmentKind.IMAGE, resolveAttachmentKindFromMimeOrName("image/webp", "a.bin"))
+        assertEquals(ChatInputAttachmentKind.VIDEO, resolveAttachmentKindFromMimeOrName("application/octet-stream", "clip.mov"))
+        assertEquals(ChatInputAttachmentKind.AUDIO, resolveAttachmentKindFromMimeOrName(null, "memo.flac"))
+        assertEquals(ChatInputAttachmentKind.DOCUMENT, resolveAttachmentKindFromMimeOrName("application/pdf", "spec.pdf"))
+    }
+
+    @Test
+    fun oversizedVideoIsRejectedBeforeCopyingUsingOpenableColumnsSize() = runBlocking {
+        provider.overrideMime = "video/mp4"
+        provider.overrideName = "big_clip.mp4"
+        provider.overrideSize = MAX_INLINE_MEDIA_BYTES + 1024L
+
+        importer.importAttachment(
+            ownerConversationId = "first",
+            sourceUri = Uri.parse("content://$AUTHORITY/big-video"),
+            kind = ChatInputAttachmentKind.DOCUMENT,
+            autoRouteKind = true,
+            onComplete = { completedImports++ },
+        ).join()
+
+        assertTrue(state.attachmentImports.isEmpty())
+        assertTrue(state.messageContent.isEmpty())
+        assertEquals(0, completedImports)
+        assertEquals(1, errors.size)
+        assertTrue(errors.single().contains("15 MB"))
+        assertNoNewUploads()
+    }
+
+    @Test
+    fun cloudModeRejectsAudioOver8MbBeforeCopyingAndLocalAcceptsSmallVideoWithMetadata() = runBlocking {
+        var cloudMode = true
+        val cloudAwareImporter = ChatAttachmentImporter(
+            state = state,
+            filesManager = filesManager,
+            context = context,
+            scope = importScope,
+            attachmentReadFailureMessage = "read failed",
+            showError = { errors.add(it) },
+            isCloudOrMacTarget = { cloudMode },
+        )
+
+        provider.overrideMime = "audio/m4a"
+        provider.overrideName = "long_voice.m4a"
+        provider.overrideSize = MAX_CLOUD_RELAY_MEDIA_BYTES + 2048L
+
+        cloudAwareImporter.importAttachment(
+            ownerConversationId = "first",
+            sourceUri = Uri.parse("content://$AUTHORITY/cloud-audio"),
+            kind = ChatInputAttachmentKind.DOCUMENT,
+            autoRouteKind = true,
+            onComplete = { completedImports++ },
+        ).join()
+
+        assertTrue(state.attachmentImports.isEmpty())
+        assertEquals(1, errors.size)
+        assertTrue(errors.single().contains("8 MB"))
+        assertNoNewUploads()
+
+        // Switch to local mode with a small video: should auto-route to VIDEO and persist metadata.
+        cloudMode = false
+        provider.overrideMime = "video/quicktime"
+        provider.overrideName = "sample.mov"
+        provider.overrideSize = null
+
+        cloudAwareImporter.importAttachment(
+            ownerConversationId = "first",
+            sourceUri = Uri.parse("content://$AUTHORITY/local-video"),
+            kind = ChatInputAttachmentKind.DOCUMENT,
+            autoRouteKind = true,
+            onComplete = { completedImports++ },
+        ).join()
+
+        val ready = state.attachmentImports.single()
+        assertEquals(ChatInputAttachmentKind.VIDEO, ready.kind)
+        assertEquals(ChatInputAttachmentImportStatus.READY, ready.status)
+        val videoPart = ready.part as UIMessagePart.Video
+        assertEquals("video/quicktime", videoPart.mime)
+        assertEquals("sample.mov", videoPart.mediaDisplayName())
+        assertEquals(source.length(), videoPart.mediaFileSizeBytes())
+    }
+
     private fun importDocument(): Job = importer.importAttachment(
         ownerConversationId = "first",
         sourceUri = Uri.parse("content://$AUTHORITY/source"),
@@ -351,17 +440,20 @@ class ChatAttachmentImporterTest : DurableRuntimeTestBase() {
 
     private class PausableSourceProvider(private val source: File) : ContentProvider() {
         var failOpen = false
+        var overrideMime: String? = null
+        var overrideName: String? = null
+        var overrideSize: Long? = null
         val readStarted = CountDownLatch(1)
         val resumeRead = CountDownLatch(1)
 
         override fun onCreate() = true
-        override fun getType(uri: Uri) = "text/plain"
+        override fun getType(uri: Uri) = overrideMime ?: "text/plain"
         override fun query(uri: Uri, projection: Array<out String>?, selection: String?, selectionArgs: Array<out String>?, sortOrder: String?): Cursor {
             val columns = projection ?: arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE)
             return MatrixCursor(columns).apply {
                 addRow(columns.map<String, Any?> { column -> when (column) {
-                    OpenableColumns.DISPLAY_NAME -> source.name
-                    OpenableColumns.SIZE -> source.length()
+                    OpenableColumns.DISPLAY_NAME -> overrideName ?: source.name
+                    OpenableColumns.SIZE -> overrideSize ?: source.length()
                     else -> null
                 } }.toTypedArray())
             }

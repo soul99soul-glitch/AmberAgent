@@ -15,6 +15,7 @@ import app.amber.ai.registry.ModelRegistry
 import app.amber.ai.ui.UIMessage
 import app.amber.ai.ui.UIMessagePart
 import app.amber.ai.util.encodeBase64
+import app.amber.ai.util.historicalMediaPlaceholder
 import app.amber.ai.util.json
 import app.amber.ai.util.mergeCustomBody
 import app.amber.common.http.jsonPrimitiveOrNull
@@ -276,6 +277,14 @@ internal object ResponseRequestEncoder {
                                 contentBuffer.add(part)
                             }
 
+                            is UIMessagePart.Video -> {
+                                contentBuffer.add(UIMessagePart.Text(part.historicalMediaPlaceholder()))
+                            }
+
+                            is UIMessagePart.Audio -> {
+                                contentBuffer.add(UIMessagePart.Text(part.historicalMediaPlaceholder()))
+                            }
+
                             else -> {}
                         }
                     }
@@ -315,7 +324,14 @@ internal object ResponseRequestEncoder {
     }
 
     private fun JsonArrayBuilder.addUserItems(message: UIMessage) {
-        val contentParts = message.parts.filter { it is UIMessagePart.Text || it is UIMessagePart.Image }
+        val contentParts = message.parts.mapNotNull { part ->
+            when (part) {
+                is UIMessagePart.Text, is UIMessagePart.Image -> part
+                is UIMessagePart.Video -> UIMessagePart.Text(part.historicalMediaPlaceholder())
+                is UIMessagePart.Audio -> UIMessagePart.Text(part.historicalMediaPlaceholder())
+                else -> null
+            }
+        }
         if (contentParts.isNotEmpty()) {
             addContentItem(message.role, contentParts)
         }

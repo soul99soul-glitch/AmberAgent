@@ -3,6 +3,7 @@ package app.amber.feature.ui.components.ai
 import android.net.Uri
 import android.util.Log
 import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -24,6 +25,7 @@ import kotlin.uuid.Uuid
 internal data class ChatAttachmentLaunchers(
     val takePicture: () -> Unit,
     val pickImages: () -> Unit,
+    val pickAudio: () -> Unit,
     val pickFiles: () -> Unit,
 )
 
@@ -117,71 +119,63 @@ internal fun rememberChatAttachmentLaunchers(
             preCropTempFile = null
         }
     )
-    val imagePickerLauncher =
-        rememberLauncherForActivityResult(ActivityResultContracts.GetMultipleContents()) { selectedUris ->
+    val mediaPickerLauncher =
+        rememberLauncherForActivityResult(ActivityResultContracts.PickMultipleVisualMedia()) { selectedUris ->
             if (selectedUris.isNotEmpty()) {
-                Log.d("ImagePickButton", "Selected URIs: $selectedUris")
-                if (skipCropImage) {
-                    selectedUris.forEach { uri ->
-                        importer.importAttachment(
-                            ownerConversationId = imagePickerOwner,
-                            sourceUri = uri,
-                            kind = ChatInputAttachmentKind.IMAGE,
-                        ) {
-                            onImported()
+                Log.d("ImagePickButton", "Selected visual media URIs: $selectedUris")
+                if (selectedUris.size == 1 && !skipCropImage) {
+                    val uri = selectedUris.first()
+                    val owner = imagePickerOwner
+                    scope.launch {
+                        val detectedKind = withContext(Dispatchers.IO) {
+                            val mime = runCatching { context.contentResolver.getType(uri) }.getOrNull()
+                            resolveAttachmentKindFromMimeOrName(
+                                mimeType = mime,
+                                displayName = uri.lastPathSegment,
+                                fallback = ChatInputAttachmentKind.IMAGE,
+                            )
                         }
-                    }
-                } else {
-                    if (selectedUris.size == 1) {
-                        val tempFile = File(context.appTempFolder, "pick_temp_${System.currentTimeMillis()}.jpg")
-                        scope.launch {
+                        if (detectedKind == ChatInputAttachmentKind.IMAGE) {
+                            val tempFile = File(context.appTempFolder, "pick_temp_${System.currentTimeMillis()}.jpg")
                             runCatching {
                                 withContext(Dispatchers.IO) {
-                                    context.contentResolver.openInputStream(selectedUris.first())?.use { input ->
+                                    context.contentResolver.openInputStream(uri)?.use { input ->
                                         tempFile.outputStream().use { output -> input.copyTo(output) }
                                     }
                                 }
                                 preCropTempFile = tempFile
-                                imageCropOwner = imagePickerOwner
+                                imageCropOwner = owner
                                 launchImageCrop(tempFile.toUri())
                             }.onFailure {
                                 Log.e("ImagePickButton", "Failed to copy image to temp, falling back", it)
-                                imageCropOwner = imagePickerOwner
-                                launchImageCrop(selectedUris.first())
+                                imageCropOwner = owner
+                                launchImageCrop(uri)
                             }
-                        }
-                    } else {
-                        selectedUris.forEach { uri ->
+                        } else {
                             importer.importAttachment(
-                                ownerConversationId = imagePickerOwner,
+                                ownerConversationId = owner,
                                 sourceUri = uri,
-                                kind = ChatInputAttachmentKind.IMAGE,
+                                kind = detectedKind,
+                                autoRouteKind = true,
                             ) {
                                 onImported()
                             }
                         }
                     }
-                }
-            } else {
-                Log.d("ImagePickButton", "No images selected")
-            }
-        }
-
-    // Retained video/audio result handlers have no current tray action.
-    // Video picker launcher
-    var videoPickerOwner by remember { mutableStateOf(conversationId) }
-    val videoPickerLauncher =
-        rememberLauncherForActivityResult(ActivityResultContracts.GetMultipleContents()) { selectedUris ->
-            if (selectedUris.isNotEmpty()) {
-                selectedUris.forEach { uri ->
-                    importer.importAttachment(
-                        ownerConversationId = videoPickerOwner,
-                        sourceUri = uri,
-                        kind = ChatInputAttachmentKind.VIDEO,
-                    ) {
-                        onImported()
+                } else {
+                    selectedUris.forEach { uri ->
+                        importer.importAttachment(
+                            ownerConversationId = imagePickerOwner,
+                            sourceUri = uri,
+                            kind = ChatInputAttachmentKind.IMAGE,
+                            autoRouteKind = true,
+                        ) {
+                            onImported()
+                        }
                     }
                 }
+            } else {
+                Log.d("ImagePickButton", "No visual media selected")
             }
         }
 
@@ -202,7 +196,7 @@ internal fun rememberChatAttachmentLaunchers(
             }
         }
 
-    // File picker launcher
+    // File picker launcher — auto-routes video/*, audio/*, image/*, and documents by MIME/name.
     var filePickerOwner by remember { mutableStateOf(conversationId) }
     val filePickerLauncher =
         rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
@@ -212,6 +206,7 @@ internal fun rememberChatAttachmentLaunchers(
                         ownerConversationId = filePickerOwner,
                         sourceUri = uri,
                         kind = ChatInputAttachmentKind.DOCUMENT,
+                        autoRouteKind = true,
                     ) {
                         onImported()
                     }
@@ -223,7 +218,13 @@ internal fun rememberChatAttachmentLaunchers(
         takePicture = onLaunchCamera,
         pickImages = {
             imagePickerOwner = conversationId
-            imagePickerLauncher.launch("image/*")
+            mediaPickerLauncher.launch(
+                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo)
+            )
+        },
+        pickAudio = {
+            audioPickerOwner = conversationId
+            audioPickerLauncher.launch("audio/*")
         },
         pickFiles = {
             filePickerOwner = conversationId

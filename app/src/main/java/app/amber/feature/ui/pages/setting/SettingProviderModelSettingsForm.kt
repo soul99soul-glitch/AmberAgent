@@ -276,8 +276,9 @@ internal fun ModelSettingsForm(
             ProviderCard(modifier = Modifier.fillMaxWidth()) {
                 ModalityChipRow(
                     title = stringResource(R.string.provider_model_input),
-                    options = listOf(Modality.TEXT, Modality.IMAGE, Modality.AUDIO),
+                    options = listOf(Modality.TEXT, Modality.IMAGE, Modality.VIDEO, Modality.AUDIO),
                     selected = model.inputModalities,
+                    subtitle = stringResource(R.string.setting_provider_page_input_modalities_hint),
                     onToggle = { modality ->
                         onModelChange(
                             model.copy(
@@ -448,6 +449,7 @@ private fun ModalityChipRow(
     title: String,
     options: List<Modality>,
     selected: List<Modality>,
+    subtitle: String? = null,
     onToggle: (Modality) -> Unit,
 ) {
     val t = LocalAmberTokens.current
@@ -455,20 +457,21 @@ private fun ModalityChipRow(
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(start = 14.dp, end = 14.dp, top = 12.dp, bottom = 4.dp),
+            .padding(start = 14.dp, end = 14.dp, top = 12.dp, bottom = if (subtitle != null) 10.dp else 4.dp),
     ) {
         Text(
             text = title,
             style = type.body.copy(fontSize = 15.sp, lineHeight = 20.sp, fontWeight = FontWeight.Medium),
             color = t.ink,
         )
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             options.forEach { modality ->
                 ProviderFilterChip(
                     text = stringResource(
                         when (modality) {
                             Modality.TEXT -> R.string.setting_provider_page_text
                             Modality.IMAGE -> R.string.setting_provider_page_image
+                            Modality.VIDEO -> R.string.setting_provider_page_video
                             Modality.AUDIO -> R.string.setting_provider_page_audio
                         }
                     ),
@@ -476,6 +479,14 @@ private fun ModalityChipRow(
                     onClick = { onToggle(modality) },
                 )
             }
+        }
+        if (!subtitle.isNullOrBlank()) {
+            Text(
+                text = subtitle,
+                style = type.secondary.copy(fontSize = 12.sp, lineHeight = 16.sp),
+                color = t.ink3,
+                modifier = Modifier.padding(top = 4.dp),
+            )
         }
     }
 }

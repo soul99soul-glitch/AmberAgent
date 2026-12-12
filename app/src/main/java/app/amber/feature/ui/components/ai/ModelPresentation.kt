@@ -35,7 +35,9 @@ import com.composables.icons.lucide.WandSparkles
 import com.composables.icons.lucide.ArrowRight
 import com.composables.icons.lucide.Images
 import com.composables.icons.lucide.MessageCircle
+import com.composables.icons.lucide.Music
 import com.composables.icons.lucide.Type
+import com.composables.icons.lucide.Video
 import com.composables.icons.lucide.Hammer
 import com.composables.icons.lucide.Wrench
 import app.amber.agent.R
@@ -120,7 +122,8 @@ fun ModelModalityTag(model: Model) {
                 imageVector = when (modality) {
                     Modality.TEXT -> Lucide.Type
                     Modality.IMAGE -> Lucide.Images
-                    Modality.AUDIO -> Lucide.Type
+                    Modality.AUDIO -> Lucide.Music
+                    Modality.VIDEO -> Lucide.Video
                 },
                 contentDescription = null,
                 modifier = Modifier
@@ -138,7 +141,8 @@ fun ModelModalityTag(model: Model) {
                 imageVector = when (modality) {
                     Modality.TEXT -> Lucide.Type
                     Modality.IMAGE -> Lucide.Images
-                    Modality.AUDIO -> Lucide.Type
+                    Modality.AUDIO -> Lucide.Music
+                    Modality.VIDEO -> Lucide.Video
                 },
                 contentDescription = null,
                 modifier = Modifier

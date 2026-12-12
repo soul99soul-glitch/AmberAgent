@@ -362,19 +362,21 @@ internal class GeminiGenerateContentAdapter(
             }
         }
 
-        is UIMessagePart.Video -> part.encodeBase64(withPrefix = false).getOrNull()?.let { encoded ->
+        is UIMessagePart.Video -> {
+            val encoded = part.encodeBase64(withPrefix = false).getOrThrow()
             buildJsonObject {
                 put("inlineData", buildJsonObject {
-                    put("mimeType", part.mime.takeIf { it.startsWith("video/") } ?: "video/mp4")
+                    put("mimeType", part.mime.takeIf { it.startsWith("video/", ignoreCase = true) } ?: "video/mp4")
                     put("data", encoded)
                 })
             }
         }
 
-        is UIMessagePart.Audio -> part.encodeBase64(withPrefix = false).getOrNull()?.let { encoded ->
+        is UIMessagePart.Audio -> {
+            val encoded = part.encodeBase64(withPrefix = false).getOrThrow()
             buildJsonObject {
                 put("inlineData", buildJsonObject {
-                    put("mimeType", part.mime.takeIf { it.startsWith("audio/") } ?: "audio/mpeg")
+                    put("mimeType", part.mime.takeIf { it.startsWith("audio/", ignoreCase = true) } ?: "audio/mpeg")
                     put("data", encoded)
                 })
             }

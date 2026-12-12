@@ -33,11 +33,13 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import app.amber.agent.R
 import app.amber.ai.ui.UIMessagePart
+import app.amber.ai.util.localFileFromUrl
 import app.amber.core.utils.openUrl
 import app.amber.feature.ui.pages.chat.LocalChatTheme
 import coil3.compose.AsyncImage
 import com.composables.icons.lucide.Lucide
 import com.composables.icons.lucide.Play
+import com.composables.icons.lucide.VideoOff
 
 @Composable
 internal fun ChatVideoCard(part: UIMessagePart.Video) {
@@ -49,6 +51,39 @@ internal fun ChatVideoCard(video: ChatVideo, modifier: Modifier = Modifier) {
     val theme = LocalChatTheme.current
     val context = LocalContext.current
     val title = video.title ?: stringResource(R.string.video)
+    val localUnavailable = remember(video.url) {
+        video.url.startsWith("file:", ignoreCase = true) &&
+            localFileFromUrl(video.url)?.let { !it.exists() || !it.isFile } != false
+    }
+    if (localUnavailable) {
+        androidx.compose.material3.Surface(
+            modifier = modifier.widthIn(max = 320.dp),
+            shape = RoundedCornerShape(12.dp),
+            color = theme.surfaceEdge.copy(alpha = 0.6f),
+            contentColor = theme.inkSoft,
+        ) {
+            androidx.compose.foundation.layout.Row(
+                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Icon(
+                    imageVector = Lucide.VideoOff,
+                    contentDescription = null,
+                    tint = theme.inkSoft,
+                    modifier = Modifier.size(18.dp),
+                )
+                Text(
+                    text = stringResource(R.string.chat_media_video_unavailable),
+                    color = theme.inkSoft,
+                    style = MaterialTheme.typography.bodySmall,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+        return
+    }
     var playing by remember(video.url) { mutableStateOf(false) }
     var posterFailed by remember(video.url, video.posterUrl) { mutableStateOf(false) }
     Column(

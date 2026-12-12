@@ -152,7 +152,7 @@ object ModelRegistry {
 
     private val GEMINI_20_FLASH = defineModel {
         tokens("gemini", "2", "0", "flash")
-        visionInput()
+        fullMultimodalInput()
         toolAbility()
         contextWindow(1_000_000)
     }
@@ -160,14 +160,14 @@ object ModelRegistry {
     val GEMINI_2_5_FLASH = defineModel {
         tokens("gemini", "2", "5", "flash")
         notTokens("image")
-        audioVisionInput()
+        fullMultimodalInput()
         toolReasoningAbility()
         contextWindow(1_000_000)
     }
 
     val GEMINI_2_5_PRO = defineModel {
         tokens("gemini", "2", "5", "pro")
-        visionInput()
+        fullMultimodalInput()
         toolReasoningAbility()
         contextWindow(1_000_000)
     }
@@ -192,14 +192,14 @@ object ModelRegistry {
 
     val GEMINI_3_PRO = defineModel {
         tokens("gemini", "3", "pro")
-        visionInput()
+        fullMultimodalInput()
         toolReasoningAbility()
         contextWindow(1_000_000)
     }
 
     val GEMINI_3_FLASH = defineModel {
         tokens("gemini", "3", "flash")
-        visionInput()
+        fullMultimodalInput()
         toolReasoningAbility()
         contextWindow(1_000_000)
     }
@@ -207,21 +207,21 @@ object ModelRegistry {
     val GEMINI_3_1_PRO = defineModel {
         tokens("gemini", "3", "1", "pro")
         notTokens("image")
-        audioVisionInput()
+        fullMultimodalInput()
         toolReasoningAbility()
         contextWindow(1_048_576)
     }
 
     val GEMINI_3_1_PRO_PREVIEW = defineModel {
         tokens("gemini", "3", "1", "pro", "preview")
-        audioVisionInput()
+        fullMultimodalInput()
         toolReasoningAbility()
         contextWindow(1_048_576)
     }
 
     val GEMINI_3_1_PRO_PREVIEW_CUSTOMTOOLS = defineModel {
         tokens("gemini", "3", "1", "pro", "preview", "customtools")
-        audioVisionInput()
+        fullMultimodalInput()
         toolReasoningAbility()
         contextWindow(1_048_576)
     }
@@ -229,7 +229,7 @@ object ModelRegistry {
     val GEMINI_3_1_FLASH = defineModel {
         tokens("gemini", "3", "1", "flash")
         notTokens("image")
-        audioVisionInput()
+        fullMultimodalInput()
         toolReasoningAbility()
         contextWindow(1_048_576)
     }
@@ -244,7 +244,7 @@ object ModelRegistry {
     private val GEMINI_3_5 = defineModel {
         tokens("gemini", "3", "5")
         notTokens("image")
-        audioVisionInput()
+        fullMultimodalInput()
         toolReasoningAbility()
         contextWindow(1_048_576)
     }
@@ -252,7 +252,7 @@ object ModelRegistry {
     private val GEMINI_3_8 = defineModel {
         tokens("gemini", "3", "8")
         notTokens("image")
-        audioVisionInput()
+        fullMultimodalInput()
         toolReasoningAbility()
         contextWindow(1_048_576)
     }
@@ -262,28 +262,28 @@ object ModelRegistry {
         notTokens("image")
         notTokens("gemini", "2")
         notTokens("gemini", "3")
-        audioVisionInput()
+        fullMultimodalInput()
         toolReasoningAbility()
         contextWindow(1_048_576)
     }
 
     private val GEMINI_DECISION_1 = defineModel {
         tokens("gemini", "decision", "1")
-        audioVisionInput()
+        fullMultimodalInput()
         toolReasoningAbility()
         contextWindow(256_000)
     }
 
     val GEMINI_FLASH_LATEST = defineModel {
         exact("gemini-flash-latest")
-        visionInput()
+        fullMultimodalInput()
         toolReasoningAbility()
         contextWindow(1_000_000)
     }
 
     val GEMINI_PRO_LATEST = defineModel {
         exact("gemini-pro-latest")
-        visionInput()
+        fullMultimodalInput()
         toolReasoningAbility()
         contextWindow(1_000_000)
     }
@@ -1202,7 +1202,7 @@ object ModelRegistry {
         return if (modalities.isEmpty()) {
             listOf(Modality.TEXT)
         } else {
-            listOf(Modality.TEXT, Modality.IMAGE, Modality.AUDIO).filter { it in modalities }
+            listOf(Modality.TEXT, Modality.IMAGE, Modality.AUDIO, Modality.VIDEO).filter { it in modalities }
         }
     }
 
@@ -1212,6 +1212,10 @@ object ModelRegistry {
 
     private fun ModelDefinitionBuilder.audioVisionInput() {
         input(Modality.TEXT, Modality.IMAGE, Modality.AUDIO)
+    }
+
+    private fun ModelDefinitionBuilder.fullMultimodalInput() {
+        input(Modality.TEXT, Modality.IMAGE, Modality.AUDIO, Modality.VIDEO)
     }
 
     private fun ModelDefinitionBuilder.imageOutput() {

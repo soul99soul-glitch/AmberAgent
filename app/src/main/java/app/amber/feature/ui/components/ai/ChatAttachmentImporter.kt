@@ -1,6 +1,8 @@
 package app.amber.feature.ui.components.ai
 
 import android.content.Context
+import android.graphics.Bitmap
+import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.provider.OpenableColumns
 import androidx.core.net.toFile
@@ -9,8 +11,18 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 import app.amber.ai.ui.UIMessagePart
+import app.amber.ai.util.MAX_CLOUD_RELAY_MEDIA_BYTES
+import app.amber.ai.util.MAX_INLINE_MEDIA_BYTES
+import app.amber.ai.util.MEDIA_METADATA_DURATION_SECONDS
+import app.amber.ai.util.MEDIA_METADATA_FILE_NAME
+import app.amber.ai.util.MEDIA_METADATA_FILE_SIZE_BYTES
+import app.amber.ai.util.MEDIA_METADATA_THUMBNAIL_PATH
 import app.amber.core.ai.transformers.DocumentAsPromptTransformer
+import app.amber.core.ai.vision.ImageAttachmentValidator
 import app.amber.agent.R
 import app.amber.core.files.FilesManager
 import app.amber.feature.ui.hooks.ChatInputAttachmentImport
@@ -21,7 +33,76 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import java.io.File
+import java.util.Locale
 import kotlin.uuid.Uuid
+
+private val VIDEO_EXTENSIONS = setOf("mp4", "mov", "m4v", "webm", "mkv", "3gp", "3gpp", "mpeg", "mpg")
+private val AUDIO_EXTENSIONS = setOf("mp3", "wav", "wave", "m4a", "aac", "ogg", "oga", "opus", "flac", "weba")
+private val IMAGE_EXTENSIONS = setOf("jpg", "jpeg", "png", "webp", "gif", "heic", "heif", "avif", "bmp")
+
+internal fun resolveAttachmentKindFromMimeOrName(
+    mimeType: String?,
+    displayName: String? = null,
+    fallback: ChatInputAttachmentKind = ChatInputAttachmentKind.DOCUMENT,
+): ChatInputAttachmentKind {
+    val normalizedMime = mimeType?.lowercase(Locale.ROOT)?.substringBefore(';')?.trim().orEmpty()
+    when {
+        normalizedMime.startsWith("video/") -> return ChatInputAttachmentKind.VIDEO
+        normalizedMime.startsWith("audio/") || normalizedMime == "application/ogg" -> return ChatInputAttachmentKind.AUDIO
+        normalizedMime.startsWith("image/") -> return ChatInputAttachmentKind.IMAGE
+    }
+    val ext = displayName
+        ?.substringAfterLast('/', displayName)
+        ?.substringAfterLast('.', "")
+        ?.takeIf { it.isNotBlank() && it != displayName }
+        ?.lowercase(Locale.ROOT)
+    return when (ext) {
+        in VIDEO_EXTENSIONS -> ChatInputAttachmentKind.VIDEO
+        in AUDIO_EXTENSIONS -> ChatInputAttachmentKind.AUDIO
+        in IMAGE_EXTENSIONS -> ChatInputAttachmentKind.IMAGE
+        else -> fallback
+    }
+}
+
+internal fun resolveMediaMimeType(
+    mimeType: String?,
+    displayName: String?,
+    kind: ChatInputAttachmentKind,
+): String {
+    val normalized = mimeType?.lowercase(Locale.ROOT)?.substringBefore(';')?.trim().orEmpty()
+    when (kind) {
+        ChatInputAttachmentKind.VIDEO -> if (normalized.startsWith("video/") && normalized != "video/*") return normalized
+        ChatInputAttachmentKind.AUDIO -> if (normalized.startsWith("audio/") && normalized != "audio/*") return normalized
+        ChatInputAttachmentKind.IMAGE -> if (normalized.startsWith("image/") && normalized != "image/*") return normalized
+        ChatInputAttachmentKind.DOCUMENT -> if (normalized.isNotBlank()) return normalized
+    }
+    val ext = displayName
+        ?.substringAfterLast('/', displayName)
+        ?.substringAfterLast('.', "")
+        ?.takeIf { it.isNotBlank() && it != displayName }
+        ?.lowercase(Locale.ROOT)
+    return when (kind) {
+        ChatInputAttachmentKind.VIDEO -> when (ext) {
+            "mov" -> "video/quicktime"
+            "webm" -> "video/webm"
+            "mpeg", "mpg" -> "video/mpeg"
+            "3gp", "3gpp" -> "video/3gpp"
+            else -> "video/mp4"
+        }
+        ChatInputAttachmentKind.AUDIO -> when (ext) {
+            "wav", "wave" -> "audio/wav"
+            "m4a" -> "audio/m4a"
+            "aac" -> "audio/aac"
+            "ogg", "oga", "opus" -> "audio/ogg"
+            "flac" -> "audio/flac"
+            "webm", "weba" -> "audio/webm"
+            else -> "audio/mpeg"
+        }
+        ChatInputAttachmentKind.IMAGE -> if (normalized.isNotBlank()) normalized else "image/*"
+        ChatInputAttachmentKind.DOCUMENT -> if (normalized.isNotBlank()) normalized else "application/octet-stream"
+    }
+}
 
 private fun Uri.attachmentFallbackName(kind: ChatInputAttachmentKind): String = when (kind) {
     ChatInputAttachmentKind.IMAGE -> "image"
@@ -32,8 +113,8 @@ private fun Uri.attachmentFallbackName(kind: ChatInputAttachmentKind): String = 
 
 private fun attachmentMimeFallback(kind: ChatInputAttachmentKind): String = when (kind) {
     ChatInputAttachmentKind.IMAGE -> "image/*"
-    ChatInputAttachmentKind.VIDEO -> "video/*"
-    ChatInputAttachmentKind.AUDIO -> "audio/*"
+    ChatInputAttachmentKind.VIDEO -> "video/mp4"
+    ChatInputAttachmentKind.AUDIO -> "audio/mpeg"
     ChatInputAttachmentKind.DOCUMENT -> "application/octet-stream"
 }
 
@@ -42,13 +123,19 @@ private fun attachmentPart(
     kind: ChatInputAttachmentKind,
     displayName: String,
     mimeType: String,
+    metadata: JsonObject? = null,
 ): UIMessagePart = when (kind) {
     ChatInputAttachmentKind.IMAGE -> UIMessagePart.Image(uri.toString())
-    ChatInputAttachmentKind.VIDEO -> UIMessagePart.Video(uri.toString(), mime = mimeType)
+    ChatInputAttachmentKind.VIDEO -> UIMessagePart.Video(
+        url = uri.toString(),
+        mime = mimeType,
+        metadata = metadata,
+    )
     ChatInputAttachmentKind.AUDIO -> UIMessagePart.Audio(
         url = uri.toString(),
         fileName = displayName,
         mime = mimeType,
+        metadata = metadata,
     )
     ChatInputAttachmentKind.DOCUMENT -> UIMessagePart.Document(
         url = uri.toString(),
@@ -84,7 +171,97 @@ internal class ChatAttachmentImporter(
     private val scope: CoroutineScope,
     private val attachmentReadFailureMessage: String,
     private val showError: (String) -> Unit,
+    private val isCloudOrMacTarget: () -> Boolean = { false },
 ) {
+    private fun mediaSizeLimitBytes(): Long =
+        if (isCloudOrMacTarget()) MAX_CLOUD_RELAY_MEDIA_BYTES else MAX_INLINE_MEDIA_BYTES
+
+    private fun mediaSizeLimitErrorMessage(sizeBytes: Long): String {
+        val label = ImageAttachmentValidator.formatMegabytes(sizeBytes)
+        return if (isCloudOrMacTarget()) {
+            context.getString(R.string.media_attachment_error_cloud_limit, label)
+        } else {
+            context.getString(R.string.media_attachment_error_local_limit, label)
+        }
+    }
+
+    private fun extractMediaMetadata(
+        copiedFile: File,
+        kind: ChatInputAttachmentKind,
+        displayName: String,
+        sizeBytes: Long?,
+    ): JsonObject? {
+        if (kind != ChatInputAttachmentKind.VIDEO && kind != ChatInputAttachmentKind.AUDIO) return null
+        var durationSeconds: Double? = null
+        var width: Int? = null
+        var height: Int? = null
+        var thumbnailUri: String? = null
+
+        runCatching {
+            val retriever = MediaMetadataRetriever()
+            try {
+                retriever.setDataSource(copiedFile.absolutePath)
+                retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
+                    ?.toLongOrNull()
+                    ?.takeIf { it > 0L }
+                    ?.let { durationSeconds = it / 1000.0 }
+                if (kind == ChatInputAttachmentKind.VIDEO) {
+                    width = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toIntOrNull()
+                    height = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull()
+                    val rotation = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)?.toIntOrNull() ?: 0
+                    if (rotation == 90 || rotation == 270) {
+                        val tmp = width
+                        width = height
+                        height = tmp
+                    }
+                    val frame = retriever.getFrameAtTime(0L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                    if (frame != null) {
+                        try {
+                            val thumbDir = File(context.cacheDir, "video_thumbs").apply { mkdirs() }
+                            val thumbFile = File(thumbDir, "${copiedFile.nameWithoutExtension}.jpg")
+                            val scaled = scaleThumbnailIfNeeded(frame, maxEdge = 480)
+                            try {
+                                thumbFile.outputStream().use { out ->
+                                    scaled.compress(Bitmap.CompressFormat.JPEG, 78, out)
+                                }
+                                thumbnailUri = thumbFile.toUri().toString()
+                            } finally {
+                                if (scaled !== frame) scaled.recycle()
+                            }
+                        } finally {
+                            frame.recycle()
+                        }
+                    }
+                }
+            } finally {
+                runCatching { retriever.release() }
+            }
+        }
+
+        return buildJsonObject {
+            if (displayName.isNotBlank()) put(MEDIA_METADATA_FILE_NAME, displayName)
+            if (sizeBytes != null && sizeBytes > 0L) put(MEDIA_METADATA_FILE_SIZE_BYTES, sizeBytes)
+            durationSeconds?.let { put(MEDIA_METADATA_DURATION_SECONDS, it) }
+            thumbnailUri?.let { put(MEDIA_METADATA_THUMBNAIL_PATH, it) }
+            width?.takeIf { it > 0 }?.let { put("app.amber.media.width", it) }
+            height?.takeIf { it > 0 }?.let { put("app.amber.media.height", it) }
+        }
+    }
+
+    private fun scaleThumbnailIfNeeded(source: Bitmap, maxEdge: Int): Bitmap {
+        val w = source.width
+        val h = source.height
+        val longest = maxOf(w, h)
+        if (longest <= maxEdge || w <= 0 || h <= 0) return source
+        val scale = maxEdge.toFloat() / longest.toFloat()
+        return Bitmap.createScaledBitmap(
+            source,
+            (w * scale).toInt().coerceAtLeast(1),
+            (h * scale).toInt().coerceAtLeast(1),
+            true,
+        )
+    }
+
     private suspend fun sourceSizeBytes(uri: Uri): Long? = withContext(Dispatchers.IO) {
         if (uri.scheme == "file") {
             return@withContext runCatching { uri.toFile() }
@@ -117,6 +294,7 @@ internal class ChatAttachmentImporter(
         displayName: String? = null,
         mimeType: String? = null,
         existingImport: ChatInputAttachmentImport? = null,
+        autoRouteKind: Boolean = false,
         onComplete: () -> Unit = {},
     ): Job {
         return scope.launch {
@@ -143,22 +321,42 @@ internal class ChatAttachmentImporter(
             }
 
             try {
-                val resolvedName = displayName ?: withContext(Dispatchers.IO) {
+                val rawName = displayName ?: withContext(Dispatchers.IO) {
                     filesManager.getFileNameFromUri(sourceUri)
                         ?: sourceUri.lastPathSegment
-                        ?: sourceUri.attachmentFallbackName(kind)
                 }
-                val resolvedMime = mimeType ?: withContext(Dispatchers.IO) {
+                val rawMime = mimeType ?: withContext(Dispatchers.IO) {
                     filesManager.getFileMimeType(sourceUri)
-                        ?: attachmentMimeFallback(kind)
                 }
+                val effectiveKind = if (autoRouteKind && existingImport == null) {
+                    resolveAttachmentKindFromMimeOrName(rawMime, rawName, fallback = kind)
+                } else {
+                    existingImport?.kind ?: kind
+                }
+                val resolvedName = rawName?.takeIf { it.isNotBlank() } ?: sourceUri.attachmentFallbackName(effectiveKind)
+                val resolvedMime = resolveMediaMimeType(rawMime, resolvedName, effectiveKind)
                 val sourceSize = existingImport?.sizeBytes ?: sourceSizeBytes(sourceUri)
+
+                // Pre-copy size gate via OpenableColumns.SIZE to prevent reading oversized media into memory/storage.
+                if (effectiveKind == ChatInputAttachmentKind.VIDEO || effectiveKind == ChatInputAttachmentKind.AUDIO) {
+                    val limitBytes = mediaSizeLimitBytes()
+                    if (sourceSize != null && sourceSize > limitBytes) {
+                        val errorMsg = mediaSizeLimitErrorMessage(sourceSize)
+                        if (existingImport != null) {
+                            import = existingImport
+                            markFailed(errorMsg, sourceSize)
+                        }
+                        showError(errorMsg)
+                        return@launch
+                    }
+                }
+
                 import = existingImport ?: state.beginAttachmentImport(
                     conversationId = ownerConversationId,
                     sourceUri = sourceUri,
                     displayName = resolvedName,
                     mimeType = resolvedMime,
-                    kind = kind,
+                    kind = effectiveKind,
                     sizeBytes = sourceSize,
                 )
                 if (import == null) return@launch
@@ -181,11 +379,41 @@ internal class ChatAttachmentImporter(
                     return@launch
                 }
 
+                val copiedFile = withContext(Dispatchers.IO) {
+                    runCatching { copiedUri!!.toFile().takeIf { it.isFile } }.getOrNull()
+                }
+                val copiedSizeBytes = copiedFile?.length()
+
+                if (effectiveKind == ChatInputAttachmentKind.VIDEO || effectiveKind == ChatInputAttachmentKind.AUDIO) {
+                    val limitBytes = mediaSizeLimitBytes()
+                    if (copiedSizeBytes != null && copiedSizeBytes > limitBytes) {
+                        deleteCopiedFile()
+                        state.removeAttachmentImport(import!!.id)
+                        showError(mediaSizeLimitErrorMessage(copiedSizeBytes))
+                        return@launch
+                    }
+                }
+
+                val mediaMetadata = if (copiedFile != null) {
+                    withContext(Dispatchers.IO) {
+                        extractMediaMetadata(
+                            copiedFile = copiedFile,
+                            kind = effectiveKind,
+                            displayName = import!!.displayName,
+                            sizeBytes = copiedSizeBytes ?: sourceSize,
+                        )
+                    }
+                } else {
+                    null
+                }
+                currentCoroutineContext().ensureActive()
+
                 val part = attachmentPart(
                     uri = copiedUri!!,
-                    kind = kind,
+                    kind = effectiveKind,
                     displayName = import!!.displayName,
                     mimeType = import!!.mimeType,
+                    metadata = mediaMetadata,
                 )
                 val documentReadReport = if (part is UIMessagePart.Document) {
                     try {
@@ -204,9 +432,7 @@ internal class ChatAttachmentImporter(
                     conversationId = ownerConversationId,
                     importId = import!!.id,
                     part = part,
-                    sizeBytes = withContext(Dispatchers.IO) {
-                        runCatching { copiedUri!!.toFile().takeIf { it.isFile }?.length() }.getOrNull()
-                    },
+                    sizeBytes = copiedSizeBytes,
                     textWasTruncated = documentReadReport?.let(::attachmentWasTruncated) == true,
                     readWarning = documentReadReport?.let {
                         attachmentReadWarning(it, attachmentReadFailureMessage)

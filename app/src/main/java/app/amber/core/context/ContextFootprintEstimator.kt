@@ -2,7 +2,10 @@ package app.amber.core.context
 
 import app.amber.ai.ui.UIMessage
 import app.amber.ai.ui.UIMessagePart
+import app.amber.ai.util.mediaDurationSeconds
+import app.amber.ai.util.mediaFileSizeBytes
 import app.amber.core.model.Conversation
+import kotlin.math.ceil
 import kotlin.uuid.Uuid
 
 /**
@@ -176,6 +179,32 @@ object ContextFootprintEstimator {
     private fun estimateMessageWeightedChars(message: UIMessage): Int =
         message.role.name.length + message.parts.sumOf { it.inputFootprintChars() }
 
+    internal fun estimateVideoTokens(part: UIMessagePart.Video): Int {
+        val duration = part.mediaDurationSeconds()
+        if (duration != null && duration > 0.0) {
+            return (ceil(duration).toLong() * 260L).coerceIn(1_200L, 32_000L).toInt()
+        }
+        val sizeBytes = part.mediaFileSizeBytes()
+        return if (sizeBytes != null && sizeBytes > 0L) {
+            maxOf(2_400L, sizeBytes / 2_048L).coerceIn(2_400L, 32_000L).toInt()
+        } else {
+            2_400
+        }
+    }
+
+    internal fun estimateAudioTokens(part: UIMessagePart.Audio): Int {
+        val duration = part.mediaDurationSeconds()
+        if (duration != null && duration > 0.0) {
+            return (ceil(duration).toLong() * 32L).coerceIn(400L, 16_000L).toInt()
+        }
+        val sizeBytes = part.mediaFileSizeBytes()
+        return if (sizeBytes != null && sizeBytes > 0L) {
+            maxOf(1_125L, sizeBytes / 4_096L).coerceIn(1_125L, 16_000L).toInt()
+        } else {
+            1_125
+        }
+    }
+
     private fun UIMessagePart.inputFootprintChars(): Int = when (this) {
         is UIMessagePart.Text -> text.weightedTokenChars()
         is UIMessagePart.Reasoning -> reasoning.weightedTokenChars()
@@ -192,8 +221,8 @@ object ContextFootprintEstimator {
         // 4500 weighted-chars ÷ 4 = 1125 token estimate — mid-range. ASCII-
         // equivalent so we don't double-count CJK weight.
         is UIMessagePart.Image -> 4_500
-        is UIMessagePart.Video -> 4_500
-        is UIMessagePart.Audio -> 4_500
+        is UIMessagePart.Video -> estimateVideoTokens(this) * 4
+        is UIMessagePart.Audio -> estimateAudioTokens(this) * 4
         is UIMessagePart.Document -> fileName.weightedTokenChars() + 80
         is UIMessagePart.MiniApp -> title.weightedTokenChars() + description.weightedTokenChars() + 120
         is UIMessagePart.CrossDeviceCard -> toModelContextSummary().weightedTokenChars() + 120
@@ -222,8 +251,8 @@ object ContextFootprintEstimator {
             acc
         }
         is UIMessagePart.Image -> 6_000L + url.length
-        is UIMessagePart.Video -> 7_000L + url.length
-        is UIMessagePart.Audio -> 8_000L + url.length + fileName.length
+        is UIMessagePart.Video -> 7_000L + url.length * 31L + (mediaDurationSeconds()?.toBits() ?: 0L) + (mediaFileSizeBytes() ?: 0L)
+        is UIMessagePart.Audio -> 8_000L + url.length * 31L + fileName.length + (mediaDurationSeconds()?.toBits() ?: 0L) + (mediaFileSizeBytes() ?: 0L)
         is UIMessagePart.Document -> 9_000L + fileName.length + url.length
         is UIMessagePart.MiniApp -> 9_500L + appId.length + title.length + version
         is UIMessagePart.CrossDeviceCard -> 9_800L + cardId.hashCode() + status.hashCode() + payload.toString().length

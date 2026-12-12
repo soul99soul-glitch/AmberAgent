@@ -98,6 +98,7 @@ import com.composables.icons.lucide.X
 import com.composables.icons.lucide.Camera
 import com.composables.icons.lucide.Files
 import com.composables.icons.lucide.Image
+import com.composables.icons.lucide.Music
 import app.amber.agent.R
 import app.amber.feature.runtime.SandboxActivityUiState
 import app.amber.core.ai.vision.ImageAttachmentStrings
@@ -188,6 +189,7 @@ internal fun ChatInput(
     onLongSendClick: suspend (PendingUserMessageMode, List<UIMessagePart>, Uuid?, ChatReplyDraft?) -> Boolean,
     onCompactContext: () -> Unit = {},
     onStartVoiceCall: (() -> Unit)? = null,
+    isCloudOrMacTarget: Boolean = false,
     applyBottomNavigationInsets: Boolean = true,
 ) {
     val toaster = LocalToaster.current
@@ -229,6 +231,7 @@ internal fun ChatInput(
     val latestModelPickerOpen by rememberUpdatedState(modelPickerOpen)
     val latestModelPickerTransitioning by rememberUpdatedState(modelPickerTransitioning)
     val latestShowUsageSheet by rememberUpdatedState(showUsageSheet)
+    val latestIsCloudOrMacTarget by rememberUpdatedState(isCloudOrMacTarget)
 
     LaunchedEffect(modeOverlayOpen, modelPickerOpen, modelPickerTransitioning) {
         if (modeOverlayOpen || modelPickerOpen || modelPickerTransitioning) {
@@ -302,6 +305,7 @@ internal fun ChatInput(
                             settings = settings,
                             providerCatalog = providerCatalog,
                             strings = attachmentStrings,
+                            isCloudOrMacTarget = latestIsCloudOrMacTarget,
                         )
                     }
                     if (blockingIssue != null) {
@@ -377,6 +381,7 @@ internal fun ChatInput(
             scope = scope,
             attachmentReadFailureMessage = attachmentReadFailureMessage,
             showError = { toaster.show(it, type = ToastType.Error) },
+            isCloudOrMacTarget = { latestIsCloudOrMacTarget },
         )
     }
     val attachmentLaunchers = rememberChatAttachmentLaunchers(
@@ -545,6 +550,7 @@ internal fun ChatInput(
                                 InlineAttachmentActions(
                                     onTakePic = attachmentLaunchers.takePicture,
                                     onPickImage = attachmentLaunchers.pickImages,
+                                    onPickAudio = attachmentLaunchers.pickAudio,
                                     onPickFile = attachmentLaunchers.pickFiles,
                                     modifier = Modifier.padding(end = 4.dp),
                                 )
@@ -621,6 +627,7 @@ internal fun ChatInput(
                 if (state.messageContent.isNotEmpty() || state.attachmentImports.isNotEmpty()) {
                     MediaFileInputRow(
                         state = state,
+                        isCloudOrMacTarget = isCloudOrMacTarget,
                         onRetryAttachment = { importer.retryAttachmentImport(conversationId, it) },
                     )
                 }
@@ -945,6 +952,7 @@ internal fun ChatComposerModelButton(
 private fun InlineAttachmentActions(
     onTakePic: () -> Unit,
     onPickImage: () -> Unit,
+    onPickAudio: () -> Unit,
     onPickFile: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -972,6 +980,11 @@ private fun InlineAttachmentActions(
             icon = Lucide.Image,
             contentDescription = stringResource(R.string.photo),
             onClick = onPickImage,
+        )
+        InlineAttachmentIcon(
+            icon = Lucide.Music,
+            contentDescription = stringResource(R.string.audio),
+            onClick = onPickAudio,
         )
         InlineAttachmentIcon(
             icon = Lucide.Files,

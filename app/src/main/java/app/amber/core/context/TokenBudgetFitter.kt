@@ -7,6 +7,7 @@ import app.amber.ai.provider.Model
 import app.amber.ai.provider.ProviderSetting
 import app.amber.ai.ui.UIMessage
 import app.amber.ai.ui.UIMessagePart
+import app.amber.ai.util.earlierTurnMediaPlaceholder
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -89,8 +90,9 @@ object TokenBudgetFitter {
     ): TokenFitResult {
         val budget = hardBudgetTokens(model, maxTokens)
         val toolSchemaTokens = estimateToolSchemaTokens(tools, json)
-        val classified = classifyMessages(messages, currentUserId)
-        val estimatedBefore = estimateTokens(messages, provider) + toolSchemaTokens
+        val mediaPrunedMessages = degradeEarlierTurnMedia(messages, currentUserId, keepPreviousTurnCount = 1)
+        val classified = classifyMessages(mediaPrunedMessages, currentUserId)
+        val estimatedBefore = estimateTokens(mediaPrunedMessages, provider) + toolSchemaTokens
 
         if (estimatedBefore <= budget) {
             val receipt = TokenFitReceipt(
@@ -107,13 +109,39 @@ object TokenBudgetFitter {
                 promptOverheadTokens = promptOverheadTokens,
             )
             record(receipt)
-            return TokenFitResult(messages = messages, tools = tools, receipt = receipt)
+            return TokenFitResult(messages = mediaPrunedMessages, tools = tools, receipt = receipt)
         }
 
         var remaining = classified.toMutableList()
         var total = estimatedBefore
         val trimmed = mutableListOf<TrimmedSegment>()
         val trimmedMessageIds = mutableListOf<String>()
+
+        // Before dropping whole historical turns, degrade any remaining historical Video/Audio
+        // payloads (e.g. the recent-1 turn) into compact text placeholders.
+        var mediaDegradedCount = 0
+        var mediaSavedTokens = 0
+        for (i in remaining.indices) {
+            val (msg, provenance) = remaining[i]
+            if (provenance != TokenFitProvenance.HISTORY) continue
+            if (msg.parts.none { it is UIMessagePart.Video || it is UIMessagePart.Audio }) continue
+            val beforeMsgTokens = estimateTokens(listOf(msg), provider)
+            val degradedMsg = msg.degradeMediaPartsToEarlierPlaceholder()
+            val afterMsgTokens = estimateTokens(listOf(degradedMsg), provider)
+            remaining[i] = degradedMsg to provenance
+            mediaDegradedCount++
+            mediaSavedTokens += (beforeMsgTokens - afterMsgTokens).coerceAtLeast(0)
+        }
+        if (mediaDegradedCount > 0) {
+            total = estimateTokens(remaining.map { it.first }, provider) + toolSchemaTokens
+            if (mediaSavedTokens > 0) {
+                trimmed += TrimmedSegment(
+                    provenance = TokenFitProvenance.HISTORY,
+                    count = mediaDegradedCount,
+                    savedTokens = mediaSavedTokens,
+                )
+            }
+        }
         // Strict trim order: old history first, steer/mailbox last (they were
         // added to the request last, so they are the last to be cut).
         for (provenance in listOf(TokenFitProvenance.HISTORY, TokenFitProvenance.STEER)) {
@@ -206,18 +234,65 @@ object TokenBudgetFitter {
      */
     fun estimateTokens(messages: List<UIMessage>, provider: ProviderSetting? = null): Int {
         val base = ContextFootprintEstimator.estimateMessages(messages)
-        val multimodalCount = messages.sumOf { message ->
-            message.parts.count { part ->
-                part is UIMessagePart.Image || part is UIMessagePart.Video || part is UIMessagePart.Audio
-            }
+        val imageCount = messages.sumOf { message ->
+            message.parts.count { part -> part is UIMessagePart.Image }
         }
-        if (multimodalCount == 0) return base
+        if (imageCount == 0) return base
         val perPartWeighted = when (provider) {
             is ProviderSetting.Claude -> CLAUDE_IMAGE_WEIGHTED_CHARS
             else -> TILE_VISION_IMAGE_WEIGHTED_CHARS
         }
-        val deltaTokens = multimodalCount * ((perPartWeighted - BASE_MULTIMODAL_WEIGHTED_CHARS) / 4)
+        val deltaTokens = imageCount * ((perPartWeighted - BASE_MULTIMODAL_WEIGHTED_CHARS) / 4)
         return (base + deltaTokens).coerceAtLeast(messages.size * 4)
+    }
+
+    /**
+     * Keeps raw Video/Audio parts only on the active latest user turn plus up to
+     * [keepPreviousTurnCount] immediately preceding user turns; older turns are
+     * degraded to compact text placeholders on the outbound copy only.
+     */
+    internal fun degradeEarlierTurnMedia(
+        messages: List<UIMessage>,
+        currentUserId: Uuid? = null,
+        keepPreviousTurnCount: Int = 1,
+    ): List<UIMessage> {
+        if (messages.none { msg -> msg.parts.any { it is UIMessagePart.Video || it is UIMessagePart.Audio } }) {
+            return messages
+        }
+        val userIndices = messages.indices.filter { messages[it].role == MessageRole.USER }
+        if (userIndices.isEmpty()) return messages
+
+        val activeTurnStart = currentUserId
+            ?.let { id -> messages.indexOfFirst { it.id == id }.takeIf { it >= 0 } }
+            ?: userIndices.last()
+
+        val priorUserIndices = userIndices.filter { it < activeTurnStart }
+        val keptPriorUserIndices = if (keepPreviousTurnCount > 0) {
+            priorUserIndices.takeLast(keepPreviousTurnCount).toSet()
+        } else {
+            emptySet()
+        }
+
+        return messages.mapIndexed { index, message ->
+            if (index >= activeTurnStart || index in keptPriorUserIndices) {
+                message
+            } else {
+                message.degradeMediaPartsToEarlierPlaceholder()
+            }
+        }
+    }
+
+    private fun UIMessage.degradeMediaPartsToEarlierPlaceholder(): UIMessage {
+        if (parts.none { it is UIMessagePart.Video || it is UIMessagePart.Audio }) return this
+        return copy(
+            parts = parts.map { part ->
+                when (part) {
+                    is UIMessagePart.Video -> UIMessagePart.Text(part.earlierTurnMediaPlaceholder())
+                    is UIMessagePart.Audio -> UIMessagePart.Text(part.earlierTurnMediaPlaceholder())
+                    else -> part
+                }
+            }
+        )
     }
 
     /** Tool schema footprint (name + description + serialized parameters JSON). */
