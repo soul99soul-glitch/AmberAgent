@@ -168,10 +168,11 @@ internal class GeminiTranscribeSpeechRecognizer(
     private val isPushToTalkMode: () -> Boolean,
     private val isHeadworn: () -> Boolean = { false },
     private val onPartialResult: (String) -> Unit,
-    private val onFinalResult: (String) -> Unit,
+    private val onFinalResult: (CascadedTranscript) -> Unit,
     private val onAudioLevelChanged: (Float) -> Unit,
     private val onFallbackToSystemRequested: (String) -> Unit,
     private val onBargeInTriggered: () -> Unit = {},
+    private val onPttCommitChanged: (Boolean) -> Unit = {},
     private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate),
     private val nowMillis: () -> Long = { System.nanoTime() / 1_000_000L },
     private val reconnectBackoffMs: List<Long> = GeminiTranscribeProtocol.RECONNECT_BACKOFF_MS,
@@ -213,6 +214,11 @@ internal class GeminiTranscribeSpeechRecognizer(
     private var currentInterim = ""
     private var awaitingServerFinal = false
     private var pendingPttCommit = false
+        set(value) {
+            if (field == value) return
+            field = value
+            onPttCommitChanged(value)
+        }
 
     private val handshakePreRoll = ByteRingBuffer(GeminiTranscribeProtocol.PRE_ROLL_HANDSHAKE_MAX_BYTES)
     private val bargeInPreRoll = ByteRingBuffer(GeminiTranscribeProtocol.BARGE_IN_PRE_ROLL_BYTES)
@@ -267,10 +273,9 @@ internal class GeminiTranscribeSpeechRecognizer(
 
     override fun resumeListening() {
         scope.launch {
-            if (stopped || !started || fallbackTriggered) return@launch
+            if (stopped || !started || fallbackTriggered || pendingPttCommit) return@launch
             val wasPaused = paused
             paused = false
-            pendingPttCommit = false
             awaitingServerFinal = false
             if (wasPaused) {
                 resetUtteranceState()
@@ -281,7 +286,7 @@ internal class GeminiTranscribeSpeechRecognizer(
 
     override fun commitNow() {
         scope.launch {
-            if (stopped || !started || fallbackTriggered) return@launch
+            if (stopped || !started || fallbackTriggered || pendingPttCommit) return@launch
             paused = true
             onAudioLevelChanged(0f)
             silenceEndpointJob?.cancel()
@@ -297,7 +302,7 @@ internal class GeminiTranscribeSpeechRecognizer(
             serverFinalFallbackJob = scope.launch {
                 delay(serverFinalFallbackTimeoutMs)
                 if (!stopped && token == utteranceToken && committedToken != token && pendingPttCommit) {
-                    commitUtterance(token, emitEmptyForPtt = true)
+                    commitUtterance(token, emitEmptyForPtt = true, fallback = true)
                 }
             }
         }
@@ -341,6 +346,7 @@ internal class GeminiTranscribeSpeechRecognizer(
 
     private fun teardownInternal() {
         started = false
+        pendingPttCommit = false
         paused = true
         agentSpeaking = false
         allowAutoBargeIn = false
@@ -700,11 +706,11 @@ internal class GeminiTranscribeSpeechRecognizer(
                 serverFinalFallbackJob = scope.launch {
                     delay(serverFinalFallbackTimeoutMs)
                     if (!stopped && token == utteranceToken && committedToken != token && awaitingServerFinal) {
-                        commitUtterance(token, emitEmptyForPtt = false)
+                        commitUtterance(token, emitEmptyForPtt = false, fallback = true)
                     }
                 }
             } else {
-                commitUtterance(token, emitEmptyForPtt = false)
+                commitUtterance(token, emitEmptyForPtt = false, fallback = true)
             }
         }
     }
@@ -721,14 +727,15 @@ internal class GeminiTranscribeSpeechRecognizer(
         }
     }
 
-    private fun commitUtterance(expectedToken: Long, emitEmptyForPtt: Boolean) {
+    private fun commitUtterance(expectedToken: Long, emitEmptyForPtt: Boolean, fallback: Boolean = false) {
         if (stopped || expectedToken != utteranceToken || committedToken == expectedToken) return
         committedToken = expectedToken
         val finalText = GeminiTranscribeProtocol.joinTranscriptParts(accumulatedFinal, currentInterim)
+        val isFinal = !fallback && currentInterim.isBlank() && accumulatedFinal.isNotBlank()
         if (pendingPttCommit) handshakePreRoll.clear()
         resetUtteranceState()
         if (finalText.isNotEmpty() || emitEmptyForPtt) {
-            onFinalResult(finalText)
+            onFinalResult(CascadedTranscript(finalText, isFinal))
         }
         if (rolloverPending) {
             maybePerformSilentRollover()

@@ -2,6 +2,10 @@ package app.amber.core.service
 
 import app.amber.core.automation.mainChatScreenProjection
 import android.content.ContextWrapper
+import app.amber.agent.data.db.dao.ConversationCompactDAO
+import app.amber.agent.data.db.dao.MessageNodeDAO
+import app.amber.core.context.ConversationContextRepository
+import app.amber.core.model.MessageNode
 import app.amber.agent.data.db.fts.MessageFtsManager
 import app.amber.ai.core.MessageRole
 import app.amber.ai.provider.Model
@@ -98,6 +102,56 @@ class LocalAsyncTaskCoordinatorTest : DurableRuntimeTestBase() {
     fun closeFixtures() {
         fixtures.forEach { it.close() }
         Dispatchers.resetMain()
+    }
+
+    @Test
+    fun `production sends before and during a delete stay durable without resurrecting its source`() = runBlocking {
+        withTimeout(15_000) {
+            val compactStarted = CompletableDeferred<Unit>()
+            val resumeCompact = CompletableDeferred<Unit>()
+            val writing = CompletableDeferred<Unit>()
+            val finishWrite = CompletableDeferred<Unit>()
+            val compacts = database.conversationCompactDao()
+            val nodes = database.messageNodeDao()
+            val fixture = createFixture(
+                compactDao = object : ConversationCompactDAO by compacts {
+                    override suspend fun deleteByConversation(conversationId: String) {
+                        compactStarted.complete(Unit)
+                        resumeCompact.await()
+                        compacts.deleteByConversation(conversationId)
+                    }
+                },
+                nodeDao = object : MessageNodeDAO by nodes {
+                    override suspend fun deleteByConversation(conversationId: String) {
+                        writing.complete(Unit)
+                        finishWrite.await()
+                        nodes.deleteByConversation(conversationId)
+                    }
+                },
+            )
+            val id = Uuid.random()
+            val old = UIMessage.user("delete me")
+            fixture.repo.insertConversation(Conversation.ofId(id).copy(messageNodes = listOf(MessageNode.of(old))))
+            fixture.store.ensureInitialized(id)
+            val deletion = async { fixture.editor.deleteMessage(id, old.id) }
+            compactStarted.await()
+            fun submit(text: String): List<Job> {
+                val parent = fixture.scope.coroutineContext[Job]!!
+                val before = parent.children.toSet()
+                assertTrue(fixture.coordinator.submitMessage(id, listOf(UIMessagePart.Text(text)), answer = false))
+                return parent.children.filterNot { it in before }.toList()
+            }
+            submit("before").forEach { it.join() }
+            resumeCompact.complete(Unit)
+            writing.await()
+            val pending = submit("during")
+            finishWrite.complete(Unit)
+            deletion.await()
+            pending.forEach { it.join() }
+            val expected = listOf("before", "during").map { listOf(UIMessagePart.Text(it)) }
+            assertEquals(expected, fixture.store.getConversationFlow(id).value.currentMessages.map { it.parts })
+            assertEquals(expected, fixture.repo.getConversationById(id)!!.currentMessages.map { it.parts })
+        }
     }
 
     @Test
@@ -1080,6 +1134,8 @@ class LocalAsyncTaskCoordinatorTest : DurableRuntimeTestBase() {
         recoveryFile: File = File(directory.newFolder(), "recovery.json"),
         sharedStore: ConversationStore? = null,
         sharedRepo: ConversationRepository? = null,
+        compactDao: ConversationCompactDAO = database.conversationCompactDao(),
+        nodeDao: MessageNodeDAO = database.messageNodeDao(),
         livingStatusGenerator: PersonaLivingStatusGenerator = PersonaLivingStatusGenerator(),
         maxRetainedTerminalTasks: Int = DEFAULT_MAX_RETAINED_TERMINAL_TASKS,
     ): AsyncFixture {
@@ -1089,7 +1145,7 @@ class LocalAsyncTaskCoordinatorTest : DurableRuntimeTestBase() {
         val files = FilesManager(fileContext, FilesRepository(database.managedFileDao()), scope)
         val repo = sharedRepo ?: ConversationRepository(
             database.conversationDao(),
-            database.messageNodeDao(),
+            nodeDao,
             database.messageStatsDao(),
             database.favoriteDao(),
             database,
@@ -1152,7 +1208,11 @@ class LocalAsyncTaskCoordinatorTest : DurableRuntimeTestBase() {
             maxRetainedTerminalTasks = maxRetainedTerminalTasks,
         )
         runner.coordinator = coordinator
-        return AsyncFixture(coordinator, store, repo, scope, runner, presenter, queue).also(fixtures::add)
+        val editor = ConversationEditor(
+            fileContext, store, ConversationContextRepository(compactDao, database.conversationContextEventDao(), repo),
+            UserInputPreprocessor(settings), files,
+        )
+        return AsyncFixture(coordinator, store, repo, scope, runner, presenter, queue, editor).also(fixtures::add)
     }
 
     private class AsyncFixture(
@@ -1163,6 +1223,7 @@ class LocalAsyncTaskCoordinatorTest : DurableRuntimeTestBase() {
         val runner: ScriptedTurnRunner,
         val presenter: ChatRunPresenter,
         val queue: PendingMessageQueue,
+        val editor: ConversationEditor,
     ) {
         fun close() {
             presenter.cleanup()

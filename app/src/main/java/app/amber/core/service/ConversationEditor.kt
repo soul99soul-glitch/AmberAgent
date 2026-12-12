@@ -9,6 +9,8 @@ import app.amber.ai.ui.MessageReplyTo
 import app.amber.ai.ui.UIMessage
 import app.amber.ai.ui.UIMessagePart
 import app.amber.ai.ui.isEmptyInputMessage
+import app.amber.core.automation.localImageFile
+import app.amber.core.automation.processCaptureFile
 import app.amber.core.context.ConversationContextRepository
 import app.amber.core.files.FilesManager
 import app.amber.core.model.Conversation
@@ -19,6 +21,7 @@ import kotlin.coroutines.coroutineContext
 import kotlin.uuid.Uuid
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.sync.withLock
 
 /** User edits and forks, with conversation persistence delegated to its single owner. */
 class ConversationEditor(
@@ -33,7 +36,7 @@ class ConversationEditor(
         conversationId: Uuid,
         messageId: Uuid,
         parts: List<UIMessagePart>,
-    ): Boolean = withCapturedRestoreWriteContext restore@{
+    ): Boolean = withMessageEdit(conversationId) restore@{
         if (parts.isEmptyInputMessage()) return@restore false
         val processedParts = userInputPreprocessor.process(parts)
         val conflictReason = blockedReason(
@@ -52,7 +55,7 @@ class ConversationEditor(
         val updatedConversation = currentConversation.withEditedUserVariant(messageId, processedParts)
         if (updatedConversation === currentConversation) return@restore false
         contextRepository.invalidateCompacts(conversationId, "message_edited")
-        conversationStore.saveConversation(conversationId, updatedConversation)
+        conversationStore.saveMessageEdit(currentConversation, updatedConversation)
         true
     }
 
@@ -90,7 +93,7 @@ class ConversationEditor(
                 id = forkedId,
                 assistantId = currentConversation.assistantId,
                 messageNodes = copiedNodes,
-            ).also { conversationStore.saveConversation(it.id, it) }
+            ).also { check(conversationStore.saveConversation(it.id, it)) { "分支未保存" } }
         } catch (error: Exception) {
             withContext(NonCancellable) {
                 // A cancelled save may already have committed. Only reclaim an
@@ -116,7 +119,7 @@ class ConversationEditor(
         nodeId: Uuid,
         selectIndex: Int
     ) {
-        withCapturedRestoreWriteContext restore@{
+        withMessageEdit(conversationId) restore@{
             val session = conversationStore.session(conversationId)
             // Minor-1: 生成中切换 user variant 与生成写竞争（saveConversation 可能
             // 覆盖流式写入的下游分支）。与 editMessage 的权威守卫一致：明确提示并
@@ -138,7 +141,7 @@ class ConversationEditor(
             if (updatedConversation === currentConversation) return@restore
 
             contextRepository.invalidateCompacts(conversationId, "message_branch_changed")
-            conversationStore.saveConversation(conversationId, updatedConversation)
+            conversationStore.saveMessageEdit(currentConversation, updatedConversation)
         }
     }
 
@@ -147,7 +150,7 @@ class ConversationEditor(
         messageId: Uuid,
         failIfMissing: Boolean = true,
     ) {
-        withCapturedRestoreWriteContext restore@{
+        withMessageEdit(conversationId) restore@{
             val currentConversation = conversationStore.ensureFullConversationLoaded(conversationId)
             val updatedConversation = buildConversationAfterMessageDelete(currentConversation, messageId)
 
@@ -159,8 +162,8 @@ class ConversationEditor(
             }
 
             contextRepository.invalidateCompacts(conversationId, "message_deleted")
-            conversationStore.saveConversation(conversationId, updatedConversation)
-            val retainedFiles = updatedConversation.files.toHashSet()
+            conversationStore.saveMessageEdit(currentConversation, updatedConversation)
+            val retainedFiles = conversationStore.getConversationFlow(conversationId).value.files.toHashSet()
             withEditorWrite {
                 filesManager.deleteChatImageFiles(
                     conversationId,
@@ -241,7 +244,11 @@ class ConversationEditor(
 
     private suspend fun UIMessagePart.copyWithForkedFileUrl(copiedFiles: MutableList<android.net.Uri>): UIMessagePart {
         if (this is UIMessagePart.Tool) {
-            return copy(output = output.map { it.copyWithForkedFileUrl(copiedFiles) })
+            val capture = processCaptureFile(toolName, output)
+            return copy(output = output.map { part ->
+                if (capture != null && part is UIMessagePart.Image && part.url.localImageFile() == capture) part
+                else part.copyWithForkedFileUrl(copiedFiles)
+            })
         }
         val sourceUrl = when (this) {
             is UIMessagePart.Image -> url
@@ -264,6 +271,10 @@ class ConversationEditor(
             is UIMessagePart.Audio -> copy(url = copiedUrl)
         }
     }
+
+    // Compact invalidation and saving each take the restore gate. Serialize edits outside both.
+    private suspend fun <T> withMessageEdit(id: Uuid, block: suspend () -> T): T =
+        withCapturedRestoreWriteContext { conversationStore.session(id).messageEditMutex.withLock { block() } }
 
     private suspend fun <T> withCapturedRestoreWriteContext(block: suspend () -> T): T {
         val gate = restoreWriteGate ?: return block()

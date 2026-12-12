@@ -45,6 +45,9 @@ import kotlin.uuid.Uuid
 internal fun cronForegroundNotificationId(taskId: String): Int = taskId.hashCode()
 internal fun cronResultNotificationId(taskId: String): Int = taskId.hashCode() xor Int.MIN_VALUE
 
+internal fun shouldNotifyCronResult(success: Boolean, reply: String?): Boolean =
+    !success || reply.isNullOrBlank() || !isSilentProactiveReply(reply)
+
 class AgentCronWorker(
     appContext: Context,
     params: WorkerParameters,
@@ -160,6 +163,7 @@ class AgentCronWorker(
                 task = task,
                 success = true,
                 summary = summary,
+                reply = replyText ?: summary,
                 targetConversationId = resolvedConversationId,
             )
         } catch (error: TimeoutCancellationException) {
@@ -190,9 +194,11 @@ class AgentCronWorker(
         task: AgentCronTask,
         success: Boolean,
         summary: String? = null,
+        reply: String? = null,
         error: Throwable? = null,
         targetConversationId: String = task.conversationId,
     ) {
+        if (!shouldNotifyCronResult(success, reply)) return
         val title = if (success) {
             applicationContext.getString(R.string.cron_notification_completed_title, task.title)
         } else {

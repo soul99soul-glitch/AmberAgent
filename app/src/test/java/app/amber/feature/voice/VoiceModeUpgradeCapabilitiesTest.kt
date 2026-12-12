@@ -29,6 +29,13 @@ import org.junit.Test
 import kotlin.uuid.Uuid
 
 class VoiceModeUpgradeCapabilitiesTest {
+    @Test
+    fun `system timeout and empty results cannot submit partial decisions`() {
+        val results = listOf(null, " ", "同意").map { CascadedTranscript.system(it, "同意") }
+        assertEquals(listOf("同意", "同意", "同意"), results.map { it.text })
+        assertEquals(listOf("同意"), results.mapNotNull { it.decisionText })
+    }
+
 
     // ---- 1. Oral Tool Approval & ask_user ----
 

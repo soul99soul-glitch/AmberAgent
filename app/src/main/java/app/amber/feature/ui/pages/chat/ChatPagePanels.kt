@@ -316,6 +316,7 @@ internal fun ChatStageShelfBody(
 @Composable
 internal fun UserMessageEditConfirmBar(
     generating: Boolean,
+    cancelEnabled: Boolean,
     onSaveOnly: () -> Unit,
     onSaveAndRegenerate: () -> Unit,
     onCancelEdit: () -> Unit,
@@ -340,6 +341,7 @@ internal fun UserMessageEditConfirmBar(
         )
         TextButton(
             onClick = onCancelEdit,
+            enabled = cancelEnabled,
             modifier = Modifier.align(Alignment.CenterVertically),
         ) {
             Text(stringResource(R.string.chat_page_cancel), maxLines = 1, overflow = TextOverflow.Ellipsis)

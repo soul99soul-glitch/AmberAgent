@@ -591,7 +591,7 @@ class VirtualDisplaySessionStateTest {
         }
     }
 
-    private class FakeConnectedBridge(
+    internal class FakeConnectedBridge(
         private val uidValue: Int = AmberDisplayUserService.SHELL_UID,
         private val caps: DisplayCapabilities = DisplayCapabilities(
             apiLevel = 34,
@@ -670,7 +670,7 @@ class VirtualDisplaySessionStateTest {
         }
     }
 
-    private class StubFrameReaderPort : FrameReaderPort {
+    internal class StubFrameReaderPort : FrameReaderPort {
         private val texture = SurfaceTexture(1)
         override val maxImages: Int = VirtualDisplayFrameSource.MAX_IMAGES
         override val surface: Surface = Surface(texture)

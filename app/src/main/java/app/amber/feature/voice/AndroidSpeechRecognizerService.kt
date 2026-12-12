@@ -19,7 +19,7 @@ import java.util.Locale
 class AndroidSpeechRecognizerService(
     context: Context,
     private val onPartialResult: (String) -> Unit,
-    private val onFinalResult: (String) -> Unit,
+    private val onFinalResult: (CascadedTranscript) -> Unit,
     private val onAudioLevelChanged: (Float) -> Unit,
     private val onError: (String, Boolean) -> Unit,
 ) : CascadedSpeechRecognizer {
@@ -136,7 +136,7 @@ class AndroidSpeechRecognizerService(
                     if (lastPartialText.isNotBlank()) {
                         val text = lastPartialText
                         lastPartialText = ""
-                        onFinalResult(text)
+                        onFinalResult(CascadedTranscript.system(null, text))
                     }
                     scheduleRestart(220L)
                 }
@@ -155,15 +155,13 @@ class AndroidSpeechRecognizerService(
 
         override fun onResults(results: Bundle?) {
             onAudioLevelChanged(0f)
-            val text = results
-                ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-                ?.firstOrNull()
-                ?.trim()
-                .orEmpty()
-                .ifEmpty { lastPartialText.trim() }
+            val transcript = CascadedTranscript.system(
+                results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull(),
+                lastPartialText,
+            )
             lastPartialText = ""
-            if (text.isNotEmpty() && listening && !paused) {
-                onFinalResult(text)
+            if (transcript.text.isNotEmpty() && listening && !paused) {
+                onFinalResult(transcript)
             }
             if (listening && !paused) {
                 scheduleRestart(240L)

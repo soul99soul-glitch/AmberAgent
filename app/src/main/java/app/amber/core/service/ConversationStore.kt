@@ -470,11 +470,16 @@ class ConversationStore(
     ) {
         val session = session(conversationId)
         updateConversation(conversationId, conversation, checkDeletedFiles = false)
-        session.setTimelineLoadState(
+        session.markFullyLoaded()
+    }
+
+    private fun ConversationSession.markFullyLoaded() {
+        val count = state.value.messageNodes.size
+        setTimelineLoadState(
             ConversationTimelineLoadState(
                 initialized = true,
-                totalNodeCount = conversation.messageNodes.size,
-                loadedNodeCount = conversation.messageNodes.size,
+                totalNodeCount = count,
+                loadedNodeCount = count,
                 oldestLoadedIndex = 0,
                 isFullyLoaded = true,
                 prefetchingOlder = false,
@@ -487,14 +492,13 @@ class ConversationStore(
             it.await()
             ensureInitialized(conversationId)
         }
-        val currentConversation = session(conversationId).state.value
-        val newConversation = currentConversation.copy(
-            messageNodes = currentConversation.messageNodes + userNode,
-        )
-        updateConversation(conversationId, newConversation)
+        updateConversationState(conversationId) { current ->
+            current.copy(messageNodes = current.messageNodes + userNode)
+        }
         val perfEnabled = BuildConfig.DEBUG && runCatching { Log.isLoggable("AmberChatPerf", Log.DEBUG) }.getOrDefault(false)
         val persistStartedAt = if (perfEnabled) System.nanoTime() else 0L
-        persistConversationWindow(conversationId, newConversation, indexFts = true)
+        // An in-flight full save can rebase this append before the queued write acquires its lock.
+        persistCurrentWindow(conversationId)
         if (perfEnabled) {
             Log.d("AmberChatPerf", "appendUserMessage.persist elapsedMs=${(System.nanoTime() - persistStartedAt) / 1_000_000.0}")
         }
@@ -1291,11 +1295,8 @@ class ConversationStore(
         Log.w(TAG, "checkFilesDelete: $removedFiles")
     }
 
-    override suspend fun saveConversation(conversationId: Uuid, conversation: Conversation) {
-        withConversationWrite {
-            saveConversationInternal(conversationId, conversation)
-        }
-    }
+    override suspend fun saveConversation(conversationId: Uuid, conversation: Conversation): Boolean =
+        withConversationWrite { saveConversationInternal(conversationId, conversation) }
 
     suspend fun updateTitle(conversationId: Uuid, title: String) =
         updateMetadata(conversationId, title = title)
@@ -1328,32 +1329,46 @@ class ConversationStore(
         }
     }
 
-    private suspend fun saveConversationInternal(conversationId: Uuid, conversation: Conversation): Boolean {
+    internal suspend fun saveMessageEdit(original: Conversation, edited: Conversation) {
+        val saved = withConversationWrite { saveConversationInternal(original.id, edited, original) }
+        check(saved) { "会话未保存" }
+    }
+
+    private suspend fun saveConversationInternal(
+        conversationId: Uuid,
+        conversation: Conversation,
+        editBase: Conversation? = null,
+    ): Boolean {
         val mutex = persistMutexes.computeIfAbsent(conversationId) { Mutex() }
         return mutex.withLock {
-            saveConversationInternalLocked(conversationId, conversation)
+            saveConversationInternalLocked(conversationId, conversation, editBase)
         }
     }
 
-    private suspend fun saveConversationInternalLocked(conversationId: Uuid, conversation: Conversation): Boolean {
-        if (conversationId in deletedConversationIds || isSuperseded(conversation)) return false
+    private suspend fun saveConversationInternalLocked(
+        conversationId: Uuid,
+        requested: Conversation,
+        editBase: Conversation? = null,
+    ): Boolean {
+        if (conversationId in deletedConversationIds || isSuperseded(requested)) return false
+        val session = session(conversationId)
+        val previousConversation = session.state.value
+        // An input can land while the editor invalidates compacts, before it gets the write lock.
+        val conversation = if (editBase != null && previousConversation !== editBase) {
+            mergeChangesDuringSave(editBase, requested, previousConversation)
+        } else requested
         val exists = conversationRepo.existsConversationById(conversation.id)
         if (!exists && conversation.title.isBlank() && conversation.messageNodes.isEmpty()) {
             return false // 新会话且为空时不保存
         }
 
-        val loadState = session(conversationId).timelineLoadState.value
+        val loadState = session.timelineLoadState.value
         val updatedConversation = if (exists && (!loadState.initialized || !loadState.isFullyLoaded || loadState.oldestLoadedIndex > 0)) {
-            mergeConversationWindowIntoFull(
-                fullConversation = ensureFullConversationLoaded(conversationId),
-                windowConversation = conversation,
-            )
-        } else {
-            conversation.copy()
-        }
+            // Read unloaded history without publishing a different window on a failed save.
+            val full = conversationRepo.getConversationById(conversationId) ?: return false
+            mergeConversationWindowIntoFull(full, conversation)
+        } else conversation
         val expectedRestoreEpoch = captureRestoreEpoch()
-        val previousConversation = getConversationFlow(conversationId).value
-        updateConversation(conversationId, updatedConversation, checkDeletedFiles = false)
         if (!exists) {
             if (!conversationRepo.insertConversation(updatedConversation)) return false
         } else {
@@ -1365,9 +1380,32 @@ class ConversationStore(
             ftsUnindexedNodeIds = emptySet(),
         )
         invalidatePrewarmedOlderPage(conversationId)
-        // Removing old attachments is only safe after the new references commit.
-        checkFilesDelete(updatedConversation, previousConversation, expectedRestoreEpoch)
+        if (conversationId in deletedConversationIds || isSuperseded(updatedConversation)) return false
+        // Streaming and voice callbacks may have changed the projection while Room was writing.
+        updateConversationState(conversationId) { latest ->
+            if (latest === previousConversation) updatedConversation
+            else mergeChangesDuringSave(previousConversation, updatedConversation, latest)
+        }
+        session.markFullyLoaded()
+        checkFilesDelete(session.state.value, previousConversation, expectedRestoreEpoch)
         return true
+    }
+
+    private fun mergeChangesDuringSave(before: Conversation, saved: Conversation, latest: Conversation): Conversation {
+        val original = before.messageNodes.associateBy { it.id }
+        val changes = latest.messageNodes.filter { it != original[it.id] }.associateBy { it.id }
+        val savedIds = saved.messageNodes.mapTo(HashSet()) { it.id }
+        // A newer projection still contains the pre-save nodes. Never append a deleted node back.
+        val nodes = saved.messageNodes.map { changes[it.id] ?: it } +
+            changes.values.filter { it.id !in original && it.id !in savedIds }
+        return saved.copy(
+            messageNodes = nodes,
+            title = if (latest.title != before.title) latest.title else saved.title,
+            chatSuggestions = if (latest.chatSuggestions != before.chatSuggestions) latest.chatSuggestions else saved.chatSuggestions,
+            autoApproveToolCalls = if (latest.autoApproveToolCalls != before.autoApproveToolCalls) latest.autoApproveToolCalls else saved.autoApproveToolCalls,
+            isPinned = if (latest.isPinned != before.isPinned) latest.isPinned else saved.isPinned,
+            updateAt = maxOf(latest.updateAt, saved.updateAt),
+        )
     }
 
     private fun mergeConversationWindowIntoFull(

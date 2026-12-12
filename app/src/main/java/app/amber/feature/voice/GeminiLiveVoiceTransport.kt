@@ -4,6 +4,7 @@ import android.annotation.SuppressLint
 import android.content.Context
 import android.media.AudioAttributes
 import android.media.AudioFormat
+import android.media.AudioManager
 import android.media.AudioRecord
 import android.media.AudioTrack
 import android.media.MediaRecorder
@@ -538,6 +539,7 @@ internal class OkHttpGeminiLiveWebSocketConnector(
  * Full-duplex PCM audio seam for Gemini Live (16kHz PCM16 mono capture, 24kHz PCM16 mono playback).
  */
 internal interface GeminiLiveAudioEngine {
+    var onAudioError: ((String) -> Unit)?
     var onCapturedPcmFrame: ((pcmBytes: ByteArray, inputLevel: Float) -> Unit)?
     var onOutputLevelChanged: ((outputLevel: Float) -> Unit)?
     var onRouteChanged: ((VoiceAudioRoute) -> Unit)?
@@ -550,6 +552,24 @@ internal interface GeminiLiveAudioEngine {
     fun toggleSpeakerRoute()
     fun currentAudioRoute(): VoiceAudioRoute
     fun stop()
+}
+
+internal suspend fun captureGeminiLivePcm(
+    active: () -> Boolean,
+    read: (ByteArray) -> Int,
+    onFrame: (ByteArray) -> Unit,
+    onError: () -> Unit,
+) {
+    val frame = ByteArray(1280) // 40 ms at 16 kHz PCM16 mono
+    while (active()) {
+        val count = runCatching { read(frame) }.getOrDefault(-1)
+        if (!active()) return
+        when {
+            count < 0 -> return onError()
+            count == 0 -> delay(20L)
+            else -> onFrame(frame.copyOf(count))
+        }
+    }
 }
 
 internal fun computePcm16RmsLevel(pcmBytes: ByteArray, length: Int = pcmBytes.size): Float {
@@ -582,6 +602,7 @@ internal class AndroidGeminiLiveAudioEngine(
         onRouteChanged?.invoke(route)
     }
 
+    override var onAudioError: ((String) -> Unit)? = null
     override var onCapturedPcmFrame: ((pcmBytes: ByteArray, inputLevel: Float) -> Unit)? = null
     override var onOutputLevelChanged: ((outputLevel: Float) -> Unit)? = null
     override var onRouteChanged: ((VoiceAudioRoute) -> Unit)? = null
@@ -611,7 +632,20 @@ internal class AndroidGeminiLiveAudioEngine(
 
     @SuppressLint("MissingPermission")
     private fun startAudio() {
-        routeController.acquire(defaultSpeaker = true)
+        val granted = routeController.acquire { change ->
+            when (change) {
+                AudioManager.AUDIOFOCUS_LOSS -> {
+                    clearPlaybackQueue()
+                    onAudioError?.invoke("通话音频被占用，请稍后重试")
+                }
+                AudioManager.AUDIOFOCUS_LOSS_TRANSIENT, AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK ->
+                    clearPlaybackQueue()
+                AudioManager.AUDIOFOCUS_GAIN -> synchronized(this) { audioTrack?.play() }
+            }
+        }
+        if (!granted) {
+            throw CodexRealtimeException.Disconnected("暂时无法使用通话音频，请稍后重试", recoverable = false)
+        }
 
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         audioScope = scope
@@ -676,20 +710,22 @@ internal class AndroidGeminiLiveAudioEngine(
 
         // Capture loop
         scope.launch {
-            val frame = ByteArray(1280) // 40ms @ 16kHz 16-bit mono
-            while (isActive && running.get()) {
-                val read = runCatching { record.read(frame, 0, frame.size) }.getOrDefault(-1)
-                if (read <= 0) {
-                    delay(20L)
-                    continue
-                }
-                synchronized(this@AndroidGeminiLiveAudioEngine) {
-                    if (audioRecord === record && !inputMuted.get()) {
-                        val copy = frame.copyOf(read)
-                        onCapturedPcmFrame?.invoke(copy, computePcm16RmsLevel(copy))
+            captureGeminiLivePcm(
+                active = { isActive && running.get() },
+                read = { record.read(it, 0, it.size) },
+                onFrame = { copy ->
+                    synchronized(this@AndroidGeminiLiveAudioEngine) {
+                        if (audioRecord === record && !inputMuted.get()) {
+                            onCapturedPcmFrame?.invoke(copy, computePcm16RmsLevel(copy))
+                        }
                     }
-                }
-            }
+                },
+                onError = {
+                    synchronized(this@AndroidGeminiLiveAudioEngine) {
+                        if (audioRecord === record && running.get()) onAudioError?.invoke("麦克风采集中断，请重新开始通话")
+                    }
+                },
+            )
         }
 
         // Playback loop
@@ -720,7 +756,7 @@ internal class AndroidGeminiLiveAudioEngine(
 
     @Synchronized
     override fun enqueueOutputPcm(pcm24kBytes: ByteArray) {
-        if (!running.get() || pcm24kBytes.isEmpty()) return
+        if (!running.get() || !routeController.hasAudioFocus || pcm24kBytes.isEmpty()) return
         playbackChannel?.trySend(playbackGeneration to pcm24kBytes)
     }
 
@@ -737,7 +773,7 @@ internal class AndroidGeminiLiveAudioEngine(
             runCatching {
                 player.pause()
                 player.flush()
-                player.play()
+                if (routeController.hasAudioFocus) player.play()
             }
         }
         onOutputLevelChanged?.invoke(0f)
@@ -866,6 +902,9 @@ internal class GeminiLiveVoiceTransport(
             latestOutputLevel = level
             if (level > 0.02f) lastOutputAudioMs = System.currentTimeMillis()
         }
+        audioEngine.onAudioError = { reason ->
+            scope.launch { handleUnexpectedDisconnect(reason, recoverable = false) }
+        }
         audioEngine.onCapturedPcmFrame = { pcmBytes, inputLevel ->
             latestInputLevel = if (inputMuted) 0f else inputLevel
             if (!isStopped && !inputMuted && pcmBytes.isNotEmpty() && !silentResumeInProgress.get()) {
@@ -878,6 +917,7 @@ internal class GeminiLiveVoiceTransport(
             connectionFailure?.let { throw it }
             audioEngine.setInputMuted(inputMuted)
             audioEngine.start()
+            connectionFailure?.let { throw it }
         } catch (e: CancellationException) {
             stop()
             throw e
@@ -1097,6 +1137,7 @@ internal class GeminiLiveVoiceTransport(
     }
 
     private fun teardownTransportChannels() {
+        audioEngine.onAudioError = null
         audioEngine.onCapturedPcmFrame = null
         audioEngine.onOutputLevelChanged = null
         audioEngine.onRouteChanged = null

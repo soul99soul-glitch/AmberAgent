@@ -287,11 +287,26 @@ class CloudProactiveRepositoryTest {
 
             // 2. Send accepted with checkPrompt -> sends exact checkPrompt and reports replied.
             acceptSend = true
-            assertTrue(repo.act(promptCard))
+            assertTrue(repo.continueInChat(promptCard, "conv-cloud-main", GatewayEndpointRole.CLOUD) {
+                error("cloud card must use act only once")
+            })
             assertEquals("conv-cloud-main" to "请直接帮我 review PR #42", sentMessages.last())
             assertEquals(1, feedbackActions.size)
             assertTrue(feedbackActions.last().contains("\"replied\""))
             assertEquals("replied", dao.findBySignal("gw-1", "dev-1", "sig_prompt")?.feedbackState)
+
+            val cloudCount = sentMessages.size
+            var macCount = 0
+            suspend fun sendToMac(eventId: String?) = repo.continueInChat(fallbackCard, "conv", GatewayEndpointRole.MAC) {
+                macCount++
+                CloudDialogueSubmission("request", eventId, conversationId = "conv", kind = CloudSubmissionKind.MESSAGE, text = "hi")
+            }
+            assertFalse(sendToMac(null))
+            assertEquals(1, feedbackActions.size)
+            assertTrue(sendToMac("accepted"))
+            assertEquals(2, feedbackActions.size)
+            assertEquals(2, macCount)
+            assertEquals(cloudCount, sentMessages.size)
 
             // 3. Send accepted without checkPrompt -> uses frozen §4.4 template truncated to 600 chars.
             assertTrue(repo.act(fallbackCard))
@@ -345,7 +360,9 @@ class CloudProactiveRepositoryTest {
             assertNull(repo.loadSignal(request.copy(conversationId = "other-chat")))
             val card = requireNotNull(repo.loadSignal(request))
             assertTrue(repo.sendFeedback(card, ProactiveFeedbackAction.OPENED))
-            assertTrue(repo.act(card, conversationId = "other-chat"))
+            assertTrue(repo.continueInChat(card, "other-chat", GatewayEndpointRole.MAC) {
+                error("private card cannot be forwarded to Mac")
+            })
             val ref = MessageReplyTo("source-chat", "imported-ledger", "proactive:private_1", role = "assistant", targetGatewayId = "gw")
             assertEquals(listOf(Triple("source-chat", "请帮我处理这条提醒", ref)), sent)
             assertEquals(listOf("""{"action":"opened"}""", """{"action":"replied"}"""), feedback)

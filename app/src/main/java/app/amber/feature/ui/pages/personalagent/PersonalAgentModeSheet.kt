@@ -78,7 +78,6 @@ import app.amber.feature.macgateway.MacGatewayRepository
 import app.amber.feature.macgateway.ProactiveFeedbackAction
 import app.amber.feature.notes.AgentNotesStore
 import app.amber.feature.prompts.AgentPersonaAvatarStore
-import app.amber.feature.prompts.AgentSoulStore
 import app.amber.feature.todo.PersonalTodoItem
 import app.amber.feature.todo.PersonalTodoStore
 import app.amber.feature.ui.components.ai.SubAgentDockState
@@ -88,7 +87,6 @@ import com.composables.icons.lucide.Lucide
 import com.composables.icons.lucide.Settings
 import com.composables.icons.lucide.X
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.launch
 import org.koin.compose.koinInject
 import kotlin.math.roundToInt
@@ -147,6 +145,7 @@ internal fun PersonalAgentModeSheetOverlay(
     onDelegateSuggestion: (PersonalTodoItem) -> Unit = {},
     onOpenProactiveSettings: () -> Unit = {},
     onContinueNoteInChat: (NotesWallEntry) -> Unit = {},
+    notesProjection: NotesWallProjection? = null,
     panelBodyContent: (@Composable (PersonalAgentModeTab) -> Unit)? = null,
 ) {
     val visible = activeTab != PersonalAgentModeTab.CHAT
@@ -402,7 +401,7 @@ internal fun PersonalAgentModeSheetOverlay(
                                         panelBodyContent(PersonalAgentModeTab.CENTER)
                                     } else {
                                         PersonalAgentNotesWallPanelBody(
-                                            mainConversationId = mainConversationId,
+                                            projection = notesProjection,
                                             onContinueInChat = { entry ->
                                                 onSelectTab(PersonalAgentModeTab.CHAT)
                                                 onContinueNoteInChat(entry)
@@ -728,58 +727,21 @@ internal fun PersonalAgentTasksPanelBody(
 
 @Composable
 internal fun PersonalAgentNotesWallPanelBody(
-    mainConversationId: String,
+    projection: NotesWallProjection?,
     onContinueInChat: (NotesWallEntry) -> Unit,
     onOpenProactiveSettings: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    if (projection == null) return
     val notesStore: AgentNotesStore = koinInject()
-    val specialistBotStore: SpecialistBotStore = koinInject()
-    val agentSoulStore: AgentSoulStore = koinInject()
     val avatarStore: AgentPersonaAvatarStore = koinInject()
-    val macGatewayRepository: MacGatewayRepository = koinInject()
     val proactiveRepository: CloudProactiveRepository = koinInject()
     val scope = rememberCoroutineScope()
-
-    val notesState by notesStore.state.collectAsStateWithLifecycle()
-    val specialistBots by specialistBotStore.bots.collectAsStateWithLifecycle()
-    val soulState by agentSoulStore.state.collectAsStateWithLifecycle()
     val personaAvatar by avatarStore.avatar.collectAsStateWithLifecycle()
-    val gatewayState by macGatewayRepository.state.collectAsStateWithLifecycle()
-
-    val activeConnection = gatewayState.connection
-    val cloudCardsFlow = remember(activeConnection?.gatewayId, activeConnection?.deviceId, proactiveRepository) {
-        if (activeConnection != null) {
-            proactiveRepository.cards(activeConnection.gatewayId, activeConnection.deviceId)
-        } else {
-            flowOf(emptyList())
-        }
-    }
-    val cloudCards by cloudCardsFlow.collectAsStateWithLifecycle(initialValue = emptyList())
-
-    val nowMs = rememberMinuteAlignedNowMs()
-    val projection = remember(
-        notesState,
-        cloudCards,
-        mainConversationId,
-        soulState.displayName,
-        specialistBots,
-        nowMs,
-    ) {
-        buildNotesWallProjection(
-            notesState = notesState,
-            cloudCards = cloudCards,
-            mainConversationId = mainConversationId,
-            mainPersonaName = soulState.displayName,
-            specialistBots = specialistBots,
-            nowMs = nowMs,
-        )
-    }
 
     PersonalNotesWallContent(
         projection = projection,
         personaAvatar = personaAvatar,
-        nowMs = nowMs,
         onMarkRead = { entry ->
             if (entry.isCloudCard) {
                 notesStore.markCloudCardRead(entry.rawId)

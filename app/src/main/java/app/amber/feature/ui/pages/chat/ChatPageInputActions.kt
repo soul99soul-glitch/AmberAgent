@@ -41,7 +41,7 @@ internal class ChatPageInputActions(
     private var hideKeyboard: () -> Unit = {},
     private var showError: (messageRes: Int) -> Unit,
     private var sendMessage: (parts: List<UIMessagePart>, answer: Boolean, queueMode: PendingUserMessageMode, messageId: Uuid, replyDraft: ChatReplyDraft?) -> Deferred<Boolean>?,
-    private var editMessage: (parts: List<UIMessagePart>, messageId: Uuid, regenerate: Boolean) -> Boolean,
+    private var editMessage: suspend (parts: List<UIMessagePart>, messageId: Uuid, regenerate: Boolean) -> Boolean,
 ) {
     private var cloudDialogueModeState by mutableStateOf(cloudDialogueMode)
 
@@ -56,7 +56,7 @@ internal class ChatPageInputActions(
         hideKeyboard: () -> Unit,
         showError: (messageRes: Int) -> Unit,
         sendMessage: (parts: List<UIMessagePart>, answer: Boolean, queueMode: PendingUserMessageMode, messageId: Uuid, replyDraft: ChatReplyDraft?) -> Deferred<Boolean>?,
-        editMessage: (parts: List<UIMessagePart>, messageId: Uuid, regenerate: Boolean) -> Boolean,
+        editMessage: suspend (parts: List<UIMessagePart>, messageId: Uuid, regenerate: Boolean) -> Boolean,
     ) {
         this.configurationIssue = configurationIssue
         this.generating = generating
@@ -75,7 +75,7 @@ internal class ChatPageInputActions(
 
     fun canSendWithoutChatModel(): Boolean = cloudDialogueModeState
 
-    fun confirmEdit(regenerate: Boolean) {
+    suspend fun confirmEdit(regenerate: Boolean, validate: suspend (List<UIMessagePart>) -> Boolean) {
         val unresolved = input.attachmentImports.firstOrNull {
             it.status != ChatInputAttachmentImportStatus.READY
         }
@@ -94,7 +94,7 @@ internal class ChatPageInputActions(
             showError(issue.messageRes)
             return
         }
-        submission.confirmEdit(regenerate, editMessage)
+        submission.confirmEdit(conversationId, regenerate, validate, editMessage)
     }
 
     suspend fun send(

@@ -1266,7 +1266,7 @@ class ReplayGoldenTest : DurableRuntimeTestBase() {
             checkDeletedFiles: Boolean,
         ) = Unit
 
-        override suspend fun saveConversation(conversationId: Uuid, conversation: Conversation) = Unit
+        override suspend fun saveConversation(conversationId: Uuid, conversation: Conversation) = true
 
         override fun updateConversationState(conversationId: Uuid, update: (Conversation) -> Conversation) = Unit
 

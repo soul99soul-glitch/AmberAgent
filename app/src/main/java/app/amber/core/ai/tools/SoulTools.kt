@@ -160,6 +160,15 @@ fun createAgentSoulTools(
                 resetToDefault = resetToDefault,
                 source = AgentSoulStore.SOURCE_ANDROID_CHAT,
             )
+            if (!store.awaitFlushed()) {
+                val error = buildJsonObject {
+                    put("ok", false)
+                    put("status", "error")
+                    put("error_code", "save_failed")
+                    put("message", "人设尚未保存到本机，请稍后重试。")
+                }
+                return@Tool listOf(UIMessagePart.Text(error.toString()))
+            }
             val updated = store.state.value
             val payload = buildJsonObject {
                 put("ok", true)

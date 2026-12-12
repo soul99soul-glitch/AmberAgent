@@ -28,6 +28,26 @@ class OutboundMediaPreparationTest {
     }
 
     @Test
+    fun `inline media without names never puts base64 into either historical placeholder`() {
+        val payload = "QUJD".repeat(4096)
+        fun media() = UIMessage(role = MessageRole.USER, parts = listOf(
+            UIMessagePart.Audio(url = "data:audio/mp4;base64,$payload", fileName = "", mime = "audio/mp4"),
+            UIMessagePart.Video(url = "data:video/mp4;base64,$payload", mime = "video/mp4"),
+        ))
+        val latest = UIMessage.user("follow up")
+        val result = prepareOutboundMediaMessages(
+            messages = listOf(media(), UIMessage.assistant("one"), media(), UIMessage.assistant("two"), latest),
+            model = Model(inputModalities = listOf(Modality.TEXT)),
+            provider = ProviderSetting.Claude(),
+            currentUserId = latest.id,
+            compressionApplied = false,
+        )
+        val labels = listOf(result[0], result[2]).flatMap { it.parts }.map { (it as UIMessagePart.Text).text }
+        assertTrue(labels.all { it.length < 32 })
+        assertEquals(listOf("[早期音频附件: audio]", "[早期视频附件: video]", "[历史音频附件: audio]", "[历史视频附件: video]"), labels)
+    }
+
+    @Test
     fun `degrades incompatible historical media on model switch and missing local files`() {
         val videoUrl = existingMediaUrl("recent.mp4")
         val audioUrl = existingMediaUrl("recent.m4a")

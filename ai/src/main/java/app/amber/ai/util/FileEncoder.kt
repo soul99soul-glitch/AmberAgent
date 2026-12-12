@@ -303,6 +303,7 @@ fun UIMessagePart.Video.mediaDisplayName(): String {
         ?: (metadata?.get("app.amber.media.title") as? JsonPrimitive)?.contentOrNull?.trim()
             ?.takeIf { it.isNotEmpty() }
     if (fromMeta != null) return fromMeta
+    if (url.startsWith("data:", ignoreCase = true)) return "video"
     val fromUrl = localFileFromUrl(url)?.name
         ?: url.substringBefore('?').substringBefore('#').substringAfterLast('/').takeIf { it.isNotBlank() && !it.startsWith("data:") }
     return fromUrl ?: "video"
@@ -313,6 +314,7 @@ fun UIMessagePart.Audio.mediaDisplayName(): String {
     val fromMeta = (metadata?.get(MEDIA_METADATA_FILE_NAME) as? JsonPrimitive)?.contentOrNull?.trim()
         ?.takeIf { it.isNotEmpty() }
     if (fromMeta != null) return fromMeta
+    if (url.startsWith("data:", ignoreCase = true)) return "audio"
     val fromUrl = localFileFromUrl(url)?.name
         ?: url.substringBefore('?').substringBefore('#').substringAfterLast('/').takeIf { it.isNotBlank() && !it.startsWith("data:") }
     return fromUrl ?: "audio"

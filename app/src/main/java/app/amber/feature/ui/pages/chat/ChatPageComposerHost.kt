@@ -62,6 +62,10 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import app.amber.agent.R
 import app.amber.ai.core.ReasoningLevel
 import app.amber.ai.provider.Model
+import app.amber.ai.provider.ProviderCatalog
+import app.amber.ai.ui.UIMessagePart
+import app.amber.core.ai.vision.ImageAttachmentStrings
+import app.amber.core.ai.vision.ImageAttachmentValidator
 import app.amber.core.context.CompactLifecycleState
 import app.amber.core.context.ConversationCompact
 import app.amber.feature.macgateway.GatewayEndpointRole
@@ -85,6 +89,9 @@ import app.amber.feature.ui.context.LocalToaster
 import app.amber.feature.ui.hooks.ChatInputState
 import app.amber.feature.webmount.primitives.WebMountSessionOwner
 import com.dokar.sonner.ToastType
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -118,6 +125,9 @@ internal data class ChatComposerCloudStateSlice(
         lastError = null,
     )
 }
+
+internal fun usesRemoteAttachmentValidation(activeDialogueRole: GatewayEndpointRole?, inputState: ChatInputState) =
+    activeDialogueRole != null && !inputState.isEditing()
 
 internal fun resolveComposerPlaceholder(
     dialogueRole: GatewayEndpointRole?,
@@ -259,6 +269,24 @@ internal fun ChatPageComposerHost(
     val stage = checkNotNull(LocalPersonalAgentStage.current)
     val localComposerPlaceholder = stringResource(R.string.personal_agent_composer_placeholder)
     val activeDialogueRole = stage.dialogueRole
+    val isCloudOrMacTarget = usesRemoteAttachmentValidation(activeDialogueRole, inputState)
+    val providerCatalog = koinInject<ProviderCatalog>()
+    val attachmentStrings = remember(context) { ImageAttachmentStrings.from(context) }
+    val toaster = LocalToaster.current
+    suspend fun validateAttachments(parts: List<UIMessagePart>): Boolean {
+        val issue = withContext(Dispatchers.IO) {
+            ImageAttachmentValidator.firstBlockingIssueForSend(
+                parts, setting, providerCatalog, attachmentStrings, isCloudOrMacTarget = isCloudOrMacTarget,
+            )
+        }
+        if (issue != null) toaster.show(issue.message, type = ToastType.Error)
+        return issue == null
+    }
+    fun confirmEdit(regenerate: Boolean) {
+        scope.launch(start = CoroutineStart.UNDISPATCHED) {
+            inputActions.confirmEdit(regenerate, ::validateAttachments)
+        }
+    }
     val recordAudioPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission(),
     ) { granted ->
@@ -357,9 +385,11 @@ internal fun ChatPageComposerHost(
         if (inputState.isEditing()) {
             UserMessageEditConfirmBar(
                 generating = loading,
-                onSaveOnly = { inputActions.confirmEdit(regenerate = false) },
-                onSaveAndRegenerate = { inputActions.confirmEdit(regenerate = true) },
+                cancelEnabled = !inputSubmissionOwner.isSubmittingEdit,
+                onSaveOnly = { confirmEdit(regenerate = false) },
+                onSaveAndRegenerate = { confirmEdit(regenerate = true) },
                 onCancelEdit = {
+                    if (inputSubmissionOwner.isSubmittingEdit) return@UserMessageEditConfirmBar
                     val discardedFiles = inputState.drainAttachmentFilesForDiscard()
                     inputState.clearInput()
                     if (discardedFiles.isNotEmpty()) {
@@ -437,6 +467,7 @@ internal fun ChatPageComposerHost(
         } else {
             ChatInput(
                 submissionOwner = inputSubmissionOwner,
+                validateAttachments = ::validateAttachments,
                 belowComposerContent = stage.bottomChrome,
                 aboveComposerContent = {
                     ChatComposerCloudStatusDockHost(
@@ -475,7 +506,7 @@ internal fun ChatPageComposerHost(
                 onLongSendClick = inputActions::longSend,
                 onCompactContext = onCompactContext,
                 onStartVoiceCall = startVoiceCall,
-                isCloudOrMacTarget = activeDialogueRole != null,
+                isCloudOrMacTarget = isCloudOrMacTarget,
                 currentChatModel = currentChatModel,
                 onOpenModelPicker = onOpenModelPicker,
                 modelLabelOverride = modelLabelOverride,

@@ -26,6 +26,46 @@ import kotlin.io.encoding.ExperimentalEncodingApi
 @OptIn(ExperimentalEncodingApi::class)
 class GeminiLiveVoiceTransportTest {
 
+    @Test
+    fun `capture skips zero and stops once on a live recorder error only`() = runBlocking {
+        val reads = ArrayDeque(listOf(4, 0, -6, 8))
+        val frames = mutableListOf<Int>()
+        var errors = 0
+        var active = true
+        captureGeminiLivePcm({ active }, { reads.removeFirst() }, { frames += it.size }, { errors++ })
+        assertEquals(listOf(4), frames)
+        assertEquals(1, errors)
+        assertEquals(8, reads.single())
+        captureGeminiLivePcm({ active }, { active = false; -6 }, { error("stopped") }, { errors++ })
+        assertEquals(1, errors)
+    }
+
+    @Test
+    fun `capture failure closes the call and releases audio once`() = runBlocking {
+        val audio = FakeGeminiAudioEngine()
+        val connector = FakeGeminiWebSocketConnector().apply { autoRespondSetup = true }
+        val transport = GeminiLiveVoiceTransport(
+            "wss://example.com", "test", GeminiLiveModel.GEMINI_3_8_LIVE, GeminiLiveVoice.PUCK,
+            connector, audio, object : CodexRealtimeDelegationExecutor {
+                override suspend fun executeDelegation(prompt: String, onStatus: (String?) -> Unit) = ""
+                override fun cancelActiveDelegation() = Unit
+            }, "test", scope = this,
+        )
+        var errors = 0
+        transport.attach(VoiceCallTransportCallbacks(
+            onAssistantTextDelta = {}, onAssistantTurnCompleted = {}, onAssistantTurnFailed = {},
+            onStatusChanged = { _, _ -> }, onConnectionClosed = { errors++ },
+        ))
+        transport.start()
+        val fail = checkNotNull(audio.onAudioError)
+        fail("capture failed")
+        fail("capture failed")
+        yield()
+        assertEquals(1, errors)
+        assertTrue(audio.stopped)
+        assertTrue(connector.sockets.single().closed)
+    }
+
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
 
     @Test
@@ -367,6 +407,7 @@ class GeminiLiveVoiceTransportTest {
     }
 
     private class FakeGeminiAudioEngine : GeminiLiveAudioEngine {
+        override var onAudioError: ((String) -> Unit)? = null
         override var onCapturedPcmFrame: ((pcmBytes: ByteArray, inputLevel: Float) -> Unit)? = null
         override var onOutputLevelChanged: ((outputLevel: Float) -> Unit)? = null
         override var onRouteChanged: ((VoiceAudioRoute) -> Unit)? = null

@@ -1182,6 +1182,66 @@ class AgentSoulSyncAndToolsTest {
     }
 
     @Test
+    fun resetAndSnapshotRetryFailedWritesWithoutNewRevision() = runBlocking {
+        val root = Files.createTempDirectory("soul_restore_retry").toFile()
+        try {
+            val file = File(root, "state.json")
+            val store = AgentSoulStore(storageFile = file, asyncPersist = true)
+            assertTrue(store.update(displayName = "one"))
+            assertTrue(store.awaitFlushed())
+            assertTrue(store.update(displayName = "two"))
+            assertTrue(store.awaitFlushed())
+            val snapshot = store.state.value.history.first().id
+            val temp = File(root, "state.json.tmp")
+            suspend fun verifyRetry(expected: String, change: () -> Boolean) {
+                assertTrue(temp.mkdir())
+                assertTrue(change())
+                assertFalse(store.awaitFlushed())
+                val revision = store.localRevision
+                assertTrue(temp.delete())
+                assertFalse(change())
+                assertTrue(store.awaitFlushed())
+                val reloaded = AgentSoulStore(storageFile = file)
+                assertEquals(expected, reloaded.state.value.displayName)
+                assertEquals(revision, reloaded.localRevision)
+            }
+            verifyRetry("one") { store.restoreSnapshot(snapshot) }
+            verifyRetry(AgentSoulStore.DEFAULT_DISPLAY_NAME) { store.resetToDefault() }
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun failedPersonaSaveReportsFailureAndKeepsTheLatestPendingDraft() = runBlocking {
+        val root = Files.createTempDirectory("soul_write_failure").toFile()
+        try {
+            val parent = File(root, "blocked").apply { writeText("not a directory") }
+            val file = File(parent, "state.json")
+            val store = AgentSoulStore(storageFile = file, asyncPersist = true)
+            val tool = createAgentSoulTools(store).single { it.name == AGENT_SOUL_UPDATE_TOOL_NAME }
+            suspend fun save(name: String) = parseToolJsonOutput(tool.execute(buildJsonObject {
+                put("display_name", JsonPrimitive(name))
+            }))
+            assertFalse(save("first").getValue("ok").jsonPrimitive.boolean)
+            assertFalse(store.awaitFlushed())
+            assertTrue(store.hasPendingPush())
+            assertEquals("first", store.state.value.displayName)
+            assertFalse(save("latest").getValue("ok").jsonPrimitive.boolean)
+            val revision = store.localRevision
+            assertTrue(parent.delete())
+            assertTrue(save("latest").getValue("ok").jsonPrimitive.boolean)
+            assertTrue(store.awaitFlushed())
+            val reloaded = AgentSoulStore(storageFile = file)
+            assertEquals("latest", reloaded.state.value.displayName)
+            assertEquals(revision, reloaded.localRevision)
+            assertTrue(reloaded.hasPendingPush())
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
     fun asyncPersistOffloadsDiskWriteAndCoalescesFinalSoulState() = runBlocking {
         val tempDir = Files.createTempDirectory("agent_soul_async_test").toFile()
         try {

@@ -9,6 +9,9 @@ import app.amber.ai.ui.MessageReactionState
 import app.amber.ai.ui.MessageReplyTo
 import app.amber.ai.ui.UIMessage
 import app.amber.ai.ui.UIMessagePart
+import app.amber.agent.data.db.dao.ConversationCompactDAO
+import app.amber.agent.data.db.dao.ConversationDAO
+import app.amber.agent.data.db.entity.ConversationEntity
 import app.amber.agent.data.db.fts.MessageFtsManager
 import app.amber.core.context.ConversationContextRepository
 import app.amber.core.files.FilesManager
@@ -28,7 +31,10 @@ import app.amber.review.ReflectionFixture
 import java.io.File
 import java.time.Instant
 import kotlin.uuid.Uuid
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -298,14 +304,128 @@ class ConversationEditorTest : DurableRuntimeTestBase() {
         assertFalse(image.exists())
     }
 
-    private fun fixture(): Fixture {
+    @Test
+    fun `fork keeps process receipts even after expiry and copies saved attachments`() = runBlocking {
+        val fixture = fixture()
+        val capture = File(fixture.root, "screen-process/run/virtual-screen-1.jpg").apply {
+            checkNotNull(parentFile).mkdirs()
+            writeText("frame")
+        }
+        val saved = File(fixture.root, "saved.jpg").apply { writeText("saved") }
+        val output = listOf(
+            UIMessagePart.Text("""{"display_mode":"virtual","status":"captured","path":"${capture.absolutePath}"}"""),
+            UIMessagePart.Image(capture.toUri().toString()),
+            UIMessagePart.Image(saved.toUri().toString()),
+        )
+        val tool = UIMessagePart.Tool("shot", "screen_screenshot", "{}", output)
+        val later = UIMessage.user("later")
+        val original = conversation(listOf(MessageNode.of(UIMessage.assistant("").copy(parts = listOf(tool))), MessageNode.of(later)))
+        fixture.repo.insertConversation(original)
+        repeat(2) { index ->
+            if (index == 1) assertTrue(capture.delete())
+            val fork = fixture.editor.forkConversationAtMessage(original.id, later.id)
+            val forkOutput = (fork.currentMessages.first().parts.single() as UIMessagePart.Tool).output
+            assertEquals(output.take(2), forkOutput.take(2))
+            val copy = (forkOutput.last() as UIMessagePart.Image).url.toUri().toFile()
+            assertNotEquals(saved, copy)
+            assertEquals("saved", copy.readText())
+            assertEquals(index + 1, File(fixture.root, FileFolders.UPLOAD).walk().count { it.isFile })
+        }
+    }
+
+    @Test
+    fun `two deletes overlapping compact invalidation cannot resurrect either message`() = runBlocking {
+        val entered = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        val compact = database.conversationCompactDao()
+        val fixture = fixture(compacts = object : ConversationCompactDAO by compact {
+            override suspend fun deleteByConversation(conversationId: String) {
+                entered.complete(Unit)
+                release.await()
+                compact.deleteByConversation(conversationId)
+            }
+        })
+        val nodes = List(3) { MessageNode.of(UIMessage.user("Message $it")) }
+        val original = conversation(nodes)
+        fixture.repo.insertConversation(original)
+        fixture.store.ensureInitialized(original.id)
+        val first = async { fixture.editor.deleteMessage(original.id, nodes[0].currentMessage.id) }
+        entered.await()
+        val second = async(start = CoroutineStart.UNDISPATCHED) {
+            fixture.editor.deleteMessage(original.id, nodes[1].currentMessage.id)
+        }
+        release.complete(Unit)
+        first.await()
+        second.await()
+        assertEquals(nodes.takeLast(1), fixture.repo.getConversationById(original.id)!!.messageNodes)
+        assertEquals(nodes.takeLast(1), fixture.store.getConversationFlow(original.id).value.messageNodes)
+    }
+
+    @Test
+    fun `aborted Room save keeps the old projection and attachment`() = runBlocking {
+        val fixture = fixture()
+        val id = Uuid.random()
+        val image = File(fixture.root, "chat_images/$id/image.png").apply { checkNotNull(parentFile).mkdirs(); writeText("image") }
+        val message = UIMessage.user("photo").copy(parts = listOf(UIMessagePart.Image(image.toUri().toString())))
+        val original = conversation(listOf(MessageNode.of(message))).copy(id = id)
+        fixture.repo.insertConversation(original)
+        fixture.store.ensureInitialized(id)
+        database.openHelper.writableDatabase.execSQL(
+            """CREATE TRIGGER reject_delete BEFORE DELETE ON message_node
+                BEGIN SELECT RAISE(ABORT, 'write failed'); END""",
+        )
+        assertTrue(runCatching { fixture.editor.deleteMessage(id, message.id) }.isFailure)
+        assertEquals(original.messageNodes, fixture.store.getConversationFlow(id).value.messageNodes)
+        assertEquals(original.messageNodes, fixture.repo.getConversationById(id)!!.messageNodes)
+        assertTrue(image.isFile)
+    }
+
+    @Test
+    fun `rejected insert stays unpublished and successful insert preserves in flight delta`() = runBlocking {
+        val dao = database.conversationDao()
+        var reject = true
+        val entered = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        val fixture = fixture(conversations = object : ConversationDAO by dao {
+            override suspend fun insert(conversation: ConversationEntity): Long {
+                if (reject) return -1
+                entered.complete(Unit)
+                release.await()
+                return dao.insert(conversation)
+            }
+        })
+        val original = conversation(listOf(MessageNode.of(UIMessage.user("first"))))
+        val id = original.id
+        val flow = fixture.store.getConversationFlow(id)
+        val before = flow.value
+        assertFalse(fixture.store.saveConversation(id, original))
+        assertEquals(before, flow.value)
+        reject = false
+        val save = async { fixture.store.saveConversation(id, original) }
+        entered.await()
+        assertEquals(before, flow.value)
+        val next = MessageNode.of(UIMessage.user("next"))
+        val append = async(start = CoroutineStart.UNDISPATCHED) { fixture.store.appendUserNode(id, next) }
+        fixture.store.updateConversationState(id) { it.copy(title = "latest") }
+        release.complete(Unit)
+        assertTrue(save.await())
+        append.await()
+        assertEquals(original.messageNodes + next, flow.value.messageNodes)
+        assertEquals("latest", flow.value.title)
+        assertEquals(flow.value.messageNodes, fixture.repo.getConversationById(id)!!.messageNodes)
+    }
+
+    private fun fixture(
+        compacts: ConversationCompactDAO = database.conversationCompactDao(),
+        conversations: ConversationDAO = database.conversationDao(),
+    ): Fixture {
         val root = directory.newFolder()
         val fileContext = object : ContextWrapper(context) { override fun getFilesDir() = root }
         val scope = AppScope()
         val gate = SyncRestoreWriteGate()
         val files = FilesManager(fileContext, FilesRepository(database.managedFileDao()), scope, gate)
         val repo = ConversationRepository(
-            database.conversationDao(), database.messageNodeDao(), database.messageStatsDao(), database.favoriteDao(),
+            conversations, database.messageNodeDao(), database.messageStatsDao(), database.favoriteDao(),
             database, files, MessageFtsManager(database), gate,
         )
         val settings = ReflectionFixture.allocate<SettingsAggregator>()
@@ -314,7 +434,7 @@ class ConversationEditorTest : DurableRuntimeTestBase() {
         val errors = ChatErrorStore()
         val store = ConversationStore(repo, settings, scope, files, queue, errors, gate)
         val contextRepository = ConversationContextRepository(
-            database.conversationCompactDao(), database.conversationContextEventDao(), repo, gate,
+            compacts, database.conversationContextEventDao(), repo, gate,
         )
         val editor = ConversationEditor(fileContext, store, contextRepository, UserInputPreprocessor(settings), files, gate)
         return Fixture(editor, store, queue, repo, errors, gate, scope, root).also(fixtures::add)

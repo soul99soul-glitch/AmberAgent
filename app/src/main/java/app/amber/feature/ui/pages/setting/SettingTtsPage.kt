@@ -112,6 +112,8 @@ import app.amber.feature.voice.VoiceAsrMode
 import app.amber.feature.voice.VoiceCallEngineMode
 import app.amber.feature.voice.VoiceCallInterruptMode
 import app.amber.feature.voice.VoiceSettingsStore
+import app.amber.feature.voice.canReuseKeyFor
+import app.amber.feature.voice.sameTtsOrigin
 import app.amber.feature.voice.resolveTtsNameAfterProviderSwitch
 import com.composables.icons.lucide.Check
 import com.composables.icons.lucide.ChevronRight
@@ -675,8 +677,22 @@ fun SettingTtsPage() {
     }
 
     if (creatingProfile || editingProfile != null) {
+        val scope = rememberCoroutineScope()
+        var saving by remember { mutableStateOf(false) }
+        fun submit(change: suspend () -> Unit) {
+            if (saving) return
+            saving = true
+            scope.launch {
+                try {
+                    change()
+                } finally {
+                    saving = false
+                }
+            }
+        }
         TtsEngineEditorSheet(
             initialProfile = editingProfile,
+            saving = saving,
             openAIProviders = openAIProviders,
             onDismiss = {
                 creatingProfile = false
@@ -684,34 +700,37 @@ fun SettingTtsPage() {
             },
             onDelete = editingProfile?.let { target ->
                 {
-                    voiceSettingsStore.deleteTtsProfile(target.id)
-                    creatingProfile = false
-                    editingProfile = null
-                    toaster.show(
-                        context.getString(R.string.voice_settings_editor_deleted_toast),
-                        type = ToastType.Info,
-                    )
+                    submit {
+                        if (voiceSettingsStore.deleteTtsProfile(target.id)) {
+                            editingProfile = null
+                            toaster.show(context.getString(R.string.voice_settings_editor_deleted_toast), type = ToastType.Info)
+                        } else {
+                            toaster.show(context.getString(R.string.workspace_save_failed), type = ToastType.Error)
+                        }
+                    }
                 }
             },
             onSave = { profile, apiKey ->
-                val saved = voiceSettingsStore.upsertTtsProfile(
-                    profile = profile,
-                    apiKey = apiKey,
-                    activate = creatingProfile,
-                    providers = appSettings.providers,
-                )
-                if (saved == null) {
-                    toaster.show(
-                        context.getString(R.string.voice_settings_editor_invalid_toast),
-                        type = ToastType.Error,
+                submit {
+                    val saved = voiceSettingsStore.upsertTtsProfile(
+                        profile = profile,
+                        apiKey = apiKey,
+                        activate = creatingProfile,
+                        providers = appSettings.providers,
                     )
-                } else {
-                    creatingProfile = false
-                    editingProfile = null
-                    toaster.show(
-                        context.getString(R.string.voice_settings_editor_saved_toast, saved.name),
-                        type = ToastType.Success,
-                    )
+                    if (saved == null) {
+                        val message = if (profile.linkedChatProviderId != null) {
+                            R.string.voice_settings_editor_invalid_toast
+                        } else R.string.workspace_save_failed
+                        toaster.show(context.getString(message), type = ToastType.Error)
+                    } else {
+                        creatingProfile = false
+                        editingProfile = null
+                        toaster.show(
+                            context.getString(R.string.voice_settings_editor_saved_toast, saved.name),
+                            type = ToastType.Success,
+                        )
+                    }
                 }
             },
         )
@@ -863,7 +882,7 @@ private fun GeminiApiKeyField(
         pendingWrite = key
         appScope.launch {
             try {
-                voiceSettingsStore.setGeminiVoiceApiKey(key)
+                withContext(Dispatchers.IO) { voiceSettingsStore.setGeminiVoiceApiKey(key) }
                 if (draft?.trim() == key) draft = null
             } catch (error: CancellationException) {
                 throw error
@@ -1382,6 +1401,7 @@ private fun CodexVoiceLoginSheet(
 @Composable
 private fun TtsEngineEditorSheet(
     initialProfile: TtsEngineProfile?,
+    saving: Boolean,
     openAIProviders: List<OpenAICompatibleProviderSummary>,
     onDismiss: () -> Unit,
     onDelete: (() -> Unit)?,
@@ -1409,12 +1429,13 @@ private fun TtsEngineEditorSheet(
     var groupId by remember(initialProfile) { mutableStateOf(initialProfile?.groupId.orEmpty()) }
     var instructions by remember(initialProfile) { mutableStateOf(initialProfile?.instructions.orEmpty()) }
     var apiKey by remember(initialProfile) { mutableStateOf("") }
+    var apiKeyMissing by remember(initialProfile) { mutableStateOf(false) }
     var linkedProviderId by remember(initialProfile) { mutableStateOf(initialProfile?.linkedChatProviderId) }
     var nameError by remember(initialProfile) { mutableStateOf<String?>(null) }
     var baseUrlError by remember(initialProfile) { mutableStateOf<String?>(null) }
 
     ModalBottomSheet(
-        onDismissRequest = onDismiss,
+        onDismissRequest = { if (!saving) onDismiss() },
         sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
         containerColor = tokens.raised,
         contentColor = colors.ink,
@@ -1449,6 +1470,8 @@ private fun TtsEngineEditorSheet(
                     if (next == kind) return@SettingSegmentedChoice
                     val prev = kind
                     val wasLinked = linkedProviderId != null
+                    apiKey = ""
+                    apiKeyMissing = false
                     kind = next
                     name = resolveTtsNameAfterProviderSwitch(
                         currentName = name,
@@ -1534,6 +1557,8 @@ private fun TtsEngineEditorSheet(
                                 label = prov.name,
                                 selected = linkedProviderId == prov.id,
                                 onClick = {
+                                    apiKey = ""
+                                    apiKeyMissing = false
                                     linkedProviderId = prov.id
                                     baseUrl = prov.baseUrl
                                     baseUrlError = null
@@ -1552,6 +1577,8 @@ private fun TtsEngineEditorSheet(
                 OutlinedTextField(
                     value = baseUrl,
                     onValueChange = {
+                        apiKeyMissing = false
+                        if (!sameTtsOrigin(baseUrl, it)) apiKey = ""
                         baseUrl = it
                         if (baseUrlError != null) baseUrlError = null
                     },
@@ -1563,6 +1590,7 @@ private fun TtsEngineEditorSheet(
                     },
                     trailingIcon = {
                         ClearFieldIconButton(visible = baseUrl.isNotEmpty()) {
+                            apiKey = ""
                             baseUrl = ""
                             baseUrlError = null
                         }
@@ -1576,11 +1604,18 @@ private fun TtsEngineEditorSheet(
                 )
                 OutlinedTextField(
                     value = apiKey,
-                    onValueChange = { apiKey = it },
+                    onValueChange = {
+                        apiKey = it
+                        apiKeyMissing = false
+                    },
+                    isError = apiKeyMissing,
+                    supportingText = if (apiKeyMissing) {
+                        { Text(stringResource(R.string.voice_settings_cloud_voice_missing_key)) }
+                    } else null,
                     label = {
                         Text(
                             stringResource(
-                                if (initialProfile?.apiKeyRef != null) {
+                                if (initialProfile?.apiKeyRef != null && initialProfile.canReuseKeyFor(kind, baseUrl)) {
                                     R.string.voice_settings_editor_api_key_keep
                                 } else {
                                     R.string.voice_settings_editor_api_key
@@ -1703,6 +1738,7 @@ private fun TtsEngineEditorSheet(
 
             Spacer(Modifier.height(4.dp))
             Button(
+                enabled = !saving,
                 onClick = {
                     val trimmedName = name.trim()
                     val trimmedBaseUrl = baseUrl.trim()
@@ -1720,12 +1756,17 @@ private fun TtsEngineEditorSheet(
                     }
                     if (hasNameError || hasBaseUrlError) return@Button
 
+                    if (linkedProviderId == null && initialProfile != null &&
+                        !initialProfile.canReuseKeyFor(kind, trimmedBaseUrl) && apiKey.isBlank()
+                    ) {
+                        apiKeyMissing = true
+                        return@Button
+                    }
                     val profile = TtsEngineProfile(
                         id = initialProfile?.id ?: UUID.randomUUID().toString(),
                         name = trimmedName,
                         provider = kind,
                         baseUrl = trimmedBaseUrl,
-                        apiKeyRef = initialProfile?.apiKeyRef,
                         linkedChatProviderId = if (kind == TtsProviderKind.OPENAI_COMPATIBLE) linkedProviderId else null,
                         groupId = groupId.trim().takeIf { it.isNotEmpty() },
                         model = model.trim().ifEmpty { kind.defaultModel },
@@ -1745,6 +1786,7 @@ private fun TtsEngineEditorSheet(
 
             if (onDelete != null) {
                 TextButton(
+                    enabled = !saving,
                     onClick = onDelete,
                     modifier = Modifier
                         .fillMaxWidth()

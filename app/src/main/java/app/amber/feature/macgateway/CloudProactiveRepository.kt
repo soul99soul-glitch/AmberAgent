@@ -156,6 +156,23 @@ class CloudProactiveRepository internal constructor(
         return true
     }
 
+    internal suspend fun continueInChat(
+        card: ProactiveCard?,
+        conversationId: String,
+        targetRole: GatewayEndpointRole,
+        sendToTarget: suspend () -> CloudDialogueSubmission,
+    ): Boolean {
+        if (card != null && (card.privateReplyTo != null || targetRole == GatewayEndpointRole.CLOUD)) {
+            return act(card, conversationId)
+        }
+        val submission = sendToTarget()
+        if (submission.error != null || submission.eventId.isNullOrBlank() || submission.outcomeUnknown ||
+            submission.state == CloudInputDisposition.CANCELLED
+        ) return false
+        if (card != null) sendFeedback(card, ProactiveFeedbackAction.REPLIED)
+        return true
+    }
+
     suspend fun summary(): CloudProactiveSummary =
         requireClient().proactiveSummary()
 

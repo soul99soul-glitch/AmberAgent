@@ -133,8 +133,8 @@ internal object SharedScreenDisplays {
 
     fun onTurnFinished(id: String?) {
         if (id == null) return
-        val display = get(id)
-        if (display != null) display.touch(clockMs()) else virtualRuns.remove(id)
+        get(id)?.touch(clockMs())
+        virtualRuns.remove(id)
     }
 
     fun touchAll() {
@@ -205,8 +205,8 @@ internal object SharedScreenDisplays {
         for (display in snapshot) {
             if (nowMs - display.lastActivityAtMs >= timeout) {
                 if (sessions.remove(display.live.runId, display)) {
+                    // Only the run owner can end virtual intent or explicitly switch to physical.
                     display.release("idle_timeout")
-                    virtualRuns.remove(display.live.runId)
                     closed++
                 }
             }

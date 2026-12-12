@@ -117,7 +117,7 @@ class ChatTurnAgentTest {
             updates += flow.value
         }
 
-        override suspend fun saveConversation(conversationId: Uuid, conversation: Conversation) {}
+        override suspend fun saveConversation(conversationId: Uuid, conversation: Conversation) = true
         override fun addError(error: Throwable, conversationId: Uuid?, title: String?) {}
     }
 

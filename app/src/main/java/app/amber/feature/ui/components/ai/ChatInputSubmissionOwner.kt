@@ -1,33 +1,38 @@
 package app.amber.feature.ui.components.ai
 
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import app.amber.ai.ui.UIMessagePart
 import app.amber.ai.ui.isEmptyInputMessage
 import app.amber.feature.ui.pages.chat.ChatReplyDraft
 import app.amber.feature.ui.hooks.ChatInputState
+import app.amber.feature.ui.hooks.ChatInputSubmissionSnapshot
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlin.uuid.Uuid
 
 /** Owns one composer submission while image validation can suspend. Called on the UI dispatcher. */
 internal class ChatInputSubmissionOwner(private val input: ChatInputState) {
-    private var inFlight = false
+    private var inFlight by mutableStateOf<ChatInputSubmissionSnapshot?>(null)
 
-    fun confirmEdit(
+    val isSubmittingEdit: Boolean get() = inFlight?.editingMessage != null
+
+    fun canRemoveAttachment(part: UIMessagePart): Boolean {
+        val snapshot = inFlight ?: return true
+        return snapshot.editingMessage == null || part !in snapshot.parts
+    }
+
+    suspend fun confirmEdit(
+        conversationId: String,
         regenerate: Boolean,
-        send: (parts: List<UIMessagePart>, messageId: Uuid, regenerate: Boolean) -> Boolean,
-    ): Boolean {
-        if (inFlight || input.hasUnresolvedAttachmentImports()) return false
-        val snapshot = input.captureSubmission() ?: return false
-        val messageId = snapshot.editingMessage ?: return false
-        if (snapshot.parts.isEmptyInputMessage()) return false
-        inFlight = true
-        return try {
-            val accepted = send(snapshot.parts, messageId, regenerate)
-            if (accepted) input.consumeAcceptedSubmission(snapshot)
-            accepted
-        } finally {
-            inFlight = false
-        }
+        validate: suspend (List<UIMessagePart>) -> Boolean,
+        send: suspend (parts: List<UIMessagePart>, messageId: Uuid, regenerate: Boolean) -> Boolean,
+    ): Boolean = submit(
+        conversationId = conversationId,
+        validate = { parts -> !parts.isEmptyInputMessage() && (!regenerate || validate(parts)) },
+    ) { parts, messageId, _ ->
+        messageId != null && send(parts, messageId, regenerate)
     }
 
     fun sendWidgetAction(
@@ -42,11 +47,11 @@ internal class ChatInputSubmissionOwner(private val input: ChatInputState) {
         validate: suspend (List<UIMessagePart>) -> Boolean,
         send: suspend (parts: List<UIMessagePart>, editingMessageId: Uuid?, replyDraft: ChatReplyDraft?) -> Boolean,
     ): Boolean {
-        if (inFlight || !input.isCurrentConversation(conversationId)) return false
+        if (inFlight != null || !input.isCurrentConversation(conversationId)) return false
         currentCoroutineContext().ensureActive()
         if (input.hasUnresolvedAttachmentImports()) return false
         val snapshot = input.captureSubmission() ?: return false
-        inFlight = true
+        inFlight = snapshot
         return try {
             if (!validate(snapshot.parts)) return false
             currentCoroutineContext().ensureActive()
@@ -58,7 +63,7 @@ internal class ChatInputSubmissionOwner(private val input: ChatInputState) {
             if (accepted) input.consumeAcceptedSubmission(snapshot)
             accepted
         } finally {
-            inFlight = false
+            inFlight = null
         }
     }
 }

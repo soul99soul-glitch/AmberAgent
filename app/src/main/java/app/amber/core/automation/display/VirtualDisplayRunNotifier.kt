@@ -124,6 +124,7 @@ class ActiveVirtualDisplayRun(
     }
 
     fun pause() {
+        if (sessionState?.value?.let { it != VirtualDisplaySessionState.OPEN } == true) return
         restoreMainDisplayPower("user_pause")
         if (_controlState.value == VirtualDisplayRunControlState.STOPPED ||
             _controlState.value == VirtualDisplayRunControlState.TAKEN_OVER
@@ -135,6 +136,7 @@ class ActiveVirtualDisplayRun(
     }
 
     fun resume() {
+        if (sessionState?.value?.let { it != VirtualDisplaySessionState.OPEN } == true) return
         restoreMainDisplayPower("user_resume")
         if (_controlState.value != VirtualDisplayRunControlState.PAUSED) return
         _controlState.value = VirtualDisplayRunControlState.RUNNING

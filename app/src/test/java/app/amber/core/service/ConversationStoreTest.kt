@@ -159,6 +159,24 @@ class ConversationStoreTest : DurableRuntimeTestBase() {
     }
 
     @Test
+    fun `failed full save from a tail never publishes expanded history or proposed metadata`() = runBlocking {
+        val fixture = fixture()
+        val original = conversation(125)
+        fixture.repo.insertConversation(original)
+        fixture.store.ensureInitialized(original.id)
+        val flow = fixture.store.getConversationFlow(original.id)
+        val tail = flow.value
+        database.openHelper.writableDatabase.execSQL(
+            """CREATE TRIGGER reject_save BEFORE UPDATE ON conversationentity
+                BEGIN SELECT RAISE(ABORT, 'write failed'); END""",
+        )
+        assertTrue(runCatching { fixture.store.saveConversation(original.id, tail.copy(title = "failed")) }.isFailure)
+        assertEquals(tail, flow.value)
+        assertFalse(fixture.store.getTimelineLoadStateFlow(original.id).value.isFullyLoaded)
+        assertEquals(original, fixture.repo.getConversationById(original.id))
+    }
+
+    @Test
     fun `full save from tail retains unloaded nodes while applying latest metadata`() = runBlocking {
         val fixture = fixture()
         val original = conversation(125)
@@ -200,7 +218,7 @@ class ConversationStoreTest : DurableRuntimeTestBase() {
         fixture.store.markDeleted(original.id, fixture.gate.currentEpoch())
         fixture.store.deletePersisted(original, deferCleanup = true, expectedRestoreEpoch = fixture.gate.currentEpoch())
         fixture.store.checkpointConversation(original.id, original, force = true)
-        fixture.store.saveConversation(original.id, original.copy(title = "stale writer"))
+        assertFalse(fixture.store.saveConversation(original.id, original.copy(title = "stale writer")))
         assertNull(fixture.repo.getConversationById(original.id))
         fixture.store.markConversationRestored(original.id)
         fixture.store.saveConversation(original.id, original)

@@ -9,6 +9,7 @@ import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollToIndex
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -120,6 +121,49 @@ class PersonalNotesWallUiTest {
         compose.waitForIdle()
         assertTrue(store.findById(olderNote.id)!!.archived)
         compose.onNodeWithTag("notes-grid-card-note:${olderNote.id}").assertDoesNotExist()
+    }
+
+    @Test
+    fun readReorderingKeepsTheFirstAndLastVisibleDetailsOpenUntilArchive() {
+        var time = 1_000L
+        val store = AgentNotesStore(storageFile = null, clock = { time++ })
+        val notes = List(15) { store.add("标题 $it", "内容 $it", "Amber", id = "local-$it") }
+        compose.setContent {
+            CompositionLocalProvider(LocalSettings provides Settings()) {
+                val state by store.state.collectAsState()
+                PersonalNotesWallContent(
+                    projection = buildNotesWallProjection(state, emptyList()),
+                    personaAvatar = null,
+                    onMarkRead = { store.markRead(it.rawId) },
+                    onTogglePin = { store.togglePinned(it.rawId) },
+                    onArchive = { store.archive(it.rawId) },
+                    onContinueInChat = {},
+                    onOpenProactiveSettings = {},
+                    nowMs = 2_000L,
+                )
+            }
+        }
+
+        fun checkDetail(index: Int) {
+            val id = notes[index].id
+            compose.waitForIdle()
+            assertTrue(store.findById(id)!!.read)
+            assertEquals(null, buildNotesWallProjection(store.state.value, emptyList()).findById("note:$id"))
+            compose.onNodeWithTag("note-detail-sheet").assertIsDisplayed()
+            compose.onNodeWithTag("note-detail-toggle-pin").performClick()
+            compose.waitForIdle()
+            assertTrue(store.findById(id)!!.pinned)
+            compose.onNodeWithTag("note-detail-archive").performClick()
+            compose.waitForIdle()
+            assertTrue(store.findById(id)!!.archived)
+            compose.onNodeWithTag("note-detail-sheet").assertDoesNotExist()
+        }
+
+        compose.onNodeWithTag("notes-focus-card").performClick()
+        checkDetail(14)
+        compose.onNodeWithTag("personal-notes-wall-grid").performScrollToIndex(12)
+        compose.onNodeWithTag("notes-grid-card-note:local-1").performClick()
+        checkDetail(1)
     }
 
     @Test
@@ -291,6 +335,44 @@ class PersonalNotesWallUiTest {
         ),
         receivedAt = receivedAt,
     )
+
+    @Test
+    fun badgeCountsLocalAndLatestCloudNotesAfterReadAndExpiry() {
+        val now = 1_765_000_000_000L
+        val store = AgentNotesStore(storageFile = null, clock = { now })
+        val local = store.add("本机", "巡检完成", "Amber", sourceKind = AgentNoteSourceKind.HEARTBEAT)
+        assertEquals(1, buildNotesWallProjection(store.state.value, emptyList()).unreadCount)
+        val cards = listOf(
+            cloudCard("one", "旧消息", "旧内容", now - 1),
+            cloudCard("one", "新消息", "新内容", now),
+            cloudCard("expired", "过期", "历史", now - NOTES_WALL_INSIGHT_RETENTION_MS),
+        )
+        fun projection() = buildNotesWallProjection(store.state.value, cards, nowMs = now)
+        assertEquals(2, projection().unreadCount)
+        assertEquals("新消息", projection().findById("cloud:one")?.title)
+        store.markCloudCardRead("one")
+        assertEquals(1, projection().unreadCount)
+        store.markRead(local.id)
+        assertEquals(0, projection().unreadCount)
+    }
+
+    @Test
+    fun previewFormattingIsBoundedByTheVisibleWinners() {
+        val now = 1_765_000_000_000L
+        val cards = List(100) { index ->
+            val id = index.toString().padStart(3, '0')
+            cloudCard(id, "item$id", "**body$id**", now - index)
+        }
+        val formatted = mutableListOf<String>()
+        val projection = buildNotesWallProjection(AgentNotesState(), cards.reversed(), nowMs = now) {
+            formatted += it
+            formatNotePreviewMarkdown(it)
+        }
+        val shown = listOfNotNull(projection.focusNote) + projection.gridNotes
+        assertEquals(cards.take(13).map { it.signalId }, shown.map { it.rawId })
+        assertEquals(cards.take(13).map { it.text }, formatted)
+        assertEquals(13, projection.unreadCount)
+    }
 
     @Test
     fun buildNotesWallProjectionCollapsesCrossDayNearDuplicateInsightsAndMeetingsWithoutFalsePositives() {

@@ -4,6 +4,8 @@ import android.app.Application
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.height
 import androidx.compose.ui.unit.width
@@ -21,6 +23,10 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import app.amber.core.automation.AccessibilityController
 import app.amber.core.automation.display.ActiveVirtualDisplayRun
+import app.amber.core.automation.display.VirtualDisplaySessionStateTest
+import app.amber.core.automation.display.VirtualDisplaySession
+import app.amber.core.automation.display.VirtualDisplaySessionState
+import app.amber.core.automation.display.VirtualDisplayFrameSource
 import app.amber.core.automation.display.PhoneDisplayMode
 import app.amber.core.automation.display.PhoneDisplaySession
 import app.amber.core.automation.display.VirtualDisplayRunControlState
@@ -60,6 +66,46 @@ class VirtualDisplayMiniWindowOverlayTest {
 
         override suspend fun launchTarget(): Boolean = true
         override suspend fun close(reason: String) = Unit
+    }
+
+    @Test
+    fun disconnectDisablesResumeButRetainsStop() = assertDisconnected(VirtualDisplaySessionState.SAFE_PAUSED)
+
+    @Test
+    fun interruptedOperationShowsUnknownWithoutReplay() = assertDisconnected(VirtualDisplaySessionState.OUTCOME_UNKNOWN)
+
+    private fun assertDisconnected(fault: VirtualDisplaySessionState) {
+        val port = VirtualDisplaySessionStateTest.StubFrameReaderPort()
+        val session = VirtualDisplaySession(
+            "test", "test.app", 7, 1, 90, 160, 320,
+            VirtualDisplaySessionStateTest.FakeConnectedBridge(),
+            VirtualDisplayFrameSource(90, 160, port, ownWorkerThread = false),
+        )
+        var stops = 0
+        val run = ActiveVirtualDisplayRun("test", "test.app", "task", session,
+            onResumeRequested = { error("must not resume an invalid session") },
+            onEmergencyStopRequested = { stops++ },
+        )
+        VirtualDisplayRunRegistry.register(run)
+        compose.setContent {
+            CompositionLocalProvider(LocalAmberTokens provides AmberLight) {
+                VirtualDisplayMiniWindowOverlay(onOpenLive = { error("invalid preview") })
+            }
+        }
+        compose.onNodeWithTag("vd-mini-window-pause-resume").performClick()
+        compose.runOnIdle { session.invalidate("disconnected", fault) }
+        compose.onNodeWithText("请重开虚拟屏", substring = true).assertIsDisplayed()
+        if (fault == VirtualDisplaySessionState.OUTCOME_UNKNOWN) {
+            compose.onNodeWithText("结果未知", substring = true).assertIsDisplayed()
+        }
+        compose.onNodeWithTag("vd-mini-window-pause-resume").assertIsNotEnabled()
+        compose.onNodeWithTag("vd-mini-window-preview").assertIsNotEnabled()
+        compose.onNodeWithTag("vd-mini-window-mute").assertDoesNotExist()
+        assertTrue(port.closed)
+        run.resume()
+        assertEquals(VirtualDisplayRunControlState.PAUSED, run.controlState.value)
+        compose.onNodeWithTag("vd-mini-window-stop").assertIsEnabled().performClick()
+        compose.runOnIdle { assertEquals(1, stops) }
     }
 
     @Test

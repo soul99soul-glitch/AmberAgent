@@ -1,5 +1,16 @@
 package app.amber.feature.voice
 
+data class CascadedTranscript(val text: String, val isFinal: Boolean) {
+    val decisionText: String? get() = text.trim().takeIf { isFinal && it.isNotEmpty() }
+
+    companion object {
+        fun system(result: String?, lastPartial: String): CascadedTranscript {
+            val final = result.orEmpty().trim()
+            return CascadedTranscript(final.ifEmpty { lastPartial.trim() }, final.isNotEmpty())
+        }
+    }
+}
+
 /**
  * Unified streaming ASR interface for cascaded voice calls, implemented by both
  * [AndroidSpeechRecognizerService] and [GeminiTranscribeSpeechRecognizer].

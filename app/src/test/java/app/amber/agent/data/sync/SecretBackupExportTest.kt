@@ -222,6 +222,8 @@ class SecretBackupExportTest {
         val settings = Settings(
             customHeaders = listOf(CustomHeader("Authorization", "Bearer amber")),
         )
+        // Restore resolves references against previously saved secrets. Export must not seed the store.
+        redactor.redactCustomHeaders(settings.customHeaders, emptyMap(), mutableMapOf())
         val json = exportedSettingsJson(settings, SyncMode.FULL)
 
         val refs = redactor.extractRefsFromSettingsJson(JsonInstant, json)

@@ -277,9 +277,12 @@ private fun VirtualDisplayMiniWindowFloatingHost(
     val isUnobservable = sessionState == VirtualDisplaySessionState.UNOBSERVABLE ||
         blankFrames?.collectAsStateWithLifecycle(initialValue = false)?.value == true
 
+    val disconnected = sessionState == VirtualDisplaySessionState.SAFE_PAUSED ||
+        sessionState == VirtualDisplaySessionState.OUTCOME_UNKNOWN || sessionState == VirtualDisplaySessionState.CLOSED
     val previewVisible = !minimized || collapse < 1f
-    LaunchedEffect(lifecycle, frameSource, isUnobservable, previewVisible) {
-        if (frameSource == null || isUnobservable || !previewVisible) {
+    val showFrames = previewVisible && !disconnected && !isUnobservable
+    LaunchedEffect(lifecycle, frameSource, showFrames) {
+        if (frameSource == null || !showFrames) {
             previewImage = null
             return@LaunchedEffect
         }
@@ -291,11 +294,12 @@ private fun VirtualDisplayMiniWindowFloatingHost(
     }
 
     val isPaused = controlState == VirtualDisplayRunControlState.PAUSED
-    val isRunning = controlState == VirtualDisplayRunControlState.RUNNING
-    val actionsEnabled = isRunning || isPaused
+    val canStop = isPaused || controlState == VirtualDisplayRunControlState.RUNNING
+    val actionsEnabled = canStop && sessionState == VirtualDisplaySessionState.OPEN
+    val isRunning = actionsEnabled && !isPaused
     val audioMuted = activeRun.audioMuted?.collectAsStateWithLifecycle()?.value ?: false
     val statusDotColor = when {
-        isUnobservable || controlState == VirtualDisplayRunControlState.STOPPED ->
+        disconnected || isUnobservable || controlState == VirtualDisplayRunControlState.STOPPED ->
             if (tokens.isDark) Color(0xFFEF5350) else Color(0xFFB3261E)
         isPaused -> if (tokens.isDark) Color(0xFFFFB74D) else Color(0xFFD97706)
         else -> tokens.accent
@@ -375,7 +379,7 @@ private fun VirtualDisplayMiniWindowFloatingHost(
             ) {
                 MiniWindowStatusDot(color = statusDotColor, pulsing = isRunning)
                 Text(
-                    text = appLabel,
+                    text = if (disconnected && minimized) "已断开" else appLabel,
                     style = amberType.secondary.copy(fontSize = 11.5.sp, lineHeight = 14.sp, fontWeight = FontWeight.SemiBold),
                     color = tokens.ink,
                     maxLines = 1,
@@ -402,12 +406,12 @@ private fun VirtualDisplayMiniWindowFloatingHost(
                             MiniWindowAction(
                                 tag = "vd-mini-window-stop",
                                 label = "紧急停止虚拟屏任务",
-                                enabled = actionsEnabled && !minimized,
+                                enabled = canStop && !minimized,
                                 onClick = { scope.launch { activeRun.emergencyStop() } },
                             ) {
                                 Box(
                                     Modifier.size(9.dp).background(
-                                        if (actionsEnabled) stopAccentColor else tokens.ink4,
+                                        if (canStop) stopAccentColor else tokens.ink4,
                                         RoundedCornerShape(2.dp),
                                     ),
                                 )
@@ -446,14 +450,18 @@ private fun VirtualDisplayMiniWindowFloatingHost(
                         .graphicsLayer { alpha = 1f - collapse }
                         .clip(RoundedCornerShape(9.dp))
                         .background(Color(0xFF141416))
-                        .clickable(enabled = !minimized, role = Role.Button) { onOpenLive(activeRun.runId) }
+                        .clickable(enabled = !minimized && !disconnected, role = Role.Button) { onOpenLive(activeRun.runId) }
                         .testTag("vd-mini-window-preview"),
                     contentAlignment = Alignment.Center,
                 ) {
                     when {
-                        isUnobservable -> {
+                        disconnected || isUnobservable -> {
                             Text(
-                                text = "画面受保护",
+                                text = when {
+                                    sessionState == VirtualDisplaySessionState.OUTCOME_UNKNOWN -> "操作结果未知，请重开虚拟屏核对"
+                                    disconnected -> "连接已断开，请重开虚拟屏"
+                                    else -> "画面受保护"
+                                },
                                 style = amberType.meta.copy(fontSize = 10.5.sp, lineHeight = 14.sp),
                                 color = Color.White.copy(alpha = 0.78f),
                             )

@@ -32,6 +32,32 @@ import java.util.Locale
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 
+internal class SystemSpeechResult(val id: String) : UtteranceProgressListener() {
+    val done = CompletableDeferred<Boolean>()
+
+    fun submitted(status: Int?) {
+        if (status != TextToSpeech.SUCCESS) done.complete(false)
+    }
+
+    override fun onStart(utteranceId: String?) = Unit
+    override fun onDone(utteranceId: String?) {
+        if (utteranceId == id) done.complete(true)
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onError(utteranceId: String?) {
+        if (utteranceId == id) done.complete(false)
+    }
+
+    override fun onError(utteranceId: String?, errorCode: Int) {
+        if (utteranceId == id) done.complete(false)
+    }
+
+    override fun onStop(utteranceId: String?, interrupted: Boolean) {
+        if (utteranceId == id) done.complete(false)
+    }
+}
+
 data class TtsPlaybackState(
     val isSpeaking: Boolean = false,
     val activeMessageId: String? = null,
@@ -71,9 +97,6 @@ class AmberTtsPlayer(
     private var currentMediaPlayer: MediaPlayer? = null
     private var systemTts: TextToSpeech? = null
     private var systemTtsReady = false
-    private var activeUtteranceDeferred: CompletableDeferred<Unit>? = null
-    private var activeUtteranceId: String? = null
-    private var onPlaybackDrained: (() -> Unit)? = null
 
     fun speak(
         text: String,
@@ -82,12 +105,12 @@ class AmberTtsPlayer(
         baseUrl: String,
         messageId: String? = null,
         useCommunicationAudio: Boolean = false,
-        onFinished: (() -> Unit)? = null,
+        onFinished: ((Boolean) -> Unit)? = null,
     ) {
         val normalized = SpeechTextNormalizer.normalizeForSpeech(text)
         if (normalized.isBlank()) {
             stop()
-            onFinished?.invoke()
+            onFinished?.invoke(false)
             return
         }
         beginStreamingSession(
@@ -108,12 +131,11 @@ class AmberTtsPlayer(
         baseUrl: String,
         messageId: String? = null,
         useCommunicationAudio: Boolean = false,
-        onDrained: (() -> Unit)? = null,
+        onDrained: ((Boolean) -> Unit)? = null,
     ) {
         stopInternal(clearNotices = true)
         val mySession = sessionSeq.incrementAndGet()
         streamingChunker = StreamingSentenceChunker()
-        onPlaybackDrained = onDrained
         val channel = Channel<String>(capacity = Channel.UNLIMITED)
         sentenceChannel = channel
 
@@ -125,6 +147,7 @@ class AmberTtsPlayer(
             outputLevel = 0f,
         )
 
+        var playedAll = false
         activeJob = scope.launch {
             val useCloud = profile.provider != TtsProviderKind.SYSTEM && !apiKey.isNullOrBlank()
             if (profile.provider != TtsProviderKind.SYSTEM && apiKey.isNullOrBlank()) {
@@ -161,11 +184,14 @@ class AmberTtsPlayer(
                 }
             }
 
+            var playedAny = false
+            var failed = false
             try {
                 for ((sentence, deferred) in audioQueue) {
                     if (sessionSeq.get() != mySession || !isActive) break
                     val result = deferred.await()
                     if (sessionSeq.get() != mySession || !isActive) break
+                    playedAny = true
                     val chunk = result.getOrNull()
                     if (chunk != null) {
                         val played = playAudioChunk(chunk, useCommunicationAudio, mySession)
@@ -173,7 +199,7 @@ class AmberTtsPlayer(
                             _state.value = _state.value.copy(
                                 fallbackNotice = "云端音频播放异常，已无感降级到系统语音。",
                             )
-                            speakWithSystemTts(sentence, profile.clampedSpeed.toFloat(), mySession)
+                            if (!speakWithSystemTts(sentence, profile.clampedSpeed.toFloat(), mySession)) failed = true
                         }
                     } else {
                         val failure = result.exceptionOrNull()
@@ -182,9 +208,10 @@ class AmberTtsPlayer(
                                 fallbackNotice = "${failure.message ?: "云端语音异常"}，已自动切换系统语音。",
                             )
                         }
-                        speakWithSystemTts(sentence, profile.clampedSpeed.toFloat(), mySession)
+                        if (!speakWithSystemTts(sentence, profile.clampedSpeed.toFloat(), mySession)) failed = true
                     }
                 }
+                playedAll = playedAny && !failed
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Throwable) {
@@ -199,10 +226,11 @@ class AmberTtsPlayer(
                         activeMessageId = null,
                         outputLevel = 0f,
                     )
-                    val drainedCallback = onPlaybackDrained
-                    onPlaybackDrained = null
-                    drainedCallback?.let { mainHandler.post(it) }
                 }
+            }
+        }.also { job ->
+            if (onDrained != null) job.invokeOnCompletion { cause ->
+                mainHandler.post { onDrained(cause == null && playedAll && sessionSeq.get() == mySession) }
             }
         }
     }
@@ -254,10 +282,6 @@ class AmberTtsPlayer(
         sentenceChannel = null
         activeJob?.cancel()
         activeJob = null
-        onPlaybackDrained = null
-        activeUtteranceDeferred?.complete(Unit)
-        activeUtteranceDeferred = null
-        activeUtteranceId = null
 
         val mp = currentMediaPlayer
         currentMediaPlayer = null
@@ -359,23 +383,19 @@ class AmberTtsPlayer(
         text: String,
         rate: Float,
         mySession: Long,
-    ) {
-        val engine = ensureSystemTts() ?: run {
-            _state.value = _state.value.copy(lastError = "系统语音引擎不可用")
-            return
-        }
-        if (sessionSeq.get() != mySession) return
+    ): Boolean {
+        val engine = ensureSystemTts()
+        if (engine == null) _state.value = _state.value.copy(lastError = "系统语音引擎不可用")
+        if (sessionSeq.get() != mySession) return false
 
-        val utteranceId = "amber-tts-${utteranceSeq.incrementAndGet()}"
-        val done = CompletableDeferred<Unit>()
-
+        val utterance = SystemSpeechResult("amber-tts-${utteranceSeq.incrementAndGet()}")
+        val done = utterance.done
         withContext(Dispatchers.Main) {
-            if (sessionSeq.get() != mySession) {
-                done.complete(Unit)
+            if (engine == null || sessionSeq.get() != mySession) {
+                utterance.submitted(null)
                 return@withContext
             }
-            activeUtteranceId = utteranceId
-            activeUtteranceDeferred = done
+            engine.setOnUtteranceProgressListener(utterance)
             engine.setSpeechRate(rate.coerceIn(0.5f, 2.0f))
             val locale = Locale.getDefault()
             if (engine.isLanguageAvailable(locale) >= TextToSpeech.LANG_AVAILABLE) {
@@ -384,12 +404,7 @@ class AmberTtsPlayer(
             val params = Bundle().apply {
                 putFloat(TextToSpeech.Engine.KEY_PARAM_VOLUME, 1.0f)
             }
-            val result = engine.speak(text, TextToSpeech.QUEUE_FLUSH, params, utteranceId)
-            if (result != TextToSpeech.SUCCESS) {
-                activeUtteranceId = null
-                activeUtteranceDeferred = null
-                done.complete(Unit)
-            }
+            utterance.submitted(engine.speak(text, TextToSpeech.QUEUE_FLUSH, params, utterance.id))
         }
 
         val meterJob = scope.launch {
@@ -401,7 +416,7 @@ class AmberTtsPlayer(
                 delay(75L)
             }
         }
-        try {
+        return try {
             done.await()
         } finally {
             meterJob.cancel()
@@ -415,27 +430,6 @@ class AmberTtsPlayer(
         val engine = TextToSpeech(appContext) { status ->
             ready.complete(status)
         }
-        engine.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
-            override fun onStart(utteranceId: String?) = Unit
-            override fun onDone(utteranceId: String?) {
-                if (utteranceId == activeUtteranceId) {
-                    activeUtteranceDeferred?.complete(Unit)
-                }
-            }
-
-            @Deprecated("Deprecated in Java")
-            override fun onError(utteranceId: String?) {
-                if (utteranceId == activeUtteranceId) {
-                    activeUtteranceDeferred?.complete(Unit)
-                }
-            }
-
-            override fun onError(utteranceId: String?, errorCode: Int) {
-                if (utteranceId == activeUtteranceId) {
-                    activeUtteranceDeferred?.complete(Unit)
-                }
-            }
-        })
         val status = runCatching {
             withTimeout(SYSTEM_TTS_INIT_TIMEOUT_MS) { ready.await() }
         }.getOrDefault(TextToSpeech.ERROR)

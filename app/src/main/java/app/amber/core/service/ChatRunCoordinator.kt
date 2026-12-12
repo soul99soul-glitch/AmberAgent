@@ -1370,11 +1370,10 @@ class ChatRunCoordinator(
         messageId: Uuid,
         parts: List<UIMessagePart>,
         regenerate: Boolean = false,
-    ) {
-        withCapturedRestoreWriteContext {
-            val edited = conversationEditor.editMessage(conversationId, messageId, parts)
-            if (edited && regenerate) continueGeneration(conversationId)
-        }
+    ): Boolean = withCapturedRestoreWriteContext {
+        val edited = conversationEditor.editMessage(conversationId, messageId, parts)
+        if (edited && regenerate) continueGeneration(conversationId)
+        edited
     }
 
     fun regenerateAtMessage(

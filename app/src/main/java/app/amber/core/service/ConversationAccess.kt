@@ -16,6 +16,6 @@ interface ConversationAccess {
     /** Transform current state atomically; [update] may be retried and must have no external side effects. */
     fun updateConversationState(conversationId: Uuid, update: (Conversation) -> Conversation)
 
-    suspend fun saveConversation(conversationId: Uuid, conversation: Conversation)
+    suspend fun saveConversation(conversationId: Uuid, conversation: Conversation): Boolean
     fun addError(error: Throwable, conversationId: Uuid? = null, title: String? = null)
 }

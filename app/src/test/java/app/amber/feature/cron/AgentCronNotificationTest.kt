@@ -55,6 +55,24 @@ class AgentCronNotificationTest {
         assertNotEquals(cronForegroundNotificationId(taskId), cronResultNotificationId(taskId))
     }
 
+    @Test
+    fun onlyExplicitSilentSuccessSkipsResultNotification() {
+        fun post(success: Boolean, reply: String?) {
+            if (shouldNotifyCronResult(success, reply)) {
+                manager.notify(cronResultNotificationId(taskId), notification("done"))
+            }
+        }
+        listOf("NO_REPLY", "HEARTBEAT_OK", " 无变化。").forEach { post(true, it) }
+        assertEquals(0, manager.activeNotifications.size)
+        post(true, "有新消息")
+        assertEquals(1, manager.activeNotifications.size)
+        manager.cancelAll()
+        post(false, "NO_REPLY")
+        assertEquals(1, manager.activeNotifications.size)
+        assertEquals(true, shouldNotifyCronResult(true, null))
+        assertEquals(true, shouldNotifyCronResult(true, " "))
+    }
+
     private fun assertResultSurvivesForegroundCleanup(resultTitle: String) {
         manager.notify(cronForegroundNotificationId(taskId), notification("Cron running"))
         manager.notify(cronResultNotificationId(taskId), notification(resultTitle))

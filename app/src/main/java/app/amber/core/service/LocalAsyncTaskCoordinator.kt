@@ -2011,7 +2011,7 @@ class LocalAsyncTaskCoordinator(
             conversationStore.ensureInitialized(conversationId)
             val current = conversationStore.getConversationFlow(conversationId).value
             if (current.messageNodes.any { it.id == userNode.id }) {
-                conversationStore.persistConversationWindow(conversationId, current, indexFts = true)
+                conversationStore.persistCurrentWindow(conversationId)
             } else {
                 conversationStore.appendUserNode(conversationId, userNode)
             }

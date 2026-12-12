@@ -56,7 +56,12 @@ private val SENSITIVE_MCP_URL_KEYS = setOf(
  * 键 = scope + ownerId + fieldName（真实值不进 key）。Legacy 字段写失败时保持旧明文并告警；
  * MCP OAuth 和含凭据 URL 使用 fail-closed 写入。读失败按未设置处理且不删 reference。
  */
-class SecretRedactor(private val secretStore: SecretStore) {
+class SecretRedactor private constructor(
+    private val secretStore: SecretStore,
+    private val exportOnly: Boolean,
+) {
+    constructor(secretStore: SecretStore) : this(secretStore, exportOnly = false)
+
 
     /** 最近一次 redact 周期中写入失败的 descriptor key（迁移据此不标记完成）。 */
     private val writeFailures = mutableSetOf<String>()
@@ -172,7 +177,7 @@ class SecretRedactor(private val secretStore: SecretStore) {
         }
         val newMask = mask(value)
         if (newMask == value) return value // 孤儿掩码：不建 reference，原样保留
-        val written = runCatching { secretStore.update(descriptor, value) }.isSuccess
+        val written = exportOnly || runCatching { secretStore.update(descriptor, value) }.isSuccess
         if (!written) {
             writeFailures += descriptor.key
             if (failOnWriteFailure) {
@@ -482,7 +487,9 @@ class SecretRedactor(private val secretStore: SecretStore) {
             model
         } else {
             model.copy(
-                customHeaders = model.customHeaders.redactHeaders(scope, ownerId, existingRefs, out)
+                customHeaders = model.customHeaders.redactHeaders(
+                    scope, "$ownerId:${model.id}", existingRefs, out, legacyOwnerId = ownerId,
+                )
             )
         }
     }
@@ -492,10 +499,25 @@ class SecretRedactor(private val secretStore: SecretStore) {
         ownerId: String,
         existingRefs: Map<String, SecretReference>,
         out: MutableMap<String, SecretReference>,
+        legacyOwnerId: String? = null,
     ): List<CustomHeader> = map { header ->
-        header.copy(
-            value = redactSecret(scope, ownerId, "customHeader:${header.name}", header.value, existingRefs, out)
-        )
+        val field = "customHeader:${header.name}"
+        val legacy = legacyOwnerId?.let { existingRefs[SecretDescriptor(scope, it, field).key] }
+        // A failed legacy decrypt is projected as blank. Keep its mask and ref until it can be migrated.
+        var value = header.value
+        if (legacy != null && SecretDescriptor(scope, ownerId, field).key !in existingRefs) {
+            val old = legacy.descriptor()
+            if (value == legacy.mask) {
+                value = secretStore.read(old) ?: run {
+                    out[old.key] = legacy
+                    return@map header
+                }
+            } else if (value.isBlank() && secretStore.has(old) && secretStore.read(old) == null) {
+                out[old.key] = legacy
+                return@map header.copy(value = legacy.mask)
+            }
+        }
+        header.copy(value = redactSecret(scope, ownerId, field, value, existingRefs, out))
     }
 
     /** 聚合器全量 redact：产出各域持久化形式 + 完整 refs map。 */
@@ -761,7 +783,9 @@ class SecretRedactor(private val secretStore: SecretStore) {
             model
         } else {
             model.copy(
-                customHeaders = model.customHeaders.rehydrateHeaders(refs, scope, ownerId)
+                customHeaders = model.customHeaders.rehydrateHeaders(
+                    refs, scope, "$ownerId:${model.id}", legacyOwnerId = ownerId,
+                )
             )
         }
     }
@@ -770,13 +794,19 @@ class SecretRedactor(private val secretStore: SecretStore) {
         refs: Map<String, SecretReference>,
         scope: String,
         ownerId: String,
+        legacyOwnerId: String? = null,
     ): List<CustomHeader> = map { header ->
         if (header.value.isBlank()) {
             header
         } else {
-            header.copy(
-                value = rehydrateSecret(refs, scope, ownerId, "customHeader:${header.name}", header.value)
-            )
+            val field = "customHeader:${header.name}"
+            // Old provider-wide refs are read once. The next settings save writes the model-specific key.
+            val owner = if (legacyOwnerId != null && SecretDescriptor(scope, ownerId, field).key !in refs &&
+                refs[SecretDescriptor(scope, legacyOwnerId, field).key]?.mask == header.value
+            ) {
+                legacyOwnerId
+            } else ownerId
+            header.copy(value = rehydrateSecret(refs, scope, owner, field, header.value))
         }
     }
 
@@ -785,7 +815,7 @@ class SecretRedactor(private val secretStore: SecretStore) {
     /**
      * 导出用持久化形式：所有敏感字段替换为掩码，refs 随 settings 一起序列化
      * （恢复端靠 refs 让掩码值走 keep 规则找回本机 secret；refs 不含真实值）。
-     * 导出本身不写入 DataStore。
+     * 导出只映射快照，不读写密钥库或 DataStore。
      */
     fun redactForExport(
         providers: List<ProviderSetting>,
@@ -794,7 +824,7 @@ class SecretRedactor(private val secretStore: SecretStore) {
         mcpServers: List<McpServerConfig>,
         webDavConfig: WebDavConfig,
         s3Config: S3Config,
-    ): RedactedSettings = redactSettings(
+    ): RedactedSettings = SecretRedactor(secretStore, exportOnly = true).redactSettings(
         providers = providers,
         customHeaders = customHeaders,
         searchServices = searchServices,

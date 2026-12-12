@@ -81,13 +81,10 @@ import androidx.compose.ui.unit.dp
 import com.dokar.sonner.ToastType
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.CoroutineStart
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 import app.amber.ai.core.ReasoningLevel
 import app.amber.ai.provider.Model
-import app.amber.ai.provider.ProviderCatalog
 import app.amber.ai.ui.UIMessagePart
 import app.amber.core.settings.defaultReasoningLevelForModel
 import com.composables.icons.lucide.Lucide
@@ -101,8 +98,6 @@ import com.composables.icons.lucide.Image
 import com.composables.icons.lucide.Music
 import app.amber.agent.R
 import app.amber.feature.runtime.SandboxActivityUiState
-import app.amber.core.ai.vision.ImageAttachmentStrings
-import app.amber.core.ai.vision.ImageAttachmentValidator
 import app.amber.core.context.CompactLifecycleState
 import app.amber.core.settings.Settings
 import app.amber.core.settings.findProvider
@@ -148,6 +143,7 @@ fun composerSendEnabled(isEmpty: Boolean, loading: Boolean): Boolean = loading |
 internal fun ChatInput(
     state: ChatInputState,
     submissionOwner: ChatInputSubmissionOwner,
+    validateAttachments: suspend (List<UIMessagePart>) -> Boolean,
     loading: Boolean,
     conversation: Conversation,
     contextCompacts: List<app.amber.core.context.ConversationCompact> = emptyList(),
@@ -196,10 +192,8 @@ internal fun ChatInput(
     val context = LocalContext.current
     val attachmentReadFailureMessage =
         stringResource(R.string.parity_attachment_read_failed_detail)
-    val providerCatalog = koinInject<ProviderCatalog>()
     val coroutineScope = rememberCoroutineScope()
     val workspace = workspaceColors()
-    val attachmentStrings = remember(context) { ImageAttachmentStrings.from(context) }
     val suggestionFillPulse = remember(conversation.id) { Animatable(0f) }
 
     LaunchedEffect(conversation.id, suggestionFillPulseKey) {
@@ -298,21 +292,7 @@ internal fun ChatInput(
         coroutineScope.launch(start = CoroutineStart.UNDISPATCHED) {
             submissionOwner.submit(
                 conversationId = conversation.id.toString(),
-                validate = { parts ->
-                    val blockingIssue = withContext(Dispatchers.IO) {
-                        ImageAttachmentValidator.firstBlockingIssueForSend(
-                            parts = parts,
-                            settings = settings,
-                            providerCatalog = providerCatalog,
-                            strings = attachmentStrings,
-                            isCloudOrMacTarget = latestIsCloudOrMacTarget,
-                        )
-                    }
-                    if (blockingIssue != null) {
-                        toaster.show(blockingIssue.message, type = ToastType.Error)
-                    }
-                    blockingIssue == null
-                },
+                validate = validateAttachments,
                 send = onSubmit,
             )
         }
@@ -627,6 +607,7 @@ internal fun ChatInput(
                 if (state.messageContent.isNotEmpty() || state.attachmentImports.isNotEmpty()) {
                     MediaFileInputRow(
                         state = state,
+                        submissionOwner = submissionOwner,
                         isCloudOrMacTarget = isCloudOrMacTarget,
                         onRetryAttachment = { importer.retryAttachmentImport(conversationId, it) },
                     )

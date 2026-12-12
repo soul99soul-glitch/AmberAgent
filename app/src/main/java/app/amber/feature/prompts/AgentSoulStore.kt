@@ -354,6 +354,8 @@ class AgentSoulStore(
                 resolvedAvatarPresetId == current.avatarPresetId &&
                 resolvedIsDefault == current.isDefault
             ) {
+                // Saving the same draft again is a retry, not a new local revision.
+                retryPendingSaveLocked()
                 return@synchronized null
             }
 
@@ -409,7 +411,10 @@ class AgentSoulStore(
                 source = source.ifBlank { SOURCE_ANDROID_UI },
                 history = pushSnapshot(current),
             )
-            if (contentEquals(current, next)) return false
+            if (contentEquals(current, next)) {
+                retryPendingSaveLocked()
+                return false
+            }
             _state.value = next
             _localRevision++
             markLocalEditOriginAndPendingLocked(isResetToDefault = next.isDefault)
@@ -433,6 +438,7 @@ class AgentSoulStore(
                 current.userAddressing.isEmpty() &&
                 current.avatarPresetId.isEmpty()
             ) {
+                retryPendingSaveLocked()
                 return@synchronized null
             }
             val nextHistory = pushSnapshot(current)
@@ -874,13 +880,18 @@ class AgentSoulStore(
         }.getOrElse { PersistedAgentSoulEnvelope() }
     }
 
-    internal suspend fun awaitFlushed() {
+    /** A failed snapshot remains pending, without a retry loop on a full disk. */
+    internal suspend fun awaitFlushed(): Boolean {
         while (true) {
-            val active = synchronized(persistLock) { persistJob } ?: return
+            val active = synchronized(persistLock) {
+                persistJob ?: return pendingPersistEnvelope == null
+            }
             active.join()
-            val hasMore = synchronized(persistLock) { pendingPersistEnvelope != null || persistJob?.isActive == true }
-            if (!hasMore) return
         }
+    }
+
+    private fun retryPendingSaveLocked() {
+        if (synchronized(persistLock) { pendingPersistEnvelope != null && persistJob == null }) persistLocked()
     }
 
     private fun persistLocked() {
@@ -909,7 +920,7 @@ class AgentSoulStore(
             if (persistJob?.isActive == true) return
             persistJob = scope.launch {
                 drainPersistQueue(file)
-            }
+            }.takeUnless { it.isCompleted }
         }
     }
 
@@ -926,29 +937,27 @@ class AgentSoulStore(
             }
             try {
                 writeEnvelopeToDisk(file, snapshot)
-            } catch (cancelled: CancellationException) {
-                synchronized(persistLock) { persistJob = null }
-                throw cancelled
-            } catch (error: Throwable) {
-                Log.w(TAG, "Could not persist agent soul asynchronously", error)
+            } catch (error: Exception) {
+                synchronized(persistLock) {
+                    // A later edit already queued a complete, newer envelope. Never replace it with the failed one.
+                    if (pendingPersistEnvelope == null || error is CancellationException) {
+                        if (pendingPersistEnvelope == null) pendingPersistEnvelope = snapshot
+                        persistJob = null
+                        if (error is CancellationException) throw error
+                        Log.w(TAG, "Could not persist agent soul asynchronously", error)
+                        return
+                    }
+                }
             }
         }
     }
 
     private fun writeEnvelopeToDisk(file: File, envelope: PersistedAgentSoulEnvelope) {
-        runCatching {
-            file.parentFile?.mkdirs()
-            val payload = AgentSoulJson.encodeToString(
-                PersistedAgentSoulEnvelope.serializer(),
-                envelope,
-            )
-            val tmp = File(file.parentFile, "${file.name}.tmp")
-            tmp.writeText(payload)
-            if (!tmp.renameTo(file)) {
-                file.writeText(payload)
-                tmp.delete()
-            }
-        }
+        file.parentFile?.mkdirs()
+        val payload = AgentSoulJson.encodeToString(PersistedAgentSoulEnvelope.serializer(), envelope)
+        val tmp = File(file.parentFile, "${file.name}.tmp")
+        tmp.writeText(payload)
+        check(tmp.renameTo(file)) { "Could not replace agent soul file" }
     }
 
     companion object {

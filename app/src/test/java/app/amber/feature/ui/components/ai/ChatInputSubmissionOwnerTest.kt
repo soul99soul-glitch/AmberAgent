@@ -148,7 +148,7 @@ class ChatInputSubmissionOwnerTest {
             )
         }
 
-        assertFalse(owner.confirmEdit(regenerate = false) { _, _, _ ->
+        assertFalse(owner.confirmEdit("conversation-a", regenerate = false, validate = { error("in flight") }) { _, _, _ ->
             submissions++
             true
         })
@@ -387,6 +387,8 @@ class ChatInputSubmissionOwnerTest {
                 })
             }
 
+            assertFalse(owner.isSubmittingEdit)
+            assertTrue(owner.canRemoveAttachment(part))
             assertEquals(part, input.removeAttachmentImport(importId)?.part)
             // This is the real chip's deletion policy; release the actual file before validation returns.
             assertTrue(input.shouldDeleteFileOnRemove(part))
@@ -461,7 +463,44 @@ class ChatInputSubmissionOwnerTest {
     }
 
     @Test
-    fun editConfirmationNeverAcceptsOrClearsAnUnresolvedAttachment() {
+    fun pendingEditProtectsOnlyItsAttachmentsAndReleasesControlsAfterSaveFailure() = runTest {
+        val historical = UIMessagePart.Video("file:///history.mp4")
+        val file = File.createTempFile("chat-edit", ".txt")
+        try {
+            for (regenerate in listOf(false, true)) {
+                val input = input().apply {
+                    editingMessage = Uuid.random()
+                    setContents(listOf(UIMessagePart.Text("edit"), historical))
+                }
+                val (importId, added) = addReadyDocument(input, file)
+                val owner = ChatInputSubmissionOwner(input)
+                val saved = CompletableDeferred<Boolean>()
+                val pending = async(start = CoroutineStart.UNDISPATCHED) {
+                    owner.confirmEdit("conversation-a", regenerate, validate = { true }) { _, _, _ -> saved.await() }
+                }
+                assertTrue(owner.isSubmittingEdit)
+                assertFalse(owner.canRemoveAttachment(historical))
+                assertFalse(owner.canRemoveAttachment(added))
+                val later = UIMessagePart.Audio("file:///later.mp3")
+                input.messageContent += later
+                assertTrue(owner.canRemoveAttachment(later))
+
+                saved.complete(false)
+                assertFalse(pending.await())
+                assertFalse(owner.isSubmittingEdit)
+                assertTrue(owner.canRemoveAttachment(historical))
+                assertTrue(owner.canRemoveAttachment(added))
+                assertTrue(input.isEditing())
+                assertEquals(listOf(historical, added, later), input.messageContent)
+                assertEquals(added, input.removeAttachmentImport(importId)?.part)
+            }
+        } finally {
+            file.delete()
+        }
+    }
+
+    @Test
+    fun editConfirmationNeverAcceptsOrClearsAnUnresolvedAttachment() = runTest {
         listOf(false, true).forEach { regenerate ->
             listOf(false, true).forEach { failed ->
                 val input = input("historical edit").apply {
@@ -475,7 +514,7 @@ class ChatInputSubmissionOwnerTest {
                 if (failed) input.failAttachmentImport("conversation-a", pending.id, "read failed")
                 var submissions = 0
 
-                val accepted = ChatInputSubmissionOwner(input).confirmEdit(regenerate) { _, _, _ ->
+                val accepted = ChatInputSubmissionOwner(input).confirmEdit("conversation-a", regenerate, validate = { error("unresolved") }) { _, _, _ ->
                     submissions++
                     true
                 }

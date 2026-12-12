@@ -227,6 +227,7 @@ class GeminiTranscribeProtocolTest {
         val connector = FakeTranscribeWebSocketConnector(autoSetup = true)
         val audio = FakeTranscribeAudioCapture()
         val partials = mutableListOf<String>()
+        val decisions = mutableListOf<String>()
         val finals = mutableListOf<String>()
 
         val recognizer = GeminiTranscribeSpeechRecognizer(
@@ -237,7 +238,10 @@ class GeminiTranscribeProtocolTest {
             audioCapture = audio,
             isPushToTalkMode = { false },
             onPartialResult = { partials += it },
-            onFinalResult = { finals += it },
+            onFinalResult = { result ->
+                finals += result.text
+                result.decisionText?.let { decisions += it }
+            },
             onAudioLevelChanged = {},
             onFallbackToSystemRequested = {},
             scope = scope,
@@ -297,6 +301,7 @@ class GeminiTranscribeProtocolTest {
         scope.runCurrent()
         assertEquals(3, finals.size)
         assertEquals("我想问一下", finals[2])
+        assertEquals(listOf("今天天气怎么样", "帮我定个闹钟。"), decisions)
 
         // Warm keep-alive: pauseListening does NOT close WS
         recognizer.pauseListening()
@@ -321,8 +326,10 @@ class GeminiTranscribeProtocolTest {
         val audio = FakeTranscribeAudioCapture()
         val partials = mutableListOf<String>()
         val finals = mutableListOf<String>()
+        val committing = mutableListOf<Boolean>()
 
         val recognizer = GeminiTranscribeSpeechRecognizer(
+            onPttCommitChanged = { committing += it },
             wsUrl = "wss://example.com/ws?key=k",
             apiKey = "k",
             customVocabulary = emptyList(),
@@ -330,7 +337,7 @@ class GeminiTranscribeProtocolTest {
             audioCapture = audio,
             isPushToTalkMode = { true },
             onPartialResult = { partials += it },
-            onFinalResult = { finals += it },
+            onFinalResult = { finals += it.text },
             onAudioLevelChanged = {},
             onFallbackToSystemRequested = {},
             scope = scope,
@@ -350,20 +357,43 @@ class GeminiTranscribeProtocolTest {
         assertTrue("PTT must never commit before release", finals.isEmpty())
         assertEquals("第一句第二句", partials.last())
 
-        // Release PTT -> sends audioStreamEnd and commits once when server returns final/turnComplete
+        // A rapid second press must not cancel or reset the utterance awaiting finalization.
         recognizer.commitNow()
+        recognizer.resumeListening()
         scope.runCurrent()
+        assertEquals(listOf(true), committing)
         assertTrue(connector.sockets[0].sent.any { it.contains("audioStreamEnd") })
         connector.sockets[0].deliver("""{"serverContent":{"inputTranscription":{"text":"第三句"},"turnComplete":true}}""")
         scope.runCurrent()
         assertEquals(listOf("第一句第二句第三句"), finals)
+        assertEquals(listOf(true, false), committing)
 
+        recognizer.resumeListening()
+        scope.runCurrent()
+        connector.sockets[0].deliver("""{"serverContent":{"interimInputTranscription":{"text":"下一段"}}}""")
+        scope.runCurrent()
+        recognizer.commitNow()
+        recognizer.resumeListening()
         scope.advanceTimeBy(1_000L)
         scope.runCurrent()
-        assertEquals(1, finals.size)
+        assertEquals(listOf("第一句第二句第三句", "下一段"), finals)
+        assertFalse(committing.last())
+
+        recognizer.resumeListening()
+        recognizer.commitNow()
+        scope.runCurrent()
+        connector.sockets[0].deliver("""{"serverContent":{"turnComplete":true}}""")
+        scope.runCurrent()
+        assertEquals("", finals.last())
+        assertFalse(committing.last())
+        recognizer.resumeListening()
+        recognizer.commitNow()
+        scope.runCurrent()
+        assertTrue(committing.last())
 
         recognizer.stopAndRelease()
         scope.runCurrent()
+        assertFalse(committing.last())
     }
 
     @Test
@@ -380,7 +410,7 @@ class GeminiTranscribeProtocolTest {
             audioCapture = audio,
             isPushToTalkMode = { true },
             onPartialResult = {},
-            onFinalResult = { finals += it },
+            onFinalResult = { finals += it.text },
             onAudioLevelChanged = {},
             onFallbackToSystemRequested = { error(it) },
             scope = scope,

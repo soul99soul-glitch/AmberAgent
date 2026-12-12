@@ -298,6 +298,24 @@ fun AgentSoulSheet(
             editing = false
         }
 
+        fun savePersona(change: () -> Unit) {
+            if (saving) return
+            saving = true
+            scope.launch {
+                try {
+                    change()
+                    if (agentSoulStore.awaitFlushed()) {
+                        photoMessage = 0
+                        closeEditor()
+                    } else {
+                        photoMessage = R.string.workspace_save_failed
+                    }
+                } finally {
+                    saving = false
+                }
+            }
+        }
+
         BackHandler(enabled = editing) { if (!saving) closeEditor() }
         val editorTransition = updateTransition(editing, label = "Agent soul editor")
         val resizeSpec = tween<IntSize>(240, easing = AmberFeedback.EaseOut)
@@ -328,12 +346,9 @@ fun AgentSoulSheet(
                         color = tokens.ink3,
                     )
                 }
-                if (!soulState.isDefault) {
+                if (!soulState.isDefault || photoMessage == R.string.workspace_save_failed) {
                     TextButton(
-                        onClick = {
-                            closeEditor()
-                            agentSoulStore.resetToDefault(source = AgentSoulStore.SOURCE_ANDROID_UI)
-                        },
+                        onClick = { savePersona { agentSoulStore.resetToDefault() } },
                         enabled = !saving,
                         modifier = Modifier.testTag("agent-soul-reset-default"),
                     ) {
@@ -641,20 +656,14 @@ fun AgentSoulSheet(
                                         TextButton(
                                             onClick = {
                                                 if (!editing || saving || pendingImport != null) return@TextButton
-                                                saving = true
-                                                scope.launch {
-                                                    try {
-                                                        agentSoulStore.update(
-                                                            displayName = draftName,
-                                                            tagline = draftTagline,
-                                                            soulMarkdown = draftSoul,
-                                                            userAddressing = draftUserAddressing,
-                                                            source = AgentSoulStore.SOURCE_ANDROID_UI,
-                                                        )
-                                                    } finally {
-                                                        saving = false
-                                                    }
-                                                    closeEditor()
+                                                savePersona {
+                                                    agentSoulStore.update(
+                                                        displayName = draftName,
+                                                        tagline = draftTagline,
+                                                        soulMarkdown = draftSoul,
+                                                        userAddressing = draftUserAddressing,
+                                                        source = AgentSoulStore.SOURCE_ANDROID_UI,
+                                                    )
                                                 }
                                             },
                                             enabled = editing && !saving && pendingImport == null,
@@ -762,14 +771,9 @@ fun AgentSoulSheet(
                             soulState.history.forEach { snapshot ->
                                 SnapshotHistoryRow(
                                     snapshot = snapshot,
-                                    enabled = !editing,
+                                    enabled = !editing && !saving,
                                     onRestore = {
-                                        if (!editing) {
-                                            agentSoulStore.restoreSnapshot(
-                                                snapshotId = snapshot.id,
-                                                source = AgentSoulStore.SOURCE_ANDROID_UI,
-                                            )
-                                        }
+                                        if (!editing) savePersona { agentSoulStore.restoreSnapshot(snapshot.id) }
                                     },
                                 )
                             }

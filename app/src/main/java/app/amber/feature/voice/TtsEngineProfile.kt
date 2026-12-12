@@ -10,6 +10,11 @@ import app.amber.ai.provider.providers.openai.OpenAICodexAuthStore
 import app.amber.ai.provider.providers.openai.OpenAICodexAuthTokens
 import app.amber.core.settings.secret.SecretDescriptor
 import app.amber.core.settings.secret.SecretStore
+import java.util.UUID
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -595,6 +600,15 @@ object CodexVoiceAccountResolver {
     }
 }
 
+internal fun sameTtsOrigin(first: String, second: String): Boolean {
+    val a = CloudTtsClient.httpEndpoint(first, "") ?: return false
+    val b = CloudTtsClient.httpEndpoint(second, "") ?: return false
+    return a.scheme == b.scheme && a.host == b.host && a.port == b.port
+}
+
+internal fun TtsEngineProfile.canReuseKeyFor(kind: TtsProviderKind, url: String): Boolean =
+    linkedChatProviderId == null && provider == kind && sameTtsOrigin(baseUrl.ifBlank { provider.defaultBaseUrl }, url)
+
 class VoiceSettingsStore(
     context: Context,
     private val secretStore: SecretStore,
@@ -617,6 +631,7 @@ class VoiceSettingsStore(
     val current: AndroidVoiceSettings
         get() = _settings.value
 
+    @Synchronized
     fun update(transform: (AndroidVoiceSettings) -> AndroidVoiceSettings) {
         val next = transform(_settings.value)
         persist(next)
@@ -643,72 +658,96 @@ class VoiceSettingsStore(
         update { it.withActiveSpeechSpeed(speed) }
     }
 
-    fun upsertTtsProfile(
+    // Serialize profile changes across editor lifetimes. Once started, complete the short disk commit.
+    private val profileIo = Dispatchers.IO.limitedParallelism(1)
+
+    private suspend fun <T> commitProfile(change: () -> T?): T? = withContext(profileIo + NonCancellable) {
+        try {
+            change()
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    @Synchronized
+    private fun publishProfiles(retire: SecretDescriptor?, transform: (AndroidVoiceSettings) -> AndroidVoiceSettings) {
+        val previous = current
+        val next = transform(previous)
+        try {
+            // apply() cannot tell us whether the new reference reached disk.
+            check(prefs.edit().putString(SETTINGS_KEY, json.encodeToString(next)).commit())
+            if (retire != null) secretStore.delete(retire)
+        } catch (error: Exception) {
+            persist(previous)
+            throw error
+        }
+        _settings.value = next
+    }
+
+    suspend fun upsertTtsProfile(
         profile: TtsEngineProfile,
         apiKey: String?,
         activate: Boolean = false,
         providers: List<ProviderSetting> = emptyList(),
-    ): TtsEngineProfile? {
-        val trimmedName = profile.name.trim()
-        if (trimmedName.isEmpty()) return null
-        val trimmedBaseUrl = profile.baseUrl.trim()
-        if (profile.provider != TtsProviderKind.SYSTEM &&
-            profile.linkedChatProviderId == null &&
-            !CloudTtsClient.isValidBaseUrl(profile.provider, trimmedBaseUrl)
-        ) {
-            return null
+    ): TtsEngineProfile? = commitProfile {
+        val name = profile.name.trim()
+        val url = profile.baseUrl.trim()
+        if (name.isEmpty()) return@commitProfile null
+        val linked = profile.linkedChatProviderId != null
+        if (linked) {
+            if (profile.provider != TtsProviderKind.OPENAI_COMPATIBLE || resolvedTtsApiKey(profile, providers) == null) {
+                return@commitProfile null
+            }
+        } else if (profile.provider != TtsProviderKind.SYSTEM && !CloudTtsClient.isValidBaseUrl(profile.provider, url)) {
+            return@commitProfile null
         }
 
-        var updated = profile.copy(
-            name = trimmedName,
-            baseUrl = trimmedBaseUrl,
-            speed = profile.clampedSpeed,
-        )
-        val descriptor = ttsSecretDescriptor(updated.id)
-        if (updated.linkedChatProviderId != null) {
-            if (updated.provider != TtsProviderKind.OPENAI_COMPATIBLE ||
-                resolvedTtsApiKey(updated, providers) == null
-            ) {
-                return null
-            }
-        } else {
-            val rawKey = apiKey?.trim().orEmpty()
-            if (rawKey.isNotEmpty()) {
-                secretStore.update(descriptor, rawKey)
-                updated = updated.copy(apiKeyRef = descriptor.key)
-            } else if (updated.apiKeyRef == null && secretStore.has(descriptor)) {
-                updated = updated.copy(apiKeyRef = descriptor.key)
-            }
+        val existing = current.profiles.firstOrNull { it.id == profile.id }
+        val oldKey = existing?.takeIf { it.linkedChatProviderId == null }?.let {
+            it.apiKeyRef?.let(SecretDescriptor::fromKey) ?: ttsSecretDescriptor(it.id)
         }
-
-        update { s ->
-            val list = s.profiles.toMutableList()
-            val idx = list.indexOfFirst { it.id == updated.id }
-            if (idx >= 0) list[idx] = updated else list.add(updated)
-            s.copy(
-                profiles = list,
-                activeTtsProfileId = if (activate) updated.id else s.activeTtsProfileId,
-            )
+        val rawKey = if (linked) "" else apiKey?.trim().orEmpty()
+        if (!linked && existing != null && !existing.canReuseKeyFor(profile.provider, url) && rawKey.isEmpty()) {
+            return@commitProfile null
         }
-        return updated
+        // Stage replacements separately so the original profile stays usable until commit.
+        val newKey = if (rawKey.isEmpty()) null else {
+            ttsSecretDescriptor(if (existing == null) profile.id else UUID.randomUUID().toString())
+        }
+        val key = when {
+            linked -> null
+            newKey != null -> newKey
+            else -> oldKey?.takeIf(secretStore::has)
+        }
+        val updated = profile.copy(name = name, baseUrl = url, speed = profile.clampedSpeed, apiKeyRef = key?.key)
+        try {
+            if (newKey != null) secretStore.update(newKey, rawKey)
+            publishProfiles(oldKey?.takeUnless { it == key }) { s ->
+                val list = s.profiles.toMutableList()
+                val index = list.indexOfFirst { it.id == updated.id }
+                if (index >= 0) list[index] = updated else list.add(updated)
+                s.copy(profiles = list, activeTtsProfileId = if (activate) updated.id else s.activeTtsProfileId)
+            }
+        } catch (error: Exception) {
+            if (newKey != null) secretStore.delete(newKey)
+            throw error
+        }
+        updated
     }
 
-    fun deleteTtsProfile(id: String) {
-        val existing = _settings.value.profiles.firstOrNull { it.id == id } ?: return
+    suspend fun deleteTtsProfile(id: String): Boolean = commitProfile {
+        val existing = current.profiles.firstOrNull { it.id == id } ?: return@commitProfile false
         val descriptor = existing.apiKeyRef?.let(SecretDescriptor::fromKey) ?: ttsSecretDescriptor(existing.id)
-        secretStore.delete(descriptor)
-        update { s ->
-            val remaining = s.profiles.filterNot { it.id == id }
+        publishProfiles(descriptor) { s ->
             s.copy(
-                profiles = remaining,
-                activeTtsProfileId = if (s.activeTtsProfileId == id) {
-                    TtsEngineProfile.SYSTEM_PROFILE_ID
-                } else {
-                    s.activeTtsProfileId
-                },
+                profiles = s.profiles.filterNot { it.id == id },
+                activeTtsProfileId = if (s.activeTtsProfileId == id) TtsEngineProfile.SYSTEM_PROFILE_ID else s.activeTtsProfileId,
             )
         }
-    }
+        true
+    } ?: false
 
     fun hasStoredTtsApiKey(profile: TtsEngineProfile, providers: List<ProviderSetting>): Boolean =
         !resolvedTtsApiKey(profile, providers).isNullOrBlank()
@@ -722,7 +761,9 @@ class VoiceSettingsStore(
             val key = openAI.apiKey.trim()
             return key.takeIf { it.isNotEmpty() && !isMaskedSecret(it) }
         }
-        val descriptor = profile.apiKeyRef?.let(SecretDescriptor::fromKey) ?: ttsSecretDescriptor(profile.id)
+        val saved = current.profiles.firstOrNull { it.id == profile.id } ?: return null
+        if (!saved.canReuseKeyFor(profile.provider, profile.baseUrl.ifBlank { profile.provider.defaultBaseUrl })) return null
+        val descriptor = saved.apiKeyRef?.let(SecretDescriptor::fromKey) ?: ttsSecretDescriptor(saved.id)
         val loaded = secretStore.read(descriptor)?.trim()
         return loaded?.takeIf { it.isNotEmpty() && !isMaskedSecret(it) }
     }

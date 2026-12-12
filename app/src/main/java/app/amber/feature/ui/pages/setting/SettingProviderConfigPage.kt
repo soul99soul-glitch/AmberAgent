@@ -89,7 +89,7 @@ import app.amber.feature.ui.theme.LocalAmberType
 import com.dokar.sonner.ToastType
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.Json
-import kotlinx.serialization.json.contentOrNull
+import java.io.InputStream
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import okhttp3.OkHttpClient
@@ -751,6 +751,19 @@ internal fun ProviderMonoNote(text: String) {
     )
 }
 
+internal data class GoogleServiceAccount(val email: String, val privateKey: String, val projectId: String)
+
+internal suspend fun readGoogleServiceAccount(open: () -> InputStream?): GoogleServiceAccount =
+    withContext(Dispatchers.IO) {
+        val content = requireNotNull(open()).bufferedReader().use { it.readText() }
+        val json = Json.parseToJsonElement(content).jsonObject
+        fun field(name: String) = json[name]?.jsonPrimitive?.takeIf { it.isString }?.content?.trim().orEmpty()
+        val email = field("client_email")
+        val key = field("private_key")
+        require(email.isNotEmpty() && key.isNotEmpty())
+        GoogleServiceAccount(email, key, field("project_id"))
+    }
+
 @Composable
 private fun rememberGoogleServiceAccountImport(
     provider: ProviderSetting.Google,
@@ -758,27 +771,28 @@ private fun rememberGoogleServiceAccountImport(
 ): ManagedActivityResultLauncher<Array<String>, Uri?> {
     val context = LocalContext.current
     val toaster = LocalToaster.current
+    val scope = rememberCoroutineScope()
+    val latestProvider by rememberUpdatedState(provider)
+    val latestOnEdit by rememberUpdatedState(onEdit)
     return rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         uri ?: return@rememberLauncherForActivityResult
-        try {
-            val content = context.contentResolver.openInputStream(uri)
-                ?.bufferedReader()
-                ?.readText()
-                ?: return@rememberLauncherForActivityResult
-            val json = Json.parseToJsonElement(content).jsonObject
-            onEdit(
-                provider.copy(
-                    projectId = json["project_id"]?.jsonPrimitive?.contentOrNull?.ifEmpty { null }
-                        ?: provider.projectId,
-                    serviceAccountEmail = json["client_email"]?.jsonPrimitive?.contentOrNull?.ifEmpty { null }
-                        ?: provider.serviceAccountEmail,
-                    privateKey = json["private_key"]?.jsonPrimitive?.contentOrNull?.ifEmpty { null }
-                        ?: provider.privateKey,
-                )
-            )
+        scope.launch {
+            val account = try {
+                readGoogleServiceAccount { context.contentResolver.openInputStream(uri) }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                toaster.show("Failed to import service account", type = ToastType.Error)
+                return@launch
+            }
+            val current = latestProvider
+            if (current.id != provider.id) return@launch
+            latestOnEdit(current.copy(
+                projectId = account.projectId,
+                serviceAccountEmail = account.email,
+                privateKey = account.privateKey,
+            ))
             toaster.show("Service account imported", type = ToastType.Success)
-        } catch (e: Exception) {
-            toaster.show("Failed to import: ${e.message}", type = ToastType.Error)
         }
     }
 }

@@ -4,7 +4,9 @@ import app.amber.ai.ui.UIMessagePart
 import app.amber.core.model.MainAgentToolProfile
 import app.amber.feature.tools.ToolExposureState
 import app.amber.feature.tools.ToolProfileFilter
+import app.amber.review.ReflectionFixture
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
@@ -88,6 +90,42 @@ class VoiceCallControlsTest {
         advanceTimeBy(9_000)
         runCurrent()
         assertEquals(3, call.ends)
+    }
+
+    @Test
+    fun replyDuringTemporaryFocusLossFinishesWithoutSpeechAndResumesOnlyAutoListening() = runTest {
+        for ((muted, mode) in listOf(
+            false to VoiceCallInterruptMode.AUTO,
+            true to VoiceCallInterruptMode.AUTO,
+            false to VoiceCallInterruptMode.PUSH_TO_TALK,
+        )) {
+            val call = Fixture(this)
+            call.start()
+            val state = MutableStateFlow(call.ui.copy(
+                phase = VoiceCallPhase.THINKING, isMuted = muted, interruptMode = mode,
+            ))
+            var resumes = 0
+            val recognizer = object : CascadedSpeechRecognizer {
+                override fun startListening(initiallyPaused: Boolean) = Unit
+                override fun pauseListening() = Unit
+                override fun resumeListening() { resumes++ }
+                override fun stopAndRelease() = Unit
+            }
+            val manager = ReflectionFixture.allocate<VoiceCallSessionManager>()
+            ReflectionFixture.set(manager, "_uiState", state)
+            ReflectionFixture.set(manager, "controls", call.controls)
+            ReflectionFixture.set(manager, "cascadedPlaybackTurn", call.controls.beginCascadedTurn())
+            ReflectionFixture.set(manager, "cascadedAssistantBuffer", StringBuilder("这里是回复"))
+            ReflectionFixture.set(manager, "cascadedTranscriptLines", mutableListOf<VoiceCallTranscriptLine>())
+            ReflectionFixture.set(manager, "speechRecognizer", recognizer)
+            ReflectionFixture.set(manager, "activeTransport", ReflectionFixture.allocate<CascadedVoiceCallTransport>())
+            ReflectionFixture.set(manager, "cascadedRouteController", ReflectionFixture.allocate<VoiceAudioRouteController>())
+            VoiceCallSessionManager::class.java.getDeclaredMethod("handleCascadedAssistantCompleted").apply {
+                isAccessible = true
+            }.invoke(manager)
+            assertEquals(VoiceCallPhase.LISTENING, state.value.phase)
+            assertEquals(if (!muted && mode == VoiceCallInterruptMode.AUTO) 1 else 0, resumes)
+        }
     }
 
     @Test

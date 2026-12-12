@@ -26,6 +26,7 @@ import app.amber.core.settings.Settings
 import app.amber.core.settings.secret.SecretStore
 import app.amber.core.utils.JsonInstant
 import app.amber.feature.runtime.AgentToolActivityStore
+import app.amber.feature.tools.ScreenOperationOwner
 import app.amber.feature.tools.CrossDeviceOutboundAuthorization
 import app.amber.feature.tools.CrossDeviceToolGateway
 import app.amber.feature.tools.CrossDeviceTools
@@ -1109,9 +1110,10 @@ class CrossDeviceUnifiedP0Test {
 
         val session1 = FakePhoneDisplaySession(displayId = 10)
         val display1 = createFakeSharedDisplay(runId = "run-1", session = session1, now = fakeClock.get())
+        SharedScreenDisplays.reserve("run-1")
         SharedScreenDisplays.register(display1)
 
-        // Turn finishes -> only touches idle timer, session stays alive and readable by any runId!
+        // Activity refreshes the idle timer while this run still owns the virtual target.
         SharedScreenDisplays.touch("run-1")
         assertNotNull(SharedScreenDisplays.firstActive())
         assertEquals("run-1", SharedScreenDisplays.getOrFirstActive("different-run-id")?.live?.runId)
@@ -1135,10 +1137,29 @@ class CrossDeviceUnifiedP0Test {
         assertEquals("idle_timeout", session1.closeReason)
         assertNull(SharedScreenDisplays.firstActive())
 
+        val owner = ScreenOperationOwner(AgentToolActivityStore())
+        var physicalReads = 0
+        suspend fun read(run: String) = owner.trackScreenTool("screen_read_ui", "read", JsonObject(emptyMap()), runId = run) {
+            physicalReads++
+            listOf(UIMessagePart.Text("physical"))
+        }
+        val paused = read("run-1").filterIsInstance<UIMessagePart.Text>().single().text
+        assertTrue(paused.contains("SAFE_PAUSED"))
+        assertTrue(paused.contains("virtual_display_unavailable"))
+        assertEquals(0, physicalReads)
+        SharedScreenDisplays.onTurnFinished("run-1")
+        assertFalse(SharedScreenDisplays.expectsVirtual("run-1"))
+        read("new-physical")
+        assertEquals(1, physicalReads)
+
         // Explicit user stop
         val session2 = FakePhoneDisplaySession(displayId = 11)
         val display2 = createFakeSharedDisplay(runId = "run-2", session = session2, now = fakeClock.get())
+        SharedScreenDisplays.reserve("run-2")
         SharedScreenDisplays.register(display2)
+        SharedScreenDisplays.onTurnFinished("run-2")
+        assertFalse(session2.closed)
+        assertFalse(SharedScreenDisplays.expectsVirtual("run-2"))
         SharedScreenDisplays.close("run-2", "user_control")
         assertTrue(session2.closed)
         assertEquals("user_control", session2.closeReason)

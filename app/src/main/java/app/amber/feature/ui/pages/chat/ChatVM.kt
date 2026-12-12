@@ -449,10 +449,9 @@ class ChatVM(
      *
      * @param regenerate true 时保存后从新 user variant 生成新 assistant 分支（默认动作
      *   「保存并重新生成」）；false 仅保存（「仅保存」）。
-     * @return 是否已受理（false 表示生成中冲突被拒绝——明确提示，不打断当前生成，
-     *   调用方不应清空输入框）。
+     * @return 编辑已持久化后才允许输入框消费本次草稿。
      */
-    fun handleMessageEdit(
+    suspend fun handleMessageEdit(
         parts: List<UIMessagePart>,
         messageId: Uuid,
         regenerate: Boolean = true,
@@ -471,10 +470,14 @@ class ChatVM(
         }
         analytics.logEvent("ai_edit_message", null)
 
-        viewModelScope.launch {
+        return try {
             chatService.editMessage(_conversationId, messageId, parts, regenerate)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Exception) {
+            chatService.addError(error, _conversationId, title = context.getString(R.string.error_title_operation))
+            false
         }
-        return true
     }
 
     fun handleCompressContext(additionalPrompt: String, targetTokens: Int, keepRecentMessages: Int): Job {
@@ -496,9 +499,21 @@ class ChatVM(
         return chatService.forkConversationAtMessage(_conversationId, message.id)
     }
 
+    private fun launchConversationEdit(edit: suspend () -> Unit) {
+        viewModelScope.launch {
+            try {
+                edit()
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                chatService.addError(error, _conversationId, title = context.getString(R.string.error_title_operation))
+            }
+        }
+    }
+
     fun deleteMessage(message: UIMessage) {
         val conversationId = _conversationId
-        viewModelScope.launch {
+        launchConversationEdit {
             chatService.deleteMessage(conversationId, message)
             inputState.removeQuoteToDeletedMessage(conversationId.toString(), message)
         }
@@ -566,8 +581,8 @@ class ChatVM(
     }
 
     fun saveConversationAsync() {
-        viewModelScope.launch {
-            chatService.saveConversation(_conversationId, conversation.value)
+        launchConversationEdit {
+            check(chatService.saveConversation(_conversationId, conversation.value)) { "会话未保存" }
         }
     }
 
@@ -759,12 +774,9 @@ class ChatVM(
     }
 
     fun setConversationAutoApproveToolCalls(enabled: Boolean) {
-        viewModelScope.launch {
+        launchConversationEdit {
             val updatedConversation = conversation.value.copy(autoApproveToolCalls = enabled)
-            chatService.updateConversationState(_conversationId) {
-                it.copy(autoApproveToolCalls = enabled)
-            }
-            chatService.saveConversation(_conversationId, updatedConversation)
+            check(chatService.saveConversation(_conversationId, updatedConversation)) { "会话未保存" }
             if (enabled) {
                 chatService.approvePendingAutoApprovableTools(_conversationId)
             }
@@ -805,7 +817,7 @@ class ChatVM(
     }
 
     fun selectMessageNode(nodeId: Uuid, selectIndex: Int) {
-        viewModelScope.launch {
+        launchConversationEdit {
             chatService.selectMessageNode(_conversationId, nodeId, selectIndex)
         }
     }

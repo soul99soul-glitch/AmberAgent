@@ -21,6 +21,9 @@ class VoiceAudioRouteController(
     private val audioManager = context.applicationContext.getSystemService(Context.AUDIO_SERVICE) as AudioManager
     private val mainHandler = Handler(Looper.getMainLooper())
 
+    @Volatile
+    var hasAudioFocus = false
+        private set
     private var active = false
     private var savedMode: Int = AudioManager.MODE_NORMAL
     private var savedSpeakerphoneOn: Boolean = false
@@ -28,19 +31,21 @@ class VoiceAudioRouteController(
     private var focusRequest: AudioFocusRequest? = null
     private var deviceCallback: AudioDeviceCallback? = null
 
-    fun acquire(defaultSpeaker: Boolean = true) {
-        if (active) return
+    fun acquire(defaultSpeaker: Boolean = true, onFocusChanged: (Int) -> Unit = {}): Boolean {
+        if (active) return hasAudioFocus
+        if (!requestCommunicationAudioFocus(onFocusChanged)) return false
+        hasAudioFocus = true
         active = true
         preferSpeaker = defaultSpeaker
         savedMode = audioManager.mode
         @Suppress("DEPRECATION")
         savedSpeakerphoneOn = audioManager.isSpeakerphoneOn
 
-        requestCommunicationAudioFocus()
         runCatching { audioManager.mode = AudioManager.MODE_IN_COMMUNICATION }
         applyPreferredRoute()
         registerDeviceCallback()
         onRouteChanged(currentAudioRoute())
+        return true
     }
 
     fun toggleSpeakerRoute(): VoiceAudioRoute {
@@ -97,6 +102,7 @@ class VoiceAudioRouteController(
     fun release() {
         if (!active) return
         active = false
+        hasAudioFocus = false
         unregisterDeviceCallback()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             runCatching { audioManager.clearCommunicationDevice() }
@@ -164,18 +170,26 @@ class VoiceAudioRouteController(
         }
     }
 
-    private fun requestCommunicationAudioFocus() {
+    private fun requestCommunicationAudioFocus(onFocusChanged: (Int) -> Unit): Boolean {
         val attributes = AudioAttributes.Builder()
             .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
             .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
             .build()
-        val request = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
+        lateinit var request: AudioFocusRequest
+        request = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
             .setAudioAttributes(attributes)
             .setAcceptsDelayedFocusGain(false)
-            .setOnAudioFocusChangeListener {}
+            .setOnAudioFocusChangeListener({ change ->
+                if (active && focusRequest === request) {
+                    hasAudioFocus = change == AudioManager.AUDIOFOCUS_GAIN
+                    onFocusChanged(change)
+                }
+            }, mainHandler)
             .build()
-        focusRequest = request
-        runCatching { audioManager.requestAudioFocus(request) }
+        val granted = runCatching { audioManager.requestAudioFocus(request) }.getOrNull() ==
+            AudioManager.AUDIOFOCUS_REQUEST_GRANTED
+        if (granted) focusRequest = request
+        return granted
     }
 
     private fun abandonCommunicationAudioFocus() {

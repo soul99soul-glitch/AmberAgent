@@ -431,7 +431,7 @@ class ChatService(
     internal suspend fun persistCurrentWindow(conversationId: Uuid) =
         conversationStore.persistCurrentWindow(conversationId)
 
-    override suspend fun saveConversation(conversationId: Uuid, conversation: Conversation) =
+    override suspend fun saveConversation(conversationId: Uuid, conversation: Conversation): Boolean =
         conversationStore.saveConversation(conversationId, conversation)
 
     suspend fun updateConversationTitle(conversationId: Uuid, title: String) =
@@ -533,7 +533,7 @@ class ChatService(
         messageId: Uuid,
         parts: List<UIMessagePart>,
         regenerate: Boolean = false,
-    ) = runCoordinator.editMessage(conversationId, messageId, parts, regenerate)
+    ): Boolean = runCoordinator.editMessage(conversationId, messageId, parts, regenerate)
 
     suspend fun forkConversationAtMessage(conversationId: Uuid, messageId: Uuid): Conversation =
         conversationEditor.forkConversationAtMessage(conversationId, messageId)

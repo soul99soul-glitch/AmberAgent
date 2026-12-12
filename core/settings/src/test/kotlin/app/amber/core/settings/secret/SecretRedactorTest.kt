@@ -35,6 +35,86 @@ class SecretRedactorTest {
     }
 
 
+    @Test
+    fun `legacy model header migrates and equal names remain independent after reorder`() {
+        val store = fakeSecretStore()
+        val redactor = SecretRedactor(store)
+        val first = Model(customHeaders = listOf(CustomHeader("Authorization", "••••1111")))
+        val provider = ProviderSetting.OpenAI(models = listOf(first))
+        val old = SecretReference("provider", provider.id.toString(), "customHeader:Authorization", "••••1111")
+        store.create(old.descriptor(), "Bearer 1111")
+        val refs = mapOf(old.descriptor().key to old)
+        val restored = redactor.rehydrateProviders(listOf(provider), refs).single().models.single()
+        assertEquals("Bearer 1111", restored.customHeaders.single().value)
+        val maskedRefs = mutableMapOf<String, SecretReference>()
+        val migrated = redactor.redactProviders(listOf(provider), refs, maskedRefs)
+        assertEquals("Bearer 1111", redactor.rehydrateProviders(migrated, maskedRefs).single()
+            .models.single().customHeaders.single().value)
+        assertFalse(old.descriptor().key in maskedRefs)
+        val second = Model(customHeaders = listOf(CustomHeader("Authorization", "Bearer 2222")))
+        val out = mutableMapOf<String, SecretReference>()
+        val saved = redactor.redactProviders(listOf(provider.copy(models = listOf(restored, second))), refs, out)
+            .single() as ProviderSetting.OpenAI
+        assertEquals(2, out.size)
+        assertFalse(old.descriptor().key in out)
+        redactor.deleteOrphans(out.values.map { it.descriptor() }.toSet())
+        val reread = redactor.rehydrateProviders(listOf(saved.copy(models = saved.models.reversed())), out)
+        assertEquals(listOf("Bearer 2222", "Bearer 1111"), reread.single().models.map { it.customHeaders.single().value })
+    }
+
+    @Test
+    fun `unreadable legacy model header survives orphan collection but readable blank clears it`() {
+        var readable = false
+        val cipher = fakeCipher()
+        val store = SecretStore(inMemoryBackend(), object : SecretCipher by cipher {
+            override fun decrypt(stored: String): String? = if (readable) cipher.decrypt(stored) else null
+        })
+        val redactor = SecretRedactor(store)
+        val model = Model(customHeaders = listOf(CustomHeader("X-Tenant", "••••1234")))
+        val provider = ProviderSetting.OpenAI(models = listOf(model))
+        val old = SecretReference("provider", provider.id.toString(), "customHeader:X-Tenant", "••••1234")
+        store.create(old.descriptor(), "tenant-1234")
+        val refs = mapOf(old.descriptor().key to old)
+        val blank = redactor.rehydrateProviders(listOf(provider), refs)
+        assertEquals("", blank.single().models.single().customHeaders.single().value)
+        val kept = mutableMapOf<String, SecretReference>()
+        val saved = redactor.redactProviders(blank, refs, kept)
+        redactor.deleteOrphans(kept.values.map { it.descriptor() }.toSet())
+        assertEquals(refs, kept)
+        assertEquals(old.mask, saved.single().models.single().customHeaders.single().value)
+        readable = true
+        assertEquals("tenant-1234", redactor.rehydrateProviders(saved, kept).single()
+            .models.single().customHeaders.single().value)
+        val cleared = mutableMapOf<String, SecretReference>()
+        redactor.redactProviders(blank, kept, cleared)
+        assertTrue(cleared.isEmpty())
+        redactor.deleteOrphans(emptySet())
+        assertFalse(store.has(old.descriptor()))
+    }
+
+    @Test
+    fun `export of stale snapshot masks secrets without touching the current store`() {
+        var writes = 0
+        val memory = inMemoryBackend()
+        val store = fakeSecretStore(object : SecretStoreBackend by memory {
+            override fun put(key: String, value: String) {
+                writes++
+                memory.put(key, value)
+            }
+        })
+        val old = ProviderSetting.OpenAI(apiKey = "stale-key")
+        val key = SecretDescriptor("provider", old.id.toString(), "apiKey")
+        store.update(key, "new-key")
+        writes = 0
+        val exported = SecretRedactor(store).redactForExport(
+            listOf(old), emptyList(), emptyList(), emptyList(), WebDavConfig(), S3Config(),
+        )
+        assertEquals(0, writes)
+        assertEquals("new-key", store.read(key))
+        assertEquals("••••-key", exported.refs.getValue(key.key).mask)
+        assertFalse(JsonInstant.encodeToString(exported.providers).contains("stale-key"))
+    }
+
     // ---------------- Provider round-trip ----------------
 
     @Test

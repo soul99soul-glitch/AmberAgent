@@ -425,13 +425,21 @@ private fun ActiveTalkBarRow(
                     .background(
                         if (uiState.isPushToTalkActive) tokens.accent else tokens.accent.copy(alpha = 0.14f)
                     )
-                    .clickable(onClick = onTogglePushToTalk),
+                    .clickable(enabled = !uiState.isPushToTalkCommitting, onClick = onTogglePushToTalk),
                 contentAlignment = Alignment.Center,
             ) {
                 Icon(
                     imageVector = if (uiState.isPushToTalkActive) Lucide.AudioLines else Lucide.Mic,
-                    contentDescription = if (uiState.isPushToTalkActive) "说完发送" else "点按说话",
-                    tint = if (uiState.isPushToTalkActive) Color.White else tokens.accent,
+                    contentDescription = when {
+                        uiState.isPushToTalkCommitting -> "正在提交语音"
+                        uiState.isPushToTalkActive -> "说完发送"
+                        else -> "点按说话"
+                    },
+                    tint = when {
+                        uiState.isPushToTalkCommitting -> tokens.ink4
+                        uiState.isPushToTalkActive -> Color.White
+                        else -> tokens.accent
+                    },
                     modifier = Modifier.size(16.dp),
                 )
             }

@@ -11,6 +11,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
@@ -28,6 +29,8 @@ import app.amber.ai.ui.UIMessagePart
 import app.amber.core.automation.display.VirtualDisplayRunRegistry
 import app.amber.core.service.ChatService
 import app.amber.core.service.LocalAsyncTaskCoordinator
+import app.amber.feature.notes.AgentNotesStore
+import app.amber.feature.prompts.AgentSoulStore
 import app.amber.feature.bot.SpecialistBot
 import app.amber.feature.bot.SpecialistBotStore
 import app.amber.feature.todo.PersonalTodoItem
@@ -70,6 +73,7 @@ import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import org.koin.compose.getKoin
 import org.koin.compose.koinInject
 import kotlin.uuid.Uuid
@@ -164,17 +168,27 @@ fun PersonalAgentPage(
         }
     }
 
-    val proactiveBadgeCountFlow = remember(activeConnection?.gatewayId, activeConnection?.deviceId, proactiveRepository) {
-        if (activeConnection != null) {
-            proactiveRepository
-                .cards(activeConnection.gatewayId, activeConnection.deviceId)
-                .map { cards -> cards.count { it.feedbackState == null } }
-                .distinctUntilChanged()
-        } else {
-            flowOf(0)
+    // Share the same filtered, deduplicated wall across the drawer, wide stage and phone sheet.
+    val notesStore: AgentNotesStore = koinInject()
+    val soulStore: AgentSoulStore = koinInject()
+    val notesState = notesStore.state.collectAsStateWithLifecycle().value
+    val personaName = soulStore.state.collectAsStateWithLifecycle().value.displayName
+    val nowMs = rememberMinuteAlignedNowMs()
+    val notesProjection = key(activeConnection?.gatewayId, activeConnection?.deviceId) {
+        val cardsFlow = remember(proactiveRepository) {
+            if (activeConnection != null) proactiveRepository.cards(activeConnection.gatewayId, activeConnection.deviceId)
+            else flowOf(emptyList())
+        }
+        val cards = cardsFlow.collectAsStateWithLifecycle(initialValue = null).value
+        val bots = specialistBots
+        produceState<NotesWallProjection?>(null, notesState, cards, mainId, personaName, bots, nowMs) {
+            if (cards == null) return@produceState
+            value = withContext(Dispatchers.Default) {
+                buildNotesWallProjection(notesState, cards, mainId, personaName, bots, nowMs)
+            }
         }
     }
-    val proactiveBadgeCountState = proactiveBadgeCountFlow.collectAsStateWithLifecycle<Int?>(initialValue = null)
+    val proactiveBadgeCountState = rememberUpdatedState(notesProjection.value?.unreadCount)
 
     val activeTaskCountFlow = remember(
         personalTodoStore,
@@ -469,24 +483,23 @@ fun PersonalAgentPage(
         } else {
             null
         }
-        val cloudSendReady = targetSlot != null &&
-            targetSlot.state.value.loaded &&
-            targetSlot.state.value.isCloudDialogueActive
-        if (cloudCard != null && cloudSendReady) {
-            scope.launch {
-                runCatching { proactiveRepository.act(cloudCard, targetConvId) }
-            }
-        } else if (cloudSendReady) {
+        if (readyDialogueRole != null && targetSlot != null &&
+            targetSlot.state.value.loaded && targetSlot.state.value.isCloudDialogueActive
+        ) {
             val generation = targetSlot.connectionGeneration.value
             scope.launch {
                 runCatching {
-                    targetSlot.sendCloudMessage(
-                        conversationId = targetConvId,
-                        text = followUpPrompt,
-                        expectedConnectionGeneration = generation,
-                    )
+                    proactiveRepository.continueInChat(cloudCard, targetConvId, readyDialogueRole) {
+                        targetSlot.sendCloudMessage(
+                            conversationId = targetConvId,
+                            text = followUpPrompt,
+                            expectedConnectionGeneration = generation,
+                        )
+                    }
                 }
             }
+        } else if (cloudCard?.privateReplyTo != null) {
+            scope.launch { runCatching { proactiveRepository.act(cloudCard, targetConvId) } }
         } else {
             koin.get<ChatService>().sendMessage(
                 conversationId = targetUuid,
@@ -688,10 +701,10 @@ fun PersonalAgentPage(
             )
         }
     }
-    val notesStageBody: @Composable () -> Unit = remember(mainId) {
+    val notesStageBody: @Composable () -> Unit = remember(notesProjection) {
         {
             PersonalAgentNotesWallPanelBody(
-                mainConversationId = mainId,
+                projection = notesProjection.value,
                 onContinueInChat = { entry ->
                     if (latestShellLayout.value.stageMode == StageMode.OVERLAY) {
                         stageController.close()
@@ -840,6 +853,7 @@ fun PersonalAgentPage(
                 onDelegateSuggestion = delegateSuggestionFromPanel,
                 onOpenProactiveSettings = openProactiveSettingsFromPanel,
                 onContinueNoteInChat = continueNoteInChatFromPanel,
+                notesProjection = notesProjection.value,
                 bottomBar = renderBottomBar,
             )
 

@@ -96,8 +96,8 @@ internal data class NotesWallEntry(
     val read: Boolean = false,
     val sourceKind: AgentNoteSourceKind = AgentNoteSourceKind.BOT_NOTE,
     val cloudCard: ProactiveCard? = null,
-    val previewBody: AnnotatedString = formatNotePreviewMarkdown(body),
-    val bodyDiffersFromTitle: Boolean = body.isNotBlank() && stripNoteMarkdownSyntax(body) != title,
+    val previewBody: AnnotatedString = AnnotatedString(""),
+    val bodyDiffersFromTitle: Boolean = false,
 )
 
 @Immutable
@@ -730,32 +730,43 @@ private fun diceCoefficient(a: Set<String>, b: Set<String>): Double {
     return (2.0 * intersection) / (a.size + b.size)
 }
 
-internal fun isNearDuplicateNotesWallEntry(
-    existing: NotesWallEntry,
-    candidate: NotesWallEntry,
-): Boolean {
-    val existingTopic = existing.cloudCard?.meta?.topicKey?.trim()?.lowercase().orEmpty()
-    val candidateTopic = candidate.cloudCard?.meta?.topicKey?.trim()?.lowercase().orEmpty()
+// These features belong to one projection. A candidate can be compared with several winners.
+private class NoteMatch(val entry: NotesWallEntry) {
+    val topic = entry.cloudCard?.meta?.topicKey?.trim()?.lowercase().orEmpty()
+    val insight = isInsightLikeEntry(entry)
+    val schedule by lazy(LazyThreadSafetyMode.NONE) { isScheduleReminderEntry(entry) }
+    val scheduleTitle by lazy(LazyThreadSafetyMode.NONE) { normalizeScheduleTitleCore(entry.title) }
+    val scheduleTokens by lazy(LazyThreadSafetyMode.NONE) { extractSalientTokens(scheduleTitle) }
+    val normalizedTitle by lazy(LazyThreadSafetyMode.NONE) { normalizeCompactTitle(entry.title) }
+    val titleTokens by lazy(LazyThreadSafetyMode.NONE) { extractSalientTokens(entry.title, dropDayAnchors = true) }
+    val fullText by lazy(LazyThreadSafetyMode.NONE) { "${entry.title} ${entry.body}" }
+    val fullTokens by lazy(LazyThreadSafetyMode.NONE) { extractSalientTokens(fullText, dropDayAnchors = true) }
+    val anchors by lazy(LazyThreadSafetyMode.NONE) { extractDayAnchors(fullText) }
+}
+
+private fun isNearDuplicateNotesWallEntry(existing: NoteMatch, candidate: NoteMatch): Boolean {
+    val existingTopic = existing.topic
+    val candidateTopic = candidate.topic
     if (existingTopic.isNotEmpty() && existingTopic == candidateTopic) {
         return true
     }
 
     // Schedule / countdown meeting reminder core-title dedup (e.g. "VENICE项目口碑运营会" vs "VENICE项目口碑运营会KO").
-    if (isScheduleReminderEntry(existing) && isScheduleReminderEntry(candidate)) {
-        val coreA = normalizeScheduleTitleCore(existing.title)
-        val coreB = normalizeScheduleTitleCore(candidate.title)
+    if (existing.schedule && candidate.schedule) {
+        val coreA = existing.scheduleTitle
+        val coreB = candidate.scheduleTitle
         if (coreA.isNotEmpty() && coreB.isNotEmpty()) {
             if (coreA == coreB) return true
             val shorter = minOf(coreA.length, coreB.length)
             if (shorter >= 5 && (coreA.contains(coreB) || coreB.contains(coreA))) return true
-            val coreTokensA = extractSalientTokens(coreA)
-            val coreTokensB = extractSalientTokens(coreB)
+            val coreTokensA = existing.scheduleTokens
+            val coreTokensB = candidate.scheduleTokens
             if (diceCoefficient(coreTokensA, coreTokensB) >= 0.70) return true
         }
     }
 
-    val normTitleA = normalizeCompactTitle(existing.title)
-    val normTitleB = normalizeCompactTitle(candidate.title)
+    val normTitleA = existing.normalizedTitle
+    val normTitleB = candidate.normalizedTitle
     if (normTitleA.isNotEmpty() && normTitleB.isNotEmpty()) {
         if (normTitleA == normTitleB) return true
         val minLen = minOf(normTitleA.length, normTitleB.length)
@@ -764,16 +775,15 @@ internal fun isNearDuplicateNotesWallEntry(
         }
     }
 
-    val titleTokensA = extractSalientTokens(existing.title, dropDayAnchors = true)
-    val titleTokensB = extractSalientTokens(candidate.title, dropDayAnchors = true)
+    val titleTokensA = existing.titleTokens
+    val titleTokensB = candidate.titleTokens
     if (diceCoefficient(titleTokensA, titleTokensB) >= 0.55) {
         return true
     }
 
-    val fullTextA = "${existing.title} ${existing.body}"
-    val fullTextB = "${candidate.title} ${candidate.body}"
-    val fullTokensA = extractSalientTokens(fullTextA, dropDayAnchors = true)
-    val fullTokensB = extractSalientTokens(fullTextB, dropDayAnchors = true)
+    val fullTextA = existing.fullText
+    val fullTokensA = existing.fullTokens
+    val fullTokensB = candidate.fullTokens
     if (fullTokensA.isEmpty() || fullTokensB.isEmpty()) return false
 
     val fullIntersection = fullTokensA.intersect(fullTokensB)
@@ -787,11 +797,11 @@ internal fun isNearDuplicateNotesWallEntry(
     if (minFullTokens >= 8 && fullOverlap >= 0.42) return true
 
     val sharedTitleTokens = titleTokensA.intersect(titleTokensB)
-    val sharedTitleNonOverlapping = countNonOverlappingSharedTokens(sharedTitleTokens, existing.title)
+    val sharedTitleNonOverlapping = countNonOverlappingSharedTokens(sharedTitleTokens, existing.entry.title)
 
     // Date / weekday anchors (e.g. "13号" / "周日") + shared salient topic entity.
-    val anchorsA = extractDayAnchors(fullTextA)
-    val anchorsB = extractDayAnchors(fullTextB)
+    val anchorsA = existing.anchors
+    val anchorsB = candidate.anchors
     val sharesDayAnchor = anchorsA.any { it in anchorsB }
     if (sharesDayAnchor) {
         if (sharedTitleTokens.isNotEmpty()) return true
@@ -811,34 +821,45 @@ internal fun isNearDuplicateNotesWallEntry(
     return false
 }
 
-private fun collapseNearDuplicateWallEntries(sorted: List<NotesWallEntry>): List<NotesWallEntry> {
-    val kept = ArrayList<NotesWallEntry>(sorted.size)
-    for (candidate in sorted) {
-        if (candidate.pinned) {
-            kept.add(candidate)
-            continue
+private fun visibleWallEntries(
+    sorted: List<NotesWallEntry>,
+    nowMs: Long,
+    formatPreview: (String) -> AnnotatedString,
+): List<NotesWallEntry> {
+    val kept = mutableListOf<NotesWallEntry>()
+    val winners = mutableListOf<NoteMatch>()
+    for (raw in sorted) {
+        val body = sanitizeNoteBody(raw.body)
+        val title = stripNoteMarkdownSyntax(sanitizeNoteBody(raw.title)).ifEmpty {
+            if (raw.isCloudCard) "主动发现" else stripNoteMarkdownSyntax(body.lineSequence().firstOrNull().orEmpty())
         }
-        val candidateIsInsight = isInsightLikeEntry(candidate)
-        val candidateIsSchedule = !candidateIsInsight && isScheduleReminderEntry(candidate)
-        if (!candidateIsInsight && !candidateIsSchedule) {
-            kept.add(candidate)
-            continue
-        }
-        val hasWinner = kept.any { existing ->
-            val sameBucket = if (candidateIsInsight) {
-                isInsightLikeEntry(existing)
-            } else {
-                isScheduleReminderEntry(existing)
+        if (title.isEmpty() && body.isEmpty()) continue
+        val card = raw.cloudCard
+        if (card != null && !raw.pinned && isCloudCardExpired(card, title, body, raw.createdAtMs, nowMs)) continue
+        val entry = raw.copy(title = title, body = body)
+        if (card != null) {
+            val candidate = NoteMatch(entry)
+            if (candidate.insight || candidate.schedule) {
+                if (!entry.pinned && winners.any { existing ->
+                        val sameBucket = if (candidate.insight) existing.insight else existing.schedule
+                        val time = existing.entry.createdAtMs
+                        sameBucket && (time == 0L || entry.createdAtMs == 0L ||
+                            abs(time - entry.createdAtMs) < NOTES_WALL_INSIGHT_RETENTION_MS) &&
+                            isNearDuplicateNotesWallEntry(existing, candidate)
+                    }
+                ) continue
+                winners.add(candidate)
             }
-            if (!sameBucket) return@any false
-            val withinWindow = existing.createdAtMs == 0L ||
-                candidate.createdAtMs == 0L ||
-                abs(existing.createdAtMs - candidate.createdAtMs) < NOTES_WALL_INSIGHT_RETENTION_MS
-            withinWindow && isNearDuplicateNotesWallEntry(existing, candidate)
         }
-        if (!hasWinner) {
-            kept.add(candidate)
-        }
+        val preview = formatPreview(body)
+        kept.add(entry.copy(
+            previewBody = preview,
+            bodyDiffersFromTitle = body.isNotBlank() && stripFormattedPreviewToSingleLine(preview.text) != title,
+        ))
+        // Sorted winners cannot be displaced by a later candidate.
+        val first = kept.first()
+        val capacity = NOTES_WALL_MAX_GRID_NOTES + if (first.pinned || !first.read) 1 else 0
+        if (kept.size == capacity) break
     }
     return kept
 }
@@ -858,6 +879,7 @@ internal fun buildNotesWallProjection(
     mainPersonaName: String = AgentSoulStore.DEFAULT_DISPLAY_NAME,
     specialistBots: List<SpecialistBot> = emptyList(),
     nowMs: Long = System.currentTimeMillis(),
+    formatPreview: (String) -> AnnotatedString = { formatNotePreviewMarkdown(it) },
 ): NotesWallProjection {
     val resolvedMainName = mainPersonaName.trim().ifEmpty { AgentSoulStore.DEFAULT_DISPLAY_NAME }
     val botsById = specialistBots.associateBy { it.id }
@@ -866,11 +888,6 @@ internal fun buildNotesWallProjection(
     // 1. Persisted on-device notes (Cron / Heartbeat / leave_note).
     notesState.notes.forEach { note ->
         if (note.archived) return@forEach
-        val cleanBody = sanitizeNoteBody(note.body)
-        val cleanTitle = stripNoteMarkdownSyntax(sanitizeNoteBody(note.title))
-            .ifEmpty { stripNoteMarkdownSyntax(cleanBody.lineSequence().firstOrNull().orEmpty()) }
-        if (cleanTitle.isEmpty() && cleanBody.isEmpty()) return@forEach
-
         val liveBot = note.authorBotId?.let(botsById::get)
         val authorName = when {
             liveBot != null -> liveBot.name
@@ -884,10 +901,6 @@ internal fun buildNotesWallProjection(
             else -> null
         }
 
-        val previewBody = if (cleanBody.isNotBlank()) formatNotePreviewMarkdown(cleanBody) else AnnotatedString("")
-        val bodyDiffersFromTitle = cleanBody.isNotBlank() &&
-            stripFormattedPreviewToSingleLine(previewBody.text) != cleanTitle
-
         allEntries += NotesWallEntry(
             id = "note:${note.id}",
             rawId = note.id,
@@ -896,15 +909,13 @@ internal fun buildNotesWallProjection(
             authorName = authorName,
             authorAvatarEmoji = authorEmoji,
             isMainPersona = note.isMainPersona && liveBot == null,
-            title = cleanTitle,
-            body = cleanBody,
+            title = note.title,
+            body = note.body,
             createdAtMs = note.createdAtMs,
             conversationId = note.conversationId.validNoteConvId() ?: liveBot?.conversationId ?: mainConversationId.validNoteConvId(),
             pinned = note.pinned,
             read = note.read,
             sourceKind = note.sourceKind,
-            previewBody = previewBody,
-            bodyDiffersFromTitle = bodyDiffersFromTitle,
         )
     }
 
@@ -924,36 +935,22 @@ internal fun buildNotesWallProjection(
         if (feedback == "dismiss" || feedback == "mute_topic") return@forEach
         if (card.signalId in notesState.archivedCloudSignalIds) return@forEach
 
-        val cleanBody = sanitizeNoteBody(card.text)
-        val cleanTitle = stripNoteMarkdownSyntax(sanitizeNoteBody(card.meta.title)).ifEmpty { "主动发现" }
-        if (cleanTitle.isEmpty() && cleanBody.isEmpty()) return@forEach
-
         val isRead = feedback != null || card.signalId in notesState.readCloudSignalIds
         val isPinned = card.signalId in notesState.pinnedCloudSignalIds
-        if (!isPinned && isCloudCardExpired(card, cleanTitle, cleanBody, card.receivedAt, nowMs)) {
-            return@forEach
-        }
-
-        val previewBody = if (cleanBody.isNotBlank()) formatNotePreviewMarkdown(cleanBody) else AnnotatedString("")
-        val bodyDiffersFromTitle = cleanBody.isNotBlank() &&
-            stripFormattedPreviewToSingleLine(previewBody.text) != cleanTitle
-
         allEntries += NotesWallEntry(
             id = "cloud:${card.signalId}",
             rawId = card.signalId,
             isCloudCard = true,
             authorName = resolvedMainName,
             isMainPersona = true,
-            title = cleanTitle,
-            body = cleanBody,
+            title = card.meta.title,
+            body = card.text,
             createdAtMs = card.receivedAt,
             conversationId = card.privateReplyTo?.conversationId.validNoteConvId() ?: mainConversationId.validNoteConvId(),
             pinned = isPinned,
             read = isRead,
             sourceKind = AgentNoteSourceKind.CLOUD_PROACTIVE,
             cloudCard = card,
-            previewBody = previewBody,
-            bodyDiffersFromTitle = bodyDiffersFromTitle,
         )
     }
 
@@ -964,18 +961,10 @@ internal fun buildNotesWallProjection(
             .thenByDescending { it.cloudCard?.seq ?: 0L }
             .thenBy { it.id },
     )
-    val deduplicated = collapseNearDuplicateWallEntries(sorted)
-
-    val focusIndex = deduplicated.indexOfFirst { it.pinned || !it.read }
-    val focusNote = if (focusIndex >= 0) deduplicated[focusIndex] else null
-    val remainingNotes = if (focusIndex >= 0) {
-        deduplicated.filterIndexed { index, _ -> index != focusIndex }
-    } else {
-        deduplicated
-    }
-    val gridNotes = remainingNotes.take(NOTES_WALL_MAX_GRID_NOTES)
-    val displayedUnreadCount = (if (focusNote != null && !focusNote.read) 1 else 0) +
-        gridNotes.count { !it.read }
+    val displayed = visibleWallEntries(sorted, nowMs, formatPreview)
+    val focusNote = displayed.firstOrNull()?.takeIf { it.pinned || !it.read }
+    val gridNotes = if (focusNote == null) displayed else displayed.drop(1)
+    val displayedUnreadCount = displayed.count { !it.read }
     return NotesWallProjection(
         focusNote = focusNote,
         gridNotes = gridNotes,
@@ -1005,13 +994,13 @@ internal fun PersonalNotesWallContent(
 ) {
     val tokens = LocalAmberTokens.current
     val type = LocalAmberType.current
-    var selectedNoteId by remember { mutableStateOf<String?>(null) }
+    var openedNote by remember { mutableStateOf<NotesWallEntry?>(null) }
 
     val openDetail: (NotesWallEntry) -> Unit = { entry ->
         if (!entry.read) {
             onMarkRead(entry)
         }
-        selectedNoteId = entry.id
+        openedNote = entry.copy(read = true)
     }
 
     if (projection.isEmpty) {
@@ -1117,11 +1106,12 @@ internal fun PersonalNotesWallContent(
         }
     }
 
-    val selectedNote = projection.findById(selectedNoteId)
+    // Marking a note read can move it below the visible cutoff while its sheet is open.
+    val selectedNote = projection.findById(openedNote?.id) ?: openedNote
     if (selectedNote != null) {
         val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
         ModalBottomSheet(
-            onDismissRequest = { selectedNoteId = null },
+            onDismissRequest = { openedNote = null },
             sheetState = sheetState,
             containerColor = tokens.bg,
             contentColor = tokens.ink,
@@ -1132,12 +1122,15 @@ internal fun PersonalNotesWallContent(
                 personaAvatar = personaAvatar,
                 nowMs = nowMs,
                 onContinueInChat = {
-                    selectedNoteId = null
+                    openedNote = null
                     onContinueInChat(selectedNote)
                 },
-                onTogglePin = { onTogglePin(selectedNote) },
+                onTogglePin = {
+                    openedNote = selectedNote.copy(pinned = !selectedNote.pinned)
+                    onTogglePin(selectedNote)
+                },
                 onArchive = {
-                    selectedNoteId = null
+                    openedNote = null
                     onArchive(selectedNote)
                 },
             )

@@ -9,6 +9,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
 import app.amber.core.model.Conversation
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.uuid.Uuid
@@ -34,6 +35,7 @@ class ConversationSession(
 ) {
     // 会话状态
     val state = MutableStateFlow(initial)
+    internal val messageEditMutex = Mutex()
 
     private val _timelineLoadState = MutableStateFlow(ConversationTimelineLoadState())
     val timelineLoadState: StateFlow<ConversationTimelineLoadState> = _timelineLoadState.asStateFlow()
