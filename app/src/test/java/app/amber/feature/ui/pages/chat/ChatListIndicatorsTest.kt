@@ -122,7 +122,11 @@ class ChatListIndicatorsTest {
     @Test
     fun `segmented delivery withholds assistant persona header until a visible block is committed`() {
         val uncommittedDraft = UIMessage.assistant("宝宝，羊肉俺可稀罕！正在写第一段")
-        val committedParagraph = UIMessage.assistant("宝宝，羊肉俺可稀罕！\n\n哎，下回干脆拿大饼卷葱爆羊肉")
+        val shortParagraphWithBlankLine = UIMessage.assistant("宝宝，羊肉俺可稀罕！\n\n哎，下回干脆拿大饼卷葱爆羊肉")
+        val committedParagraph = UIMessage.assistant(
+            "宝宝，羊肉俺可稀罕！" + "冬天吃上一顿热腾腾的葱爆羊肉配刚烙好的大饼，再配上一碗热羊汤，那才叫舒坦。".repeat(5) +
+                "\n\n哎，下回干脆拿大饼卷葱爆羊肉",
+        )
         val thinkingTurn = UIMessage(
             role = MessageRole.ASSISTANT,
             parts = listOf(
@@ -131,11 +135,21 @@ class ChatListIndicatorsTest {
             ),
         )
 
-        // While streaming in SEGMENTED_BLOCKS with only uncommitted text, ChatMessage renders
-        // no visible block yet -> must NOT claim the persona header (prevents vertical jump).
+        // While streaming in SEGMENTED_BLOCKS with only uncommitted text (including short fragments
+        // below the first segmented commit threshold), ChatMessage renders no visible block yet ->
+        // must NOT claim the persona header (prevents vertical jump).
         assertFalse(
             hasRenderedAssistantMessageHeader(
                 lastMessage = uncommittedDraft,
+                hasResolvedModel = true,
+                showModelName = true,
+                loading = true,
+                replyDeliveryMode = ReplyDeliveryMode.SEGMENTED_BLOCKS,
+            ),
+        )
+        assertFalse(
+            hasRenderedAssistantMessageHeader(
+                lastMessage = shortParagraphWithBlankLine,
                 hasResolvedModel = true,
                 showModelName = true,
                 loading = true,

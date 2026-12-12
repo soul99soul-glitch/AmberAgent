@@ -451,27 +451,37 @@ class PersonalAgentShellOverlayTest {
                 isStreaming = true,
             ),
         )
-        // Completed paragraph followed by blank line commits cleanly without the trailing draft
+        // Short paragraph followed by blank line stays withheld (< 160-char first threshold)
         assertEquals(
-            "第一段完整结论。",
+            "",
             app.amber.feature.ui.components.message.committedSegmentedReplyPrefix(
                 text = "第一段完整结论。\n\n第二段还在生成",
                 isStreaming = true,
             ),
         )
-        // Code fence containing blank lines is never split mid-fence
+        // Substantive completed paragraph (>= 160 chars) followed by blank line commits cleanly
+        val substantiveFirstParagraph = "第一段完整结论：" + "详细说明内容".repeat(28)
         assertEquals(
-            "",
+            substantiveFirstParagraph,
             app.amber.feature.ui.components.message.committedSegmentedReplyPrefix(
-                text = "```kotlin\nval a = 1\n\nval b = 2\n",
+                text = "$substantiveFirstParagraph\n\n第二段还在生成",
                 isStreaming = true,
             ),
         )
-        // Closing the code fence commits the complete fenced block
+        // Code fence containing blank lines is never split mid-fence even when > 160 chars
+        val codeBody = "```kotlin\n${"val sampleValue = 1234567890\n".repeat(4)}\n${"val secondValue = 9876543210\n".repeat(4)}"
         assertEquals(
-            "```kotlin\nval a = 1\n\nval b = 2\n```",
+            "",
             app.amber.feature.ui.components.message.committedSegmentedReplyPrefix(
-                text = "```kotlin\nval a = 1\n\nval b = 2\n```\n",
+                text = codeBody,
+                isStreaming = true,
+            ),
+        )
+        // Closing a substantive code fence commits the complete fenced block
+        assertEquals(
+            "${codeBody}```",
+            app.amber.feature.ui.components.message.committedSegmentedReplyPrefix(
+                text = "${codeBody}```\n",
                 isStreaming = true,
             ),
         )
