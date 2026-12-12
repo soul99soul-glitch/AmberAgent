@@ -160,6 +160,7 @@ const loadPreparation = domain => {
   const exports = {};
   vm.runInNewContext(js, { exports, require: name => {
     if (name === '@amber/chat-domain') return domain;
+    if (name === '@kit.CoreFileKit') return { fileIo: {} };
     if (name === '@kit.PerformanceAnalysisKit') return { hilog: { warn: () => {} } };
     if (name === './AgentRuntimePrefs.ets') return { systemLanguage: () => 'zh-CN' };
     if (name === './ConversationRunGuard.ets') return {};

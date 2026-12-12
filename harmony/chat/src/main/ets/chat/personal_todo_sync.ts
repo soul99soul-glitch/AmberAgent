@@ -452,6 +452,7 @@ export interface UnifiedSyncSummaryInput {
   todosUnsupported?: boolean;
   todoCount: number;
   memoryOk: boolean;
+  memoryRejectedCount?: number;
   rulesOk: boolean;
   rulesUnsupported?: boolean;
   activeRulesCount: number;
@@ -464,7 +465,8 @@ export const formatUnifiedSyncHumanSummary = (input: UnifiedSyncSummaryInput): s
   if (input.todosOk) parts.push(`待办 ${input.todoCount} 项`);
   else if (input.todosUnsupported) parts.push('待办待服务端升级');
   else parts.push('待办未同步');
-  if (input.memoryOk) parts.push('记忆已同步');
+  if ((input.memoryRejectedCount ?? 0) > 0) parts.push(`有 ${input.memoryRejectedCount} 条记忆未同步`);
+  else if (input.memoryOk) parts.push('记忆已同步');
   else parts.push('记忆未同步');
   if (input.rulesOk) parts.push(`云端规则 ${input.activeRulesCount} 条生效`);
   else if (input.rulesUnsupported) parts.push('规则暂未开放');

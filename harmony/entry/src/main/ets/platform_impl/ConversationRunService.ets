@@ -3,7 +3,7 @@ import type { AbortSignalLike } from '@amber/deepread-domain';
 import BuildProfile from 'BuildProfile';
 import type {
   ActiveTaskPhaseKind, ActiveTaskStatusSummary, AgentSoulState, PersonaStatusRequest, SpecialistBot,
-  Conversation, UIMessage, UIMessagePart, UIMessagePartText, UIMessagePartTool, MessageReplyTo,
+  Conversation, MessageNode, UIMessage, UIMessagePart, UIMessagePartText, UIMessagePartTool, MessageReplyTo,
   PendingUserMessage, PendingUserMessageMode, ConversationCompact, KernelPhase,
   SandboxActivityUiState, ToolApprovalVerdict, ToolApprovalPartLocator, AgentTool,
   ToolLoopExecutionStage, ToolLoopOptions, ChatTurnDeps, ChatKernelHost, DeepReadOpenEvent,
@@ -24,7 +24,7 @@ import {
   loadPendingQueue, persistPendingQueue, persistPendingQueueWithEvent, recordPendingQueueEvent,
   invalidateCompacts, AgentToolActivityStore, applyUserInputRegexes, jevUnverifiedChanges, jevCompletionBindingMatches,
   collectPendingVoiceInteractions, buildHandoffAutoGreetPrompt, humanToolTitle, getReturnResultTimingGate,
-  formatFriendlyProviderError, providerErrorHttpStatus,
+  formatFriendlyProviderError, providerErrorHttpStatus, firstMediaBlockingIssue,
 } from '@amber/chat-domain';
 import type { ChatRuntime, ChatProviderChoice, TaskPrompts } from '../di/ChatRuntimeContracts.ets';
 import type { ConversationRunStorage, ConversationRunExecution } from './ConversationRunPorts.ets';
@@ -70,7 +70,9 @@ export interface ConversationSendCommand {
 }
 export interface ConversationRegenerateCommand { kind: 'regenerate'; nodeId: string; }
 export interface ConversationResumeCommand { kind: 'resume'; manualToolCallId: string; }
-export interface ConversationEditCommand { kind: 'edit'; nodeId: string; messageId: string; text: string; }
+export interface ConversationEditCommand {
+  kind: 'edit'; nodeId: string; messageId: string; text: string; attachments?: UIMessagePart[];
+}
 export interface ConversationVerdictCommand {
   kind: 'verdict'; toolCallId: string; verdict: ToolApprovalVerdict; locator?: ToolApprovalPartLocator;
   voiceInteractionKey?: string;
@@ -253,6 +255,7 @@ interface ActiveRun {
   stageKind: ActiveTaskPhaseKind;
   activeToolName: string;
   steerListeners: Array<() => void>;
+  interjectionNodeIds: Set<string>;
   release: () => void;
   unsubscribeActivity: (() => void) | null;
 }
@@ -886,7 +889,7 @@ export class ConversationRunService {
       visualNodeId: '', branchBase: null,
       resumeMode: command.kind !== 'send' && command.kind !== 'wakeup' && command.kind !== 'voice_delegation'
         && command.kind !== 'handoff_open' && command.kind !== 'cross_device_roundtrip', writeError: null, inputCommitted: false, cancelQueue: null,
-      startedAt: Date.now(), stageKind: 'thinking', activeToolName: '', steerListeners: [],
+      startedAt: Date.now(), stageKind: 'thinking', activeToolName: '', steerListeners: [], interjectionNodeIds: new Set<string>(),
       release: release, unsubscribeActivity: null,
     };
     // E13:preparing 即以零进度登记活动;真实增长在 captureRaw 测量,终态在 finally 注销
@@ -955,7 +958,20 @@ export class ConversationRunService {
       const latest: Conversation | null = session.latest;
       const mergedReactions: Conversation = preserveExistingReactionsOnConversation(conversation, latest);
       const withProactiveResults: Conversation = preserveLocalProactiveResults(mergedReactions, latest);
-      const merged: Conversation = preserveCrossDeviceCardWrites(withProactiveResults, latest, record.branchBase);
+      let merged: Conversation = preserveCrossDeviceCardWrites(withProactiveResults, latest, record.branchBase);
+      if (latest !== null && record.interjectionNodeIds.size > 0) {
+        const existing = new Set<string>(merged.messageNodes.map((node: MessageNode): string => node.id));
+        const missing = latest.messageNodes.filter((node: MessageNode): boolean =>
+          record.interjectionNodeIds.has(node.id) && !existing.has(node.id));
+        if (missing.length > 0) {
+          const nodes: MessageNode[] = merged.messageNodes;
+          const end: number = this.activeRunConversation(record, merged).messageNodes.length;
+          const insertAt: number = end > record.historyCount && nodeRole(nodes[end - 1]) === 'assistant' ? end - 1 : end;
+          merged = patchConversation(merged, {
+            messageNodes: nodes.slice(0, insertAt).concat(missing, nodes.slice(insertAt)),
+          });
+        }
+      }
       const effective: Conversation = latest === null ? merged : patchConversation(merged, {
         title: latest.title, chatSuggestions: latest.chatSuggestions, isPinned: latest.isPinned,
       });
@@ -972,6 +988,9 @@ export class ConversationRunService {
         }
       }
       this.applyConversation(session, effective);
+      if (session.queue.length > 0) {
+        await this.queueOperation(session, (): Promise<void> => this.acknowledgeStoredSteers(session, effective));
+      }
     });
     return saved.catch((error: Error): void => {
       record.writeError = error; record.controller.abort();
@@ -998,6 +1017,16 @@ export class ConversationRunService {
       return this.mutateAfterActiveRun(conversationId, update);
     }
     return this.mutateStoredConversation(conversationId, update);
+  }
+  async appendRunInterjection(conversationId: string, runId: string, nodes: MessageNode[]): Promise<void> {
+    const record = this.sessions.get(conversationId)?.record;
+    if (record?.id !== runId) throw new Error('刚才的任务已结束或切换');
+    const saved = await this.mutateStoredConversation(conversationId, (latest: Conversation): Conversation => {
+      // 仅合并这一轮实际提交的问答，重生成时不能从旧分支捞回历史插话。
+      for (const node of nodes) record.interjectionNodeIds.add(node.id);
+      return patchConversation(latest, { messageNodes: latest.messageNodes.concat(nodes), updateAt: nowIso() });
+    });
+    if (saved === null) throw new Error('会话不存在或已删除');
   }
   mutateStoredConversation(conversationId: string,
     update: (latest: Conversation) => Conversation | null | Promise<Conversation | null>): Promise<Conversation | null> {
@@ -1172,7 +1201,7 @@ export class ConversationRunService {
         return latest;
       });
       if (loaded === null) throw new Error('会话不存在或已删除');
-      await this.queueOperation(session, async (): Promise<void> => {});
+      await this.queueOperation(session, (): Promise<void> => this.acknowledgeStoredSteers(session, loaded));
       const seed: PreparedConversationSeed = await this.execution.prepareSeed(loaded);
       if (record.controller.signal.aborted) throw new Error('会话运行已取消');
       // Auxiliary field mutations may have completed while provider/seed hydration awaited.
@@ -1229,12 +1258,10 @@ export class ConversationRunService {
         }
         if (original === null) throw new Error('待编辑消息已不存在');
         const editParts: UIMessagePart[] = makeUserMessage(command.text).parts.concat(
-          original.parts.filter((part: UIMessagePart): boolean => part.type !== 'text'));
+          original.parts.filter((part: UIMessagePart): boolean => part.type !== 'text'), command.attachments ?? []);
         const accepted: UIMessagePart[] = await this.execution.materializeDocumentParts(
           applyUserInputRegexes(editParts, seed.runtime.assistant.regexes));
         conversation = editMessage(conversation, command.messageId, accepted);
-        await invalidateCompacts(this.storage.compactStore, session.id, 'message_edited');
-        await context.save(conversation);
         record.regenerateNodeId = command.nodeId; record.visualNodeId = command.nodeId;
       } else if (command.kind === 'regenerate') {
         record.regenerateNodeId = command.nodeId; record.visualNodeId = command.nodeId;
@@ -1267,6 +1294,24 @@ export class ConversationRunService {
       if (record.regenerateNodeId.length > 0) {
         const targetIndex: number = conversation.messageNodes.findIndex((node): boolean => node.id === record.regenerateNodeId);
         if (targetIndex < 0) throw new Error(`runRegenerateAt: node not found: ${record.regenerateNodeId}`);
+        // 重发的输入是目标分支截至该节点的最后一条用户消息。先检查，再保存编辑或截断历史。
+        for (let i: number = targetIndex; i >= 0; i--) {
+          const node: MessageNode = conversation.messageNodes[i];
+          if (nodeRole(node) !== 'user') continue;
+          const parts: UIMessagePart[] = node.messages[node.selectIndex].parts;
+          if (parts.some((part: UIMessagePart): boolean => part.type === 'audio' || part.type === 'video')) {
+            const choice: ChatProviderChoice = seed.runtime.resolvedChoice;
+            const issue = firstMediaBlockingIssue(parts, {
+              chatModel: choice.model, chatProvider: choice.provider, providers: [], ocrModelId: '',
+            });
+            if (issue !== null) throw new Error(issue.message);
+          }
+          break;
+        }
+        if (command.kind === 'edit') {
+          await invalidateCompacts(this.storage.compactStore, session.id, 'message_edited');
+          await context.save(conversation);
+        }
         if (nodeRole(conversation.messageNodes[targetIndex]) === 'user') {
           const prefix: Conversation = patchConversation(context.conversation, {
             messageNodes: context.conversation.messageNodes.slice(0, targetIndex + 1),
@@ -1511,7 +1556,11 @@ export class ConversationRunService {
       record.release();
       if (roundtripSkipped) { this.drain(session); this.releaseIdle(session); }
     }
-    if (failure !== null) { this.drain(session); this.releaseIdle(session); throw failure; }
+    if (failure !== null) {
+      if (record.writeError === null || !session.queue.some((item): boolean => item.mode === 'STEER')) this.drain(session);
+      this.releaseIdle(session);
+      throw failure;
+    }
     if (!record.controller.signal.aborted && session.state.awaitingTools) {
       this.execution.scheduleApprovalTriage(session.id, record.controller.signal);
     }
@@ -1600,6 +1649,27 @@ export class ConversationRunService {
     const session: ConversationSession = this.session(conversationId);
     return this.queueOperation(session, async (): Promise<void> => {}).then((): void => this.drain(session));
   }
+  // 在 queueOperation 内执行。写会话后若还未来得及删队列，重进时用相同 ID 补确认。
+  private async acknowledgeStoredSteers(session: ConversationSession, conversation: Conversation): Promise<void> {
+    if (session.queue.length === 0) return;
+    const committed: Set<string> = new Set<string>();
+    for (const node of conversation.messageNodes) {
+      for (const message of node.messages) {
+        if (message.role === 'user') committed.add(message.id);
+      }
+    }
+    const consumed = session.queue.filter((item: PendingUserMessage): boolean => committed.has(item.id));
+    if (consumed.length === 0) return;
+    const next = session.queue.filter((item: PendingUserMessage): boolean => !committed.has(item.id));
+    await persistPendingQueue(this.storage.kv, session.id, next);
+    session.queue = next;
+    this.emit(session);
+    for (const item of consumed) {
+      await recordPendingQueueEvent(this.storage.kv, session.id, {
+        event: 'dequeue', messageId: item.id, detail: 'steer',
+      });
+    }
+  }
   consumeSteer(context: DetachedConversationContext): Promise<UIMessage[]> {
     const session: ConversationSession | undefined = this.sessions.get(context.conversationId);
     if (session === undefined || session.record?.id !== context.runId) return Promise.resolve([]);
@@ -1611,16 +1681,9 @@ export class ConversationRunService {
       for (const message of steers) {
         const parts: UIMessagePart[] = await this.execution.materializeDocumentParts(
           applyUserInputRegexes(message.parts, context.seed.runtime.assistant.regexes));
-        accepted.push(makeUIMessage('user', parts, { replyTo: message.replyTo }));
+        // 先交给工具循环合并，保留原 ID，只有会话落库后才能确认消费。
+        accepted.push(makeUIMessage('user', parts, { id: message.id, replyTo: message.replyTo }));
       }
-      session.queue = previous.filter((message): boolean => message.mode !== 'STEER');
-      try {
-        await persistPendingQueue(this.storage.kv, session.id, session.queue);
-        for (const message of steers) await recordPendingQueueEvent(this.storage.kv, session.id, {
-          event: 'dequeue', messageId: message.id, detail: 'steer',
-        });
-      } catch (error) { session.queue = previous; this.emit(session); throw error instanceof Error ? error : new Error(String(error)); }
-      this.emit(session);
       return accepted;
     });
   }
@@ -1797,6 +1860,7 @@ export class ConversationRunService {
     while (session.record === null && !session.appendActive && session.queue.length > 0) {
       if (session.latest !== null && pendingToolNodeId(session.latest).length > 0) return;
       const message: PendingUserMessage | null = await this.queueOperation(session, async (): Promise<PendingUserMessage | null> => {
+        if (session.latest !== null) await this.acknowledgeStoredSteers(session, session.latest);
         const next = dequeueNextPendingUserMessage(session.queue);
         if (next.next === null) return null;
         const prepared = preparePendingMessageForDispatch(next.rest, next.next);

@@ -170,8 +170,13 @@ const appendAuditEvent = async (
   nowMs: number,
 ): Promise<void> => {
   const key: string = pendingQueueAuditKey(conversationId);
-  const existing: string | null = await store.get(key);
-  await store.put(key, (existing ?? '') + buildAuditEventLine(conversationId, e, nowMs));
+  try {
+    const existing: string | null = await store.get(key);
+    await store.put(key, (existing ?? '') + buildAuditEventLine(conversationId, e, nowMs));
+  } catch {
+    // 审计是独立的追加写，失败不能让调用方回滚已提交的队列，也不记录消息内容。
+    console.error('Pending queue audit append failed', e.event);
+  }
 };
 
 export const persistPendingQueueWithEvent = async (

@@ -49,6 +49,7 @@ import { ImagePreviewDialog } from './ui/ImagePreviewDialog.ets';
 import { MediaImage } from './MediaImage.ets';
 import { Icon } from './ui/Icon.ets';
 import { MessageVideoCard } from './MessageVideoCard.ets';
+import { MessageAudioCard } from './MessageAudioCard.ets';
 import { MessageRowViewState } from './MessageRowViewState.ets';
 import { MessageReactionBadges, MessageReplyQuoteCard } from './chat/MessageInteractionParts.ets';
 
@@ -1270,13 +1271,17 @@ export struct AgentMessageRow {
             })
           }.margin({ bottom: 4 })
         } else if (block.part.type === 'video') {
-          MessageVideoCard({ url: block.part.url, mime: block.part.mime })
+          MessageVideoCard({
+            url: block.part.url,
+            mime: block.part.mime,
+            metadata: block.part.metadata,
+          })
         } else if (block.part.type === 'audio') {
-          ContentAttachmentChip({
-            icon: '🎵',
-            label: block.part.fileName.length > 0 ? block.part.fileName :
-              (urlBasename(block.part.url).length > 0 ? urlBasename(block.part.url) : '音频'),
-            sublabel: block.part.mime,
+          MessageAudioCard({
+            url: block.part.url,
+            fileName: block.part.fileName,
+            mime: block.part.mime,
+            metadata: block.part.metadata,
           })
         } else if (block.part.type === 'document') {
           ContentAttachmentChip({

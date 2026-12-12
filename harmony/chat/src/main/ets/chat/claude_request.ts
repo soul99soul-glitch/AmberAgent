@@ -14,10 +14,12 @@
 
 import type { JsonObject, JsonValue } from './json.ts';
 import type {
-  UIMessage, UIMessagePart, UIMessagePartCrossDeviceCard, UIMessagePartImage, UIMessagePartReasoning, UIMessagePartTool,
+  UIMessage, UIMessagePart, UIMessagePartAudio, UIMessagePartCrossDeviceCard, UIMessagePartImage,
+  UIMessagePartReasoning, UIMessagePartTool, UIMessagePartVideo,
 } from './message.ts';
 import { isValidToUpload, toolInputAsJson, CLAUDE_REDACTED_THINKING_METADATA_KEY } from './message.ts';
 import { formatCrossDeviceCardForModel } from './cross_device_card.ts';
+import { formatHistoricalMediaPlaceholder } from './media_attachment_utils.ts';
 import type { TextGenerationParams } from './provider_model.ts';
 import { reasoningLevelIsEnabled, reasoningLevelEffort } from './provider_model.ts';
 import type { ProviderSettingClaude } from './provider_settings.ts';
@@ -76,6 +78,10 @@ export const toClaudeContentBlock = (
       type: 'image',
       source: { type: 'base64', media_type: encoded.mimeType, data: encoded.base64 },
     };
+  }
+  if (part.type === 'video' || part.type === 'audio') {
+    // Contract §2.1 & §2.2(4): Claude 协议不支持原生音视频，历史轮次温和降级为文本占位
+    return { type: 'text', text: formatHistoricalMediaPlaceholder(part as UIMessagePartVideo | UIMessagePartAudio) };
   }
   if (part.type === 'reasoning') {
     const r: UIMessagePartReasoning = part as UIMessagePartReasoning;

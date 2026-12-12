@@ -237,8 +237,9 @@ const readGatewayStorage = async (kv: KeyValueStore, probe?: LegacySlotProbe): P
   let migratedLegacy: boolean = false;
 
   let activeHost: ActiveDialogueHost | null = parseActiveDialogueHost(rawHost);
+  // 槽位已迁移的旧版本仍写过明文镜像，首读也要让存储层密封它。
+  const rawLegacy: string | null = await kv.get(LEGACY_GATEWAY_CONNECTION_KEY);
   if (await kv.get(LEGACY_MIGRATED_KEY) !== 'true') {
-    const rawLegacy: string | null = await kv.get(LEGACY_GATEWAY_CONNECTION_KEY);
     const guess: GatewaySlotConnection | null = parseStoredSlotConnection(rawLegacy);
     if (rawLegacy !== null && guess !== null) {
       const record: Partial<GatewaySlotConnection> = JSON.parse(rawLegacy) as Partial<GatewaySlotConnection>;

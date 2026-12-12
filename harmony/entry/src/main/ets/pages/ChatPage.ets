@@ -2640,6 +2640,7 @@ struct ChatPage {
     // Phase 1:首屏定位参数(最小兼容:initialMessageIndex 数字 index;nodeId 定位行)
     const initialIndexParam: string = params ? (params['initialMessageIndex'] ?? '') : '';
     const initialNodeIdParam: string = params ? (params['nodeId'] ?? '') : '';
+    this.cloudDialogue.clearTurnProgress();
     if (convId.length > 0) {
       setActiveChatConversationId(convId);
       this.markBotConversationViewed(convId);
@@ -3120,6 +3121,7 @@ struct ChatPage {
   private hasCurrentTurnActivity(): boolean {
     if (this.presentation.sending) return true;
     if (!this.cloudDialogue.isActiveMode()) return this.cloudDialogue.runningTasks().length > 0;
+    if (this.cloudDialogue.activeProgressText.length > 0) return true;
     const owner: string = this.presentation.conversation?.id ?? '';
     return owner.length > 0 && this.cloudDialogue.runningTasks().some((task): boolean =>
       this.cloudDialogue.conversationIdForTask(task.workItemId, task.topicId) === owner);

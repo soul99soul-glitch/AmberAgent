@@ -28,6 +28,10 @@ import type {
   UIMessagePartVideo,
 } from './message.ts';
 import { formatCrossDeviceCardForModel } from './cross_device_card.ts';
+import {
+  estimateAudioTokens, estimateVideoTokens, formatDurationClock,
+  mediaPartDurationSeconds, mediaPartFileName,
+} from './media_attachment_utils.ts';
 import { makeSystemMessage } from './message.ts';
 import { maskSensitiveJsonInline } from './conversation_export.ts';
 import type { MessageNode } from './conversation.ts';
@@ -124,8 +128,8 @@ export const partEstimatedChars = (p: UIMessagePart): number => {
         + t.output.reduce((acc: number, o: UIMessagePart): number => acc + partEstimatedChars(o), 0);
     }
     case 'image': return 4500;
-    case 'video': return 4500;
-    case 'audio': return 4500;
+    case 'video': return estimateVideoTokens(p as UIMessagePartVideo) * 4;
+    case 'audio': return estimateAudioTokens(p as UIMessagePartAudio) * 4;
     case 'document': return (p as UIMessagePartDocument).fileName.length + 80;
     case 'mini_app': {
       const m = p as UIMessagePartMiniApp;
@@ -152,8 +156,8 @@ export const partInputFootprintChars = (p: UIMessagePart): number => {
       return weightedTokenChars(t.input) + outputChars;
     }
     case 'image': return 4500;
-    case 'video': return 4500;
-    case 'audio': return 4500;
+    case 'video': return estimateVideoTokens(p as UIMessagePartVideo) * 4;
+    case 'audio': return estimateAudioTokens(p as UIMessagePartAudio) * 4;
     case 'document': return weightedTokenChars((p as UIMessagePartDocument).fileName) + 80;
     case 'mini_app': {
       const m = p as UIMessagePartMiniApp;
@@ -227,8 +231,18 @@ export const partSummaryLine = (p: UIMessagePart): string => {
         + ` output=${toolResultSummarize(t.output)}`;
     }
     case 'image': return `image: ${(p as UIMessagePartImage).url.slice(-80)}`;
-    case 'video': return `video: ${(p as UIMessagePartVideo).url.slice(-80)}`;
-    case 'audio': return `audio: ${(p as UIMessagePartAudio).url.slice(-80)}`;
+    case 'video': {
+      const v: UIMessagePartVideo = p as UIMessagePartVideo;
+      const name: string = mediaPartFileName(v);
+      const dur: number | null = mediaPartDurationSeconds(v.metadata);
+      return `video: ${name}${dur !== null ? ` (${formatDurationClock(dur)})` : ''}`;
+    }
+    case 'audio': {
+      const a: UIMessagePartAudio = p as UIMessagePartAudio;
+      const name: string = mediaPartFileName(a);
+      const dur: number | null = mediaPartDurationSeconds(a.metadata);
+      return `audio: ${name}${dur !== null ? ` (${formatDurationClock(dur)})` : ''}`;
+    }
     case 'document': {
       const d = p as UIMessagePartDocument;
       return `document: ${d.fileName} mime=${d.mime}`;

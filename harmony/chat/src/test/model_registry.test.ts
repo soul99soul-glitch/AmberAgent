@@ -93,7 +93,7 @@ describe('model_registry (2026-11 frontier & domestic open-source defaults)', ()
 
     for (const id of ['gemini-4-carbon', 'gemini-4-neon', 'gemini-4-argon', 'gemini-4-hydrogen', 'gemini-3.1-pro', 'gemini-3.8-flash']) {
       const m = makeProviderModel({ modelId: id });
-      assert.deepEqual(m.inputModalities, ['text', 'image', 'audio'], id);
+      assert.deepEqual(m.inputModalities, ['text', 'image', 'audio', 'video'], id);
       assert.equal(m.contextWindowTokens, 1_048_576, id);
       assert.deepEqual(m.abilities, ['tool', 'reasoning'], id);
     }

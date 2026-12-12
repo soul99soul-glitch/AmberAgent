@@ -117,26 +117,27 @@ test('seal prunes secrets of records that no longer exist without touching other
 
 test('malformed or unexpected blobs pass through unchanged and never lose credentials', async () => {
   const store = memoryStore();
-  for (const raw of ['', 'not json', '{}', 'null', '[1,2,3]', '[{"name":"no id","apiKey":"sk-x"}]']) {
+  for (const raw of ['', 'not json', '{}', 'null', '[1,2,3]', '[{"name":"no id","apiKey":""}]']) {
     assert.equal(await sealSecretFields(raw, store, PROVIDERS), raw);
     assert.equal(await openSecretFields(raw, store, PROVIDERS), raw);
   }
   assert.equal(store.entries.size, 0, 'unparseable input must not write or blank credentials');
 });
 
-test('a record without a usable id keeps its inline credential rather than dropping it', async () => {
+test('ownerless credentials reject the entire batch before seal or migration touches any key', async () => {
   const store = memoryStore();
-  const raw = JSON.stringify([
-    { id: 'ok', apiKey: 'sk-ok' },
-    { apiKey: 'sk-no-id' },
-    { id: '', apiKey: 'sk-empty-id' },
-  ]);
-  const sealed = await sealSecretFields(raw, store, PROVIDERS);
-  const parsed = JSON.parse(sealed) as Array<Record<string, unknown>>;
-  assert.equal(parsed[0]['apiKey'], '', 'identified record is sealed');
-  assert.equal(parsed[1]['apiKey'], 'sk-no-id', 'unidentified record is left untouched');
-  assert.equal(parsed[2]['apiKey'], 'sk-empty-id', 'empty id is not a valid vault owner');
-  assert.deepEqual(await store.listOwnerKeys(), ['providers/ok']);
+  await store.write('providers/ok', 'apiKey', 'old');
+  for (const row of [
+    { apiKey: 'no-id' }, { id: '', privateKey: 'no-id' }, { id: '   ', password: 'no-id' },
+    { id: '', commonOptions: { headers: [{ first: 'Authorization', second: 'no-id' }] } },
+    { id: 'ok', models: [{ id: ' ', providerOverwrite: { apiKey: 'no-id' } }] },
+    { models: [{ id: 'model', customHeaders: [{ value: 'no-id' }] }] },
+  ]) {
+    const raw = JSON.stringify([{ id: 'ok', apiKey: 'new' }, row]);
+    await assert.rejects(sealSecretFields(raw, store, PROVIDERS), /有效 ID/);
+    await assert.rejects(migrateSecretFields(raw, store, PROVIDERS), /有效 ID/);
+    assert.deepEqual([...store.entries], [['providers/ok/apiKey', 'old']]);
+  }
 });
 
 test('the deepread model config shape is sealed by the same codec', async () => {
@@ -199,7 +200,7 @@ test('blobHasInlineSecrets skips the vault round-trip once a blob is already sea
   assert.equal(blobHasInlineSecrets(raw), true, 'plaintext blob needs sealing');
   const sealed = await sealSecretFields(raw, store, PROVIDERS);
   assert.equal(blobHasInlineSecrets(sealed), false, 'sealed blob needs no further vault work');
-  assert.equal(blobHasInlineSecrets('[{"name":"no id","apiKey":"sk-x"}]'), false,
+  assert.equal(blobHasInlineSecrets('[{"name":"no id","apiKey":""}]'), false,
     'unowned credentials cannot be sealed, so the read path must not rewrite them');
   assert.equal(blobHasInlineSecrets('not json'), false);
 });
@@ -275,7 +276,7 @@ test('a blob whose rows cannot be attributed never wipes the namespace', async (
 
   // 结构变了 / 记录全缺 id:既不能写也不能清
   const unattributable = JSON.stringify([{ name: 'x', apiKey: 'sk-x' }]);
-  assert.equal(await sealSecretFields(unattributable, store, PROVIDERS), unattributable);
+  await assert.rejects(sealSecretFields(unattributable, store, PROVIDERS), /有效 ID/);
   assert.deepEqual(await store.listOwnerKeys(), ['providers/p1'], 'existing secrets must survive');
 });
 
@@ -615,4 +616,28 @@ test('tool credentials are masked before compaction summary input, recap input, 
   }, ['请调用接口']);
   assert.equal(String(jevBatch.state['parameters']).includes('sk-live-secret-999'), false);
   assert.equal(String(jevBatch.state['parameters']).includes('***'), true);
+});
+
+test('only an explicit save of empty headers forgets MCP and nested model values', async () => {
+  const store = memoryStore();
+  const modelHeaders = (value?: string) => JSON.stringify([{ id: 'p', apiKey: 'keep', models: [
+    { id: 'm', customHeaders: value ? [{ name: 'X', value }] : [], providerOverwrite: { apiKey: 'nested' } },
+  ] }]);
+  await sealSecretFields(mcpServerJson([['Auth', 'old']]), store, 'mcp');
+  await sealSecretFields(modelHeaders('old'), store, PROVIDERS);
+  const empty = mcpServerJson([]);
+  await migrateSecretFields(empty, store, 'mcp');
+  await migrateSecretFields(modelHeaders(), store, PROVIDERS);
+  assert.equal(store.entries.get('mcp/mcp-1/headers'), '["old"]');
+  assert.equal(store.entries.get('providers/p/m/customHeaders'), '["old"]');
+  await sealSecretFields(empty, store, 'mcp');
+  await sealSecretFields(modelHeaders(), store, PROVIDERS);
+  const newMcp = await sealSecretFields(mcpServerJson([['Changed', '***']]), store, 'mcp');
+  const newModels = await sealSecretFields(modelHeaders('***'), store, PROVIDERS);
+  assert.equal(store.entries.has('mcp/mcp-1/headers'), false);
+  assert.equal(store.entries.has('providers/p/m/customHeaders'), false);
+  assert.equal(store.entries.get('providers/p/apiKey'), 'keep');
+  assert.equal(store.entries.get('providers/p/m/apiKey'), 'nested');
+  assert.doesNotMatch(await openSecretFields(newMcp, store, 'mcp'), /old/);
+  assert.doesNotMatch(await openSecretFields(newModels, store, PROVIDERS), /old/);
 });

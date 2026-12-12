@@ -19,7 +19,7 @@ export type { BuiltInTools };
 // ===== Model(Model.kt 全量) =====
 
 export type ModelType = 'chat' | 'image' | 'embedding';
-export type ModalityFull = 'text' | 'image' | 'audio';
+export type ModalityFull = 'text' | 'image' | 'audio' | 'video';
 
 export interface ProviderModel {
   modelId: string;

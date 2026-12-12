@@ -11,9 +11,10 @@
 
 import { preferences } from '@kit.ArkData';
 import type { Storage } from '@amber/deepread-domain';
-import type { SecretFieldStore } from '@amber/chat-domain';
+import type { SecretField, SecretFieldStore } from '@amber/chat-domain';
 import { KeyedAsyncMutex } from './AtomicJsonFile.ets';
 import {
+  MAC_GATEWAY_SLOT_KEY, CLOUD_GATEWAY_SLOT_KEY, LEGACY_GATEWAY_CONNECTION_KEY, FEISHU_APP_SECRET_KEY,
   sealSecretFields, migrateSecretFields, openSecretFields, pruneNamespace, blobHasInlineSecrets,
   stripSecretFields, sealScalarSecret, openScalarSecret, SECRET_RECOVERY_NOTICE_KEY,
 } from '@amber/chat-domain';
@@ -58,18 +59,14 @@ const OAUTH_TOKEN_PREFIX: string = 'oauth_tokens/';
 
 const isScalarSecret = (key: string): boolean =>
   (key.length > SCALAR_SECRET_SUFFIX.length && key.endsWith(SCALAR_SECRET_SUFFIX))
-  || (key.length > OAUTH_TOKEN_PREFIX.length && key.startsWith(OAUTH_TOKEN_PREFIX));
+  || (key.length > OAUTH_TOKEN_PREFIX.length && key.startsWith(OAUTH_TOKEN_PREFIX))
+  || key === MAC_GATEWAY_SLOT_KEY || key === CLOUD_GATEWAY_SLOT_KEY || key === LEGACY_GATEWAY_CONNECTION_KEY
+  || key === 'webmount_feishu_token' || key === FEISHU_APP_SECRET_KEY;
 
 const scalarOwnerKeyOf = (key: string): string => `scalar/${key}`;
 
-// 这些错误说明密文已不可解(主密钥被清、密文损坏、密文被挪用),重试永远不会成功。
-// 其它错误(如 Asset 服务暂时不可用、单条写入尺寸超限)必须原样上抛,不能当成本地密钥丢失去清库。
-const UNRECOVERABLE_SECRET_ERRORS: string[] = [
-  'provider_secret_key_missing',
-  'provider_secret_corrupt',
-  'provider_secret_binding_mismatch',
-  'provider_secret_too_large',
-];
+// 只有主密钥丢失或整个文件无法解析才进入整库恢复。单条失败在读取时按 owner/field 隔离。
+const UNRECOVERABLE_SECRET_ERRORS: string[] = ['provider_secret_key_missing', 'provider_secret_vault_corrupt'];
 
 // 不用 instanceof:密文库实现与调用可能来自不同 realm(单测 vm / 原生侧),跨 realm
 // 的 Error 恒不等于本 realm 的 Error,会把真实失败漏判成「未知错误」。
@@ -83,7 +80,26 @@ class PreferencesStorage implements Storage {
   private secrets: SecretFieldStore;
 
   constructor(secrets: SecretFieldStore) {
-    this.secrets = secrets;
+    this.secrets = {
+      read: async (owner: string, field: SecretField): Promise<string | null> => {
+        try {
+          return await secrets.read(owner, field);
+        } catch (error) {
+          const code: string = (error as Error).message;
+          if (code !== 'provider_secret_corrupt' && code !== 'provider_secret_binding_mismatch'
+            && code !== 'provider_secret_too_large') throw error as Error;
+          const p = await this.getPref();
+          await p.put(SECRET_RECOVERY_NOTICE_KEY, '1');
+          await p.flush();
+          await secrets.remove(owner, field);
+          return null;
+        }
+      },
+      write: (owner: string, field: SecretField, value: string): Promise<void> => secrets.write(owner, field, value),
+      remove: (owner: string, field: SecretField): Promise<void> => secrets.remove(owner, field),
+      listOwnerKeys: (): Promise<string[]> => secrets.listOwnerKeys(),
+      discardAll: (): Promise<void> => secrets.discardAll(),
+    };
   }
 
   private async getPref(): Promise<preferences.Preferences> {

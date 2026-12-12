@@ -127,6 +127,7 @@ export const createClaudeChatApi = (deps: ClaudeChatApiDeps): OpenAIChatApi => {
     if (!state.sawEvent) {
       throw errorFromFailureBody(resp.status, resp.body);
     }
+    if (!opts?.signal?.aborted) throw new Error('Unexpected end of Claude stream');
   };
 
   const generateText = async (

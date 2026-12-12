@@ -20,7 +20,9 @@ import { makeUIMessage } from './message.ts';
 import type { ChatModel, CustomBody, Modality, ReasoningLevel } from './provider_model.ts';
 import type { ProviderModel } from './provider_settings.ts';
 import type { AgentTool } from './tool.ts';
-import { applyToolImageRequestBudget, resolveToolImageKeepRecent } from './tool_image_budget.ts';
+import {
+  applyToolImageRequestBudget, applyUserMediaRequestBudget, resolveToolImageKeepRecent,
+} from './tool_image_budget.ts';
 import { isVoiceCallSummaryMessage } from '../voice/voice_call_record.ts';
 import { sharedVoiceCallPromptRegistry } from '../voice/voice_call_state.ts';
 
@@ -104,7 +106,7 @@ export const assembleInternalMessages = (input: AssembleInternalInput): UIMessag
     limitedMessages,
     sharedVoiceCallPromptRegistry.hasAnyActive(),
   );
-  const truncated = applyToolImageRequestBudget(limitedMessages, keepRecent);
+  const truncated = applyUserMediaRequestBudget(applyToolImageRequestBudget(limitedMessages, keepRecent));
   const out: UIMessage[] = [];
   if (systemParts.length > 0) {
     out.push(makeUIMessage('system', systemParts));

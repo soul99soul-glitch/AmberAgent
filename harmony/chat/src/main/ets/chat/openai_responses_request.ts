@@ -12,11 +12,12 @@
 
 import type { JsonObject, JsonValue } from './json.ts';
 import type {
-  MessageRole, UIMessage, UIMessagePart, UIMessagePartCrossDeviceCard, UIMessagePartImage, UIMessagePartReasoning,
-  UIMessagePartTool, UIMessagePartText,
+  MessageRole, UIMessage, UIMessagePart, UIMessagePartAudio, UIMessagePartCrossDeviceCard, UIMessagePartImage,
+  UIMessagePartReasoning, UIMessagePartTool, UIMessagePartText, UIMessagePartVideo,
 } from './message.ts';
 import { isValidToUpload } from './message.ts';
 import { formatCrossDeviceCardForModel } from './cross_device_card.ts';
+import { formatHistoricalMediaPlaceholder } from './media_attachment_utils.ts';
 import type {
   ChatModel, CustomBody, ProviderSettingOpenAI, ReasoningLevel, TextGenerationParams,
 } from './provider_model.ts';
@@ -107,7 +108,8 @@ export interface BuildResponsesRequestOpts {
 // ===== helpers =====
 
 const isOnlyTextParts = (parts: UIMessagePart[]): boolean => {
-  const gonnaSend = parts.filter((p: UIMessagePart): boolean => p.type === 'text' || p.type === 'image' || p.type === 'crossDeviceCard');
+  const gonnaSend = parts.filter((p: UIMessagePart): boolean =>
+    p.type === 'text' || p.type === 'image' || p.type === 'video' || p.type === 'audio' || p.type === 'crossDeviceCard');
   const texts = parts.filter((p: UIMessagePart): boolean => p.type === 'text');
   return gonnaSend.length === texts.length && texts.length === 1;
 };
@@ -154,6 +156,12 @@ const addContentItem = (
         type: 'input_image',
         image_url: encoded,
       });
+    } else if (part.type === 'video' || part.type === 'audio') {
+      // Contract §2.1 & §2.2(4): Responses API 不支持原生音视频，历史轮次温和降级为文本占位
+      content.push({
+        type: 'input_text',
+        text: formatHistoricalMediaPlaceholder(part as UIMessagePartVideo | UIMessagePartAudio),
+      });
     }
   }
   out.push({ role, content });
@@ -161,7 +169,8 @@ const addContentItem = (
 
 const addUserItems = (out: JsonValue[], message: UIMessage, encodeImage?: ImageEncoder): void => {
   const contentParts = message.parts.filter(
-    (p: UIMessagePart): boolean => p.type === 'text' || p.type === 'image',
+    (p: UIMessagePart): boolean =>
+      p.type === 'text' || p.type === 'image' || p.type === 'video' || p.type === 'audio' || p.type === 'crossDeviceCard',
   );
   if (contentParts.length > 0) {
     addContentItem(out, 'user', contentParts, encodeImage);
@@ -221,7 +230,7 @@ const addAssistantItems = (out: JsonValue[], message: UIMessage, encodeImage?: I
           } else {
             contentBuffer.push(part);
           }
-        } else if (part.type === 'text') {
+        } else if (part.type === 'text' || part.type === 'video' || part.type === 'audio') {
           contentBuffer.push(part);
         }
       }

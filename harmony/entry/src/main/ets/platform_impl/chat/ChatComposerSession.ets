@@ -5,8 +5,8 @@ import { photoAccessHelper } from '@kit.MediaLibraryKit';
 import { util } from '@kit.ArkTS';
 import type { common } from '@kit.AbilityKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
-import type { ActiveTaskStatusSummary, Conversation, FastInterjectionClassifier, LiveInterjectionDecision, UIMessage, UIMessagePart, PendingUserMessage, PendingUserMessageMode, KeyValueStore, ChatTimelineRow, ImageGuardSettings, VisionModelHealth, DeepReadOpenEvent, MentionRoleItem, JevCompletionNotice, JevCompletionFacts, JevVerificationComposerAction, ComposerReplyDraft, MessageReplyTo, CloudDialogueAttachmentInput } from '@amber/chat-domain';
-import { currentMessages, toText, loadSearchPrefs, SearchSettings, firstImageBlockingIssueForSend, inspectImageAttachment, imageAttachmentBlocksSend, appendSmartUiContinuation, isExplicitSmartUiContinuation, appendSmartUiDraft, jevUnverifiedChanges, jevVerificationComposerAction, resolveLiveInterjection, withInterjectionMetadata, makeUIMessage, toMessageNode, patchConversation, nowIso, buildLocalReplyToFromDraft, AMBER_RELAY_MAX_BYTES, estimateBase64DecodedBytes } from '@amber/chat-domain';
+import type { ActiveTaskStatusSummary, Conversation, FastInterjectionClassifier, JsonObject, LiveInterjectionDecision, UIMessage, UIMessagePart, UIMessagePartAudio, UIMessagePartVideo, PendingUserMessage, PendingUserMessageMode, KeyValueStore, ChatTimelineRow, ImageGuardSettings, VisionModelHealth, DeepReadOpenEvent, MentionRoleItem, JevCompletionNotice, JevCompletionFacts, JevVerificationComposerAction, ComposerReplyDraft, MessageReplyTo, CloudDialogueAttachmentInput } from '@amber/chat-domain';
+import { currentMessages, toText, loadSearchPrefs, SearchSettings, firstImageBlockingIssue, firstImageBlockingIssueForSend, inspectImageAttachment, imageAttachmentBlocksSend, appendSmartUiContinuation, isExplicitSmartUiContinuation, appendSmartUiDraft, jevUnverifiedChanges, jevVerificationComposerAction, resolveLiveInterjection, withInterjectionMetadata, makeUIMessage, toMessageNode, nowIso, buildLocalReplyToFromDraft, AMBER_RELAY_MAX_BYTES, MAX_LOCAL_MEDIA_BYTES, MAX_MEDIA_ATTACHMENTS_PER_MESSAGE, estimateBase64DecodedBytes, formatMediaSizeMb, mediaPartDurationSeconds, mediaPartFileName, mediaPartFileSizeBytes } from '@amber/chat-domain';
 import type { ChatProviderChoice } from '../../di/ChatRuntimeContracts.ets';
 import type { ConversationRunService, ConversationRunCommand, ConversationRunSnapshot, ConversationEditCommand, ConversationSendCommand } from '../ConversationRunService.ets';
 import type { SmartUiContinuationCapture } from './ChatSmartUiSession.ets';
@@ -15,13 +15,27 @@ import type { OcrSeed } from '../OcrSupport.ets';
 import type { QuickMessage } from '../../components/SlashCommandPanel.ets';
 import { compressImageAsDataUrl } from '../ImageCompress.ets';
 import { encodeImageDetailed } from '../EntryImageEncoder.ets';
-import { mimeByName, readUriBytes, loadAttachDataUrl } from './ChatAttachmentIO.ets';
+import { mimeByName, readUriBytes, loadAttachDataUrl, importMediaUriToSandbox, checkLocalMediaReadable } from './ChatAttachmentIO.ets';
+import type { ImportedSandboxMedia } from './ChatAttachmentIO.ets';
+import { extractMediaMetadata } from './ChatMediaMetadata.ets';
+import type { ExtractedMediaMetadata } from './ChatMediaMetadata.ets';
 type MsgRow = ChatTimelineRow;
 // 待发文件附件(选取时一次性读入并转 data: URL)
 export interface PendingDoc {
   url: string;
   fileName: string;
   mime: string;
+}
+
+// 待发视频/音频附件（文件优先：仅保存沙盒 file:// 路径与元数据，不常驻大 Base64）
+export interface PendingMedia {
+  kind: 'video' | 'audio';
+  url: string;
+  fileName: string;
+  mime: string;
+  fileSizeBytes: number;
+  durationSeconds?: number;
+  thumbnailPath?: string;
 }
 
 const QUICK_MESSAGES_KEY: string = 'quick_messages';
@@ -77,6 +91,7 @@ export interface ChatComposerPorts {
 export class ChatComposerSession {
   inputText: string = '';
   pendingImages: string[] = [];
+  pendingMedia: PendingMedia[] = [];
   pendingDocs: PendingDoc[] = [];
   editingNodeId: string = '';
   editingMessageId: string = '';
@@ -219,12 +234,76 @@ export class ChatComposerSession {
     }
   }
 
+  private sandboxFilesDir(): string {
+    if (this.deps.abilityContext !== undefined) {
+      const ctx: common.UIAbilityContext = this.deps.abilityContext();
+      if (typeof ctx.filesDir === 'string' && ctx.filesDir.length > 0) return ctx.filesDir;
+    }
+    return '';
+  }
+
+  private async importMediaFromUri(
+    uri: string,
+    kind: 'video' | 'audio',
+    fileName: string,
+    mime: string,
+  ): Promise<PendingMedia> {
+    const filesDir: string = this.sandboxFilesDir();
+    if (filesDir.length === 0) {
+      throw new Error('应用存储目录未就绪，请稍后重试');
+    }
+    const imported: ImportedSandboxMedia = importMediaUriToSandbox(
+      uri, kind, fileName, mime, filesDir, MAX_LOCAL_MEDIA_BYTES,
+    );
+    const meta: ExtractedMediaMetadata = await extractMediaMetadata(imported.localPath, kind, filesDir);
+    const out: PendingMedia = {
+      kind,
+      url: imported.url,
+      fileName: imported.fileName,
+      mime: imported.mime,
+      fileSizeBytes: imported.fileSizeBytes,
+    };
+    if (meta.durationSeconds !== undefined) out.durationSeconds = meta.durationSeconds;
+    if (meta.thumbnailPath !== undefined) out.thumbnailPath = meta.thumbnailPath;
+    return out;
+  }
+
+  private pendingMediaToPart(media: PendingMedia): UIMessagePart {
+    const metadata: JsonObject = {
+      fileName: media.fileName,
+      fileSizeBytes: media.fileSizeBytes,
+    };
+    if (media.durationSeconds !== undefined && media.durationSeconds > 0) {
+      metadata['durationSeconds'] = media.durationSeconds;
+    }
+    if (media.kind === 'video' && media.thumbnailPath !== undefined && media.thumbnailPath.length > 0) {
+      metadata['thumbnailPath'] = media.thumbnailPath;
+    }
+    if (media.kind === 'video') {
+      const videoPart: UIMessagePartVideo = {
+        type: 'video',
+        url: media.url,
+        mime: media.mime,
+        metadata,
+      };
+      return videoPart;
+    }
+    const audioPart: UIMessagePartAudio = {
+      type: 'audio',
+      url: media.url,
+      fileName: media.fileName,
+      mime: media.mime,
+      metadata,
+    };
+    return audioPart;
+  }
+
   pickImages(): void {
     if (this.materializingImages) return;
     const token: number = ++this.pickerToken;
     const options: photoAccessHelper.PhotoSelectOptions = new photoAccessHelper.PhotoSelectOptions();
-    options.MIMEType = photoAccessHelper.PhotoViewMIMETypes.IMAGE_TYPE;
-    options.maxSelectNumber = 3;
+    options.MIMEType = photoAccessHelper.PhotoViewMIMETypes.IMAGE_VIDEO_TYPE;
+    options.maxSelectNumber = 4;
     const photoPicker: photoAccessHelper.PhotoViewPicker = new photoAccessHelper.PhotoViewPicker();
     photoPicker.select(options).then(async (result: photoAccessHelper.PhotoSelectResult): Promise<void> => {
       if (token !== this.pickerToken) return;
@@ -233,42 +312,55 @@ export class ChatComposerSession {
       this.materializingImages = true;
       try {
         const dataUrls: string[] = [];
+        const addedMedia: PendingMedia[] = [];
         let failed: number = 0;
         let firstReason: string = '';
         for (const uri of uris) {
           if (token !== this.pickerToken) return;
+          const fileName: string = this.safeFileNameFromUri(uri);
+          const mime: string = mimeByName(fileName);
           try {
-            dataUrls.push(await compressImageAsDataUrl(uri));
+            if (mime.startsWith('video/')) {
+              const imported: PendingMedia = await this.importMediaFromUri(uri, 'video', fileName, mime);
+              if (token !== this.pickerToken) return;
+              addedMedia.push(imported);
+            } else {
+              dataUrls.push(await compressImageAsDataUrl(uri));
+            }
           } catch (e) {
             failed++;
             const reason: string = e instanceof Error ? e.message : String(e);
             if (firstReason.length === 0) firstReason = reason;
-            hilog.warn(0x0001, 'ChatPage', `图片读取失败(${this.safeFileNameFromUri(uri)}): ${reason}`);
+            hilog.warn(0x0001, 'ChatPage', `媒体读取失败(${fileName}): ${reason}`);
           }
         }
         if (token === this.pickerToken) {
           if (dataUrls.length > 0) {
             this.pendingImages = [...this.pendingImages, ...dataUrls];
           }
+          if (addedMedia.length > 0) {
+            this.pendingMedia = [...this.pendingMedia, ...addedMedia];
+          }
+          const okCount: number = dataUrls.length + addedMedia.length;
           if (failed > 0) {
             const detail: string = firstReason.length > 0 ? `（${firstReason}）` : '';
-            this.errorMsg = dataUrls.length > 0
-              ? `${failed} 张图片读取失败${detail}，其余 ${dataUrls.length} 张已添加`
-              : `图片读取失败${detail}`;
+            this.errorMsg = okCount > 0
+              ? `${failed} 个媒体读取失败${detail}，其余 ${okCount} 个已添加`
+              : `媒体读取失败${detail}`;
           }
         }
       } catch (e) {
         if (token === this.pickerToken) {
           const err: Error = e as Error;
-          hilog.warn(0x0001, 'ChatPage', `图片读取失败: ${err.message}`);
-          this.errorMsg = `图片读取失败: ${err.message}`;
+          hilog.warn(0x0001, 'ChatPage', `媒体读取失败: ${err.message}`);
+          this.errorMsg = `媒体读取失败: ${err.message}`;
         }
       } finally {
         if (token === this.pickerToken) this.materializingImages = false;
       }
     }).catch((e: Error): void => {
       if (token === this.pickerToken) {
-        hilog.info(0x0001, 'ChatPage', `图片选择结束: ${e.message}`);
+        hilog.info(0x0001, 'ChatPage', `媒体选择结束: ${e.message}`);
         this.materializingImages = false;
       }
     });
@@ -279,6 +371,7 @@ export class ChatComposerSession {
     this.materializingImages = false;
     if (clearImages) {
       this.pendingImages = [];
+      this.pendingMedia = [];
       this.pendingDocs = [];
     }
   }
@@ -287,6 +380,12 @@ export class ChatComposerSession {
     const next: string[] = [...this.pendingImages];
     next.splice(index, 1);
     this.pendingImages = next;
+  }
+
+  removePendingMedia(index: number): void {
+    const next: PendingMedia[] = [...this.pendingMedia];
+    next.splice(index, 1);
+    this.pendingMedia = next;
   }
 
   removePendingDoc(index: number): void {
@@ -352,6 +451,13 @@ export class ChatComposerSession {
             this.pendingImages = [...this.pendingImages, dataUrl];
             continue;
           }
+          if (mime.startsWith('video/') || mime.startsWith('audio/')) {
+            const kind: 'video' | 'audio' = mime.startsWith('video/') ? 'video' : 'audio';
+            const imported: PendingMedia = await this.importMediaFromUri(uri, kind, fileName, mime);
+            if (token !== this.pickerToken) return;
+            this.pendingMedia = [...this.pendingMedia, imported];
+            continue;
+          }
           const bytes: Uint8Array = readUriBytes(uri);
           const b64: string = new util.Base64Helper().encodeToStringSync(bytes);
           this.pendingDocs = [...this.pendingDocs,
@@ -392,7 +498,11 @@ export class ChatComposerSession {
     }
     const attachment: UIMessagePart = mimeType.startsWith('image/')
       ? { type: 'image', url, metadata: null }
-      : { type: 'document', url, fileName, mime: mimeType, metadata: null };
+      : (mimeType.startsWith('video/')
+        ? { type: 'video', url, mime: mimeType, metadata: { fileName } }
+        : (mimeType.startsWith('audio/')
+          ? { type: 'audio', url, fileName, mime: mimeType, metadata: { fileName } }
+          : { type: 'document', url, fileName, mime: mimeType, metadata: null }));
     const parts: UIMessagePart[] = [{ type: 'text', text, metadata: null }, attachment];
     this.sendPrechecking = true;
     const sequence: number = ++this.sendPreflightSeq;
@@ -420,11 +530,11 @@ export class ChatComposerSession {
     }).catch((): void => {});
   }
 
-  sendEdit(text: string): boolean {
+  sendEdit(text: string, attachments: UIMessagePart[]): boolean {
     if (!this.pageAlive || this.conversation === null || this.sending) return false;
     const nodeId: string = this.editingNodeId;
     const messageId: string = this.editingMessageId;
-    const command: ConversationEditCommand = { kind: 'edit', nodeId: nodeId, messageId: messageId, text: text };
+    const command: ConversationEditCommand = { kind: 'edit', nodeId, messageId, text, attachments };
     if (this.deps.submit(command)) {
       this.editingNodeId = ''; this.editingMessageId = '';
       return true;
@@ -438,13 +548,13 @@ export class ChatComposerSession {
   restorePendingMessage(id: string): void {
     const owner: string = this.conversation?.id ?? '';
     if (owner.length === 0) return;
-    if (this.pendingImages.length > 0 || this.pendingDocs.length > 0) {
+    if (this.pendingImages.length > 0 || this.pendingMedia.length > 0 || this.pendingDocs.length > 0) {
       this.errorMsg = '请先发送或移除输入框中的附件，再回填这条消息。';
       return;
     }
     this.deps.runService.takePending(owner, id, (pending: PendingUserMessage): boolean => {
       if (!this.pageAlive || !this.pageVisible || this.conversation?.id !== owner) return false;
-      if (this.pendingImages.length > 0 || this.pendingDocs.length > 0) {
+      if (this.pendingImages.length > 0 || this.pendingMedia.length > 0 || this.pendingDocs.length > 0) {
         this.errorMsg = '请先发送或移除输入框中的附件，再回填这条消息。';
         return false;
       }
@@ -452,7 +562,20 @@ export class ChatComposerSession {
       for (const part of pending.parts) {
         if (part.type === 'text') texts.push(part.text);
         else if (part.type === 'image') this.pendingImages = [...this.pendingImages, part.url];
-        else if (part.type === 'document') this.pendingDocs = [...this.pendingDocs,
+        else if (part.type === 'video' || part.type === 'audio') {
+          const item: PendingMedia = {
+            kind: part.type,
+            url: part.url,
+            fileName: mediaPartFileName(part),
+            mime: part.mime,
+            fileSizeBytes: mediaPartFileSizeBytes(part.url, part.metadata) ?? 0,
+          };
+          const dur: number | null = mediaPartDurationSeconds(part.metadata);
+          if (dur !== null) item.durationSeconds = dur;
+          const thumbVal = part.metadata?.['thumbnailPath'];
+          if (typeof thumbVal === 'string' && thumbVal.length > 0) item.thumbnailPath = thumbVal;
+          this.pendingMedia = [...this.pendingMedia, item];
+        } else if (part.type === 'document') this.pendingDocs = [...this.pendingDocs,
           { url: part.url, fileName: part.fileName, mime: part.mime } as PendingDoc];
       }
       const existingDraft: string = this.inputText.trim();
@@ -487,10 +610,11 @@ export class ChatComposerSession {
   async sendWithoutAnswer(): Promise<void> {
     if (this.materializingImages || this.sendPrechecking) return;
     const text: string = this.inputText.trim();
-    if ((text.length === 0 && this.pendingImages.length === 0 && this.pendingDocs.length === 0) ||
-      this.conversation === null) return;
+    if ((text.length === 0 && this.pendingImages.length === 0 && this.pendingMedia.length === 0
+      && this.pendingDocs.length === 0) || this.conversation === null) return;
     const acceptedText: string = this.inputText;
     const acceptedImages: string[] = this.pendingImages.slice();
+    const acceptedMedia: PendingMedia[] = this.pendingMedia.slice();
     const acceptedDocs: PendingDoc[] = this.pendingDocs.slice();
     const acceptedReplyDraft: ComposerReplyDraft | null = this.replyDraft;
     const owner: string = this.conversation.id;
@@ -510,6 +634,7 @@ export class ChatComposerSession {
     const inputParts: UIMessagePart[] = [];
     if (sendText.length > 0) inputParts.push({ type: 'text', text: sendText, metadata: null });
     for (const url of acceptedImages) inputParts.push({ type: 'image', url, metadata: null });
+    for (const media of acceptedMedia) inputParts.push(this.pendingMediaToPart(media));
     for (const doc of acceptedDocs) inputParts.push({ type: 'document', url: doc.url,
       fileName: doc.fileName, mime: doc.mime, metadata: null });
     const cloud: ChatCloudDialogueSession | null = this.deps.cloudDialogue !== undefined ? this.deps.cloudDialogue() : null;
@@ -521,7 +646,8 @@ export class ChatComposerSession {
     const sequence: number = ++this.sendPreflightSeq;
     try {
       if (editingNodeId.length === 0 && wasCloud && cloud !== null) {
-        await this.sendCloudText(cloud, sendText, owner, acceptedText, acceptedImages, acceptedDocs, acceptedReplyDraft);
+        await this.sendCloudText(
+          cloud, sendText, owner, acceptedText, acceptedImages, acceptedMedia, acceptedDocs, acceptedReplyDraft);
         return;
       }
       if (!await this.prepareComposerSend(inputParts, owner, sequence) || this.editingNodeId !== editingNodeId ||
@@ -534,7 +660,7 @@ export class ChatComposerSession {
       else if (this.deps.runService.isBusy(owner)) await this.enqueuePendingParts(inputParts, false, 'FOLLOWUP', localReplyTo);
       else await this.deps.runService.append(owner, inputParts, localReplyTo);
       if (this.pageAlive && this.conversation?.id === owner) {
-        this.clearAcceptedComposer(acceptedText, acceptedImages, acceptedDocs, acceptedReplyDraft);
+        this.clearAcceptedComposer(acceptedText, acceptedImages, acceptedDocs, acceptedReplyDraft, acceptedMedia);
         if (editingNodeId.length > 0 && this.editingNodeId === editingNodeId && this.editingMessageId === editingMessageId) {
           this.editingNodeId = '';
           this.editingMessageId = '';
@@ -582,18 +708,24 @@ export class ChatComposerSession {
       const mimeType: string = (semi >= 0 ? header.substring(0, semi) : header).trim() || fallbackMime;
       const dataBase64: string = url.substring(comma + 1).trim();
       if (dataBase64.length === 0) return null;
-      if (estimateBase64DecodedBytes(dataBase64) > AMBER_RELAY_MAX_BYTES) {
-        throw new Error('单个附件不能超过 8 MB');
+      const decodedBytes: number = estimateBase64DecodedBytes(dataBase64);
+      if (decodedBytes > AMBER_RELAY_MAX_BYTES) {
+        throw new Error(`云端/Mac 模式单次附件上限为 8 MB（当前 ${formatMediaSizeMb(decodedBytes)} MB），请压缩或切换本机模型发送。`);
       }
       const item: CloudDialogueAttachmentInput = { mimeType, dataBase64 };
       if (filename !== undefined && filename.trim().length > 0) item.filename = filename.trim();
       return item;
     }
     if (url.startsWith('file://') || url.startsWith('/')) {
-      const bytes: Uint8Array = readUriBytes(url);
+      const kind: 'video' | 'audio' = fallbackMime.toLowerCase().startsWith('video/') ? 'video' : 'audio';
+      const preSize: number | null = checkLocalMediaReadable(url, kind);
+      if (preSize !== null && preSize > AMBER_RELAY_MAX_BYTES) {
+        throw new Error(`云端/Mac 模式单次附件上限为 8 MB（当前 ${formatMediaSizeMb(preSize)} MB），请压缩或切换本机模型发送。`);
+      }
+      const bytes: Uint8Array = readUriBytes(url, AMBER_RELAY_MAX_BYTES);
       if (bytes.byteLength === 0) return null;
       if (bytes.byteLength > AMBER_RELAY_MAX_BYTES) {
-        throw new Error('单个附件不能超过 8 MB');
+        throw new Error(`云端/Mac 模式单次附件上限为 8 MB（当前 ${formatMediaSizeMb(bytes.byteLength)} MB），请压缩或切换本机模型发送。`);
       }
       const b64: string = new util.Base64Helper().encodeToStringSync(bytes);
       const inferredName: string = filename !== undefined && filename.trim().length > 0
@@ -606,8 +738,11 @@ export class ChatComposerSession {
   }
 
   private async sendCloudText(cloud: ChatCloudDialogueSession, text: string, owner: string,
-    acceptedText: string, acceptedImages: string[], acceptedDocs: PendingDoc[],
+    acceptedText: string, acceptedImages: string[], acceptedMedia: PendingMedia[], acceptedDocs: PendingDoc[],
     acceptedReplyDraft: ComposerReplyDraft | null): Promise<void> {
+    if (acceptedImages.length + acceptedMedia.length > MAX_MEDIA_ATTACHMENTS_PER_MESSAGE) {
+      throw new Error(`一次最多发送 ${MAX_MEDIA_ATTACHMENTS_PER_MESSAGE} 个媒体附件`);
+    }
     const attachments: CloudDialogueAttachmentInput[] = [];
     for (let i: number = 0; i < acceptedImages.length; i++) {
       const imgUrl: string = acceptedImages[i];
@@ -617,6 +752,22 @@ export class ChatComposerSession {
         `image-${i + 1}.jpg`,
       );
       if (encoded === null) throw new Error('图片无法读取，请重新选择');
+      attachments.push(encoded);
+    }
+    for (let i: number = 0; i < acceptedMedia.length; i++) {
+      const media: PendingMedia = acceptedMedia[i];
+      if (media.fileSizeBytes > AMBER_RELAY_MAX_BYTES) {
+        throw new Error(`云端/Mac 模式单次附件上限为 8 MB（当前 ${formatMediaSizeMb(media.fileSizeBytes)} MB），请压缩或切换本机模型发送。`);
+      }
+      const encoded: CloudDialogueAttachmentInput | null = this.parseDataUrlToAttachment(
+        media.url,
+        media.mime || mimeByName(media.fileName),
+        media.fileName,
+      );
+      if (encoded === null) {
+        const label: string = media.kind === 'video' ? '视频' : '音频';
+        throw new Error(`${label}「${media.fileName}」无法读取，请重新选择`);
+      }
       attachments.push(encoded);
     }
     for (let i: number = 0; i < acceptedDocs.length; i++) {
@@ -636,7 +787,7 @@ export class ChatComposerSession {
       attachments.length > 0 ? attachments : undefined,
     );
     if (sent && this.pageAlive && this.conversation?.id === owner) {
-      this.clearAcceptedComposer(acceptedText, acceptedImages, acceptedDocs, acceptedReplyDraft);
+      this.clearAcceptedComposer(acceptedText, acceptedImages, acceptedDocs, acceptedReplyDraft, acceptedMedia);
     }
   }
 
@@ -684,15 +835,19 @@ export class ChatComposerSession {
     if (!this.composerSendCurrent(owner, sequence)) return false;
     const settings: ImageGuardSettings = {
       chatModel: choice.model,
+      chatProvider: choice.provider,
       ocrModelId: seed !== null ? seed.ocrModelId : '',
       providers: seed !== null ? seed.providers : [],
+      targetMode: 'local',
     };
     const encodeCheck = (url: string): void => { encodeImageDetailed(url); };
+    const mediaReadCheck = (url: string, kind: 'video' | 'audio'): number | null =>
+      checkLocalMediaReadable(url, kind);
     const probeHealth = (): Promise<VisionModelHealth> => {
       if (seed === null) return Promise.reject(new Error('视觉识别配置尚未加载'));
       return this.deps.probeOcrHealth(seed);
     };
-    const issue = await firstImageBlockingIssueForSend(inputParts, settings, encodeCheck, probeHealth);
+    const issue = await firstImageBlockingIssueForSend(inputParts, settings, encodeCheck, probeHealth, mediaReadCheck);
     if (!this.composerSendCurrent(owner, sequence)) return false;
     if (issue !== null) {
       this.errorMsg = issue.message;
@@ -706,6 +861,7 @@ export class ChatComposerSession {
       const seed: OcrSeed | null = await this.reloadOcrSeed();
       const settings: ImageGuardSettings = {
         chatModel: choice !== null ? choice.model : null,
+        chatProvider: choice !== null ? choice.provider : null,
         ocrModelId: seed !== null ? seed.ocrModelId : '',
         providers: seed !== null ? seed.providers : [],
       };
@@ -713,6 +869,32 @@ export class ChatComposerSession {
         (u: string): void => { encodeImageDetailed(u); });
       if (imageAttachmentBlocksSend(status)) {
         this.errorMsg = status.message;
+      }
+    }).catch((e: Error): void => { this.errorMsg = e.message; });
+  }
+
+  inspectPendingMedia(media: PendingMedia): void {
+    this.deps.resolveChoice(this.conversation?.assistantId).then(async (choice: ChatProviderChoice | null): Promise<void> => {
+      const seed: OcrSeed | null = await this.reloadOcrSeed();
+      const cloud: ChatCloudDialogueSession | null = this.deps.cloudDialogue !== undefined ? this.deps.cloudDialogue() : null;
+      const targetMode: 'local' | 'cloud' | 'mac' = cloud?.isActiveMode()
+        ? (cloud.activeExecutionTarget() === 'mac' ? 'mac' : 'cloud')
+        : 'local';
+      const settings: ImageGuardSettings = {
+        chatModel: choice !== null ? choice.model : null,
+        chatProvider: choice !== null ? choice.provider : null,
+        ocrModelId: seed !== null ? seed.ocrModelId : '',
+        providers: seed !== null ? seed.providers : [],
+        targetMode,
+      };
+      const issue = firstImageBlockingIssue(
+        [this.pendingMediaToPart(media)],
+        settings,
+        (u: string): void => { encodeImageDetailed(u); },
+        (u: string, kind: 'video' | 'audio'): number | null => checkLocalMediaReadable(u, kind),
+      );
+      if (issue !== null) {
+        this.errorMsg = issue.message;
       }
     }).catch((e: Error): void => { this.errorMsg = e.message; });
   }
@@ -737,7 +919,8 @@ export class ChatComposerSession {
       return;
     }
     const action: JevVerificationComposerAction = jevVerificationComposerAction(this.inputText,
-      this.pendingImages.length > 0 || this.pendingDocs.length > 0, this.editingNodeId.length > 0);
+      this.pendingImages.length > 0 || this.pendingMedia.length > 0 || this.pendingDocs.length > 0,
+      this.editingNodeId.length > 0);
     this.setInputText(action.text);
     this.dismissCompletionNotice();
     if (action.send) this.send();
@@ -746,10 +929,11 @@ export class ChatComposerSession {
   async send(): Promise<void> {
     if (this.materializingImages || this.sendPrechecking) return;
     const text: string = this.inputText.trim();
-    if ((text.length === 0 && this.pendingImages.length === 0 && this.pendingDocs.length === 0) ||
-      this.conversation === null) return;
+    if ((text.length === 0 && this.pendingImages.length === 0 && this.pendingMedia.length === 0
+      && this.pendingDocs.length === 0) || this.conversation === null) return;
     const acceptedText: string = this.inputText;
     const acceptedImages: string[] = this.pendingImages.slice();
+    const acceptedMedia: PendingMedia[] = this.pendingMedia.slice();
     const acceptedDocs: PendingDoc[] = this.pendingDocs.slice();
     const acceptedReplyDraft: ComposerReplyDraft | null = this.replyDraft;
     const owner: string = this.conversation.id;
@@ -769,6 +953,7 @@ export class ChatComposerSession {
     const inputParts: UIMessagePart[] = [];
     if (sendText.length > 0) inputParts.push({ type: 'text', text: sendText, metadata: null });
     for (const url of acceptedImages) inputParts.push({ type: 'image', url, metadata: null });
+    for (const media of acceptedMedia) inputParts.push(this.pendingMediaToPart(media));
     for (const doc of acceptedDocs) inputParts.push({ type: 'document', url: doc.url,
       fileName: doc.fileName, mime: doc.mime, metadata: null });
     const cloud: ChatCloudDialogueSession | null = this.deps.cloudDialogue !== undefined ? this.deps.cloudDialogue() : null;
@@ -783,22 +968,32 @@ export class ChatComposerSession {
       if (clearedComposer) return;
       clearedComposer = true;
       if (this.pageAlive && this.conversation?.id === owner) {
-        this.clearAcceptedComposer(acceptedText, acceptedImages, acceptedDocs, acceptedReplyDraft);
+        this.clearAcceptedComposer(acceptedText, acceptedImages, acceptedDocs, acceptedReplyDraft, acceptedMedia);
       }
     };
     try {
       if (editingNodeId.length === 0 && wasCloud && cloud !== null) {
-        await this.sendCloudText(cloud, sendText, owner, acceptedText, acceptedImages, acceptedDocs, acceptedReplyDraft);
+        await this.sendCloudText(
+          cloud, sendText, owner, acceptedText, acceptedImages, acceptedMedia, acceptedDocs, acceptedReplyDraft);
         return;
       }
-      if (!await this.prepareComposerSend(inputParts, owner, sequence) || this.editingNodeId !== editingNodeId ||
+      let checkedParts: UIMessagePart[] = inputParts;
+      if (editingNodeId.length > 0) {
+        const original = currentMessages(this.conversation).find((m: UIMessage): boolean => m.id === editingMessageId);
+        if (original === undefined) {
+          this.errorMsg = '待编辑消息已不存在';
+          return;
+        }
+        checkedParts = original.parts.filter((part: UIMessagePart): boolean => part.type !== 'text').concat(inputParts);
+      }
+      if (!await this.prepareComposerSend(checkedParts, owner, sequence) || this.editingNodeId !== editingNodeId ||
         this.editingMessageId !== editingMessageId || !this.deps.continuationCurrent(continuation)) return;
       if (!await this.prepareLocalEpisode(owner, sequence, cloud, wasCloud, followupId, editingNodeId) ||
         this.editingNodeId !== editingNodeId || this.editingMessageId !== editingMessageId || this.replyDraft !== acceptedReplyDraft ||
         !this.deps.continuationCurrent(continuation)) return;
       this.deps.dismissKeyboard();
       if (this.sending && editingNodeId.length === 0) {
-        const hasAttachments: boolean = acceptedImages.length > 0 || acceptedDocs.length > 0;
+        const hasAttachments: boolean = acceptedImages.length > 0 || acceptedMedia.length > 0 || acceptedDocs.length > 0;
         const snap: ConversationRunSnapshot | null = this.deps.runService.snapshot(owner);
         const summary: ActiveTaskStatusSummary = this.deps.runService.activeRunStatusSummary?.(owner) ?? {
           taskId: snap?.runId ?? '',
@@ -818,7 +1013,7 @@ export class ChatComposerSession {
               execClassify(owner, prompt, timeoutMs),
           }
           : null;
-        clearComposerOnce();
+        const activeRunId: string = snap?.runId ?? '';
         const decision: LiveInterjectionDecision = await resolveLiveInterjection({
           rawText: sendText,
           hasAttachments,
@@ -826,48 +1021,31 @@ export class ChatComposerSession {
           summary,
           classifier,
         });
-        if (decision.route === 'stop') {
-          const activeRunId: string = this.deps.runService.snapshot(owner)?.runId ?? '';
-          if (activeRunId.length > 0) {
-            this.deps.runService.cancel(owner, activeRunId);
-          }
-          const replyText: string = activeRunId.length > 0
-            ? (decision.replyText || '已停止当前任务。')
-            : '任务已结束。';
-          await this.deps.runService.mutateStoredConversation(owner, (latest: Conversation): Conversation => patchConversation(latest, {
-            messageNodes: latest.messageNodes.concat([
-              toMessageNode(makeUIMessage('user', inputParts, { replyTo: localReplyTo })),
-              toMessageNode(makeUIMessage(
-                'assistant',
-                withInterjectionMetadata([{ type: 'text', text: replyText, metadata: null }], 'stop'),
-                { finishedAt: nowIso() },
-              )),
-            ]),
-            updateAt: nowIso(),
-          }));
-        } else if (decision.route === 'status') {
-          await this.deps.runService.mutateStoredConversation(owner, (latest: Conversation): Conversation => patchConversation(latest, {
-            messageNodes: latest.messageNodes.concat([
-              toMessageNode(makeUIMessage('user', inputParts, { replyTo: localReplyTo })),
-              toMessageNode(makeUIMessage(
-                'assistant',
-                withInterjectionMetadata([{ type: 'text', text: decision.replyText, metadata: null }], 'status'),
-                { finishedAt: nowIso() },
-              )),
-            ]),
-            updateAt: nowIso(),
-          }));
+        if (!this.composerSendCurrent(owner, sequence)) return;
+        const current: ConversationRunSnapshot | null = this.deps.runService.snapshot(owner);
+        if (activeRunId.length === 0 || !current?.sending || current.runId !== activeRunId) {
+          this.errorMsg = '刚才的任务已结束或切换，请确认后重新发送。';
+          return;
+        }
+        if (decision.route === 'stop' || decision.route === 'status') {
+          if (decision.route === 'stop') this.deps.runService.cancel(owner, activeRunId);
+          const replyText: string = decision.route === 'stop' ? decision.replyText || '已停止当前任务。' : decision.replyText;
+          await this.deps.runService.appendRunInterjection(owner, activeRunId, [
+            toMessageNode(makeUIMessage('user', inputParts, { replyTo: localReplyTo })),
+            toMessageNode(makeUIMessage(
+              'assistant',
+              withInterjectionMetadata([{ type: 'text', text: replyText, metadata: null }], decision.route),
+              { finishedAt: nowIso() },
+            )),
+          ]);
         } else if (decision.route === 'independent' && cloud !== null && cloud.isLocalAsyncReady()) {
-          await cloud.submitLocalComposer(owner, inputParts, sendText, clearComposerOnce, localReplyTo);
+          if (!await cloud.submitLocalComposer(owner, inputParts, sendText, clearComposerOnce, localReplyTo)) return;
         } else if (decision.route === 'independent') {
           await this.enqueuePendingParts(inputParts, true, 'FOLLOWUP', localReplyTo);
         } else {
-          if (this.deps.runService.submitLiveSteer !== undefined) {
-            await this.deps.runService.submitLiveSteer(owner, inputParts, localReplyTo);
-          } else {
-            await this.enqueuePendingParts(inputParts, true, 'STEER', localReplyTo);
-          }
+          await this.deps.runService.submitLiveSteer(owner, inputParts, localReplyTo, activeRunId);
         }
+        clearComposerOnce();
         return;
       }
       if (editingNodeId.length === 0 && cloud !== null && cloud.isLocalAsyncReady()) {
@@ -877,7 +1055,7 @@ export class ChatComposerSession {
       }
       if (this.sending) await this.enqueuePendingParts(inputParts, true, 'FOLLOWUP', localReplyTo);
       else if (editingNodeId.length > 0) {
-        if (!this.sendEdit(text)) return;
+        if (!this.sendEdit(text, inputParts.filter((part: UIMessagePart): boolean => part.type !== 'text'))) return;
       } else if (!this.sendParts(inputParts, '', localReplyTo)) return;
       clearComposerOnce();
     } catch (error) {
@@ -892,6 +1070,7 @@ export class ChatComposerSession {
     images: string[],
     docs: PendingDoc[],
     replyDraft: ComposerReplyDraft | null = null,
+    mediaItems: PendingMedia[] = [],
   ): void {
     if (this.inputText === text) this.setInputText('');
     if (replyDraft !== null && this.replyDraft === replyDraft) {
@@ -903,6 +1082,15 @@ export class ChatComposerSession {
       if (index >= 0) remainingImages.splice(index, 1);
     }
     this.pendingImages = remainingImages;
+    if (mediaItems.length > 0) {
+      const remainingMedia: PendingMedia[] = this.pendingMedia.slice();
+      for (const item of mediaItems) {
+        const index: number = remainingMedia.findIndex((candidate: PendingMedia): boolean =>
+          candidate.url === item.url && candidate.fileName === item.fileName);
+        if (index >= 0) remainingMedia.splice(index, 1);
+      }
+      this.pendingMedia = remainingMedia;
+    }
     const remainingDocs: PendingDoc[] = this.pendingDocs.slice();
     for (const doc of docs) {
       const index: number = remainingDocs.findIndex((candidate: PendingDoc): boolean =>

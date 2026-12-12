@@ -14,13 +14,86 @@ import { fileIo } from '@kit.CoreFileKit';
 import { util } from '@kit.ArkTS';
 import { ImageEncodingError } from '@amber/chat-domain';
 
+const MAX_INLINE_ENCODE_BYTES: number = 15 * 1024 * 1024;
+const ENCODE_CHUNK_BYTES: number = 64 * 1024;
+
 const mimeFromPath = (path: string): string => {
-  const lower: string = path.toLowerCase();
-  if (lower.endsWith('.png')) return 'image/png';
-  if (lower.endsWith('.jpg') || lower.endsWith('.jpeg')) return 'image/jpeg';
-  if (lower.endsWith('.gif')) return 'image/gif';
-  if (lower.endsWith('.webp')) return 'image/webp';
-  return 'image/png'; // Android guessMimeType 失败即抛;picker 来源统一 png 兜底
+  const clean: string = path.split('?')[0].split('#')[0].toLowerCase();
+  if (clean.endsWith('.png')) return 'image/png';
+  if (clean.endsWith('.jpg') || clean.endsWith('.jpeg')) return 'image/jpeg';
+  if (clean.endsWith('.gif')) return 'image/gif';
+  if (clean.endsWith('.webp')) return 'image/webp';
+  if (clean.endsWith('.heic')) return 'image/heic';
+  if (clean.endsWith('.heif')) return 'image/heif';
+  // Video
+  if (clean.endsWith('.mp4') || clean.endsWith('.m4v')) return 'video/mp4';
+  if (clean.endsWith('.mov')) return 'video/quicktime';
+  if (clean.endsWith('.webm')) return 'video/webm';
+  if (clean.endsWith('.mkv')) return 'video/x-matroska';
+  if (clean.endsWith('.mpeg') || clean.endsWith('.mpg')) return 'video/mpeg';
+  if (clean.endsWith('.3gp') || clean.endsWith('.3gpp')) return 'video/3gpp';
+  if (clean.endsWith('.avi')) return 'video/x-msvideo';
+  // Audio
+  if (clean.endsWith('.mp3')) return 'audio/mpeg';
+  if (clean.endsWith('.wav') || clean.endsWith('.wave')) return 'audio/wav';
+  if (clean.endsWith('.m4a')) return 'audio/mp4';
+  if (clean.endsWith('.aac')) return 'audio/aac';
+  if (clean.endsWith('.ogg') || clean.endsWith('.oga') || clean.endsWith('.opus')) return 'audio/ogg';
+  if (clean.endsWith('.flac')) return 'audio/flac';
+  if (clean.endsWith('.weba')) return 'audio/webm';
+  if (clean.endsWith('.amr')) return 'audio/amr';
+  return 'image/png'; // 图片兜底保持兼容
+};
+
+const openFileReadOnly = (url: string): fileIo.File => {
+  try {
+    return fileIo.openSync(url, fileIo.OpenMode.READ_ONLY);
+  } catch (err) {
+    if (url.startsWith('file:///')) {
+      return fileIo.openSync(url.substring('file://'.length), fileIo.OpenMode.READ_ONLY);
+    }
+    throw err instanceof Error ? err : new Error(String(err));
+  }
+};
+
+const readLocalBytesBounded = (url: string): Uint8Array => {
+  const file: fileIo.File = openFileReadOnly(url);
+  try {
+    const stat: fileIo.Stat = fileIo.statSync(file.fd);
+    if (stat.size <= 0) {
+      throw new Error(`File is empty: ${url}`);
+    }
+    if (stat.size > MAX_INLINE_ENCODE_BYTES) {
+      throw new Error(`媒体文件超过 15 MB 编码上限: ${stat.size} bytes`);
+    }
+    const buf: ArrayBuffer = new ArrayBuffer(stat.size);
+    const firstRead: number | undefined = fileIo.readSync(file.fd, buf, {
+      offset: 0,
+      length: stat.size,
+    }) as number | undefined;
+    if (typeof firstRead !== 'number' || firstRead >= stat.size) {
+      return new Uint8Array(buf);
+    }
+    if (firstRead <= 0) throw new Error(`File read empty: ${url}`);
+    const out: Uint8Array = new Uint8Array(stat.size);
+    out.set(new Uint8Array(buf, 0, firstRead), 0);
+    let offset: number = firstRead;
+    const chunkBuf: ArrayBuffer = new ArrayBuffer(ENCODE_CHUNK_BYTES);
+    while (offset < stat.size) {
+      const want: number = Math.min(ENCODE_CHUNK_BYTES, stat.size - offset);
+      const readLen: number | undefined = fileIo.readSync(file.fd, chunkBuf, {
+        offset,
+        length: want,
+      }) as number | undefined;
+      if (typeof readLen !== 'number' || readLen <= 0) break;
+      out.set(new Uint8Array(chunkBuf, 0, readLen), offset);
+      offset += readLen;
+    }
+    if (offset !== stat.size) throw new Error('媒体文件读取不完整');
+    return out;
+  } finally {
+    fileIo.closeSync(file);
+  }
 };
 
 // FileEncoder.kt:97-99 recoverCatching — 已是 ImageEncodingError 原样,否则包装
@@ -30,17 +103,10 @@ export const encodeImageForChat = (url: string): string => {
     if (url.startsWith('data:') || url.startsWith('http://') || url.startsWith('https://')) {
       return url;
     }
-    if (url.startsWith('file://')) {
-      const file = fileIo.openSync(url, fileIo.OpenMode.READ_ONLY);
-      try {
-        const stat = fileIo.statSync(file.fd);
-        const buf = new ArrayBuffer(stat.size);
-        fileIo.readSync(file.fd, buf);
-        const base64 = new util.Base64Helper().encodeToStringSync(new Uint8Array(buf));
-        return `data:${mimeFromPath(url)};base64,${base64}`;
-      } finally {
-        fileIo.closeSync(file);
-      }
+    if (url.startsWith('file://') || url.startsWith('/')) {
+      const bytes: Uint8Array = readLocalBytesBounded(url);
+      const base64: string = new util.Base64Helper().encodeToStringSync(bytes);
+      return `data:${mimeFromPath(url)};base64,${base64}`;
     }
     throw new Error(`unsupported image url scheme: ${url}`);
   } catch (e) {
@@ -51,13 +117,6 @@ export const encodeImageForChat = (url: string): string => {
 };
 
 // Claude/Google 请求体需要的详细形态(无前缀 base64 + mime)。
-// Android 基准:FileEncoder.kt:68-102 encodeBase64(withPrefix=false)
-//   - data: → 剥头(头里提取 mime)
-//   - file:// → 读文件 + mime 猜测 + 无前缀 base64
-// 偏差(登记 D-046):Android 对 http(s) 会把 URL 原样当 base64 返回(mime 兜底 image/png)
-//   —— 对 Claude inline base64 source / Google inlineData 是垃圾数据,属 Android 已知缺陷,
-//   鸿蒙不照搬:命中 http(s) 直接抛错(非静默)。聊天选图链路(picker → data: URL 物化)
-//   不会产出 http(s) 图片 part。
 export interface EntryEncodedImage {
   mimeType: string;
   base64: string;
@@ -70,17 +129,10 @@ export const encodeImageDetailed = (url: string): EntryEncodedImage => {
       const base64: string = url.substring(url.indexOf('base64,') + 'base64,'.length);
       return { mimeType, base64 };
     }
-    if (url.startsWith('file://')) {
-      const file = fileIo.openSync(url, fileIo.OpenMode.READ_ONLY);
-      try {
-        const stat = fileIo.statSync(file.fd);
-        const buf = new ArrayBuffer(stat.size);
-        fileIo.readSync(file.fd, buf);
-        const base64 = new util.Base64Helper().encodeToStringSync(new Uint8Array(buf));
-        return { mimeType: mimeFromPath(url), base64 };
-      } finally {
-        fileIo.closeSync(file);
-      }
+    if (url.startsWith('file://') || url.startsWith('/')) {
+      const bytes: Uint8Array = readLocalBytesBounded(url);
+      const base64: string = new util.Base64Helper().encodeToStringSync(bytes);
+      return { mimeType: mimeFromPath(url), base64 };
     }
     throw new Error(`unsupported image url scheme for inline encoding: ${url}`);
   } catch (e) {

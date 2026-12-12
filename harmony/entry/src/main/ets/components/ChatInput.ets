@@ -260,7 +260,7 @@ export struct ChatInput {
               .width(ATTACH_BTN_W).height(54).borderRadius(999)
               .justifyContent(FlexAlign.Center)
               .onClick((): void => { this.attachExpanded = false; this.onPickImage(); })
-              .accessibilityText('选择图片')
+              .accessibilityText('选择图片或视频')
 
               Row() {
                 Icon({ name: 'hi_files', iconSize: ATTACH_ICON_SIZE, color: INK2 })

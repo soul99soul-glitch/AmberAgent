@@ -11,6 +11,7 @@ import type { UIMessage } from './message.ts';
 import type { Assistant } from './assistant.ts';
 import type { ProviderSetting } from './provider_settings.ts';
 import { parseAssistantList } from './assistant_serialize.ts';
+import { validateSecretOwners } from './secret_fields_blob.ts';
 import { parseProviderSettingList } from './provider_settings_serialize.ts';
 import { serializeUIMessage, parseUIMessage } from './serialize.ts';
 import { nowIso } from './ids.ts';
@@ -266,8 +267,10 @@ const stringArrayOf = (v: JsonValue | undefined, label: string): string[] => {
 // 未知/畸形枚举在这里就以非持久化错误抛出。
 const validateSettingsBlob = (blob: JsonObject): JsonObject => {
   const assistantsJson: JsonValue | undefined = blob['assistants'];
+  validateSecretOwners(assistantsJson);
   if (assistantsJson !== undefined) parseAssistantList(JSON.stringify(assistantsJson));
   const providersJson: JsonValue | undefined = blob['providers'];
+  validateSecretOwners(providersJson);
   if (providersJson !== undefined) parseProviderSettingList(JSON.stringify(providersJson));
   return blob;
 };

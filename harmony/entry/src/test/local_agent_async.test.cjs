@@ -1235,7 +1235,8 @@ test('live_interjection: 问进度不打断原任务（快通道与超时回退�
   );
   assert.equal(res2.route, 'status');
   assert.equal(res2.decision?.source, 'local_fallback');
-  assert.match(res2.decision?.replyText ?? '', /slow_inspect/);
+  assert.match(res2.decision?.replyText ?? '', /正在/);
+  assert.doesNotMatch(res2.decision?.replyText ?? '', /slow_inspect/);
   assert.equal(taskA.status, 'running');
 
   releaseTool.resolve();

@@ -328,7 +328,7 @@ test('request:工具图片编码失败或未提供 encoder 时抛错,不发送�
     /image encoding requires injected GoogleImageEncoder/);
 });
 
-test('toGooglePart:图片 inlineData + thoughtSignature;video 编码失败跳过(getOrNull)', () => {
+test('toGooglePart:图片 inlineData + thoughtSignature;video/audio 编码失败显式抛错(禁止静默丢弃)', () => {
   const img = toGooglePart(
     { type: 'image', url: 'file:///p.png', metadata: { thoughtSignature: 's' } }, encoder);
   assert.deepEqual(img, {
@@ -339,9 +339,12 @@ test('toGooglePart:图片 inlineData + thoughtSignature;video 编码失败跳过
   const failEncoder = (): GoogleEncodedImage => {
     throw new Error('read fail');
   };
-  const video = toGooglePart(
-    { type: 'video', url: 'file:///v.bin', mime: 'video/quicktime', metadata: null }, failEncoder);
-  assert.equal(video, null, 'video/audio 编码失败跳过(Android getOrNull)');
+  assert.throws(() => toGooglePart(
+    { type: 'video', url: 'file:///v.bin', mime: 'video/quicktime', metadata: null }, failEncoder),
+    /read fail/, 'Contract §2.1: video 编码失败必须抛错中止');
+  assert.throws(() => toGooglePart(
+    { type: 'audio', url: 'file:///a.mp3', fileName: 'a.mp3', mime: 'audio/mpeg', metadata: null }, failEncoder),
+    /read fail/, 'Contract §2.1: audio 编码失败必须抛错中止');
   // 图片失败必须抛(getOrThrow)
   assert.throws(() => toGooglePart(
     { type: 'image', url: 'file:///x.png', metadata: null }, failEncoder));

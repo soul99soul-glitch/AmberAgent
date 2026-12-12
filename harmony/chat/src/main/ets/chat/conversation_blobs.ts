@@ -12,7 +12,7 @@ import type {
   Conversation, MessageNode,
 } from './conversation.ts';
 import type {
-  UIMessage, UIMessagePart, UIMessagePartImage,
+  UIMessage, UIMessagePart, UIMessagePartAudio, UIMessagePartImage, UIMessagePartVideo,
 } from './message.ts';
 import { cloneUIMessageWithParts } from './message.ts';
 import { redactStoredToolInput } from './tool_input_redaction.ts';
@@ -41,6 +41,8 @@ export interface ExternalizedConversation {
 
 const isBlobUrl = (url: string): boolean => url.startsWith(CHAT_BLOB_PREFIX);
 const isDataImage = (url: string): boolean => url.startsWith('data:image');
+const isDataVideo = (url: string): boolean => url.startsWith('data:video');
+const isDataAudio = (url: string): boolean => url.startsWith('data:audio');
 const blobHashOf = (url: string): string => url.substring(CHAT_BLOB_PREFIX.length);
 
 const markMissing = (metadata: JsonObject | null, hash: string): JsonObject => {
@@ -65,14 +67,19 @@ const cleanMetadata = (metadata: JsonObject | null): JsonObject | null => {
   return count > 0 ? out : null;
 };
 
-export const isMissingBlobImage = (part: UIMessagePartImage): boolean =>
+export const isMissingBlobMedia = (
+  part: UIMessagePartImage | UIMessagePartVideo | UIMessagePartAudio,
+): boolean =>
   part.url === CHAT_BLOB_MISSING_URL || part.metadata?.[CHAT_BLOB_MISSING_METADATA_KEY] === true;
 
+export const isMissingBlobImage = (part: UIMessagePartImage): boolean =>
+  isMissingBlobMedia(part);
+
 const collectPartHashes = (part: UIMessagePart, out: Set<string>): void => {
-  if (part.type === 'image') {
-    if (isBlobUrl(part.url) && !isMissingBlobImage(part)) out.add(blobHashOf(part.url));
+  if (part.type === 'image' || part.type === 'video' || part.type === 'audio') {
+    if (isBlobUrl(part.url) && !isMissingBlobMedia(part)) out.add(blobHashOf(part.url));
     const ref: JsonValue | undefined = part.metadata?.[CHAT_BLOB_REF_METADATA_KEY];
-    if (isMissingBlobImage(part) && typeof ref === 'string' && isBlobUrl(ref)) out.add(blobHashOf(ref));
+    if (isMissingBlobMedia(part) && typeof ref === 'string' && isBlobUrl(ref)) out.add(blobHashOf(ref));
     return;
   }
   if (part.type === 'tool') {
@@ -114,6 +121,40 @@ const externalizePart = async (
     await port.write(hash, part.url);
     hashes.add(hash);
     return { type: 'image', url: `${CHAT_BLOB_PREFIX}${hash}`, metadata: part.metadata };
+  }
+  if (part.type === 'video') {
+    if (isMissingBlobMedia(part)) {
+      const ref: JsonValue | undefined = part.metadata?.[CHAT_BLOB_REF_METADATA_KEY];
+      if (typeof ref === 'string' && isBlobUrl(ref)) {
+        return { type: 'video', url: ref, mime: part.mime, metadata: cleanMetadata(part.metadata) };
+      }
+      return part;
+    }
+    if (!isDataVideo(part.url) || part.url.length < CHAT_BLOB_MIN_CHARS) return part;
+    const hash: string = port.hash(part.url);
+    await port.write(hash, part.url);
+    hashes.add(hash);
+    return { type: 'video', url: `${CHAT_BLOB_PREFIX}${hash}`, mime: part.mime, metadata: part.metadata };
+  }
+  if (part.type === 'audio') {
+    if (isMissingBlobMedia(part)) {
+      const ref: JsonValue | undefined = part.metadata?.[CHAT_BLOB_REF_METADATA_KEY];
+      if (typeof ref === 'string' && isBlobUrl(ref)) {
+        return {
+          type: 'audio', url: ref, fileName: part.fileName, mime: part.mime,
+          metadata: cleanMetadata(part.metadata),
+        };
+      }
+      return part;
+    }
+    if (!isDataAudio(part.url) || part.url.length < CHAT_BLOB_MIN_CHARS) return part;
+    const hash: string = port.hash(part.url);
+    await port.write(hash, part.url);
+    hashes.add(hash);
+    return {
+      type: 'audio', url: `${CHAT_BLOB_PREFIX}${hash}`, fileName: part.fileName, mime: part.mime,
+      metadata: part.metadata,
+    };
   }
   if (part.type === 'tool') {
     const output: UIMessagePart[] = await Promise.all(
@@ -161,7 +202,9 @@ export const externalizeConversation = async (
 const isStoredBlobUrl = (url: string): boolean => isBlobUrl(url) && url !== CHAT_BLOB_MISSING_URL;
 
 export const hasStoredBlob = (part: UIMessagePart): boolean =>
-  part.type === 'image' ? isStoredBlobUrl(part.url) : part.type === 'tool' && part.output.some(hasStoredBlob);
+  (part.type === 'image' || part.type === 'video' || part.type === 'audio')
+    ? isStoredBlobUrl(part.url)
+    : part.type === 'tool' && part.output.some(hasStoredBlob);
 
 const resolvePart = async (part: UIMessagePart, port: ChatBlobPort): Promise<UIMessagePart> => {
   if (part.type === 'image') {
@@ -175,6 +218,30 @@ const resolvePart = async (part: UIMessagePart, port: ChatBlobPort): Promise<UIM
       };
     }
     return { type: 'image', url: data, metadata: part.metadata };
+  }
+  if (part.type === 'video') {
+    if (!isStoredBlobUrl(part.url)) return part;
+    const hash: string = blobHashOf(part.url);
+    const data: string | null = await port.read(hash);
+    if (data === null) {
+      return {
+        type: 'video', url: CHAT_BLOB_MISSING_URL, mime: part.mime,
+        metadata: markMissing(part.metadata, hash),
+      };
+    }
+    return { type: 'video', url: data, mime: part.mime, metadata: part.metadata };
+  }
+  if (part.type === 'audio') {
+    if (!isStoredBlobUrl(part.url)) return part;
+    const hash: string = blobHashOf(part.url);
+    const data: string | null = await port.read(hash);
+    if (data === null) {
+      return {
+        type: 'audio', url: CHAT_BLOB_MISSING_URL, fileName: part.fileName, mime: part.mime,
+        metadata: markMissing(part.metadata, hash),
+      };
+    }
+    return { type: 'audio', url: data, fileName: part.fileName, mime: part.mime, metadata: part.metadata };
   }
   if (part.type === 'tool') {
     const output: UIMessagePart[] = await Promise.all(

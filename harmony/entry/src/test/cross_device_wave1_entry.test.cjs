@@ -382,3 +382,94 @@ test('Entry ChatCloudDialogueSession: one-off results, slot switching and recipi
   assert.equal(session.activeHost, 'cloud');
   assert.equal((await domain.loadDualSlotGatewayConfig(kv)).cloud.token, CLOUD_CONN.token);
 });
+
+test('one-off receipt survives recreation in its own slot and retires only after the result is saved', async t => {
+  const { gatewayExports, sessionExports } = loadGatewayAndSession(async () => createJsonResponse(200, {}));
+  const kv = createMemoryKv();
+  const mac = await domain.saveGatewaySlotConnection(kv, 'mac', MAC_CONN);
+  await domain.saveGatewaySlotConnection(kv, 'cloud', CLOUD_CONN);
+  await domain.saveActiveDialogueHost(kv, 'cloud');
+  const key = gatewayExports.dialogueStateKeyForGateway(mac);
+  await kv.put(key, JSON.stringify({ scopeKey: mac.gatewayId + ':' + mac.deviceId, cursor: 37,
+    boundConversationId: 'earlier', tasks: [], inputs: [], seenEventIds: ['existing'] }));
+  let owner = domain.makeConversation('owner');
+  const other = domain.makeConversation('other');
+  const events = [];
+  let macPolls = 0;
+  const ports = {
+    kvStore: kv, currentConversation: () => other, autoScrollEnabled: () => false,
+    mutateConversation: async (id, update) => {
+      assert.equal(id, owner.id);
+      owner = update(owner) ?? owner;
+      return owner;
+    },
+    clientFactory: conn => ({
+      messages: async requestId => ({ eventId: 'input', requestId, workItemIds: ['task'], state: 'received' }),
+      events: async (_after, _limit, id) => {
+        if (conn.slot !== 'mac') return { items: [], nextCursor: 0 };
+        assert.equal(id, 'owner');
+        macPolls++;
+        return { items: events, nextCursor: events.length };
+      },
+    }),
+  };
+  const open = async () => {
+    const session = new sessionExports.ChatCloudDialogueSession();
+    t.after(() => session.dispose());
+    Object.assign(session, { ports, pageAlive: true, pageVisible: true });
+    await session.refreshConfigAndStart();
+    assert.equal(session.activeHost, 'cloud');
+    return session;
+  };
+  const first = await open();
+  await first.sendMessageToSlot('mac', 'voice-prompt', 'req-voice', 'owner');
+  first.dispose();
+  assert.doesNotMatch(await kv.get(key), /tok-mac-01|voice-prompt/);
+  assert.equal(JSON.parse(await kv.get(key)).oneOffReceipts[0].requestId, 'req-voice');
+  events.push({ seq: 1, id: 'result', kind: 'task_result', conversationId: 'owner',
+    causedByRequestId: 'req-voice', text: 'done', outcome: 'completed' });
+  const second = await open();
+  second.dispose();
+  const stored = JSON.parse(await kv.get(key));
+  assert.deepEqual(stored.oneOffReceipts, []);
+  assert.equal(stored.cursor, 37);
+  assert.deepEqual(stored.seenEventIds, ['existing']);
+  await open();
+  assert.equal(macPolls, 1);
+  assert.equal(domain.currentMessages(owner).length, 1);
+  assert.equal(domain.currentMessages(other).length, 0);
+  assert.equal((await domain.loadDualSlotGatewayConfig(kv)).activeHost, 'cloud');
+});
+
+test('anonymous SSE progress belongs to one accepted input only and never creates a task', async t => {
+  const { sessionExports } = loadGatewayAndSession(async () => createJsonResponse(200, {}));
+  const session = new sessionExports.ChatCloudDialogueSession();
+  t.after(() => session.dispose());
+  const kv = createMemoryKv();
+  let conv = domain.makeConversation('owner');
+  const conn = await domain.saveGatewaySlotConnection(kv, 'cloud', CLOUD_CONN);
+  Object.assign(session, { connection: conn, enabled: true, paired: true, activeHost: 'cloud',
+    ports: { kvStore: kv, currentConversation: () => conv, autoScrollEnabled: () => false,
+      mutateConversation: async (_, update) => { conv = update(conv) ?? conv; return conv; } } });
+  const progress = () => session.ingestSseProcessEvent('', '正在检查', Date.now());
+  progress();
+  assert.equal(session.activeProgressText, '');
+  for (const kind of ['assistant_reply', 'input_cancelled', 'switch']) {
+    await session.recordInputReceipt('message', kind, '提问', '', {
+      eventId: 'input-' + kind, requestId: kind, workItemIds: [], state: 'received',
+    }, conv.id);
+    progress();
+    assert.equal(session.activeProgressText, '正在检查');
+    assert.equal(session.runningTasks().length, 0);
+    if (kind === 'switch') session.hide();
+    else await session.ingestSseDialogueEvent({
+      id: 'end-' + kind, kind, seq: 1, conversationId: conv.id, causedByRequestId: kind, text: '完成',
+    });
+    progress();
+    assert.equal(session.activeProgressText, '');
+    assert.equal(session.tasks.length, 0);
+  }
+  session.ingestSseProcessEvent('named', '具名任务', Date.now());
+  assert.equal(session.activeProgressText, '具名任务');
+  assert.equal(session.runningTasks().length, 1);
+});

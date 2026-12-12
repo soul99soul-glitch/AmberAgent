@@ -167,11 +167,12 @@ const formatElapsedBrief = (elapsedSeconds: number): string => {
 
 const describeActiveStage = (summary: ActiveTaskStatusSummary): string => {
   const stage: string = summary.stageText.trim();
-  if (summary.phase === 'queued') return stage.length > 0 ? stage : '等待执行槽位';
+  if (summary.phase === 'queued') return stage.length > 0 ? stage : '正在排队';
   if (summary.phase === 'awaiting_approval') return stage.length > 0 ? stage : '等待你的操作确认';
   if (summary.phase === 'executing_tools') {
-    if (stage.length > 0) return stage;
-    return summary.activeToolName.length > 0 ? `正在执行 ${summary.activeToolName}` : '正在执行工具';
+    const tool: string = summary.activeToolName.trim();
+    if (stage.length === 0 || (tool.length > 0 && stage.includes(tool))) return '正在处理任务';
+    return stage;
   }
   if (summary.phase === 'streaming') return stage.length > 0 ? stage : '正在生成回复';
   return stage.length > 0 ? stage : '正在思考分析';
@@ -191,17 +192,7 @@ export const buildLocalInterjectionReply = (
   if (route === 'status') {
     const stage: string = describeActiveStage(summary);
     const elapsed: string = formatElapsedBrief(summary.elapsedSeconds);
-    const titlePart: string = summary.title.trim().length > 0 ? `「${summary.title.trim()}」` : '当前任务';
-    const toolPart: string = summary.phase === 'executing_tools'
-      && summary.activeToolName.trim().length > 0
-      && !stage.includes(summary.activeToolName.trim())
-      ? `（${summary.activeToolName.trim()}）`
-      : '';
-    const timePart: string = elapsed.length > 0 ? `，${elapsed}` : '';
-    const extraTasks: string = summary.activeTaskCount > 1
-      ? `（另有 ${summary.activeTaskCount - 1} 个并行任务）`
-      : '';
-    return `${titlePart}${stage}${toolPart}${timePart}${extraTasks}，我会继续推进，完成后第一时间回复你。`;
+    return elapsed.length > 0 ? `${stage}，${elapsed}。` : `${stage}。`;
   }
   if (summary.phase === 'executing_tools') {
     return '收到，等当前工具步骤安全完成后，我会立刻按你的新要求调整计划。';

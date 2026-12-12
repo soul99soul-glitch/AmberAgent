@@ -262,7 +262,7 @@ async function createMemoryStoreHarness(initialRecordsJson = null) {
         };
       }
       if (dep === '@amber/chat-domain') return domain;
-      if (dep === '../di/AppContainer.ets') return { getChatKvStore: () => kvStore };
+      if (dep === './ChatKvStoreProvider.ets') return { resolveChatKvStore: () => kvStore };
       if (dep === './MacGatewayClient.ets') return gatewayMod;
       if (dep === './MemoryStore.ets') return memoryStore;
       throw new Error(`Unexpected dependency in MemorySync: ${dep}`);
@@ -592,6 +592,7 @@ test('duplicate, conflict, rejected, network failure retry, and I2 no-echo loop 
     const okRes = await synchronizer.syncMemory('network_recovered');
     assert.equal(okRes.status, 'synced');
     assert.equal(okRes.cursor, 24);
+    assert.equal(okRes.rejectedCount, 1);
     assert.equal(warnLogs.length > 0, true); // rejected 已记录日志
 
     // I2 核心断言：fromSync 写库绝不触发本地监听、绝不置 dirty！
@@ -1104,5 +1105,53 @@ test('a queued explicit connection cannot send after unpairing or switching the 
     conn = { ...TEST_CONN, token: 'different-token' };
     assert.equal((await sync.syncMemory('manual', undefined, TEST_CONN)).status, 'unpaired');
     assert.equal(requests, 1);
+  } finally { await harness.cleanup(); }
+});
+
+test('local-only deletion drops content and evidence, retaining the UID against a late first upload echo', async () => {
+  const privateRow = syncRecord(1, { localOnly: true, content: 'private-body', evidence: 'private-evidence' });
+  const inFlight = syncRecord(2);
+  const harness = await createMemoryStoreHarness(JSON.stringify([privateRow, inFlight]));
+  try {
+    const ops = harness.memoryStore.getMemoryLibraryOps();
+    await ops.deleteMemory(1);
+    const sync = syncHarness(harness, createMemoryKv(), {
+      async postMemoryBatch({ ops: sent }) {
+        assert.deepEqual(sent.map(op => op.uid), ['mem-2']);
+        await ops.updateLocalOnly(2, true);
+        await ops.deleteMemory(2);
+        return { results: [{ opId: sent[0].opId, uid: 'mem-2', status: 'applied', rev: 1 }], memoryRev: 1 };
+      },
+      async getMemoryChanges() {
+        return { items: [{ ...inFlight, rev: 1, createdAtMs: 1, updatedAtMs: 2 }], nextRev: 1, hasMore: false };
+      },
+    });
+    assert.equal((await sync.syncMemory('manual')).status, 'synced');
+    const rows = await harness.memoryStore.getMemorySyncStorePort().readAllIncludingTombstones();
+    assert.deepEqual(rows.map(row => row.uid), ['mem-1', 'mem-2']);
+    assert.ok(rows.every(row => row.deleted && row.localOnly && !row.dirty));
+    assert.doesNotMatch(JSON.stringify(rows), /private-body|private-evidence|record 2/);
+    assert.equal((await ops.getAllRecords()).length, 0);
+    assert.equal(domain.buildMemorySyncPushBatches(rows, 'dev').length, 0);
+  } finally { await harness.cleanup(); }
+});
+
+test('manual memory sync counts every rejected operation across batches and does not retry them', async () => {
+  const rows = Array.from({ length: 51 }, (_, i) => syncRecord(i + 1));
+  const harness = await createMemoryStoreHarness(JSON.stringify(rows));
+  try {
+    let requests = 0;
+    const sync = syncHarness(harness, createMemoryKv(), {
+      async postMemoryBatch({ ops }) {
+        requests++;
+        return { results: ops.map(op => ({ opId: op.opId, uid: op.uid, status: 'rejected', reason: 'internal' })) };
+      },
+      async getMemoryChanges() { return { items: [], nextRev: 0, hasMore: false }; },
+    });
+    const result = await sync.syncMemory('manual');
+    assert.equal(result.rejectedCount, 51);
+    assert.equal(result.pushedBatches, 2);
+    assert.equal((await sync.syncMemory('manual')).rejectedCount, 0);
+    assert.equal(requests, 2);
   } finally { await harness.cleanup(); }
 });

@@ -80,6 +80,7 @@ export interface MemorySyncRunResult {
   status: MemorySyncRunStatus;
   cursor: number;
   pushedBatches: number;
+  rejectedCount?: number;
   pulledPages: number;
   resetHandled: boolean;
   purgedTombstones: number;
@@ -115,6 +116,7 @@ interface PushLoopOutcome {
   ok: boolean;
   status: MemorySyncRunStatus;
   batchesSent: number;
+  rejectedCount: number;
   errorMessage?: string;
 }
 
@@ -359,6 +361,7 @@ export class MemoryCloudSynchronizer {
     epoch: number,
   ): Promise<PushLoopOutcome> {
     let batchesSent: number = 0;
+    let rejectedCount: number = 0;
     const records: MemoryRecord[] = await this.deps.store.readAllIncludingTombstones();
     const batches: MemorySyncPushBatch[] = buildMemorySyncPushBatches(
       records,
@@ -373,14 +376,14 @@ export class MemoryCloudSynchronizer {
       const batch: MemorySyncPushBatch = batchesSent === 0 ? planned :
         currentMemoryPushBatch(planned, await this.deps.store.readAllIncludingTombstones());
       if (epoch !== this.pairingEpoch) {
-        return { ok: false, status: this.interruptedStatus, batchesSent };
+        return { ok: false, status: this.interruptedStatus, batchesSent, rejectedCount };
       }
       if (batch.ops.length === 0) continue;
       try {
         const resp: MemorySyncBatchResponse = await client.postMemoryBatch({ ops: batch.ops });
         batchesSent += 1;
         if (epoch !== this.pairingEpoch) {
-          return { ok: false, status: this.interruptedStatus, batchesSent };
+          return { ok: false, status: this.interruptedStatus, batchesSent, rejectedCount };
         }
         const applyRes: MemoryBatchApplyResult = await this.deps.store.mutateFromSync<MemoryBatchApplyResult>(
           (latest: MemoryRecord[]): MemorySyncStoreMutation<MemoryBatchApplyResult> => {
@@ -398,27 +401,27 @@ export class MemoryCloudSynchronizer {
           },
         );
         if (applyRes.rejectedCount > 0) {
-          hilog.warn(DOMAIN, TAG, 'memory sync rejected %{public}d ops: %{public}s',
-            applyRes.rejectedCount, applyRes.rejectedReasons.join('; '));
+          rejectedCount += applyRes.rejectedCount;
+          hilog.warn(DOMAIN, TAG, 'memory sync rejected %{public}d ops', applyRes.rejectedCount);
         }
       } catch (e) {
         if (e instanceof MacGatewayError) {
           if (isAuthRevokedError(e)) {
             await this.handleRevoked(conn, e, epoch);
-            return { ok: false, status: 'revoked', batchesSent, errorMessage: e.message };
+            return { ok: false, status: 'revoked', batchesSent, rejectedCount, errorMessage: e.message };
           }
           if (isEndpointUnsupportedError(e)) {
             hilog.info(DOMAIN, TAG, 'memory sync batch endpoint unsupported (%{public}d)', e.statusCode);
-            return { ok: false, status: 'unsupported', batchesSent, errorMessage: e.message };
+            return { ok: false, status: 'unsupported', batchesSent, rejectedCount, errorMessage: e.message };
           }
         }
         // 网络/服务端错误：保留 dirty=true，中止本轮
         const msg: string = e instanceof Error ? e.message : String(e);
         hilog.warn(DOMAIN, TAG, 'memory sync push failed: %{public}s', msg);
-        return { ok: false, status: 'error', batchesSent, errorMessage: msg };
+        return { ok: false, status: 'error', batchesSent, rejectedCount, errorMessage: msg };
       }
     }
-    return { ok: true, status: 'synced', batchesSent };
+    return { ok: true, status: 'synced', batchesSent, rejectedCount };
   }
 
   private async pullFullAfterReset(
@@ -597,7 +600,7 @@ export class MemoryCloudSynchronizer {
       return {
         status: pushRes.status,
         cursor,
-        pushedBatches: pushRes.batchesSent,
+        pushedBatches: pushRes.batchesSent, rejectedCount: pushRes.rejectedCount,
         pulledPages: 0,
         resetHandled: false,
         purgedTombstones: 0,
@@ -609,11 +612,12 @@ export class MemoryCloudSynchronizer {
     const pullRes: PullLoopOutcome = await this.pullChangesLoop(client, conn, cursor, epoch);
     cursor = pullRes.cursor;
     let totalPushed: number = pushRes.batchesSent;
+    let rejectedCount: number = pushRes.rejectedCount;
     if (!pullRes.ok) {
       return {
         status: pullRes.status,
         cursor,
-        pushedBatches: totalPushed,
+        pushedBatches: totalPushed, rejectedCount,
         pulledPages: pullRes.pagesPulled,
         resetHandled: pullRes.resetHandled,
         purgedTombstones: 0,
@@ -624,11 +628,12 @@ export class MemoryCloudSynchronizer {
     if (pullRes.needsRepush) {
       const repushRes: PushLoopOutcome = await this.pushDirtyBatches(client, conn, epoch);
       totalPushed += repushRes.batchesSent;
+      rejectedCount += repushRes.rejectedCount;
       if (!repushRes.ok) {
         return {
           status: repushRes.status,
           cursor,
-          pushedBatches: totalPushed,
+          pushedBatches: totalPushed, rejectedCount,
           pulledPages: pullRes.pagesPulled,
           resetHandled: pullRes.resetHandled,
           purgedTombstones: 0,
@@ -642,7 +647,7 @@ export class MemoryCloudSynchronizer {
     return {
       status: 'synced',
       cursor,
-      pushedBatches: totalPushed,
+      pushedBatches: totalPushed, rejectedCount,
       pulledPages: pullRes.pagesPulled,
       resetHandled: pullRes.resetHandled,
       purgedTombstones,

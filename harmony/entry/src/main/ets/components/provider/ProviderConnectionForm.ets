@@ -67,8 +67,13 @@ export struct ProviderConnectionForm {
     const tags: string[] = [];
     const ctx: number | null = resolveEffectiveModelContextWindow(m);
     if (ctx !== null) tags.push(formatContextTokens(ctx));
-    if (m.inputModalities.indexOf('image') >= 0 && m.inputModalities.indexOf('audio') >= 0) {
+    if (m.inputModalities.indexOf('image') >= 0
+      && m.inputModalities.indexOf('audio') >= 0
+      && m.inputModalities.indexOf('video') >= 0) {
       tags.push('全模态');
+    } else if (m.inputModalities.indexOf('image') >= 0
+      && (m.inputModalities.indexOf('audio') >= 0 || m.inputModalities.indexOf('video') >= 0)) {
+      tags.push('多模态');
     } else if (m.inputModalities.indexOf('image') >= 0) {
       tags.push('视觉');
     } else if (m.type === 'chat') {

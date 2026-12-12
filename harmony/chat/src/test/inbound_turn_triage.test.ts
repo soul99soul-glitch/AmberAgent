@@ -107,7 +107,8 @@ describe('inbound_turn_triage 快通道分流与回退', () => {
     });
     assert.equal(timedOut.route, 'status');
     assert.equal(timedOut.source, 'local_fallback');
-    assert.match(timedOut.replyText, /file_search|25 秒/);
+    assert.match(timedOut.replyText, /25 秒/);
+    assert.doesNotMatch(timedOut.replyText, /file_search/);
 
     const failingClassifier = {
       classify: async (): Promise<string> => { throw new Error('network offline'); },
@@ -184,4 +185,15 @@ describe('inbound_turn_triage 快通道分流与回退', () => {
     assert.equal(toText(normalized[1]), '这是聚焦性能的分析结果。');
     assert.equal(toText(normalized[2]), '继续');
   });
+});
+
+it('local status reports human-readable progress without appending the tool identifier', async () => {
+  for (const stageText of ['正在查看文件', '', 'file_read', '正在执行 file_read']) {
+    const decision = await resolveLiveInterjection({
+      rawText: '现在到哪了？', hasAttachments: false, classifier: null,
+      summary: sampleSummary({ stageText, activeToolName: 'file_read' }),
+    });
+    assert.equal(decision.route, 'status');
+    assert.equal(decision.replyText, (stageText === '正在查看文件' ? stageText : '正在处理任务') + '，已运行 18 秒。');
+  }
 });

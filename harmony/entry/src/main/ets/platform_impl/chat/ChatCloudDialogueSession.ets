@@ -111,6 +111,7 @@ interface OneOffDialogue {
   receipt: CloudDialogueReceipt;
   cursor: number;
   retryAfterMs: number;
+  persisted: boolean;
 }
 
 const sameAttachments = (
@@ -158,6 +159,7 @@ interface PersistedCloudDialogueSlice {
   boundConversationId: string;
   cursor: number;
   conversationCursors?: DialogueCursor[];
+  oneOffReceipts?: CloudDialogueReceipt[];
   seenEventIds: string[];
   inputs: CloudDialogueInputRecord[];
   tasks: CloudDialogueTaskRecord[];
@@ -245,7 +247,18 @@ export class ChatCloudDialogueSession {
   cursor: number = 0;
   boundConversationId: string = '';
   followupTargetWorkItemId: string = '';
+  private progressTurn: CloudDialogueInputRecord | null = null;
+  private transientProgress: string = '';
+
+  clearTurnProgress(): void {
+    this.progressTurn = null;
+    this.transientProgress = '';
+  }
+
   get activeProgressText(): string {
+    if (this.transientProgress.length > 0 && this.progressTurn?.conversationId === this.resolveStableConversationId()) {
+      return this.transientProgress;
+    }
     const active = this.runningTasks();
     return active.reduce((latest: CloudDialogueTaskRecord | undefined, task: CloudDialogueTaskRecord) =>
       latest === undefined || task.updatedAt >= latest.updatedAt ? task : latest, undefined)?.progressText ?? '';
@@ -287,6 +300,7 @@ export class ChatCloudDialogueSession {
   private pollInFlight: boolean = false;
   private configRevision: number = 0;
   private oneOffDialogues: OneOffDialogue[] = [];
+  private activeOneOffReceipts: CloudDialogueReceipt[] = [];
   private oneOffPollInFlight: boolean = false;
   private pageAlive: boolean = false;
   private pageVisible: boolean = false;
@@ -307,12 +321,14 @@ export class ChatCloudDialogueSession {
   }
 
   hide(): void {
+    this.clearTurnProgress();
     this.pageVisible = false;
     this.liveReactionAnimationArmed = false;
     this.stopPolling();
   }
 
   dispose(): void {
+    this.clearTurnProgress();
     this.pageVisible = false;
     this.pageAlive = false;
     this.stopPolling();
@@ -675,10 +691,12 @@ export class ChatCloudDialogueSession {
         : this.connection !== null;
       let rawSlice: string | null = null;
       if (changedPairing && activeConn !== null) {
+        await this.persistTail;
         const key: string = dialogueStateKeyForGateway(activeConn);
         rawSlice = await this.ports.kvStore.get(key) ?? await this.ports.kvStore.get(CLOUD_DIALOGUE_STATE_KEY);
       }
       if (this.configRevision !== revision) return;
+      if (changedPairing || nextHost !== this.activeHost) this.clearTurnProgress();
       if (changedPairing) this.resetMemoryState();
       this.macConnection = nextMac;
       this.cloudConnection = nextCloud;
@@ -700,6 +718,9 @@ export class ChatCloudDialogueSession {
       if (nextEnabled) {
         this.refreshCloudConfiguration(false).catch((): void => {});
       }
+      if (changedPairing && activeConn !== null && this.activeOneOffReceipts.length > 0) {
+        await this.restoreOneOffReceipts(activeConn, this.activeOneOffReceipts);
+      }
       await this.restoreInactiveDialogue(nextMac, revision);
       await this.restoreInactiveDialogue(nextCloud, revision);
       if (revision !== this.configRevision) return;
@@ -720,6 +741,7 @@ export class ChatCloudDialogueSession {
     if (raw === null || revision !== this.configRevision) return;
     const state: PersistedCloudDialogueSlice = JSON.parse(raw) as PersistedCloudDialogueSlice;
     if (state.scopeKey !== this.scopeKey(connection)) return;
+    await this.restoreOneOffReceipts(connection, state.oneOffReceipts ?? []);
     const client: CloudDialogueClientLike = this.clientForConnection(connection);
     for (const input of state.inputs) {
       const owner: string = input.conversationId ?? state.boundConversationId;
@@ -753,9 +775,11 @@ export class ChatCloudDialogueSession {
       this.boundConversationId = typeof slice.boundConversationId === 'string' ? slice.boundConversationId : '';
       this.cursor = typeof slice.cursor === 'number' && slice.cursor >= 0 ? Math.floor(slice.cursor) : 0;
       this.conversationCursors = Array.isArray(slice.conversationCursors) ? slice.conversationCursors : [];
+      this.activeOneOffReceipts = slice.oneOffReceipts ?? [];
       this.seenEventIds = Array.isArray(slice.seenEventIds) ? slice.seenEventIds.slice(-MAX_SEEN_EVENT_IDS) : [];
       this.inputs = Array.isArray(slice.inputs) ? slice.inputs.slice(-MAX_STORED_INPUTS) : [];
-      this.tasks = Array.isArray(slice.tasks) ? slice.tasks.slice(-MAX_STORED_TASKS) : [];
+      this.tasks = Array.isArray(slice.tasks)
+        ? slice.tasks.filter((task: CloudDialogueTaskRecord): boolean => task.workItemId !== 'sse-active').slice(-MAX_STORED_TASKS) : [];
       this.smartCards = Array.isArray(slice.smartCards) ? slice.smartCards : [];
       this.proactiveCards = Array.isArray(slice.proactiveCards) ? slice.proactiveCards.slice(-MAX_STORED_PROACTIVE_CARDS) : [];
       this.foldedReactions = Array.isArray(slice.foldedReactions) ? slice.foldedReactions : [];
@@ -773,6 +797,7 @@ export class ChatCloudDialogueSession {
     this.cursor = 0;
     this.seenEventIds = [];
     this.conversationCursors = [];
+    this.activeOneOffReceipts = [];
     this.pendingRetry = null;
     this.recentEvents = [];
     this.inputs = [];
@@ -814,6 +839,7 @@ export class ChatCloudDialogueSession {
       boundConversationId: this.boundConversationId,
       cursor: checkpoint?.cursor ?? this.cursor,
       conversationCursors: cursors,
+      oneOffReceipts: this.activeOneOffReceipts,
       seenEventIds: checkpoint?.seenEventIds ?? this.seenEventIds,
       inputs: this.inputs.slice(-MAX_STORED_INPUTS),
       tasks: this.tasks.slice(-MAX_STORED_TASKS),
@@ -853,28 +879,33 @@ export class ChatCloudDialogueSession {
     if (conn === null || this.ports === null || conn.slot !== 'cloud') return;
     const ev: CloudDialogueEvent | null = normalizeCloudDialogueEvent(rawEvent);
     if (ev === null) return;
-    const convId: string = this.resolveStableConversationId();
-    if (ev.conversationId !== undefined && convId.length > 0 && ev.conversationId !== convId) return;
+    const activeId: string = this.resolveStableConversationId();
+    const owner: string = this.conversationIdForTask(ev.workItemId ?? '', ev.topicId ?? '',
+      ev.conversationId ?? ev.target?.conversationId ?? '');
+    const convId: string = owner || activeId;
     const ledger: string = ev.originLedgerId
       ?? (ev.kind === 'message_reaction' ? ev.target?.originLedgerId : undefined) ?? DEFAULT_CLOUD_ORIGIN_LEDGER_ID;
     const key: string = canonicalAnchorKey({
-      conversationId: ev.conversationId ?? convId,
+      conversationId: convId,
       originLedgerId: ledger,
       eventId: ev.id,
     });
     if (ev.id.length > 0 && this.seenEventIds.indexOf(key) >= 0) return;
-    await this.applyEvent(ev, this.pageVisible);
+    await this.applyEvent(ev, this.pageVisible && convId === activeId);
     if (!this.isCurrentPairing(conn)) return;
     const nextSeen: string[] = ev.id.length > 0
       ? [...this.seenEventIds, key].slice(-MAX_SEEN_EVENT_IDS)
       : this.seenEventIds;
-    const nextCursor: number = Math.max(this.cursor, ev.seq);
     const saved = this.conversationCursors.find((c: DialogueCursor): boolean => c.conversationId === convId);
+    // SSE 可交错投递多个会话。跳号事件先按归属写入并去重，缺口由该会话的分页补拉确认。
+    const after: number = saved?.cursor ?? 0;
     await this.persistSlice({
       conversationId: convId,
-      cursor: Math.max(saved?.cursor ?? 0, nextCursor),
+      cursor: owner.length > 0 && ev.seq === after + 1 ? ev.seq : after,
       seenEventIds: nextSeen,
-      supportsReactions: this.supportsCloudReaction(),
+      supportsReactions: saved?.supportsReactions ?? this.supportsCloudReaction(),
+      replayAfter: saved?.replayAfter,
+      replayUntil: saved?.replayUntil,
     });
     this.uiTick++;
   }
@@ -882,8 +913,15 @@ export class ChatCloudDialogueSession {
   ingestSseProcessEvent(workItemId: string, statusText: string, updatedAtMs: number): void {
     const cleanText: string = sanitizeSingleLineProgress(statusText);
     if (cleanText.length === 0) return;
-    const wid: string = workItemId.trim() || 'sse-active';
+    const wid: string = workItemId.trim();
     const convId: string = this.resolveStableConversationId();
+    if (wid.length === 0) {
+      if (!this.isActiveMode() || this.progressTurn?.conversationId !== convId) return;
+      this.transientProgress = cleanText;
+      this.uiTick++;
+      return;
+    }
+    if (this.progressTurn?.workItemId === wid) this.transientProgress = '';
     const nextTasks: CloudDialogueTaskRecord[] = this.tasks.slice();
     let updated: boolean = false;
     for (let i: number = 0; i < nextTasks.length; i++) {
@@ -991,9 +1029,14 @@ export class ChatCloudDialogueSession {
     for (const item of attachments) {
       if (item.relayId === undefined && item.dataBase64 !== undefined) {
         if (!conn.deviceId || client.createRelayItem === undefined) throw new Error('当前终端无法安全发送附件');
-        const isImage: boolean = item.mimeType.toLowerCase().startsWith('image/');
+        const lowerMime: string = item.mimeType.toLowerCase();
+        const relayKind: 'image' | 'video' | 'audio' | 'file' = lowerMime.startsWith('image/')
+          ? 'image'
+          : (lowerMime.startsWith('video/')
+            ? 'video'
+            : (lowerMime.startsWith('audio/') ? 'audio' : 'file'));
         const relayReq: AmberRelayCreateRequest = {
-          kind: isImage ? 'image' : 'file',
+          kind: relayKind,
           mimeType: item.mimeType,
           dataBase64: item.dataBase64,
           targetDeviceId: conn.deviceId,
@@ -1204,7 +1247,16 @@ export class ChatCloudDialogueSession {
       const receipt: CloudDialogueReceipt = normalizeCloudDialogueReceipt(
         await client.messages(reqId, trimmed, conversationId, undefined, prepared),
       );
-      await this.followOneOffDialogue(targetConn, client, conversationId, receipt);
+      if (receipt.state !== 'cancelled' && sameGatewaySlotPairing(this.connectionForSlot(slot), targetConn)) {
+        // 只保存归属和回执标识，不把连接令牌、原始语音或客户端对象写入对话切片。
+        const tracking: CloudDialogueReceipt = {
+          conversationId: receipt.conversationId || conversationId, eventId: receipt.eventId,
+          requestId: receipt.requestId || reqId, topicId: receipt.topicId,
+          workItemIds: receipt.workItemIds, state: receipt.state, replayed: receipt.replayed,
+        };
+        await this.persistOneOffReceipt(targetConn, tracking, false);
+        await this.followOneOffDialogue(targetConn, client, conversationId, tracking, undefined, true);
+      }
       return receipt;
     } catch (e) {
       const err: Error = e instanceof Error ? e : new Error(String(e));
@@ -1213,12 +1265,42 @@ export class ChatCloudDialogueSession {
     }
   }
 
+  private async restoreOneOffReceipts(conn: MacGatewayConnection, receipts: CloudDialogueReceipt[]): Promise<void> {
+    if (receipts.length === 0) return;
+    const client: CloudDialogueClientLike = this.clientForConnection(conn);
+    for (const receipt of receipts) {
+      await this.followOneOffDialogue(conn, client, receipt.conversationId ?? '', receipt, undefined, true);
+    }
+  }
+
+  private persistOneOffReceipt(conn: MacGatewayConnection, receipt: CloudDialogueReceipt, remove: boolean): Promise<void> {
+    const write = this.persistTail.then(async (): Promise<void> => {
+      if (this.ports === null || conn.slot === undefined || !sameGatewaySlotPairing(this.connectionForSlot(conn.slot), conn)) return;
+      const key: string = dialogueStateKeyForGateway(conn);
+      const raw = await this.ports.kvStore.get(key);
+      if (raw === null && remove) return;
+      const slice: PersistedCloudDialogueSlice = raw !== null ? JSON.parse(raw) as PersistedCloudDialogueSlice : {
+        scopeKey: this.scopeKey(conn), boundConversationId: '', cursor: 0, seenEventIds: [], inputs: [], tasks: [],
+      };
+      if (slice.scopeKey !== this.scopeKey(conn)) return;
+      const pending = (slice.oneOffReceipts ?? []).filter((item: CloudDialogueReceipt): boolean =>
+        item.requestId !== receipt.requestId);
+      if (!remove) pending.push(receipt);
+      slice.oneOffReceipts = pending.slice(-MAX_STORED_TASKS);
+      await this.ports.kvStore.put(key, JSON.stringify(slice));
+      if (this.isCurrentPairing(conn)) this.activeOneOffReceipts = slice.oneOffReceipts;
+    });
+    this.persistTail = write.catch((): void => {});
+    return write;
+  }
+
   private async followOneOffDialogue(
     connection: MacGatewayConnection,
     client: CloudDialogueClientLike,
     conversationId: string,
     receipt: CloudDialogueReceipt,
     acceptedText?: string,
+    persisted: boolean = false,
   ): Promise<void> {
     const owner: string = receipt.conversationId || conversationId;
     if (!this.pageAlive || owner.length === 0) return;
@@ -1229,8 +1311,9 @@ export class ChatCloudDialogueSession {
         'user', acceptedText, null, connection.slot ?? 'cloud', ref, receipt.replyTo ?? undefined);
     }
     if (receipt.state === 'cancelled' || this.oneOffDialogues.some((pending: OneOffDialogue): boolean =>
-      pending.connection.slot === connection.slot && pending.receipt.requestId === receipt.requestId)) return;
-    const pending: OneOffDialogue = { connection, client, conversationId: owner, receipt, cursor: 0, retryAfterMs: 0 };
+      pending.connection.slot === connection.slot && sameGatewaySlotPairing(pending.connection, connection)
+      && pending.receipt.requestId === receipt.requestId)) return;
+    const pending: OneOffDialogue = { connection, client, conversationId: owner, receipt, cursor: 0, retryAfterMs: 0, persisted };
     this.oneOffDialogues = [...this.oneOffDialogues, pending].slice(-MAX_STORED_TASKS);
     this.ensurePolling();
   }
@@ -1263,6 +1346,7 @@ export class ChatCloudDialogueSession {
         pending.receipt = normalizeCloudDialogueReceipt(await pending.client.receipts(pending.receipt.requestId, owner));
         if (!current()) return;
         if (pending.receipt.state === 'cancelled') {
+          if (pending.persisted) await this.persistOneOffReceipt(conn, pending.receipt, true);
           finish();
           return;
         }
@@ -1310,8 +1394,12 @@ export class ChatCloudDialogueSession {
           terminal = true;
         }
       }
-      pending.cursor = Math.max(pending.cursor, page.nextCursor);
-      if (terminal) finish();
+      if (terminal) {
+        if (pending.persisted) await this.persistOneOffReceipt(conn, pending.receipt, true);
+        finish();
+      } else {
+        pending.cursor = Math.max(pending.cursor, page.nextCursor);
+      }
     } catch (e) {
       const error: Error = e as Error;
       if (error instanceof MacGatewayError && error.kind === 'unauthorized') {
@@ -1770,6 +1858,10 @@ export class ChatCloudDialogueSession {
       hasAttachments,
       updatedAt: Date.now(),
     };
+    if (ownerId === this.resolveStableConversationId()) {
+      this.clearTurnProgress();
+      if (kind !== 'stop' && receipt.state !== 'cancelled') this.progressTurn = record;
+    }
     if (existingIdx >= 0) {
       const nextInputs: CloudDialogueInputRecord[] = this.inputs.slice();
       nextInputs[existingIdx] = record;
@@ -2161,6 +2253,7 @@ export class ChatCloudDialogueSession {
           const nextInputs: CloudDialogueInputRecord[] = this.inputs.slice();
           nextInputs[i] = updated;
           this.inputs = nextInputs;
+          if (updated.state === 'cancelled' && this.progressTurn?.requestId === updated.requestId) this.clearTurnProgress();
           if (updated.kind !== 'stop' && updated.messageId.length > 0) {
             const display: string = formatUserCloudMessageText(
               updated.kind, updated.text, updated.state, updated.workItemId,
@@ -2371,6 +2464,15 @@ export class ChatCloudDialogueSession {
       ? ev.originLedgerId.trim()
       : DEFAULT_CLOUD_ORIGIN_LEDGER_ID;
 
+    const turn = this.progressTurn;
+    if (turn !== null && (ev.kind === 'input_cancelled' || ev.kind === 'stop_requested' || ev.kind === 'task_result'
+      || (ev.kind === 'assistant_reply' && !isUpfrontCloudAcknowledgement(ev)))) {
+      const owner = this.conversationIdForTask(wid, topicId, evConvId) || this.resolveStableConversationId();
+      const matches: boolean = causedByInputId || causedByRequestId
+        ? causedByInputId === turn.eventId || causedByRequestId === turn.requestId
+        : (!wid || !turn.workItemId || wid === turn.workItemId) && (!topicId || !turn.topicId || topicId === turn.topicId);
+      if (turn.conversationId === owner && matches) this.clearTurnProgress();
+    }
     if (ev.kind === 'user_message' || ev.kind === 'followup') {
       if (wid.length > 0) {
         this.ensureTaskRecord(wid, topicId, ev.kind === 'user_message' ? ev.text : '', evConvId,

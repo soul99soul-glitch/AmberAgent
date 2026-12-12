@@ -1,6 +1,8 @@
 import { beginConversationCompaction } from './ConversationRunGuard.ets';
 // Detached Chat dependencies: existing Entry loaders and chat-domain factories.
 import { hilog } from '@kit.PerformanceAnalysisKit';
+import { fileIo } from '@kit.CoreFileKit';
+import type { BusinessError } from '@kit.BasicServicesKit';
 import type {
   AgentSoulState,
   SpecialistBot,
@@ -397,6 +399,16 @@ const prepareMessages = (ctx: DetachedConversationContext, ports: ConversationTu
     const prepared: PreparedContext = await prepareContext(effective, policy,
       rt.modelContextWindowTokens, activeMessages, rt.contextMessageSize, {
         abortSignal: ctx.signal,
+        isMediaAvailable: (url: string): boolean => {
+          const path: string = url.startsWith('file:///') ? url.substring('file://'.length) : url;
+          if (!path.startsWith('/')) return true;
+          try {
+            return fileIo.accessSync(path);
+          } catch (error) {
+            if ((error as BusinessError).code === 13900002) return false;
+            throw error as Error;
+          }
+        },
         prepareToolResults: (source: UIMessage[], keep: number): Promise<JevPreparedToolResults> => jev.prepare(source, keep),
         provider,
         store: ports.compactStore,

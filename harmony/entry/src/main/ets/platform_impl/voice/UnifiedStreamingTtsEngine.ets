@@ -161,6 +161,7 @@ export class UnifiedStreamingTtsEngine {
   private activeCredentials: ResolvedTtsCredentials | null = null;
   private callbacks: TtsPlaybackCallbacks = {};
   private sessionGen: number = 0;
+  private requestGen: number = 0;
   private streamClosed: boolean = true;
   private draining: boolean = false;
   private notifiedStart: boolean = false;
@@ -205,7 +206,9 @@ export class UnifiedStreamingTtsEngine {
       callbacks?.onError?.('没有可朗读的文本内容');
       return;
     }
+    const request: number = ++this.requestGen;
     const resolved: ResolvedTtsCredentials = await resolveActiveVoiceTtsCredentials();
+    if (request !== this.requestGen) return;
     this.startSession(resolved, messageId, callbacks ?? {});
     this.pushStreamDelta(rawText);
     this.finishStream();
@@ -216,16 +219,20 @@ export class UnifiedStreamingTtsEngine {
     sampleText: string,
     overrideApiKey: string = '',
     callbacks?: TtsPlaybackCallbacks,
+    isCurrent?: () => boolean,
   ): Promise<void> {
+    const request: number = ++this.requestGen;
     const resolved: ResolvedTtsCredentials = await resolveTtsCredentials(profile, overrideApiKey);
+    if (request !== this.requestGen || (isCurrent !== undefined && !isCurrent())) return;
     this.startSession(resolved, '__sample__', callbacks ?? {});
     this.pushStreamDelta(sampleText);
     this.finishStream();
   }
 
   async beginStream(callbacks?: TtsPlaybackCallbacks, isCurrent?: () => boolean): Promise<void> {
+    const request: number = ++this.requestGen;
     const resolved: ResolvedTtsCredentials = await resolveActiveVoiceTtsCredentials();
-    if (isCurrent !== undefined && !isCurrent()) return;
+    if (request !== this.requestGen || (isCurrent !== undefined && !isCurrent())) return;
     this.startSession(resolved, '__voice_call__', callbacks ?? {});
   }
 
@@ -266,6 +273,7 @@ export class UnifiedStreamingTtsEngine {
   }
 
   stop(): void {
+    this.requestGen++;
     this.sessionGen++;
     this.streamClosed = true;
     this.queue = [];
@@ -408,6 +416,9 @@ export class UnifiedStreamingTtsEngine {
       }
     } catch (err) {
       if (this.sessionGen === gen) {
+        this.queue = [];
+        this.chunker.reset();
+        this.streamClosed = true;
         const msg: string = err instanceof Error ? err.message : String(err);
         this.callbacks.onError?.(msg);
       }

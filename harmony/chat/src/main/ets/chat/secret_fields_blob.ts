@@ -24,7 +24,7 @@
 // 语义约定:
 //   - open 的 store 读取失败必须上抛,不允许静默降级成空串,否则下一次保存会把真实
 //     凭据删掉。
-//   - 无法安全归属的记录(缺 id / 结构异常)保持原样,不写入也不清空。
+//   - 含实际凭据却缺少归属 ID 的记录必须在写库前拒绝整批。
 //   - 只有对象数组中带字符串 id 的条目参与迁移;整体解析失败原样返回。
 
 // 主密钥不可用、密文字段被清空时,存储适配器写这个标记;provider 设置页读一次即清除,
@@ -63,7 +63,7 @@ const ownerIdOf = (row: SecretRow): string => {
 const ownerKeyOf = (namespace: string, ownerId: string): string => `${namespace}/${ownerId}`;
 
 // 解析成「对象数组」;任何不是这个形状的输入都不做处理
-const parseRows = (raw: string): SecretRow[] | null => {
+const parseRows = (raw: string, forWrite: boolean = false): SecretRow[] | null => {
   if (raw.length === 0) return null;
   let value: unknown;
   try {
@@ -75,6 +75,7 @@ const parseRows = (raw: string): SecretRow[] | null => {
   // 空数组是合法状态(删掉最后一个记录),由 seal 走 prune 分支,不能当成「不处理」
   if (!Array.isArray(value)) return null;
   if (value.length === 0) return [];
+  if (forWrite) validateSecretOwners(value);
   const rows: SecretRow[] = [];
   for (const item of value) {
     if (!isRow(item)) return null;
@@ -201,6 +202,31 @@ const mcpHeaderValuesOf = (headers: SecretRow[]): string[] => {
   return values;
 };
 
+const isSecretValue = (value: string): boolean => value.length > 0 && !isRedactedSecretPlaceholder(value);
+
+const hasFlatSecret = (row: SecretRow): boolean =>
+  FLAT_FIELDS.some((field: SecretField): boolean => isSecretValue(stringFieldOf(row, field) ?? ''));
+
+// 先校验整批，再允许第一条写入。嵌套密钥需要父记录与模型两级 ID。
+export const validateSecretOwners = (rows: unknown): void => {
+  if (!Array.isArray(rows)) return;
+  for (const row of rows) {
+    if (!isRow(row)) continue;
+    const missingOwner: boolean = ownerIdOf(row).length === 0;
+    if (missingOwner && (hasFlatSecret(row) || headerValuesOf(headerRowsOf(row)).some(isSecretValue)
+      || mcpHeaderValuesOf(mcpHeaderRowsOf(row) ?? []).some(isSecretValue))) {
+      throw new Error('含密钥的配置缺少有效 ID');
+    }
+    for (const model of modelRowsOf(row)) {
+      if (!missingOwner && ownerIdOf(model).length > 0) continue;
+      const override = overrideRowOf(model);
+      if (headerValuesOf(headerRowsOf(model)).some(isSecretValue) || (override !== null && hasFlatSecret(override))) {
+        throw new Error('含密钥的模型配置缺少有效 ID');
+      }
+    }
+  }
+};
+
 const blankMcpHeaderValues = (headers: SecretRow[]): void => {
   for (const header of headers) {
     if (typeof header['second'] === 'string') header['second'] = '';
@@ -269,7 +295,7 @@ const applyRowSecrets = async (
 
   // MCP 服务器:仅 commonOptions.headers 形状的 blob 会命中
   const mcpHeaders: SecretRow[] | null = mcpHeaderRowsOf(row);
-  if (mcpHeaders !== null && mcpHeaders.length > 0) {
+  if (mcpHeaders !== null) {
     if (await applyHeaderSecrets(mcpHeaders, store, ownerKey, authoritative)) changed = true;
   }
 
@@ -286,7 +312,7 @@ const applyRowSecrets = async (
       }
       blankHeaderValues(headers);
       changed = true;
-    } else if (headers.length > 0 && authoritative && await store.read(modelKey, MODEL_HEADER_SLOT) !== null) {
+    } else if (Array.isArray(model['customHeaders']) && authoritative && await store.read(modelKey, MODEL_HEADER_SLOT) !== null) {
       await store.remove(modelKey, MODEL_HEADER_SLOT);
     }
     const override: SecretRow | null = overrideRowOf(model);
@@ -341,7 +367,7 @@ const ALL_SLOTS: ReadonlyArray<SecretField> = [
 export const sealSecretFields = async (
   raw: string, store: SecretFieldStore, namespace: string,
 ): Promise<string> => {
-  const rows: SecretRow[] | null = parseRows(raw);
+  const rows: SecretRow[] | null = parseRows(raw, true);
   if (rows === null) return raw;
   if (rows.length === 0) {
     await pruneNamespace(store, namespace);
@@ -372,7 +398,7 @@ export const sealSecretFields = async (
 export const migrateSecretFields = async (
   raw: string, store: SecretFieldStore, namespace: string,
 ): Promise<string> => {
-  const rows: SecretRow[] | null = parseRows(raw);
+  const rows: SecretRow[] | null = parseRows(raw, true);
   if (rows === null || rows.length === 0) return raw;
   let changed: boolean = false;
   for (const row of rows) {

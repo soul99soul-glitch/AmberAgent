@@ -75,6 +75,8 @@ function loadCloudDialogueModule(gatewayMod) {
     (name) => {
       if (name === '@amber/chat-domain') return domain;
       if (name.endsWith('/MacGatewayClient.ets')) return gatewayMod;
+      if (name === '../CrossDeviceWave2Runtime.ets') return { loadDialogueResultAttachments: async () => [] };
+      if (name === '@kit.PerformanceAnalysisKit') return { hilog: { warn() {}, info() {} } };
       throw new Error(`Unexpected dependency in ChatCloudDialogueSession: ${name}`);
     },
     (ctor) => ctor,
@@ -737,4 +739,30 @@ test('proactive_message prefers server createdAtMs and Specialist Bot sessions s
   assert.equal(h.session.isCurrentConversationSpecialistBot(), false);
   assert.equal(h.session.isActiveMode(), true);
   assert.equal(h.session.activeExecutionTarget(), 'mac');
+});
+
+test('SSE persists interleaved replies under their owners and leaves gaps for per-owner replay after restart', async () => {
+  const events = ['c1', 'c2', 'c2'].map((conversationId, i) => ({
+    seq: i + 1, id: 'evt-' + i, conversationId, kind: 'assistant_reply', role: 'assistant', text: 'reply-' + i,
+  }));
+  const h = dialogueHarness(events);
+  const connection = { ...SAMPLE_CONNECTION, slot: 'cloud' };
+  Object.assign(h.session, { connection, enabled: true, paired: true, activeHost: 'cloud' });
+  await h.session.ingestSseDialogueEvent(events[0]);
+  await h.session.ingestSseDialogueEvent(events[1]);
+  assert.deepEqual(h.messages('c2').map(m => domain.toText(m)), ['reply-1']);
+  h.owner = 'c2';
+  await h.session.ingestSseDialogueEvent(events[2]);
+  const raw = [...h.kv.map.values()].find(value => value.includes('conversationCursors'));
+  const resumed = new h.session.constructor();
+  Object.assign(resumed, { connection, ports: h.session.ports, enabled: true, paired: true, activeHost: 'cloud' });
+  resumed.restorePersistedSlice(resumed.scopeKey(connection), raw);
+  await resumed.pollOnce(true);
+  await resumed.ingestSseDialogueEvent(events[2]);
+  assert.deepEqual(h.messages('c1').map(m => domain.toText(m)), ['reply-0']);
+  assert.deepEqual(h.messages('c2').map(m => domain.toText(m)), ['reply-1', 'reply-2']);
+  assert.equal(resumed.cursor, 3);
+  resumed.cursor = 151;
+  await resumed.ingestSseDialogueEvent({ ...events[2], id: 'evt-8', seq: 8 });
+  assert.equal(resumed.conversationCursors.find(c => c.conversationId === 'c2').cursor, 3);
 });

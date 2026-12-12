@@ -16,10 +16,15 @@
 
 import type { JsonObject, JsonValue } from './json.ts';
 import type {
-  UIMessage, UIMessagePart, UIMessagePartCrossDeviceCard, UIMessagePartImage, UIMessagePartReasoning, UIMessagePartTool,
+  UIMessage, UIMessagePart, UIMessagePartAudio, UIMessagePartCrossDeviceCard, UIMessagePartImage,
+  UIMessagePartReasoning, UIMessagePartTool, UIMessagePartVideo,
 } from './message.ts';
 import { isValidToUpload, isToolExecuted } from './message.ts';
 import { formatCrossDeviceCardForModel } from './cross_device_card.ts';
+import { isMissingBlobMedia } from './conversation_blobs.ts';
+import {
+  formatHistoricalMediaPlaceholder, isOpenAIOfficialAudioFormat, normalizeAudioFormat, stripDataUrlPrefix,
+} from './media_attachment_utils.ts';
 import type {
   ChatModel, CustomBody, ProviderSettingOpenAI, ReasoningLevel, TextGenerationParams,
 } from './provider_model.ts';
@@ -133,9 +138,110 @@ const hasExplicitReasoningContentField = (part: UIMessagePartReasoning): boolean
   !Array.isArray(part.metadata) &&
   (part.metadata as JsonObject)['reasoning_content_present'] === true;
 
+interface OpenAIMediaEncodePolicy {
+  isHistorical: boolean;
+  isOfficialOpenAI: boolean;
+  allowVideo: boolean;
+  allowAudio: boolean;
+}
+
+const isMissingMediaFileError = (error: unknown): boolean => {
+  const msg: string = error instanceof Error ? error.message : String(error);
+  return msg.includes('ENOENT') || msg.includes('No such file') || msg.includes('File does not exist')
+    || msg.includes('文件不存在');
+};
+
+const encodeOpenAIAudioPart = (
+  part: UIMessagePartAudio,
+  policy: OpenAIMediaEncodePolicy,
+  encodeImage: ImageEncoder,
+): JsonObject => {
+  if (isMissingBlobMedia(part)) {
+    return { type: 'text', text: formatHistoricalMediaPlaceholder(part) };
+  }
+  if (!policy.allowAudio) {
+    if (policy.isHistorical) {
+      return { type: 'text', text: formatHistoricalMediaPlaceholder(part) };
+    }
+    throw new Error('当前模型未开启音频输入能力，请切换支持音频的模型，或在「编辑模型」中勾选音频。');
+  }
+  const detectedFmt: string = normalizeAudioFormat(part.mime, part.fileName, part.url);
+  if (policy.isOfficialOpenAI && !isOpenAIOfficialAudioFormat(detectedFmt)) {
+    if (policy.isHistorical) {
+      return { type: 'text', text: formatHistoricalMediaPlaceholder(part) };
+    }
+    throw new Error('OpenAI 官方接口音频仅支持 MP3 / WAV 格式，请转换格式或切换 Gemini 模型。');
+  }
+  let encoded: string;
+  try {
+    encoded = encodeImage(part.url);
+  } catch (e) {
+    if (policy.isHistorical && isMissingMediaFileError(e)) {
+      return { type: 'text', text: formatHistoricalMediaPlaceholder(part) };
+    }
+    throw e;
+  }
+  const parsed = stripDataUrlPrefix(encoded);
+  if (parsed === null) {
+    throw new Error(`OpenAI input_audio requires base64 data URI (url: ${part.url})`);
+  }
+  const finalFmt: string = detectedFmt.length > 0
+    ? detectedFmt
+    : (normalizeAudioFormat(parsed.mimeType) || 'mp3');
+  if (policy.isOfficialOpenAI && !isOpenAIOfficialAudioFormat(finalFmt)) {
+    if (policy.isHistorical) {
+      return { type: 'text', text: formatHistoricalMediaPlaceholder(part) };
+    }
+    throw new Error('OpenAI 官方接口音频仅支持 MP3 / WAV 格式，请转换格式或切换 Gemini 模型。');
+  }
+  return {
+    type: 'input_audio',
+    input_audio: { data: parsed.base64, format: finalFmt },
+  };
+};
+
+const encodeOpenAIVideoPart = (
+  part: UIMessagePartVideo,
+  policy: OpenAIMediaEncodePolicy,
+  encodeImage: ImageEncoder,
+): JsonObject => {
+  if (isMissingBlobMedia(part)) {
+    return { type: 'text', text: formatHistoricalMediaPlaceholder(part) };
+  }
+  if (policy.isOfficialOpenAI || !policy.allowVideo) {
+    if (policy.isHistorical) {
+      return { type: 'text', text: formatHistoricalMediaPlaceholder(part) };
+    }
+    throw new Error(policy.isOfficialOpenAI
+      ? 'OpenAI 官方接口暂不支持直接发送视频文件，请切换 Gemini 等支持视频的模型。'
+      : '当前模型未开启视频输入能力，请切换支持视频的模型，或在「编辑模型」中勾选视频。');
+  }
+  let encoded: string;
+  try {
+    encoded = encodeImage(part.url);
+  } catch (e) {
+    if (policy.isHistorical && isMissingMediaFileError(e)) {
+      return { type: 'text', text: formatHistoricalMediaPlaceholder(part) };
+    }
+    throw e;
+  }
+  let normalizedUrl: string = encoded;
+  if (encoded.startsWith('data:application/octet-stream;base64,') && part.mime.startsWith('video/')) {
+    normalizedUrl = `data:${part.mime};base64,${encoded.substring('data:application/octet-stream;base64,'.length)}`;
+  }
+  return {
+    type: 'video_url',
+    video_url: { url: normalizedUrl },
+  };
+};
+
 // ===== addNonAssistantMessage(:702-737) =====
 
-const buildNonAssistantMessageJson = (message: UIMessage, encodeImage: ImageEncoder): JsonObject => {
+const buildNonAssistantMessageJson = (
+  message: UIMessage,
+  encodeImage: ImageEncoder,
+  mediaPolicy: OpenAIMediaEncodePolicy,
+): JsonObject => {
   const obj: JsonObject = { role: message.role };
   const textParts = message.parts.filter(
     (p: UIMessagePart): p is UIMessagePart & { type: 'text' } => p.type === 'text');
@@ -157,6 +263,10 @@ const buildNonAssistantMessageJson = (message: UIMessage, encodeImage: ImageEnco
           type: 'image_url',
           image_url: { url: encodeImage((part as UIMessagePartImage).url) },
         });
+      } else if (part.type === 'audio') {
+        content.push(encodeOpenAIAudioPart(part as UIMessagePartAudio, mediaPolicy, encodeImage));
+      } else if (part.type === 'video') {
+        content.push(encodeOpenAIVideoPart(part as UIMessagePartVideo, mediaPolicy, encodeImage));
       }
       // 其他 part 类型按 Android else -> {} 丢弃
     }
@@ -177,6 +287,7 @@ const buildAssistantMessageJson = (
   const hasUsableContent = contentParts.some((part: UIMessagePart): boolean => {
     if (part.type === 'text') return part.text.trim().length > 0;
     if (part.type === 'image') return part.url.trim().length > 0;
+    if (part.type === 'video' || part.type === 'audio') return part.url.trim().length > 0;
     if (part.type === 'crossDeviceCard') return true;
     return false;
   });
@@ -210,6 +321,8 @@ const buildAssistantMessageJson = (
           type: 'image_url',
           image_url: { url: encodeImage((part as UIMessagePartImage).url) },
         });
+      } else if (part.type === 'video' || part.type === 'audio') {
+        content.push({ type: 'text', text: formatHistoricalMediaPlaceholder(part) });
       }
     }
     obj['content'] = content;
@@ -234,6 +347,9 @@ const buildAssistantMessageJson = (
 export interface BuildMessagesOpts {
   preserveHistoricalReasoningContent?: boolean;
   forceReasoningContentForToolCalls?: boolean;
+  isOfficialOpenAI?: boolean;
+  allowVideo?: boolean;
+  allowAudio?: boolean;
 }
 
 export const buildMessages = (
@@ -243,6 +359,9 @@ export const buildMessages = (
 ): JsonObject[] => {
   const preserve = opts.preserveHistoricalReasoningContent ?? false;
   const force = opts.forceReasoningContentForToolCalls ?? false;
+  const isOfficialOpenAI = opts.isOfficialOpenAI ?? false;
+  const allowVideo = opts.allowVideo ?? !isOfficialOpenAI;
+  const allowAudio = opts.allowAudio ?? true;
 
   const filteredMessages = messages.filter(isValidToUpload);
   let lastUserIndex = -1;
@@ -254,7 +373,13 @@ export const buildMessages = (
 
   filteredMessages.forEach((message: UIMessage, index: number): void => {
     if (message.role !== 'assistant') {
-      out.push(buildNonAssistantMessageJson(message, encodeImage));
+      const mediaPolicy: OpenAIMediaEncodePolicy = {
+        isHistorical: lastUserIndex >= 0 && index < lastUserIndex,
+        isOfficialOpenAI,
+        allowVideo,
+        allowAudio,
+      };
+      out.push(buildNonAssistantMessageJson(message, encodeImage, mediaPolicy));
       return;
     }
     const includeReasoning = preserve || index > lastUserIndex;
@@ -272,7 +397,8 @@ export const buildMessages = (
           if (r !== undefined) buf.reasoning = r;
         }
         group.parts
-          .filter((p: UIMessagePart): boolean => p.type === 'text' || p.type === 'image' || p.type === 'crossDeviceCard')
+          .filter((p: UIMessagePart): boolean =>
+            p.type === 'text' || p.type === 'image' || p.type === 'video' || p.type === 'audio' || p.type === 'crossDeviceCard')
           .forEach((p: UIMessagePart): void => { buf.content.push(p); });
       } else {
         const assistantMessage = buildAssistantMessageJson(
@@ -408,6 +534,9 @@ export const buildChatCompletionRequest = (input: BuildChatCompletionRequestInpu
     messages: buildMessages(messages, {
       preserveHistoricalReasoningContent: isMiMo || preserveDeepSeekReasoning,
       forceReasoningContentForToolCalls,
+      isOfficialOpenAI: host === 'api.openai.com',
+      allowVideo: params.model.inputModalities.indexOf('video') >= 0,
+      allowAudio: params.model.inputModalities.indexOf('audio') >= 0,
     }, encodeImage) as unknown as JsonValue,
   };
 

@@ -11,10 +11,14 @@
 // 只改请求副本,不写回持久化消息。
 
 import type {
-  UIMessage, UIMessagePart, UIMessagePartImage, UIMessagePartTool,
+  UIMessage, UIMessagePart, UIMessagePartAudio, UIMessagePartImage, UIMessagePartTool, UIMessagePartVideo,
 } from './message.ts';
 import { cloneUIMessageWithParts } from './message.ts';
-import { isMissingBlobImage } from './conversation_blobs.ts';
+import { isMissingBlobImage, isMissingBlobMedia } from './conversation_blobs.ts';
+import {
+  KEEP_RECENT_MEDIA_USER_TURNS, MAX_LOCAL_MEDIA_BYTES, mediaPartFileSizeBytes,
+  formatEarlierMediaPlaceholder, formatHistoricalMediaPlaceholder,
+} from './media_attachment_utils.ts';
 
 export const TOOL_IMAGE_KEEP_RECENT: number = 2;
 export const SCREEN_OR_VOICE_TOOL_IMAGE_KEEP_RECENT: number = 1;
@@ -249,4 +253,58 @@ export const countToolImageParts = (messages: UIMessage[]): number => {
     }
   }
   return count;
+};
+
+// Contract §3.3 跨轮媒体载荷裁剪：仅保留最近 keepRecentUserTurns（默认 2）轮用户消息中的音视频原始二进制；
+// 更早轮次或缺失文件的音视频在出站请求副本中降级为轻量文本占位，绝不修改原始持久化历史。
+export const applyUserMediaRequestBudget = (
+  messages: UIMessage[],
+  keepRecentUserTurns: number = KEEP_RECENT_MEDIA_USER_TURNS,
+  isMediaAvailable?: (url: string) => boolean,
+): UIMessage[] => {
+  const userIndices: number[] = [];
+  for (let i: number = 0; i < messages.length; i++) {
+    if (messages[i].role === 'user') userIndices.push(i);
+  }
+  const keepCount: number = Math.max(0, keepRecentUserTurns);
+  const keepSet: Set<number> = new Set<number>();
+  // 本轮已由发送门控检查。只有剩余空间足够才随请求重传上一轮音视频。
+  let remainingBytes: number = MAX_LOCAL_MEDIA_BYTES;
+  for (let i: number = userIndices.length - 1; i >= Math.max(0, userIndices.length - keepCount); i--) {
+    const index: number = userIndices[i];
+    let mediaBytes: number = 0;
+    for (const part of messages[index].parts) {
+      if (part.type === 'video' || part.type === 'audio') {
+        mediaBytes += mediaPartFileSizeBytes(part.url, part.metadata) ?? 0;
+      } else if (part.type === 'image') {
+        remainingBytes -= mediaPartFileSizeBytes(part.url, part.metadata) ?? 0;
+      }
+    }
+    if (i === userIndices.length - 1 || mediaBytes <= remainingBytes) {
+      keepSet.add(index);
+      remainingBytes -= mediaBytes;
+    }
+  }
+  let anyChanged: boolean = false;
+  const result: UIMessage[] = messages.map((message: UIMessage, messageIndex: number): UIMessage => {
+    const keepMediaInThisMessage: boolean = message.role === 'user' && keepSet.has(messageIndex);
+    let msgChanged: boolean = false;
+    const nextParts: UIMessagePart[] = message.parts.map((part: UIMessagePart): UIMessagePart => {
+      if (part.type !== 'video' && part.type !== 'audio') return part;
+      const mediaPart: UIMessagePartVideo | UIMessagePartAudio = part;
+      const missing: boolean = isMissingBlobMedia(mediaPart)
+        || (keepMediaInThisMessage && isMediaAvailable !== undefined && !isMediaAvailable(mediaPart.url));
+      if (missing) {
+        msgChanged = true;
+        return { type: 'text', text: formatHistoricalMediaPlaceholder(mediaPart), metadata: null };
+      }
+      if (keepMediaInThisMessage) return part;
+      msgChanged = true;
+      return { type: 'text', text: formatEarlierMediaPlaceholder(mediaPart), metadata: null };
+    });
+    if (!msgChanged) return message;
+    anyChanged = true;
+    return cloneUIMessageWithParts(message, nextParts);
+  });
+  return anyChanged ? result : messages;
 };

@@ -36,7 +36,6 @@ export interface HarmonyGeminiTranscribeCallbacks {
   onPartialResult: (text: string) => void;
   onFinalResult: (text: string) => void;
   onAutoBargeIn: () => void;
-  onHeadwornOutputChanged: (headworn: boolean) => void;
   onFallbackToSystem: (reason: string) => void;
 }
 
@@ -46,7 +45,6 @@ export class HarmonyGeminiTranscribeRecognizer {
   private controller: GeminiTranscribeSessionController | null = null;
   private capturer: audio.AudioCapturer | null = null;
   private capturerStarting: Promise<void> | null = null;
-  private unsubscribeOutputRoute: (() => void) | null = null;
   private running: boolean = false;
   private epoch: number = 0;
   private stopping: Promise<void> = Promise.resolve();
@@ -153,7 +151,6 @@ export class HarmonyGeminiTranscribeRecognizer {
       this.running = true;
       ctrl.start(startOpts);
       if (!this.isRunning()) return false;
-      this.watchHeadwornOutput(myEpoch, callbacks.onHeadwornOutputChanged);
       return true;
     } catch (err) {
       if (this.epoch !== myEpoch) return false;
@@ -189,35 +186,9 @@ export class HarmonyGeminiTranscribeRecognizer {
     this.controller?.setAgentSpeaking(speaking, allowAutoBargeIn);
   }
 
-  private watchHeadwornOutput(epoch: number, onChanged: (headworn: boolean) => void): void {
-    if (!canIUse('SystemCapability.Multimedia.Audio.Device')) return;
-    try {
-      const routing: audio.AudioRoutingManager = audio.getAudioManager().getRoutingManager();
-      // Also used by UnifiedStreamingTtsEngine for AVPlayer output.
-      const rendererInfo: audio.AudioRendererInfo = {
-        usage: audio.StreamUsage.STREAM_USAGE_VOICE_ASSISTANT,
-        rendererFlags: 0,
-      };
-      const update = (devices: audio.AudioDeviceDescriptors): void => {
-        if (this.epoch !== epoch) return;
-        const type: audio.DeviceType | undefined = devices[0]?.deviceType;
-        // A2DP can also be a loudspeaker. It provides no device category at this API level.
-        onChanged(type === audio.DeviceType.WIRED_HEADSET || type === audio.DeviceType.WIRED_HEADPHONES
-          || type === audio.DeviceType.USB_HEADSET || type === audio.DeviceType.BLUETOOTH_SCO);
-      };
-      routing.on('preferOutputDeviceChangeForRendererInfo', rendererInfo, update);
-      this.unsubscribeOutputRoute = (): void => { routing.off('preferOutputDeviceChangeForRendererInfo', update); };
-      update(routing.getPreferredOutputDeviceForRendererInfoSync(rendererInfo));
-    } catch (_e) {
-      // Keep the speaker-safe gate if the output route is unavailable.
-    }
-  }
-
   async teardown(): Promise<void> {
     this.epoch++;
     this.running = false;
-    try { this.unsubscribeOutputRoute?.(); } catch (_e) { /* route already gone */ }
-    this.unsubscribeOutputRoute = null;
     const ctrl: GeminiTranscribeSessionController | null = this.controller;
     this.controller = null;
     if (ctrl !== null) {

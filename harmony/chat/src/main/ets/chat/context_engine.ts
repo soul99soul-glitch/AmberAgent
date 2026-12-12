@@ -1,5 +1,7 @@
 import type { JevPreparedToolResults } from './jev_context.ts';
-import { applyToolImageRequestBudget, resolveToolImageKeepRecent } from './tool_image_budget.ts';
+import {
+  applyToolImageRequestBudget, applyUserMediaRequestBudget, resolveToolImageKeepRecent,
+} from './tool_image_budget.ts';
 import { sharedVoiceCallPromptRegistry } from '../voice/voice_call_state.ts';
 // context_engine.ts — 上下文压缩引擎(执行 + prepareContext 管线 + 存储 Port)
 //
@@ -647,6 +649,7 @@ export interface PreparedContext {
 }
 
 export interface PrepareContextDeps extends CompactEngineDeps {
+  isMediaAvailable?: (url: string) => boolean;
   launchPrecompact?: (run: () => Promise<CompactResult>) => void;
   promptOverheadTokens?: number;
   // D-110:force 压缩活动钩子(Android ConversationContextEngine.kt:365/:451
@@ -702,7 +705,8 @@ export const prepareContext = async (
     messages,
     sharedVoiceCallPromptRegistry.hasAnyActive(),
   );
-  const requestMessages: UIMessage[] = applyToolImageRequestBudget(messages, keepRecent);
+  const requestMessages: UIMessage[] = applyUserMediaRequestBudget(
+    applyToolImageRequestBudget(messages, keepRecent), undefined, deps.isMediaAvailable);
   const requestConversation: Conversation | null = conversation === null ? null
     : withEffectiveMessages(conversation, requestMessages);
   const keepRecentMessages: number = Math.max(policy.keepRecentTurns * 2, 4);

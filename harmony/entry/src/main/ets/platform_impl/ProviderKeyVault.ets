@@ -90,7 +90,7 @@ const fileExists = (path: string): boolean => {
   try {
     const stat: fileIo.Stat = fileIo.lstatSync(path);
     if (stat.isSymbolicLink() || !stat.isFile() || stat.size > MAX_VAULT_FILE_BYTES) {
-      throw new Error('provider_secret_corrupt');
+      throw new Error('provider_secret_vault_corrupt');
     }
     return true;
   } catch (error) {
@@ -99,10 +99,12 @@ const fileExists = (path: string): boolean => {
   }
 };
 
-const validEntry = (entry: ProviderSecretEntry): boolean => entry !== null
+const validOwner = (entry: ProviderSecretEntry): boolean => entry !== null
   && typeof entry.id === 'string' && entry.id.length > 0 && entry.id.length <= 256
-  && typeof entry.field === 'string' && entry.field.length > 0 && entry.field.length <= 64
-  && typeof entry.ivBase64 === 'string' && IV_BASE64.test(entry.ivBase64)
+  && typeof entry.field === 'string' && entry.field.length > 0 && entry.field.length <= 64;
+
+const validCiphertext = (entry: ProviderSecretEntry): boolean =>
+  typeof entry.ivBase64 === 'string' && IV_BASE64.test(entry.ivBase64)
   && typeof entry.ciphertextBase64 === 'string' && entry.ciphertextBase64.length >= 24
   && entry.ciphertextBase64.length <= MAX_ENTRY_BASE64
   && BASE64_PATTERN.test(entry.ciphertextBase64);
@@ -110,24 +112,26 @@ const validEntry = (entry: ProviderSecretEntry): boolean => entry !== null
 const loadEntries = async (): Promise<ProviderSecretEntry[]> => {
   const path: string = vaultPath();
   if (!fileExists(path)) return [];
+  const raw: string = await fileIo.readText(path);
   let parsed: ProviderSecretFile;
   try {
-    parsed = JSON.parse(await fileIo.readText(path)) as ProviderSecretFile;
+    parsed = JSON.parse(raw) as ProviderSecretFile;
   } catch (_error) {
-    throw new Error('provider_secret_corrupt');
+    throw new Error('provider_secret_vault_corrupt');
   }
   if (parsed === null || parsed.version !== 1 || !Array.isArray(parsed.entries)) {
-    throw new Error('provider_secret_corrupt');
+    throw new Error('provider_secret_vault_corrupt');
   }
   const entries: ProviderSecretEntry[] = [];
   for (const entry of parsed.entries) {
-    if (!validEntry(entry)) throw new Error('provider_secret_corrupt');
+    if (!validOwner(entry)) throw new Error('provider_secret_invalid_entry');
     entries.push(entry);
   }
   return entries;
 };
 
 const decryptEntry = async (entry: ProviderSecretEntry, key: Uint8Array): Promise<string> => {
+  if (!validCiphertext(entry)) throw new Error('provider_secret_corrupt');
   const ciphertext: Uint8Array = new util.Base64Helper().decodeSync(entry.ciphertextBase64);
   const plaintext: Uint8Array | null = await crypto.decrypt(ciphertext, key, entry.ivBase64);
   if (plaintext === null) throw new Error('provider_secret_corrupt');
@@ -236,7 +240,7 @@ class EntrySecretFieldStore implements SecretFieldStore {
           let ciphertext: Uint8Array;
           try {
             // 转义膨胀(引号/反斜杠/换行)会让载荷超过读取侧的判定上限;
-            // 一旦某条越界,整份文件都会被判为 provider_secret_corrupt,所以写入前先挡住。
+            // 写入前挡住，避免该条目无法回读。
             if (bound.byteLength > MAX_PAYLOAD_BYTES) throw new Error('provider_secret_invalid_size');
             ciphertext = await crypto.encrypt(bound, key, ivBase64);
           } finally {

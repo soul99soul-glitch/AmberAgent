@@ -88,10 +88,14 @@ const createVoiceControllerFixture = (opts = {}) => {
     VOICE_FALLBACK_NOTICE_AUTO_CLEAR_MS: 4500,
     isVoiceCallPhaseActive: (p) => ['connecting', 'listening', 'hearing', 'thinking', 'acting', 'speaking', 'interrupted'].includes(p),
     keepsVoiceCallSurfaceVisible: (p) => p !== 'idle' && p !== 'ended',
-    recommendedEndpointSilenceMs: () => 800,
-    shouldTriggerAutomaticBargeIn: () => true,
+    recommendedEndpointSilenceMs: () => opts.endpointMs ?? 800,
+    buildCustomVocabulary: () => [],
+    shouldTriggerAutomaticBargeIn: require('../main/ets/voice/voice_call_state.ts').shouldTriggerAutomaticBargeIn,
+    isHeadwornAudioRoute: require('../main/ets/voice/voice_call_state.ts').isHeadwornAudioRoute,
     classifySpokenDirective: () => 'utterance',
     sharedVoiceCallPromptRegistry: { activate: () => {}, deactivate: () => {} },
+    DEFAULT_PROMPT_RENDERER_VERSION: 'v1',
+    resolveVoiceSoulMarkdownReadOnly: markdown => markdown,
     buildCodexRealtimeInstructions: () => 'sys',
     buildCodexRealtimeInitialItems: () => [],
     localizeCodexRealtimeServerError: (_c, m) => m || 'err',
@@ -116,6 +120,7 @@ const createVoiceControllerFixture = (opts = {}) => {
       beginConnect(mode) { this.s.phase = 'connecting'; this.s.engineMode = mode; this.s.muted = false; this.s.durationSeconds = 0; this.s.userTranscript = ''; this.s.assistantTranscript = ''; return this.snapshot(); }
       markConnected() { if (this.s.phase === 'connecting') this.s.phase = 'listening'; return this.snapshot(); }
       setMuted(m) { this.s.muted = m; return this.snapshot(); }
+      setAudioRoute(route) { this.s.audioRoute = route; return this.snapshot(); }
       tickSecond() { this.s.durationSeconds += 1; return this.snapshot(); }
       setStatusLine(l) { this.s.statusLine = l; return this.snapshot(); }
       setFallbackNotice(n) { this.s.fallbackNotice = n; return this.snapshot(); }
@@ -238,19 +243,37 @@ const createVoiceControllerFixture = (opts = {}) => {
 
   let owner = null;
   const imports = {
+    '@kit.AudioKit': { audio: {
+      getAudioManager: () => ({ getRoutingManager: () => opts.routing }),
+      StreamUsage: { STREAM_USAGE_VOICE_ASSISTANT: 1 },
+      DeviceType: { WIRED_HEADSET: 1, WIRED_HEADPHONES: 2, USB_HEADSET: 3, BLUETOOTH_SCO: 4 },
+    } },
     '@kit.PerformanceAnalysisKit': { hilog: { info: () => {}, warn: () => {}, error: () => {} } },
     '@amber/chat-domain': chatDomain,
     './VoiceSettingsStore.ets': {
       readVoiceSettings: async () => ({
         callEngineMode: 'codex_realtime',
         showLiveTranscriptInCall: true,
-        callInterruptMode: 'auto',
+        callInterruptMode: opts.interruptMode ?? 'auto',
+        asrMode: opts.asrMode ?? 'system',
       }),
     },
     './UnifiedStreamingTtsEngine.ets': {
-      sharedUnifiedTtsEngine: { isSpeaking: () => false, stop: () => {}, speakMessage: async () => {},
+      sharedUnifiedTtsEngine: { isSpeaking: () => false, isPlayingSpeech: () => false, subscribe: () => () => {}, stop: () => {}, speakMessage: async () => {},
         beginStream: async () => {}, pushStreamDelta: () => {}, finishStream: () => {} },
       UnifiedStreamingTtsEngine: class {},
+    },
+    './HarmonyGeminiTranscribeRecognizer.ets': {
+      HarmonyGeminiTranscribeRecognizer: class {
+        async start() { this.running = !opts.geminiFails; return this.running; }
+        isRunning() { return this.running === true; }
+        pauseListening() {}
+        resumeListening() { return true; }
+        setAgentSpeaking() {}
+        commitNow() {}
+        async teardown() { this.running = false; }
+        dispose() {}
+      },
     },
     './HarmonySpeechRecognizer.ets': {
       HarmonySpeechRecognizer: class {
@@ -304,6 +327,7 @@ const createVoiceControllerFixture = (opts = {}) => {
         throw new Error(`Unexpected VoiceCallController import: ${spec}`);
       },
       Observed: (v) => v,
+      canIUse: () => Boolean(opts.routing),
       AppStorage,
       setTimeout,
       clearTimeout,
@@ -388,6 +412,7 @@ const createVoiceControllerFixture = (opts = {}) => {
 
   return {
     controller,
+    partialAsr: text => asrCallbacks.onPartialResult(text),
     finalAsr: text => asrCallbacks.onFinalResult(text),
     publishPending: () => {
       for (const sub of subscribers) sub({ conversation: currentConv, sending: false });
@@ -793,4 +818,238 @@ test('cascaded voice resolves a spoken answer while the bar is still acting', as
     fx.finalAsr('上海');
     assert.equal(fx.submittedVerdicts[0]?.verdict.answer, '上海');
   } finally { fx.controller.dispose(); }
+});
+
+test('system recognition invalidates pending permissions and releases late engines after redial', async () => {
+  const grants = [];
+  const creations = [];
+  const imports = {
+    '@kit.AbilityKit': { abilityAccessCtrl: { createAtManager: () => ({
+      requestPermissionsFromUser: () => new Promise(resolve => grants.push(() => resolve({ authResults: [0] }))),
+    }) } },
+    '@kit.CoreSpeechKit': { speechRecognizer: { createEngine: () => new Promise(resolve => creations.push(resolve)) } },
+    '@kit.PerformanceAnalysisKit': { hilog: { warn() {} } },
+  };
+  const file = path.join(VOICE_DIR, 'HarmonySpeechRecognizer.ets');
+  const exports = {};
+  vm.runInNewContext(transpile(fs.readFileSync(file, 'utf8'), file), {
+    exports, require: id => imports[id], canIUse: () => true, AppStorage: { get: () => ({}) },
+  });
+  const recognizer = new exports.HarmonySpeechRecognizer();
+  const pending = recognizer.start({});
+  recognizer.stop();
+  grants.shift()();
+  await pending;
+  assert.equal(creations.length, 0);
+  const old = recognizer.start({});
+  grants.shift()();
+  await new Promise(setImmediate);
+  recognizer.dispose();
+  const current = recognizer.start({});
+  grants.shift()();
+  await new Promise(setImmediate);
+  const calls = [];
+  const engine = name => ({
+    setListener() {}, startListening() { calls.push(name); }, shutdown() { calls.push('shutdown ' + name); },
+  });
+  creations[1](engine('new'));
+  await current;
+  creations[0](engine('old'));
+  await old;
+  assert.deepEqual(calls, ['new', 'shutdown old']);
+  recognizer.dispose();
+  assert.equal(calls.at(-1), 'shutdown new');
+});
+
+test('standard system PTT accepts a tap for each turn and mute discards an unfinished sentence', async () => {
+  const fx = createVoiceControllerFixture({ interruptMode: 'push_to_talk', endpointMs: 5 });
+  try {
+    assert.equal(await fx.controller.startCall('cascaded'), true);
+    assert.equal(fx.controller.usesCascadedHoldToTalk(), true);
+    assert.equal(fx.controller.canHoldToTalk(), false);
+    fx.controller.beginPushToTalk();
+    fx.partialAsr('撤销这句');
+    fx.controller.toggleMute();
+    assert.equal(fx.controller.pushToTalkArmed, false);
+    assert.equal(fx.controller.pendingPartialText, '');
+    assert.equal(fx.controller.endpointTimer, -1);
+    fx.controller.toggleMute();
+    fx.partialAsr('尚未点击');
+    await new Promise(resolve => setTimeout(resolve, 15));
+    assert.equal(fx.delegationRuns.length, 0);
+    for (const text of ['第一句', '第二句']) {
+      fx.controller.beginPushToTalk();
+      fx.partialAsr(text);
+      await new Promise(resolve => setTimeout(resolve, 20));
+      assert.equal(fx.controller.pushToTalkArmed, false);
+      const run = fx.delegationRuns.at(-1);
+      assert.equal(run.cmd.parts[0].text, text);
+      run.completeWithAssistantText('好的');
+    }
+    fx.controller.hangUp();
+    await fx.flushWrites();
+    assert.equal(fx.delegationRuns.length, 2);
+    assert.equal(spoken(fx).some(([, text]) => text === '撤销这句'), false);
+  } finally { fx.controller.dispose(); }
+});
+
+test('Gemini PTT uses hold only while Gemini is actually running', async () => {
+  for (const geminiFails of [false, true]) {
+    const fx = createVoiceControllerFixture({
+      interruptMode: 'push_to_talk', asrMode: 'gemini_transcribe_live', geminiFails,
+    });
+    try {
+      assert.equal(await fx.controller.startCall('cascaded'), true);
+      assert.equal(fx.controller.usesCascadedHoldToTalk(), true);
+      assert.equal(fx.controller.canHoldToTalk(), !geminiFails);
+      fx.controller.beginPushToTalk();
+      assert.equal(fx.controller.pushToTalkArmed, true);
+      fx.controller.toggleMute();
+      assert.equal(fx.controller.pushToTalkArmed, false);
+    } finally { fx.controller.dispose(); }
+  }
+});
+
+function loadTtsEngine(system, credentials) {
+  const file = path.join(VOICE_DIR, 'UnifiedStreamingTtsEngine.ets');
+  const domain = require('../main/ets/index.ts');
+  const modules = {
+    '@amber/chat-domain': domain,
+    '@kit.CoreSpeechKit': { textToSpeech: { createEngine: async () => system } },
+    '@kit.PerformanceAnalysisKit': { hilog: { warn() {} } },
+    './VoiceSettingsStore.ets': credentials,
+    '@kit.NetworkKit': {}, '@kit.MediaKit': {}, '@kit.AudioKit': {}, '@kit.CoreFileKit': {}, '@kit.ArkTS': {},
+  };
+  const exports = {};
+  vm.runInNewContext(transpile(fs.readFileSync(file, 'utf8'), file), {
+    exports, require: id => modules[id], canIUse: () => true,
+  });
+  return new exports.UnifiedStreamingTtsEngine();
+}
+
+test('multi-sentence system TTS ends once after first/last synthesis failure or success, never after stop', async () => {
+  const play = async (failAt, stop) => {
+    const events = [];
+    let listener;
+    let count = 0;
+    const system = {
+      setListener(value) { listener = value; },
+      speak(text, { requestId }) {
+        count++;
+        if (count === failAt) throw new Error('synthesis failed');
+        listener.onComplete(requestId, {});
+      },
+    };
+    const engine = loadTtsEngine(system, {
+      resolveActiveVoiceTtsCredentials: async () => ({ profile: { provider: 'system', speed: 1 } }),
+    });
+    await engine.beginStream({ onError: () => events.push('error'), onComplete: () => events.push('done') });
+    engine.pushStreamDelta('这一段包含足够多的字来测试系统分句播放。'.repeat(20));
+    engine.finishStream();
+    if (stop) engine.stop();
+    await new Promise(setImmediate);
+    engine.finishStream();
+    assert.equal(engine.isSpeaking(), false);
+    assert.deepEqual(events, stop ? [] : failAt ? ['error', 'done'] : ['done']);
+    return count;
+  };
+  const total = await play(0, false);
+  assert.ok(total > 1);
+  assert.equal(await play(1, false), 1);
+  assert.equal(await play(total, false), total);
+  await play(0, true);
+});
+
+test('short ASR completion and duration limit restart, permanent error reports once and cannot restart', async () => {
+  let listener, sid, restart;
+  const errors = [];
+  const engine = {
+    setListener(value) { listener = value; }, startListening(params) { sid = params.sessionId; }, cancel() {},
+  };
+  const ports = {
+    '@kit.AbilityKit': { abilityAccessCtrl: { createAtManager: () => ({
+      requestPermissionsFromUser: async () => ({ authResults: [0] }),
+    }) } },
+    '@kit.CoreSpeechKit': { speechRecognizer: { createEngine: async () => engine } },
+    '@kit.PerformanceAnalysisKit': { hilog: { warn() {} } },
+  };
+  const file = path.join(VOICE_DIR, 'HarmonySpeechRecognizer.ets');
+  const exports = {};
+  vm.runInNewContext(transpile(fs.readFileSync(file, 'utf8'), file), {
+    exports, require: id => ports[id], canIUse: () => true, AppStorage: { get: () => ({}) },
+    setTimeout(fn) { restart = fn; return 1; }, clearTimeout() { restart = null; },
+  });
+  const recognizer = new exports.HarmonySpeechRecognizer();
+  const start = () => recognizer.start({ onError: msg => errors.push(msg) });
+  await start();
+  for (const code of [0, 1002200003]) {
+    const before = sid;
+    if (code) listener.onError(sid, code, '');
+    else listener.onComplete(sid, '');
+    assert.equal(typeof restart, 'function');
+    restart();
+    restart = null;
+    assert.notEqual(sid, before);
+  }
+  for (const code of [1002200004, 1002200006, 1002200012]) {
+    const count = errors.length;
+    listener.onError(sid, code, 'failed');
+    listener.onError(sid, code, 'late');
+    listener.onComplete(sid, '');
+    assert.equal(errors.length, count + 1);
+    assert.equal(restart, null);
+    await start();
+  }
+  recognizer.stop();
+  listener.onError(sid, 1002200003, 'late');
+  assert.equal(restart, null);
+  assert.equal(errors.length, 3);
+});
+
+test('standard ASR observes the initial and changing output route and unsubscribes at hangup', async () => {
+  let update, removed;
+  const routing = {
+    on(_, info, cb) { update = cb; }, off(_, cb) { removed = cb; },
+    getPreferredOutputDeviceForRendererInfoSync: () => [{ deviceType: 1 }],
+  };
+  const fx = createVoiceControllerFixture({ interruptMode: 'headphones_only', routing });
+  try {
+    const c = fx.controller;
+    assert.equal(await c.startCall('cascaded'), true);
+    assert.equal(c.stateMachine.snapshot().audioRoute, 'headphones');
+    c.stateMachine.onAssistantSpeakingStarted();
+    c.syncFromStateMachine();
+    for (const output of [[{ deviceType: 9 }], []]) {
+      update(output);
+      fx.partialAsr('插话');
+      assert.equal(c.phase, 'speaking');
+    }
+    update([{ deviceType: 4 }]);
+    fx.partialAsr('插话');
+    assert.equal(c.pendingPartialText, '插话');
+    c.hangUp();
+    assert.equal(removed, update);
+    const last = c.stateMachine.snapshot().audioRoute;
+    update([]);
+    assert.equal(c.stateMachine.snapshot().audioRoute, last);
+  } finally { fx.controller.dispose(); }
+});
+
+test('late playback credentials cannot override stop, a newer reading or a dismissed sample', async () => {
+  const pending = [], played = [];
+  const resolveLater = () => new Promise(resolve => pending.push(() => resolve({ profile: { provider: 'system' } })));
+  const engine = loadTtsEngine({}, { resolveActiveVoiceTtsCredentials: resolveLater, resolveTtsCredentials: resolveLater });
+  engine.speakWithSystemEngine = async text => { played.push(text); };
+  const old = engine.speakMessage('old', '旧消息');
+  engine.stop();
+  pending.shift()(); await old;
+  const sample = engine.speakSample({}, '试听');
+  const newer = engine.speakMessage('new', '新消息');
+  pending.pop()(); await newer;
+  pending.pop()(); await sample;
+  let visible = true;
+  const closing = engine.speakSample({}, '退出后', '', {}, () => visible);
+  visible = false;
+  pending.pop()(); await closing;
+  assert.deepEqual(played, ['新消息']);
 });

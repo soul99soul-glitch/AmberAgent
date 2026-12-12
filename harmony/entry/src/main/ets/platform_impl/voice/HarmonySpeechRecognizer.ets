@@ -59,22 +59,27 @@ export class HarmonySpeechRecognizer {
   private callbacks: HarmonySpeechRecognizerCallbacks | null = null;
   private restartTimer: number = -1;
   private seq: number = 0;
+  private generation: number = 0;
 
   async start(callbacks: HarmonySpeechRecognizerCallbacks): Promise<void> {
     if (!canIUse('SystemCapability.AI.SpeechRecognizer')) {
       throw new Error('当前设备不支持系统语音识别（CoreSpeechKit）');
     }
+    const generation: number = ++this.generation;
     const granted: boolean = await ensureMicrophonePermission();
+    if (generation !== this.generation) return;
     if (!granted) {
       throw new Error('未授予麦克风权限，请在系统设置中允许 Amber 使用麦克风后重试。');
     }
+    await this.ensureEngine(generation);
+    if (generation !== this.generation) return;
     this.callbacks = callbacks;
     this.wantListening = true;
-    await this.ensureEngine();
     this.startSession();
   }
 
   stop(): void {
+    this.generation++;
     this.wantListening = false;
     this.clearRestartTimer();
     const sid: string = this.activeSessionId;
@@ -101,8 +106,8 @@ export class HarmonySpeechRecognizer {
     }
   }
 
-  private async ensureEngine(): Promise<speechRecognizer.SpeechRecognitionEngine> {
-    if (this.engine !== null) return this.engine;
+  private async ensureEngine(generation: number): Promise<void> {
+    if (this.engine !== null) return;
     const extraParams: Record<string, Object> = {
       'locate': 'CN',
       'recognizerMode': 'short',
@@ -113,6 +118,10 @@ export class HarmonySpeechRecognizer {
       extraParams: extraParams,
     };
     const engine: speechRecognizer.SpeechRecognitionEngine = await speechRecognizer.createEngine(initParams);
+    if (generation !== this.generation) {
+      if (engine !== this.engine) engine.shutdown();
+      return;
+    }
     const listener: speechRecognizer.RecognitionListener = {
       onStart: (_sessionId: string, _eventMessage: string): void => {},
       onEvent: (_sessionId: string, _eventCode: number, _eventMessage: string): void => {},
@@ -134,20 +143,19 @@ export class HarmonySpeechRecognizer {
       onError: (sessionId: string, errorCode: number, errorMessage: string): void => {
         if (sessionId !== this.activeSessionId) return;
         this.listening = false;
-        // Transient silence/timeout errors in short-mode ASR restart cleanly.
-        if (this.wantListening && (errorCode === 1002200003 || errorCode === 1002200004 || errorCode === 1002200006)) {
+        if (!this.wantListening) return;
+        // 普通断句由 onComplete 续听。短语音达到时长上限才重新开一段。
+        if (errorCode === 1002200003) {
           this.scheduleRestart(420);
           return;
         }
-        if (this.wantListening) {
-          hilog.warn(DOMAIN, TAG, 'ASR error %{public}d: %{public}s', errorCode, errorMessage);
-          this.scheduleRestart(700);
-        }
+        hilog.warn(DOMAIN, TAG, 'ASR error %{public}d: %{public}s', errorCode, errorMessage);
+        this.stop();
+        this.callbacks?.onError('系统语音识别中断，请重试。');
       },
     };
     engine.setListener(listener);
     this.engine = engine;
-    return engine;
   }
 
   private startSession(): void {

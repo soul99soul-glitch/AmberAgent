@@ -450,3 +450,13 @@ test('P2-1: 校验在 parse 前拒绝缺/空消息 id、非 ISO createdAt 与节
   };
   assert.throws(() => validateSyncPayload(legacyBadCreated), /时间非法/);
 });
+
+test('restore preflight rejects secret-bearing blank owners before applying a mixed settings backup', () => {
+  const valid = { type: 'openai', id: 'p', apiKey: 'sample' };
+  for (const id of ['', '  ', undefined]) {
+    const providers = [valid, { ...valid, id }];
+    assert.throws(() => validateSyncPayload({ conversations: [], settings: { providers } }), /有效 ID/);
+  }
+  const redacted = [{ ...valid, id: '', apiKey: '' }];
+  assert.doesNotThrow(() => validateSyncPayload({ conversations: [], settings: { providers: redacted } }));
+});

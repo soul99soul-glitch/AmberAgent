@@ -11,7 +11,7 @@ import {
   patchConversation, applyStopGeneration, createChatKernelHost, runAgenticToolLoop,
   conversationHasPendingTools, applyUserInputRegexes, finishReasoning, finishPendingTools,
   cancelToolByUser, toText, withFollowupReceiptMetadata, withInterjectionMetadata,
-  markInterruptedSideEffectToolsUnknown, humanToolActivityPhrase,
+  markInterruptedSideEffectToolsUnknown, humanToolActivityPhrase, humanToolTitle,
   classifyInboundTurnFastLocal, resolveLiveInterjection, buildLocalInterjectionReply,
   stripAssistantBubbleSplitMarkers,
   type FollowupReceiptState,
@@ -1260,7 +1260,8 @@ export class ConversationTaskRunner {
           active.activeToolName = stage.toolName ?? '';
           active.personaStatus?.setStage(stage.kind);
           if (stage.kind === 'executing_tools' && stage.toolName !== undefined && stage.toolName.length > 0) {
-            task.progressText = sanitizeSingleLineProgress(`正在执行 ${stage.toolName}`);
+            const title: string = humanToolTitle(stage.toolName);
+            task.progressText = title === '工具操作' ? '正在处理任务' : sanitizeSingleLineProgress(`正在${title}`);
             task.updatedAt = Date.now();
             this.emit();
           }

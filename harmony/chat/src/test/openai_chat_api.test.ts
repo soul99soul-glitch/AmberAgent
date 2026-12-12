@@ -16,6 +16,14 @@ import assert from 'node:assert/strict';
 import type { HttpClient, HttpRequest, HttpResponse } from '@amber/deepread-domain';
 
 import { createOpenAIChatApi, asChatStreamProvider } from '../main/ets/chat/openai_chat_api.ts';
+import { createClaudeChatApi } from '../main/ets/chat/claude_chat_api.ts';
+import { makeProviderSettingClaude } from '../main/ets/chat/provider_settings.ts';
+import { classifyGenerationFailure, makeGenerationRetrySetting } from '../main/ets/chat/generation_retry.ts';
+import { createMemoryConversationStore } from '../main/ets/chat/chat_turn.ts';
+import { runChatTurnWithTools } from '../main/ets/chat/tool_loop.ts';
+import { makeAssistant } from '../main/ets/chat/assistant.ts';
+import { makeConversation } from '../main/ets/chat/conversation.ts';
+import { makeAgentTool } from '../main/ets/chat/tool.ts';
 import { makeUserMessage } from '../main/ets/chat/message.ts';
 import type { MessageChunk } from '../main/ets/chat/message.ts';
 import { makeChatModel, makeProviderSettingOpenAI, makeTextGenerationParams } from '../main/ets/chat/provider_model.ts';
@@ -269,4 +277,49 @@ test('R06/R18 openai streamText: 200 非 SSE/空流 → 抛错;解析到 [DONE] 
   });
   await ok.streamText([makeUserMessage('hi')], params, (): void => {});
   assert.equal(capture.stopRequested, true, '[DONE] 后必须请求关闭底层流');
+});
+
+test('EOF without a terminal event interrupts text and complete-looking tool calls', async () => {
+  const run = (data: string, claude = false) => {
+    const http = fakeHttp({ status: 200, chunks: [data] }, { req: null });
+    const api = claude ? createClaudeChatApi({ http, setting: makeProviderSettingClaude({}) })
+      : createOpenAIChatApi({ http, setting });
+    return api.streamText([makeUserMessage('hi')], params, () => {});
+  };
+  const interrupted = (error: Error) => classifyGenerationFailure(error).category === 'NETWORK';
+  const text = SSE_TEXT.split('data: [DONE]')[0];
+  const tool = { id: 'call', type: 'function', function: { name: 'save', arguments: '{}' } };
+  await assert.rejects(run(text), interrupted);
+  await assert.rejects(run('data: ' + JSON.stringify({ choices: [{ delta: { tool_calls: [tool] } }] }) + '\n\n'), interrupted);
+  await run(text + 'data: {"choices":[{"finish_reason":"stop"}]}\n\ndata: {"choices":[]}\n\n');
+  const partial = 'event: content_block_delta\ndata: {"delta":{"type":"text_delta","text":"hi"}}\n\n';
+  await assert.rejects(run(partial, true), interrupted);
+  await run(partial + 'event: message_stop\ndata: {"type":"message_stop"}\n\n', true);
+});
+
+test('a truncated stream never dispatches a complete-looking tool call, including on user stop', async () => {
+  const call = { id: 'call', type: 'function', function: { name: 'save', arguments: '{}' } };
+  const data = 'data: ' + JSON.stringify({ choices: [{ delta: { tool_calls: [call] } }] }) + '\n\n';
+  let invocations = 0;
+  const tool = makeAgentTool({ name: 'save', description: 'save', needsApproval: false,
+    execute: async () => { invocations++; return []; } });
+  const run = (stop: boolean) => {
+    const signal = { aborted: false };
+    const http = fakeHttp({ status: 200, chunks: [data] }, { req: null });
+    const fetchStream = http.fetchStream;
+    http.fetchStream = async (req, opts) => {
+      const response = await fetchStream(req, opts);
+      signal.aborted = stop;
+      return response;
+    };
+    const provider = asChatStreamProvider(createOpenAIChatApi({ http, setting }), () => params);
+    return runChatTurnWithTools(makeConversation('test'), 'hi', {
+      provider, store: createMemoryConversationStore(), assistant: makeAssistant({}),
+      inputTransformers: [], outputTransformers: [], abortSignal: signal,
+      retrySetting: makeGenerationRetrySetting({ enabled: false }),
+    }, { tools: [tool], autoApproveTools: true, makeProviderForStep: () => provider });
+  };
+  await assert.rejects(run(false), /Unexpected end/);
+  await run(true);
+  assert.equal(invocations, 0);
 });

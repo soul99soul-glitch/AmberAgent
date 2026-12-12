@@ -112,8 +112,8 @@ const mergeModels = (provider: ProviderSetting, values: JsonValue[]): ProviderMo
     model.type = type as ProviderModel['type'];
     model.displayName = stringOf(doc, 'displayName', model.displayName);
     if (doc['abilities'] !== undefined) model.abilities = enumArray(doc['abilities'], ['tool', 'reasoning']) as ModelAbility[];
-    if (doc['inputModalities'] !== undefined) model.inputModalities = enumArray(doc['inputModalities'], ['text', 'image', 'audio']) as ModalityFull[];
-    if (doc['outputModalities'] !== undefined) model.outputModalities = enumArray(doc['outputModalities'], ['text', 'image', 'audio']) as ModalityFull[];
+    if (doc['inputModalities'] !== undefined) model.inputModalities = enumArray(doc['inputModalities'], ['text', 'image', 'audio', 'video']) as ModalityFull[];
+    if (doc['outputModalities'] !== undefined) model.outputModalities = enumArray(doc['outputModalities'], ['text', 'image', 'audio', 'video']) as ModalityFull[];
     const context = doc['contextWindowTokens'];
     if (context !== undefined) {
       if (context !== null && (typeof context !== 'number' || !Number.isInteger(context) || context <= 0)) {
@@ -202,8 +202,8 @@ const MODEL_PROPERTIES: JsonObject = {
   modelId: { type: 'string' }, displayName: { type: 'string' },
   type: { type: 'string', enum: ['chat', 'image', 'embedding'] },
   abilities: { type: 'array', items: { type: 'string', enum: ['tool', 'reasoning'] }, description: 'Chat models default to tool. Set [] to explicitly disable tools.' },
-  inputModalities: { type: 'array', items: { type: 'string', enum: ['text', 'image', 'audio'] } },
-  outputModalities: { type: 'array', items: { type: 'string', enum: ['text', 'image', 'audio'] } },
+  inputModalities: { type: 'array', items: { type: 'string', enum: ['text', 'image', 'audio', 'video'] } },
+  outputModalities: { type: 'array', items: { type: 'string', enum: ['text', 'image', 'audio', 'video'] } },
   contextWindowTokens: { type: 'integer', minimum: 1 },
   customHeaders: { type: 'array', items: { type: 'object', properties: { name: { type: 'string' }, value: { type: 'string' } }, required: ['name', 'value'], additionalProperties: false } },
   customBodies: { type: 'array', items: { type: 'object', properties: { key: { type: 'string' },

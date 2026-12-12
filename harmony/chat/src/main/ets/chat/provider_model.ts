@@ -16,7 +16,7 @@ import { resolveModelDefaults } from './model_registry.ts';
 // ===== 模型能力/模态 =====
 
 export type ModelAbility = 'tool' | 'reasoning';
-export type Modality = 'text' | 'image' | 'audio';  // Android Modality(TEXT/IMAGE/AUDIO)
+export type Modality = 'text' | 'image' | 'audio' | 'video';  // 统一四模态(TEXT/IMAGE/AUDIO/VIDEO)
 export type BuiltInTools = 'search' | 'url_context' | 'image_generation';
 
 // 按模型注册表推断默认能力；未命中已知模型时默认开启工具调用。

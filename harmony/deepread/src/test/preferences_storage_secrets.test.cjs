@@ -230,7 +230,7 @@ const providerWithModelSecrets = () => JSON.stringify([{
   }],
 }]);
 
-for (const code of ['provider_secret_key_missing', 'provider_secret_corrupt']) {
+for (const code of ['provider_secret_key_missing', 'provider_secret_vault_corrupt']) {
   test(`unreadable secrets (${code}) recover by clearing ciphertext fields and keep non-secret config`, async () => {
     const vault = memoryVault();
     const { storage, prefs } = loadAdapter(vault);
@@ -261,7 +261,7 @@ for (const code of ['provider_secret_key_missing', 'provider_secret_corrupt']) {
   });
 
   test(`legacy plaintext migration hitting ${code} discards the broken vault and re-migrates intact plaintext`, async () => {
-    const vault = memoryVault({ readError: code, writeError: code === 'provider_secret_corrupt' ? code : null });
+    const vault = memoryVault({ readError: code, writeError: code === 'provider_secret_vault_corrupt' ? code : null });
     const { storage, prefs } = loadAdapter(vault);
     prefs.set('providers', providerWithModelSecrets());
 

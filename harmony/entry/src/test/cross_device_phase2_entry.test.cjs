@@ -110,7 +110,7 @@ function loadPhase2EntryHarness(rcpFetchImpl, pushGetTokenImpl, ports = {}) {
     if (id === '@amber/chat-domain') return domain;
     if (id === './ChatKvStoreProvider.ets') return { resolveChatKvStore: () => createMemoryKv() };
     if (id === './PersonalTodoRuntime.ets') return { getPersonalTodoStore: () => ({ ensureLoaded: async () => ({ items: [] }) }) };
-    if (id === './MemorySync.ets') return { syncMemoryNow: async () => ({ status: 'noop' }) };
+    if (id === './MemorySync.ets') return { syncMemoryNow: ports.syncMemoryNow ?? (async () => ({ status: 'noop' })) };
     if (id === './AgentSoulSync.ets') return { getAgentSoulSynchronizer: () => ({ reconcile: async () => null }) };
     if (id === './MacGatewayClient.ets') return gatewayModule.exports;
     if (id === './MacGatewayTrustAuth.ets') return { isMacDecisionUnlockedForeground: async () => appStorageMap.get('appBackgrounded') === false };
@@ -190,6 +190,9 @@ function loadPhase2EntryHarness(rcpFetchImpl, pushGetTokenImpl, ports = {}) {
     if (id === './CrossDeviceWave2Runtime.ets') return wave2Module.exports;
     if (id === './CrossDeviceContinuityRuntime.ets') return continuityMock;
     if (id === './SpecialistBotRuntime.ets') return { hydrateMainConversationId: async () => activeChatConvId };
+    if (id === './ImageCompress.ets') return {
+      compressRemoteScreenBase64IfLarge: async (base64, mimeType) => ({ base64, mimeType }),
+    };
     if (id === './AtomicJsonFile.ets') return atomicModule.exports;
     if (id === './ChatKvStoreProvider.ets') return {
       resolveChatKvStore: ports.getChatKvStore, resolveChatRepository: ports.getChatRepository,
@@ -1337,4 +1340,13 @@ test('2026-12-06 B-side ConversationRunService + RunTools + RunDependencies: too
   assert.equal(recHarness.pendingRoundtripMap.get('rt_crashed')?.state, 'failed');
   assert.equal(recoveredPosted.some((b) => b.roundtripId === 'rt_pending_return' && b.kind === 'return_result' && b.autoReturn === false), true);
   assert.equal(recoveredPosted.some((b) => b.roundtripId === 'rt_crashed' && b.kind === 'return_result' && b.summary.includes('暂时没能完成回复')), true);
+});
+
+test('manual sync summary reports rejected memory count without private text or protocol codes', async () => {
+  const { wave2Exports } = loadPhase2EntryHarness(async () => createJsonResponse(200, {}), undefined, {
+    syncMemoryNow: async () => ({ status: 'synced', rejectedCount: 2, errorMessage: 'internal_reason private text' }),
+  });
+  const result = await wave2Exports.syncAllCrossDeviceState(createMemoryKv());
+  assert.match(result.summaryText, /2 条记忆未同步/);
+  assert.doesNotMatch(result.summaryText, /记忆已同步|internal_reason|private text/);
 });

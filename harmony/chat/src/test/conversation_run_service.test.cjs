@@ -327,6 +327,7 @@ async function serviceFixture(initialIds = ['A', 'B'], options = {}) {
     './ConversationRunDependencies.ets': {
       prepareConversationSeed: async conversation => ({ runtime: {
         assistant: assistantFor(conversation.id),
+        resolvedChoice: options.choice,
         params: { model: { modelId: conversation.id + '-model' } }, modelContextWindowTokens: 16000 } }),
       buildConversationTurnDeps: context => {
         const previous = contexts.get(context.conversationId) ?? []; previous.push(context); contexts.set(context.conversationId, previous);
@@ -475,6 +476,73 @@ test('manual compact excludes runs/restores and pending restore atomically takes
   off();
 });
 
+test('editing checks retained media and delivers newly selected attachments in the edited branch', async () => {
+  const d = await import('../main/ets/index.ts');
+  const choice = { model: d.makeProviderModel({ modelId: 'test', inputModalities: ['text', 'audio'] }),
+    provider: d.makeProviderSettingGoogle({ id: 'google' }) };
+  const f = await serviceFixture(['A'], { choice });
+  const video = { type: 'video', mime: 'video/mp4', url: 'file:///clip.mp4', metadata: { fileSizeBytes: 3 } };
+  const audio = { kind: 'audio', mime: 'audio/mpeg', url: 'file:///new.mp3', fileName: 'new.mp3', fileSizeBytes: 4 };
+  const message = d.makeUIMessage('user', [...d.makeUserMessage('original').parts, video]);
+  const node = d.toMessageNode(message);
+  const conversation = d.makeConversation('A', [node]);
+  await f.memory.save(conversation);
+  const { loadChatComposerSession } = require('../../../entry/src/test/chat_composer_fixture.cjs');
+  const Composer = loadChatComposerSession(d, { attachmentIO: { checkLocalMediaReadable: url => url === video.url ? 3 : 4 } });
+  const composer = new Composer();
+  const errors = [], commands = [];
+  composer.start({
+    currentConversation: () => conversation, isSending: () => false,
+    resolveChoice: async () => choice, loadOcrSeed: async () => null, error: msg => errors.push(msg),
+    continuationCurrent: () => true, dismissKeyboard() {}, submit: cmd => { commands.push(cmd); return true; },
+  });
+  composer.startEditMessage({ nodeId: node.id, message });
+  composer.setInputText('edited');
+  composer.pendingMedia = [audio];
+  await composer.send();
+  assert.equal(commands.length, 0);
+  assert.match(errors[0], /视频输入能力/);
+  assert.equal(composer.inputText, 'edited');
+  assert.deepEqual(composer.pendingMedia, [audio]);
+  choice.model.inputModalities.push('video');
+  await composer.send();
+  assert.equal(commands.length, 1);
+  assert.equal(composer.pendingMedia.length, 0);
+  const run = f.service.start('A', commands[0]);
+  const request = await f.providerFor('A').next(0);
+  request.emit('ok'); request.finish(); await run.done;
+  const saved = (await f.memory.getById('A')).messageNodes[0];
+  assert.deepEqual(saved.messages[0].parts, message.parts);
+  assert.deepEqual(saved.messages[saved.selectIndex].parts.map(p => p.url ?? p.text), ['edited', video.url, audio.url]);
+});
+
+test('replaying a media turn checks its own user input before editing or truncating history', async () => {
+  const d = await import('../main/ets/index.ts');
+  const choice = { model: d.makeProviderModel({ modelId: 'test', inputModalities: ['text', 'video'] }),
+    provider: d.makeProviderSettingOpenAIVariant({ id: 'responses', useResponseApi: true }) };
+  const f = await serviceFixture(['A'], { choice });
+  const user = d.makeUIMessage('user', [{ type: 'video', mime: 'video/mp4', url: 'file:///clip.mp4', metadata: null }]);
+  const nodes = [user, d.makeAssistantMessage('answer'), d.makeUserMessage('later')].map(m => d.toMessageNode(m));
+  await f.memory.save(d.makeConversation('A', nodes));
+  for (const command of [
+    { kind: 'regenerate', nodeId: nodes[1].id },
+    { kind: 'regenerate', nodeId: nodes[0].id },
+    { kind: 'edit', nodeId: nodes[0].id, messageId: user.id, text: 'edited' },
+  ]) {
+    const run = f.service.start('A', command);
+    const result = await Promise.race([run.done.catch(e => e.message), f.providerFor('A').next(0).then(() => 'sent')]);
+    assert.match(result, /Responses/);
+    assert.equal(f.writeEvents.length, 0);
+    assert.deepEqual((await f.memory.getById('A')).messageNodes, nodes);
+  }
+  choice.model.inputModalities = ['text'];
+  await assert.rejects(f.service.regenerate('A', nodes[1].id).done, /视频输入能力/);
+  assert.equal(f.providerFor('A').requests.length, 0);
+  const later = f.service.regenerate('A', nodes[2].id);
+  const req = await f.providerFor('A').next(0);
+  req.emit('ok'); req.finish(); await later.done;
+});
+
 test('history admission processes user regex once and materializes documents for send, edit, append and STEER', { timeout: 5000 }, async () => {
   const domain = await import('../main/ets/index.ts');
   let imports = 0;
@@ -512,6 +580,11 @@ test('history admission processes user regex once and materializes documents for
   assert.equal(service.pending('A')[0].parts[0].text, 'foo');
   const steering = await contexts.get('A').at(-1).consumeSteer();
   assert.equal(domain.toText(steering[0]).trim(), 'foo!'); assert.equal(steering[0].parts[1].url, 'file:///upload/3.txt');
+  assert.equal(service.pending('A')[0].id, steering[0].id);
+  const ctx = contexts.get('A').at(-1);
+  await ctx.save(domain.patchConversation(ctx.conversation, {
+    messageNodes: ctx.conversation.messageNodes.concat(domain.toMessageNode(steering[0])),
+  }));
   assert.equal(service.pending('A').length, 0);
   await service.enqueue('A', raw, true);
   const followupId = service.pending('A')[0].id;
@@ -769,4 +842,171 @@ test('composer suggestions stay in memory and stale epochs cannot repopulate the
   assert.deepEqual(Array.from(service.snapshot('A').suggestions), ['current']);
   service.clearSuggestions('A');
   off();
+});
+
+function foregroundComposer(d, service, conversation, cloud = null) {
+  const { loadChatComposerSession } = require('../../../entry/src/test/chat_composer_fixture.cjs');
+  const Composer = loadChatComposerSession({ ...d, firstImageBlockingIssueForSend: async () => null });
+  const composer = new Composer();
+  composer.errors = [];
+  composer.start({
+    runService: service, currentConversation: () => conversation, isSending: () => true,
+    resolveChoice: async () => ({ model: {} }), loadOcrSeed: async () => null,
+    error: message => composer.errors.push(message), dismissKeyboard() {},
+    captureContinuation: () => null, continuationAvailable: () => false, continuationCurrent: () => true,
+    cloudDialogue: () => cloud,
+  });
+  return composer;
+}
+
+for (const cancel of [false, true]) {
+  test('foreground status pair keeps node identity across ' + (cancel ? 'cancel' : 'final save'), async () => {
+    const f = await serviceFixture(['A']);
+    const d = f.domain;
+    const handle = f.service.send('A', d.makeUserMessage('work').parts);
+    const request = await f.providerFor('A').next(0);
+    f.contexts.get('A').at(-1).onExecutionStageChange({ kind: 'executing_tools', toolName: 'file_read' });
+    const composer = foregroundComposer(d, f.service, await f.memory.getById('A'));
+    composer.setInputText('现在到哪了？');
+    await composer.send();
+    assert.deepEqual(composer.errors, []);
+    assert.equal(composer.inputText, '');
+    const pair = (await f.memory.getById('A')).messageNodes.slice(-2);
+    assert.equal(d.readInterjectionKind(pair[1].messages[0]), 'status');
+    request.emit('main reply');
+    if (cancel) f.service.cancel('A', handle.runId);
+    else request.finish();
+    await handle.done;
+    const final = await f.memory.getById('A');
+    for (const node of pair) assert.equal(final.messageNodes.filter(n => n.id === node.id).length, 1);
+    assert.equal(f.userCount(final, '现在到哪了？'), 1);
+    if (!cancel) {
+      assert.equal(d.toText(d.currentMessages(final).at(-1)), 'main reply');
+      const regenerated = f.service.regenerate('A', final.messageNodes[0].id);
+      const retry = await f.providerFor('A').next(1);
+      assert.equal(retry.messages.some(m => d.toText(m) === '现在到哪了？'), false);
+      retry.emit('replacement'); retry.finish();
+      await regenerated.done;
+      assert.equal(f.userCount(await f.memory.getById('A'), '现在到哪了？'), 0);
+    }
+  });
+}
+
+test('foreground interjection keeps attachments and quote on refusal and preserves edits during admission', async () => {
+  const d = await import('../main/ets/index.ts');
+  const gate = deferred();
+  const calls = [];
+  const service = {
+    snapshot: () => ({ sending: true, runId: 'first' }),
+    submitLiveSteer: async (...args) => {
+      calls.push(args);
+      if (calls.length === 1) throw new Error('queue write failed');
+      await gate.promise;
+    },
+  };
+  const composer = foregroundComposer(d, service, d.makeConversation('A'));
+  composer.setInputText('再加一句');
+  composer.pendingImages = ['data:image/jpeg;base64,AQ=='];
+  const quote = d.buildComposerReplyDraft(d.makeAssistantMessage('quote'), 'A');
+  composer.setReplyDraft(quote);
+  await composer.send();
+  assert.deepEqual(composer.errors, ['queue write failed']);
+  assert.equal(composer.inputText, '再加一句');
+  assert.equal(composer.pendingImages.length, 1);
+  assert.equal(composer.replyDraft, quote);
+  const second = composer.send();
+  await turn();
+  assert.equal(calls[1][3], 'first');
+  composer.setInputText('新草稿');
+  composer.pendingImages.push('new-photo');
+  gate.resolve();
+  await second;
+  assert.equal(composer.inputText, '新草稿');
+  assert.deepEqual(composer.pendingImages, ['new-photo']);
+  assert.equal(composer.replyDraft, null);
+});
+
+test('classification from a previous run cannot stop or steer a successor, and rejected independent work keeps its draft', async () => {
+  const d = await import('../main/ets/index.ts');
+  for (const route of ['stop', 'steer', 'independent']) {
+    let runId = 'first';
+    const calls = [];
+    const service = {
+      snapshot: () => ({ sending: true, runId, phase: 'executing_tools' }),
+      getExecution: () => ({ classifyLiveInterjection: async () => {
+        if (route !== 'independent') runId = 'second';
+        return JSON.stringify({ route });
+      } }),
+      cancel: () => calls.push('cancel'), submitLiveSteer: () => calls.push('steer'),
+    };
+    const composer = foregroundComposer(d, service, d.makeConversation('A'), {
+      isActiveMode: () => false, isLocalAsyncReady: () => true,
+      submitLocalComposer: async () => { calls.push('independent'); return false; },
+    });
+    composer.setInputText('看看之前的情况');
+    await composer.send();
+    assert.deepEqual(calls, route === 'independent' ? ['independent'] : []);
+    if (route !== 'independent') assert.match(composer.errors[0], /结束或切换/);
+    assert.equal(composer.inputText, '看看之前的情况');
+  }
+});
+
+test('STEER survives rejected conversation save and acknowledges both durable IDs only after retry', async () => {
+  const f = await serviceFixture(['A']);
+  const d = f.domain;
+  const handle = f.service.send('A', d.makeUserMessage('work').parts);
+  const request = await f.providerFor('A').next(0);
+  for (const text of ['first', 'second']) await f.service.enqueue('A', d.makeUserMessage(text).parts, true, 'STEER');
+  const queue = await d.loadPendingQueue(f.kv, 'A');
+  f.setSaveFault({ matches: conv => f.userCount(conv, 'first') > 0, message: 'steer write failed' });
+  const rejected = assert.rejects(handle.done, /steer write failed/);
+  request.finish();
+  await rejected;
+  await turn();
+  assert.deepEqual(await d.loadPendingQueue(f.kv, 'A'), queue);
+  assert.equal(f.userCount(await f.memory.getById('A'), 'first'), 0);
+  const retry = f.service.send('A', d.makeUserMessage('retry').parts);
+  const next = await f.providerFor('A').next(1);
+  next.finish();
+  const after = await f.providerFor('A').next(2);
+  after.emit('ok'); after.finish();
+  await retry.done;
+  const saved = d.currentMessages(await f.memory.getById('A'));
+  for (const item of queue) assert.equal(saved.filter(m => m.id === item.id).length, 1);
+  assert.deepEqual(await d.loadPendingQueue(f.kv, 'A'), []);
+  const resumed = await serviceFixture(['A']);
+  await resumed.memory.save(await f.memory.getById('A'));
+  await d.persistPendingQueue(resumed.kv, 'A', queue);
+  await resumed.service.resumePending('A');
+  await turn();
+  assert.deepEqual(await d.loadPendingQueue(resumed.kv, 'A'), []);
+  assert.equal(resumed.providerFor('A').requests.length, 0);
+});
+
+test('audit failure keeps queue and KV in sync while main-key rejection still rolls back', async () => {
+  const f = await serviceFixture(['A']);
+  const d = f.domain;
+  const handle = f.service.send('A', d.makeUserMessage('work').parts);
+  const request = await f.providerFor('A').next(0);
+  const put = f.kv.put;
+  f.kv.put = async () => { throw new Error('primary failed'); };
+  await assert.rejects(f.service.enqueue('A', d.makeUserMessage('fail').parts, true), /primary failed/);
+  assert.equal(f.service.pending('A').length, 0);
+  f.kv.put = async (key, value) => {
+    if (key.endsWith('.events')) throw new Error('audit failed');
+    return put(key, value);
+  };
+  for (const mode of ['FOLLOWUP', 'STEER']) {
+    await f.service.enqueue('A', d.makeUserMessage(mode).parts, true, mode);
+    const id = f.service.pending('A')[0].id;
+    assert.equal((await d.loadPendingQueue(f.kv, 'A'))[0].id, id);
+    if (mode === 'FOLLOWUP') await f.service.cancelPending('A', id);
+    else {
+      request.finish();
+      const response = await f.providerFor('A').next(1);
+      response.emit('ok'); response.finish(); await handle.done;
+    }
+    assert.equal(f.service.pending('A').length, 0);
+    assert.deepEqual(await d.loadPendingQueue(f.kv, 'A'), []);
+  }
 });

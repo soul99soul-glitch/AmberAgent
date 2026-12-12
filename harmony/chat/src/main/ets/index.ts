@@ -348,7 +348,7 @@ export {
 export type { ChatBlobPort, ExternalizedConversation } from './chat/conversation_blobs.ts';
 export {
   CHAT_BLOB_PREFIX, CHAT_BLOB_MISSING_URL, CHAT_BLOB_MISSING_METADATA_KEY,
-  CHAT_BLOB_MISSING_DATA_URL, CHAT_BLOB_MIN_CHARS, isMissingBlobImage,
+  CHAT_BLOB_MISSING_DATA_URL, CHAT_BLOB_MIN_CHARS, isMissingBlobImage, isMissingBlobMedia,
   collectBlobHashes, collectConversationBlobHashes, externalizeConversation,
   resolveConversation, resolveMessages, hasStoredBlob, pruneOrphanBlobs, removeBlobs,
 } from './chat/conversation_blobs.ts';
@@ -813,7 +813,7 @@ export {
   TOOL_IMAGE_KEEP_RECENT, SCREEN_OR_VOICE_TOOL_IMAGE_KEEP_RECENT,
   TOOL_IMAGE_PLACEHOLDER_PREFIX, MISSING_TOOL_IMAGE_TEXT,
   isScreenOrVisualControlToolName, resolveToolImageKeepRecent,
-  toolImagePlaceholderText, applyToolImageRequestBudget, countToolImageParts,
+  toolImagePlaceholderText, applyToolImageRequestBudget, applyUserMediaRequestBudget, countToolImageParts,
 } from './chat/tool_image_budget.ts';
 export type {
   AssembleInternalInput, SessionGroupDefault, ResolvedSessionDefaults, MergedCustomParams,
@@ -943,13 +943,23 @@ export {
 } from './chat/vision_health.ts';
 export type { VisionModelHealth, VisionModelHealthKind, VisionProbeDeps } from './chat/vision_health.ts';
 export {
-  checkingImageAttachment, firstImageBlockingIssue, firstImageBlockingIssueForSend,
+  checkingImageAttachment, firstImageBlockingIssue, firstImageBlockingIssueForSend, firstMediaBlockingIssue,
   imageAttachmentBlocksSend, inspectImageAttachment, MAX_IMAGES_PER_MESSAGE,
   readableImageError,
 } from './chat/image_attachment_guard.ts';
 export type {
-  ImageAttachmentStatus, ImageAttachmentStatusKind, ImageEncodeCheck, ImageGuardSettings,
+  ImageAttachmentStatus, ImageAttachmentStatusKind, ImageEncodeCheck, ImageGuardSettings, MediaReadCheck,
 } from './chat/image_attachment_guard.ts';
+export {
+  MAX_LOCAL_MEDIA_BYTES, MAX_CLOUD_MEDIA_BYTES, MAX_MEDIA_ATTACHMENTS_PER_MESSAGE,
+  KEEP_RECENT_MEDIA_USER_TURNS, stripDataUrlPrefix, estimateDataUrlDecodedBytes,
+  formatMediaSizeMb, formatMediaFileSize, formatDurationClock,
+  mediaPartFileName, mediaPartDurationSeconds, mediaPartFileSizeBytes,
+  normalizeAudioFormat, isOpenAIOfficialAudioFormat,
+  formatHistoricalMediaPlaceholder, formatEarlierMediaPlaceholder,
+  estimateVideoTokens, estimateAudioTokens,
+} from './chat/media_attachment_utils.ts';
+export type { DecodedDataUrlParts } from './chat/media_attachment_utils.ts';
 
 // ===== D-072:时间提醒注入(TimeReminderTransformer.kt 全文) =====
 export {

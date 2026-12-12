@@ -42,7 +42,7 @@ export interface CloudDialogueAttachmentInput {
   caption?: string;
 }
 
-export type AmberRelayItemKind = 'clipboard' | 'image' | 'file' | 'video';
+export type AmberRelayItemKind = 'clipboard' | 'image' | 'file' | 'video' | 'audio';
 export type AmberRelayTargetPlatform = 'ios' | 'macos' | 'android' | 'harmony';
 
 export interface AmberRelayCreateRequest {
@@ -392,7 +392,7 @@ export const estimateBase64DecodedBytes = (b64: string): number => {
 export const estimateUtf8Bytes = utf8ByteLength;
 
 export const validateRelayCreateRequest = (req: AmberRelayCreateRequest): string | null => {
-  if (req.kind !== 'clipboard' && req.kind !== 'image' && req.kind !== 'file') {
+  if (req.kind !== 'clipboard' && req.kind !== 'image' && req.kind !== 'file' && req.kind !== 'video' && req.kind !== 'audio') {
     return '不支持的接力内容类型';
   }
   if (typeof req.mimeType !== 'string' || req.mimeType.trim().length === 0) {
@@ -446,7 +446,7 @@ export const normalizeRelayItemMeta = (
   const id: string = readTrimmedString(raw.id);
   if (id.length === 0) return null;
   const kind: string = readTrimmedString(raw.kind).toLowerCase();
-  if (kind !== 'image' && kind !== 'file' && kind !== 'clipboard' && kind !== 'video') return null;
+  if (kind !== 'image' && kind !== 'file' && kind !== 'clipboard' && kind !== 'video' && kind !== 'audio') return null;
   const mimeType: string = readTrimmedString(raw.mimeType) || 'application/octet-stream';
   const meta: AmberRelayItemMeta = {
     id,

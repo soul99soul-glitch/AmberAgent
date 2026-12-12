@@ -72,6 +72,7 @@ struct ChatModelParamsPage {
   @State modelType: string = 'chat';
   @State inputText: boolean = true;
   @State inputImage: boolean = false;
+  @State inputVideo: boolean = false;
   @State inputAudio: boolean = false;
   @State contextWindowText: string = '';
   @State toolCallingEnabled: boolean = true;
@@ -123,6 +124,7 @@ struct ChatModelParamsPage {
         this.reasoningEnabled = model.abilities.indexOf('reasoning') >= 0;
         this.inputText = model.inputModalities.indexOf('text') >= 0;
         this.inputImage = model.inputModalities.indexOf('image') >= 0;
+        this.inputVideo = model.inputModalities.indexOf('video') >= 0;
         this.inputAudio = model.inputModalities.indexOf('audio') >= 0;
         this.contextWindowText = model.contextWindowTokens !== null
           ? `${model.contextWindowTokens}` : '';
@@ -148,6 +150,7 @@ struct ChatModelParamsPage {
     this.reasoningEnabled = defaults.abilities.indexOf('reasoning') >= 0;
     this.inputText = defaults.inputModalities.indexOf('text') >= 0;
     this.inputImage = defaults.inputModalities.indexOf('image') >= 0;
+    this.inputVideo = defaults.inputModalities.indexOf('video') >= 0;
     this.inputAudio = defaults.inputModalities.indexOf('audio') >= 0;
     this.contextWindowText = defaults.contextWindowTokens !== null
       ? `${defaults.contextWindowTokens}` : '';
@@ -265,6 +268,7 @@ struct ChatModelParamsPage {
     const out: ModalityFull[] = [];
     if (this.inputText) out.push('text');
     if (this.inputImage) out.push('image');
+    if (this.inputVideo) out.push('video');
     if (this.inputAudio) out.push('audio');
     // 至少保留 text(空模态无意义;Android 表单同样不允许全空)
     return out.length > 0 ? out : ['text'];
@@ -437,7 +441,7 @@ struct ChatModelParamsPage {
     const parts: string[] = [];
     if (this.hasOverwrite) parts.push(`服务商覆写：${this.overwriteName}`);
     if (this.modelType !== 'chat') parts.push(this.modelType === 'image' ? '生图模型' : '嵌入模型');
-    if (this.inputImage || this.inputAudio) parts.push('扩展输入模态');
+    if (this.inputImage || this.inputVideo || this.inputAudio) parts.push('扩展输入模态');
     if (this.toolSearch || this.toolUrlContext || this.toolImageGen) parts.push('已设内置工具');
     if (this.headerNames.length > 0) parts.push(`${this.headerNames.length} 项 Header`);
     if (this.bodyKeys.length > 0) parts.push(`${this.bodyKeys.length} 项 Body`);
@@ -546,9 +550,19 @@ struct ChatModelParamsPage {
               onToggle: (): void => { this.inputImage = !this.inputImage; },
             })
             ToggleRow({
+              label: '视频', checked: this.inputVideo, isLast: false,
+              onToggle: (): void => { this.inputVideo = !this.inputVideo; },
+            })
+            ToggleRow({
               label: '音频', checked: this.inputAudio, isLast: true,
               onToggle: (): void => { this.inputAudio = !this.inputAudio; },
             })
+            Text('附件支持图片、视频和音频，按模型勾选的能力直传。')
+              .fontSize(TEXT_STYLES.secondary.size)
+              .lineHeight(TEXT_STYLES.secondary.lineHeight)
+              .fontColor(this.colors.muted)
+              .width('100%')
+              .padding({ left: 16, right: 16, top: 6, bottom: 8 })
             Column() {
               this.textField('上下文窗口(tokens)', this.contextWindowText, '留空 = 未知',
                 (v: string): void => { this.contextWindowText = v; })

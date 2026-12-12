@@ -130,6 +130,7 @@ export const createOpenAIChatApi = (deps: OpenAIChatApiDeps): OpenAIChatApi => {
     const state: { error: Error | null; done: boolean; sawEvent: boolean } =
       { error: null, done: false, sawEvent: false };
 
+    let sawFinishReason: boolean = false;
     const resp = await deps.http.fetchStream(req, {
       signal: opts?.signal,
       onDataEnd: opts?.onDataEnd,
@@ -147,7 +148,11 @@ export const createOpenAIChatApi = (deps: OpenAIChatApiDeps): OpenAIChatApi => {
               state.done = true;
               return;
             }
-            for (const chunk of result.chunks) onChunk(chunk);
+            for (const chunk of result.chunks) {
+              const reason: string = chunk.choices[0]?.finishReason?.trim() ?? '';
+              if (reason.length > 0 && reason !== 'unknown') sawFinishReason = true;
+              onChunk(chunk);
+            }
           }
         } catch (e) {
           // parse 异常/error payload → 记录,终止消费,统一在 await 后抛出
@@ -166,6 +171,8 @@ export const createOpenAIChatApi = (deps: OpenAIChatApiDeps): OpenAIChatApi => {
     if (!state.sawEvent) {
       throw errorFromFailureBody(resp.status, resp.body);
     }
+    // finish_reason 后仍可收到 usage，等 EOF 再判定省略 [DONE] 的兼容流。
+    if (!sawFinishReason && !opts?.signal?.aborted) throw new Error('Unexpected end of OpenAI stream');
   };
 
   const generateText = async (

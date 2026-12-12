@@ -1,6 +1,7 @@
 import type { NotesWallEntry, PersonalTodoItem, TaskInboxProjection } from '@amber/chat-domain';
-import { resolveCloudComposerPlaceholder } from '@amber/chat-domain';
+import { formatDurationClock, formatMediaFileSize, resolveCloudComposerPlaceholder } from '@amber/chat-domain';
 import { ChatComposerSession } from '../../platform_impl/chat/ChatComposerSession.ets';
+import type { PendingDoc, PendingMedia } from '../../platform_impl/chat/ChatComposerSession.ets';
 import { ChatConversationPresentation } from '../../platform_impl/chat/ChatConversationPresentation.ets';
 import { ChatCloudDialogueSession } from '../../platform_impl/chat/ChatCloudDialogueSession.ets';
 import { ChatModelContextSession } from '../../platform_impl/chat/ChatModelContextSession.ets';
@@ -241,6 +242,18 @@ export struct ChatComposerPane {
     return this.presentation.sending || (!this.cloudDialogue.isActiveMode() && this.cloudDialogue.runningTasks().length > 0);
   }
 
+  private mediaMetaLabel(media: PendingMedia): string {
+    const parts: string[] = [];
+    if (media.durationSeconds !== undefined && media.durationSeconds > 0) {
+      const dur: string = formatDurationClock(media.durationSeconds);
+      if (dur.length > 0) parts.push(dur);
+    }
+    const sizeLabel: string = formatMediaFileSize(media.fileSizeBytes);
+    if (sizeLabel.length > 0) parts.push(sizeLabel);
+    if (parts.length > 0) return parts.join(' · ');
+    return media.kind === 'video' ? '视频' : '音频';
+  }
+
   private composerPlaceholder(): string {
     if (this.cloudDialogue.uiTick < 0) return '输入消息…';
     const target = this.cloudDialogue.activeExecutionTarget();
@@ -338,32 +351,171 @@ export struct ChatComposerPane {
           .padding({ left: 20, right: 20, top: 4, bottom: 4 })
       }
 
-      // D-038:待发图片预览(可移除);D-111:点按 = inspectImage 状态检查,
-      //   blocked → errorMsg(ChatInputAttachments.kt:onStatusClick,toast 等价面)
-      if (this.composer.pendingImages.length > 0) {
+      // D-038 + 音视频附件:待发图片 / 视频 / 音频 / 文档统一横滑预览槽(可移除)
+      if (this.composer.pendingImages.length > 0
+        || this.composer.pendingMedia.length > 0
+        || this.composer.pendingDocs.length > 0) {
         Scroll() {
-          Row() {
+          Row({ space: 8 }) {
             ForEach(this.composer.pendingImages, (url: string, i: number): void => {
               Stack() {
                 Image(url)
                   .width(64).height(64)
                   .objectFit(ImageFit.Cover)
-                  .borderRadius(8)
+                  .borderRadius(10)
                   .onClick((): void => { this.composer.inspectPendingImage(url); })
                   .accessibilityText(`查看第 ${i + 1} 张待发图片`)
                 Text('✕')
                   .fontSize(10).fontColor('#FFFFFF')
-                  .width(28).height(28)
+                  .width(24).height(24)
                   .textAlign(TextAlign.Center)
-                  .margin({ top: 4, right: 4 })
+                  .margin({ top: 3, right: 3 })
                   .backgroundColor(OVERLAY)
-                  .borderRadius(14)
+                  .borderRadius(12)
                   .onClick((): void => { this.composer.removePendingImage(i); })
                   .accessibilityText(`删除第 ${i + 1} 张待发图片`)
               }
               .alignContent(Alignment.TopEnd)
-              .margin({ right: 8 })
             }, (url: string, i: number): string => `img-${i}-${url}`)
+
+            ForEach(this.composer.pendingMedia, (media: PendingMedia, i: number): void => {
+              if (media.kind === 'video') {
+                Stack({ alignContent: Alignment.TopEnd }) {
+                  Row({ space: 8 }) {
+                    Stack({ alignContent: Alignment.Center }) {
+                      if (media.thumbnailPath !== undefined && media.thumbnailPath.length > 0) {
+                        Image(media.thumbnailPath)
+                          .width(48).height(48)
+                          .objectFit(ImageFit.Cover)
+                          .borderRadius(8)
+                      } else {
+                        Row() {
+                          Text('▶').fontSize(16).fontColor('#FFFFFF')
+                        }
+                        .width(48).height(48)
+                        .borderRadius(8)
+                        .backgroundColor('#2C2C2E')
+                        .justifyContent(FlexAlign.Center)
+                        .alignItems(VerticalAlign.Center)
+                      }
+                      if (media.thumbnailPath !== undefined && media.thumbnailPath.length > 0) {
+                        Text('▶')
+                          .fontSize(12).fontColor('#FFFFFF')
+                          .width(22).height(22).textAlign(TextAlign.Center)
+                          .backgroundColor('#88000000').borderRadius(11)
+                      }
+                    }
+                    .width(48).height(48)
+
+                    Column({ space: 2 }) {
+                      Text(media.fileName.length > 0 ? media.fileName : '视频')
+                        .fontSize(12).fontColor(INK2).fontWeight(FontWeight.Medium)
+                        .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+                      Text(this.mediaMetaLabel(media))
+                        .fontSize(11).fontColor(INK3)
+                        .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+                    }
+                    .alignItems(HorizontalAlign.Start)
+                    .constraintSize({ maxWidth: 112 })
+                  }
+                  .height(64)
+                  .padding({ left: 8, right: 26, top: 6, bottom: 6 })
+                  .backgroundColor(SURFACE2)
+                  .borderRadius(10)
+                  .border({ width: 0.75, color: LINE })
+                  .alignItems(VerticalAlign.Center)
+                  .onClick((): void => { this.composer.inspectPendingMedia(media); })
+                  .accessibilityText(`待发视频 ${media.fileName}`)
+
+                  Text('✕')
+                    .fontSize(10).fontColor('#FFFFFF')
+                    .width(22).height(22)
+                    .textAlign(TextAlign.Center)
+                    .margin({ top: 4, right: 4 })
+                    .backgroundColor(OVERLAY)
+                    .borderRadius(11)
+                    .onClick((): void => { this.composer.removePendingMedia(i); })
+                    .accessibilityText(`删除待发视频 ${media.fileName}`)
+                }
+              } else {
+                Stack({ alignContent: Alignment.TopEnd }) {
+                  Row({ space: 8 }) {
+                    Row() {
+                      Text('🎵').fontSize(18)
+                    }
+                    .width(40).height(40)
+                    .borderRadius(8)
+                    .backgroundColor(BG)
+                    .border({ width: 0.75, color: LINE })
+                    .justifyContent(FlexAlign.Center)
+                    .alignItems(VerticalAlign.Center)
+
+                    Column({ space: 2 }) {
+                      Text(media.fileName.length > 0 ? media.fileName : '音频')
+                        .fontSize(12).fontColor(INK2).fontWeight(FontWeight.Medium)
+                        .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+                      Text(this.mediaMetaLabel(media))
+                        .fontSize(11).fontColor(INK3)
+                        .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+                    }
+                    .alignItems(HorizontalAlign.Start)
+                    .constraintSize({ maxWidth: 120 })
+                  }
+                  .height(64)
+                  .padding({ left: 8, right: 26, top: 6, bottom: 6 })
+                  .backgroundColor(SURFACE2)
+                  .borderRadius(10)
+                  .border({ width: 0.75, color: LINE })
+                  .alignItems(VerticalAlign.Center)
+                  .onClick((): void => { this.composer.inspectPendingMedia(media); })
+                  .accessibilityText(`待发音频 ${media.fileName}`)
+
+                  Text('✕')
+                    .fontSize(10).fontColor('#FFFFFF')
+                    .width(22).height(22)
+                    .textAlign(TextAlign.Center)
+                    .margin({ top: 4, right: 4 })
+                    .backgroundColor(OVERLAY)
+                    .borderRadius(11)
+                    .onClick((): void => { this.composer.removePendingMedia(i); })
+                    .accessibilityText(`删除待发音频 ${media.fileName}`)
+                }
+              }
+            }, (media: PendingMedia, i: number): string => `media-${i}-${media.kind}-${media.url}`)
+
+            ForEach(this.composer.pendingDocs, (doc: PendingDoc, i: number): void => {
+              Stack({ alignContent: Alignment.TopEnd }) {
+                Row({ space: 6 }) {
+                  Text('📄').fontSize(16)
+                  Column({ space: 2 }) {
+                    Text(doc.fileName.length > 0 ? doc.fileName : '文件')
+                      .fontSize(12).fontColor(INK2).fontWeight(FontWeight.Medium)
+                      .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+                    Text(doc.mime.length > 0 ? doc.mime : '文档')
+                      .fontSize(11).fontColor(INK3)
+                      .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+                  }
+                  .alignItems(HorizontalAlign.Start)
+                  .constraintSize({ maxWidth: 112 })
+                }
+                .height(64)
+                .padding({ left: 10, right: 26, top: 6, bottom: 6 })
+                .backgroundColor(SURFACE2)
+                .borderRadius(10)
+                .border({ width: 0.75, color: LINE })
+                .alignItems(VerticalAlign.Center)
+
+                Text('✕')
+                  .fontSize(10).fontColor('#FFFFFF')
+                  .width(22).height(22)
+                  .textAlign(TextAlign.Center)
+                  .margin({ top: 4, right: 4 })
+                  .backgroundColor(OVERLAY)
+                  .borderRadius(11)
+                  .onClick((): void => { this.composer.removePendingDoc(i); })
+                  .accessibilityText(`删除待发文件 ${doc.fileName}`)
+              }
+            }, (doc: PendingDoc, i: number): string => `doc-${i}-${doc.fileName}`)
           }
           .padding({ left: 20, right: 20 })
         }
@@ -436,7 +588,9 @@ export struct ChatComposerPane {
               placeholder: this.composerPlaceholder(),
               sending: this.effectiveSending(),
               editing: this.composer.editingNodeId.length > 0,
-              hasImages: this.composer.pendingImages.length > 0 || this.composer.pendingDocs.length > 0,
+              hasImages: this.composer.pendingImages.length > 0
+                || this.composer.pendingMedia.length > 0
+                || this.composer.pendingDocs.length > 0,
               subAgentEnabled: this.composer.subAgentEnabled,
               subAgentMode: this.composer.subAgentMode,
               quickMessages: this.composer.quickMessages,

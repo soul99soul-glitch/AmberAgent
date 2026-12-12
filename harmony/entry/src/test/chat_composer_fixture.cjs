@@ -17,13 +17,16 @@ exports.loadChatComposerSession = (domain, platform = {}) => {
     if (name === '@kit.ArkUI') return { promptAction: { showToast() {} } };
     if (name === '@kit.CoreFileKit') return { picker: platform.picker ?? {} };
     if (name === '@kit.CameraKit') return { camera: {}, cameraPicker: {} };
-    if (name === '@kit.MediaLibraryKit') return { photoAccessHelper: {} };
+    if (name === '@kit.MediaLibraryKit') return { photoAccessHelper: platform.photoAccessHelper ?? {} };
     if (name === '@kit.ArkTS') return { util: platform.util ?? {} };
     if (name === '@kit.PerformanceAnalysisKit') return { hilog: { warn() {}, info() {} } };
     if (name.endsWith('/ImageCompress.ets')) return { compressImageAsDataUrl: async uri => uri };
     if (name.endsWith('/EntryImageEncoder.ets')) return { encodeImageDetailed() {} };
     if (name.endsWith('/EntryLocalToolPorts.ets')) return { sha256HexUtf8: () => 'hash' };
     if (name.endsWith('/ChatAttachmentIO.ets')) return platform.attachmentIO ?? {};
+    if (name.endsWith('/ChatMediaMetadata.ets')) {
+      return platform.mediaMetadata ?? { extractMediaMetadata: async () => ({}) };
+    }
     throw new Error(`Unexpected composer dependency: ${name}`);
   }, constructor => constructor, () => 0, () => {});
   return exports.ChatComposerSession;

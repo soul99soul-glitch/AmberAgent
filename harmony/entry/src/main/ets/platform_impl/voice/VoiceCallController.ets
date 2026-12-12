@@ -9,6 +9,7 @@
 //   6. 一通电话跨端无感调度（本机 / Mac / 云端，不改持久化默认宿主）
 //   7. 挂断后异步沉淀通话纪要卡 + 顺口待办 + 长期记忆（去重防重复，失败静默降级）
 
+import { audio } from '@kit.AudioKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import type { Context } from '@kit.AbilityKit';
 import type {
@@ -27,7 +28,7 @@ import {
   makeMessageNode, toMessageNode, nodeCurrentMessage, patchConversation,
   stripAssistantBubbleSplitMarkers, isToolPending, isLocalProactiveResult, toolActivityStatus, toolOutputJson,
   VoiceCallHangup, VoiceCallStateMachine, isVoiceCallPhaseActive,
-  keepsVoiceCallSurfaceVisible, recommendedEndpointSilenceMs, shouldTriggerAutomaticBargeIn,
+  keepsVoiceCallSurfaceVisible, isHeadwornAudioRoute, recommendedEndpointSilenceMs, shouldTriggerAutomaticBargeIn,
   classifySpokenDirective, VOICE_INTERRUPTED_BANNER_MS, VOICE_FALLBACK_NOTICE_AUTO_CLEAR_MS,
   sharedVoiceCallPromptRegistry,
   CodexRealtimeSignalingClient, buildCodexRealtimeInstructions, buildCodexRealtimeInitialItems,
@@ -163,7 +164,7 @@ export class VoiceCallController {
   private activeCascadedAsrMode: VoiceAsrMode = 'system';
   private cascadedFallbackLockedToSystem: boolean = false;
   private lastGeminiGateKey: string = '';
-  private geminiHeadwornOutput: boolean = false;
+  private unsubscribeOutputRoute: (() => void) | null = null;
   private unsubscribeGeminiTts: (() => void) | null = null;
   private readonly webRtcBridge: WebRtcAudioBridgeController = new WebRtcAudioBridgeController();
   private readonly signalingClient: CodexRealtimeSignalingClient = new CodexRealtimeSignalingClient({
@@ -328,7 +329,7 @@ export class VoiceCallController {
     const pause: boolean = snap.muted || (!playingSpeech && this.promptedInteraction === null
       && (snap.phase === 'thinking' || snap.phase === 'acting' || snap.phase === 'speaking'));
     // Voice-assistant TTS does not activate the capturer's voice-communication AEC on speaker.
-    const allowAuto: boolean = playingSpeech && !isPtt && this.geminiHeadwornOutput;
+    const allowAuto: boolean = playingSpeech && !isPtt && isHeadwornAudioRoute(snap.audioRoute);
     const gateKey: string = `${pause}|${playingSpeech}|${allowAuto}|${isPtt && this.pushToTalkArmed}`;
     if (gateKey === this.lastGeminiGateKey) return;
     this.lastGeminiGateKey = gateKey;
@@ -482,7 +483,13 @@ export class VoiceCallController {
 
   toggleMute(): void {
     const nextMuted: boolean = !this.muted;
-    if (nextMuted && this.usesCascadedHoldToTalk()) this.pushToTalkArmed = false;
+    if (nextMuted && this.engineMode === 'cascaded') {
+      this.clearEndpointTimer();
+      this.pendingPartialText = '';
+      this.cascadedInteractionAtSpeechStart = undefined;
+      if (this.usesCascadedHoldToTalk()) this.pushToTalkArmed = false;
+      if (this.phase === 'hearing') this.stateMachine.settleToListening();
+    }
     this.stateMachine.setMuted(nextMuted);
     this.syncFromStateMachine();
     if (this.keepAliveOwner !== null) {
@@ -513,8 +520,7 @@ export class VoiceCallController {
   }
 
   usesCascadedHoldToTalk(): boolean {
-    return this.engineMode === 'cascaded' && this.settings.asrMode === 'gemini_transcribe_live'
-      && this.settings.callInterruptMode === 'push_to_talk';
+    return this.engineMode === 'cascaded' && this.settings.callInterruptMode === 'push_to_talk';
   }
 
   canHoldToTalk(): boolean {
@@ -980,9 +986,37 @@ export class VoiceCallController {
 
   // ===== Phase 2: Cascaded Full-Duplex Call =====
 
+  private watchCascadedOutput(epoch: number): void {
+    this.stateMachine.setAudioRoute('speaker');
+    if (!canIUse('SystemCapability.Multimedia.Audio.Device')) return;
+    try {
+      const routing: audio.AudioRoutingManager = audio.getAudioManager().getRoutingManager();
+      // Also used by UnifiedStreamingTtsEngine for AVPlayer output.
+      const rendererInfo: audio.AudioRendererInfo = {
+        usage: audio.StreamUsage.STREAM_USAGE_VOICE_ASSISTANT,
+        rendererFlags: 0,
+      };
+      const update = (devices: audio.AudioDeviceDescriptors): void => {
+        if (this.callEpoch !== epoch) return;
+        const type: audio.DeviceType | undefined = devices[0]?.deviceType;
+        // A2DP can also be a loudspeaker. It provides no device category at this API level.
+        const wired: boolean = type === audio.DeviceType.WIRED_HEADSET || type === audio.DeviceType.WIRED_HEADPHONES
+          || type === audio.DeviceType.USB_HEADSET;
+        this.stateMachine.setAudioRoute(wired ? 'headphones' : (type === audio.DeviceType.BLUETOOTH_SCO ? 'bluetooth' : 'speaker'));
+        this.syncGeminiTranscribeGateForPhase(this.stateMachine.snapshot());
+      };
+      routing.on('preferOutputDeviceChangeForRendererInfo', rendererInfo, update);
+      this.unsubscribeOutputRoute = (): void => { routing.off('preferOutputDeviceChangeForRendererInfo', update); };
+      update(routing.getPreferredOutputDeviceForRendererInfoSync(rendererInfo));
+    } catch (_e) {
+      // Keep the speaker-safe gate if the output route is unavailable.
+    }
+  }
+
   private async startCascadedCall(epoch: number, isAutoReconnect: boolean = false): Promise<void> {
     this.webRtcHostMounted = false;
     try {
+      this.watchCascadedOutput(epoch);
       if (!this.muted) await this.startCascadedAsr(epoch);
       if (this.callEpoch !== epoch) return;
       this.acquireCallKeepAlive(epoch);
@@ -1019,7 +1053,6 @@ export class VoiceCallController {
         userNickname: this.ports !== null && this.ports.userNickname !== undefined ? this.ports.userNickname() : '',
       });
       const isPtt: boolean = this.settings.callInterruptMode === 'push_to_talk';
-      this.geminiHeadwornOutput = false;
       const startOpts: HarmonyGeminiTranscribeStartOptions = {
         preferredProviderId: this.settings.geminiLiveProviderId,
         customVocabulary: vocab,
@@ -1041,11 +1074,6 @@ export class VoiceCallController {
         onAutoBargeIn: (): void => {
           if (this.callEpoch !== epoch || this.muted) return;
           this.performBargeIn('已打断，请说');
-        },
-        onHeadwornOutputChanged: (headworn: boolean): void => {
-          if (this.callEpoch !== epoch) return;
-          this.geminiHeadwornOutput = headworn;
-          this.syncGeminiTranscribeGateForPhase(this.stateMachine.snapshot());
         },
         onFallbackToSystem: (reason: string): void => {
           if (this.callEpoch !== epoch) return;
@@ -1284,7 +1312,7 @@ export class VoiceCallController {
     const silenceMs: number = isFinal ? 240 : recommendedEndpointSilenceMs(trimmed);
     this.endpointTimer = setTimeout((): void => {
       this.endpointTimer = -1;
-      if (this.callEpoch !== epoch) return;
+      if (this.callEpoch !== epoch || this.muted || !this.callEstablished) return;
       const toCommit: string = this.pendingPartialText.trim();
       this.pendingPartialText = '';
       this.cascadedInteractionAtSpeechStart = undefined;
@@ -1323,7 +1351,7 @@ export class VoiceCallController {
   }
 
   private async submitCascadedUtterance(epoch: number, utterance: string): Promise<void> {
-    if (this.ports === null || this.activeConversationId.length === 0) return;
+    if (this.ports === null || this.activeConversationId.length === 0 || this.muted || this.callEpoch !== epoch) return;
     const hangup: boolean = isVoiceHangupUtterance(utterance);
     if (this.promptedInteraction !== null) return;
     const directive: SpokenDirectiveKind = classifySpokenDirective(utterance);
@@ -1335,7 +1363,7 @@ export class VoiceCallController {
     // Capability 6: Check explicit remote host routing in cascaded mode as well
     const availability: VoiceHostAvailability = this.ports.hostAvailability !== undefined && !hangup
       ? await this.ports.hostAvailability(utterance) : this.localHostAvailability();
-    if (this.callEpoch !== epoch || !this.isShowingConversation(this.activeConversationId)
+    if (this.callEpoch !== epoch || this.muted || !this.isShowingConversation(this.activeConversationId)
       || this.promptedInteraction !== null) return;
     const routePlan: VoiceHostRoutePlan = resolveVoiceHostRoute(utterance, availability);
     if ((routePlan.effectiveTarget === 'mac' || routePlan.effectiveTarget === 'cloud')
@@ -2656,6 +2684,8 @@ export class VoiceCallController {
     this.completedRealtimeTurns.clear();
     this.realtimeUserFinalized = false;
     this.asr.stop();
+    try { this.unsubscribeOutputRoute?.(); } catch (_e) { /* route already gone */ }
+    this.unsubscribeOutputRoute = null;
     this.unsubscribeGeminiTts?.();
     this.unsubscribeGeminiTts = null;
     this.geminiTranscribeAsr.teardown().catch((): void => {});

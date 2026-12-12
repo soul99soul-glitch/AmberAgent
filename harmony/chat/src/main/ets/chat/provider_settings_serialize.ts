@@ -23,7 +23,7 @@ import { defaultModelAbilities } from './provider_model.ts';
 // ===== 枚举映射 =====
 
 const MODEL_TYPE_WIRE: Record<ModelType, string> = { chat: 'CHAT', image: 'IMAGE', embedding: 'EMBEDDING' };
-const MODALITY_WIRE: Record<ModalityFull, string> = { text: 'TEXT', image: 'IMAGE', audio: 'AUDIO' };
+const MODALITY_WIRE: Record<ModalityFull, string> = { text: 'TEXT', image: 'IMAGE', audio: 'AUDIO', video: 'VIDEO' };
 const ABILITY_WIRE: Record<ModelAbility, string> = { tool: 'TOOL', reasoning: 'REASONING' };
 
 const modelTypeFromWire = (s: string): ModelType => {
@@ -33,7 +33,7 @@ const modelTypeFromWire = (s: string): ModelType => {
   return v;
 };
 const modalityFromWire = (s: string): ModalityFull => {
-  const t: Record<string, ModalityFull> = { TEXT: 'text', IMAGE: 'image', AUDIO: 'audio' };
+  const t: Record<string, ModalityFull> = { TEXT: 'text', IMAGE: 'image', AUDIO: 'audio', VIDEO: 'video' };
   const v = t[s];
   if (v === undefined) throw new Error(`unknown Modality: ${s}`);
   return v;

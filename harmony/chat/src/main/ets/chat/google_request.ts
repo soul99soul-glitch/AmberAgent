@@ -18,10 +18,13 @@
 
 import type { JsonObject, JsonValue } from './json.ts';
 import type {
-  UIMessage, UIMessagePart, UIMessagePartCrossDeviceCard, UIMessagePartImage, UIMessagePartTool,
+  UIMessage, UIMessagePart, UIMessagePartAudio, UIMessagePartCrossDeviceCard, UIMessagePartImage,
+  UIMessagePartTool, UIMessagePartVideo,
 } from './message.ts';
 import { isValidToUpload, toolInputAsJson } from './message.ts';
 import { formatCrossDeviceCardForModel } from './cross_device_card.ts';
+import { isMissingBlobMedia } from './conversation_blobs.ts';
+import { formatHistoricalMediaPlaceholder } from './media_attachment_utils.ts';
 import type { MessageRole } from './message.ts';
 import type { TextGenerationParams } from './provider_model.ts';
 import { reasoningLevelBudgetTokens } from './provider_model.ts';
@@ -140,8 +143,22 @@ const metadataThoughtSignature = (part: UIMessagePart): string | null => {
   return typeof v === 'string' ? v : null;
 };
 
+export interface GooglePartMediaOpts {
+  isHistorical?: boolean;
+  allowVideo?: boolean;
+  allowAudio?: boolean;
+}
+
+const isMissingFileError = (error: unknown): boolean => {
+  const msg: string = error instanceof Error ? error.message : String(error);
+  return msg.includes('ENOENT') || msg.includes('No such file') || msg.includes('File does not exist')
+    || msg.includes('文件不存在');
+};
+
 export const toGooglePart = (
-  part: UIMessagePart, encodeImage: GoogleImageEncoder,
+  part: UIMessagePart,
+  encodeImage: GoogleImageEncoder,
+  opts?: GooglePartMediaOpts,
 ): JsonObject | null => {
   if (part.type === 'text') {
     return { text: part.text };
@@ -160,22 +177,41 @@ export const toGooglePart = (
     return obj;
   }
   if (part.type === 'video') {
-    // getOrNull 语义:编码失败跳过该 part
+    const videoPart: UIMessagePartVideo = part as UIMessagePartVideo;
+    if (isMissingBlobMedia(videoPart) || (opts?.isHistorical === true && opts?.allowVideo === false)) {
+      return { text: formatHistoricalMediaPlaceholder(videoPart) };
+    }
     try {
-      const encoded: GoogleEncodedImage = encodeImage(part.url);
-      const mediaType: string = part.mime.startsWith('video/') ? part.mime : 'video/mp4';
+      const encoded: GoogleEncodedImage = encodeImage(videoPart.url);
+      const mediaType: string = videoPart.mime.startsWith('video/')
+        ? videoPart.mime
+        : (encoded.mimeType.startsWith('video/') ? encoded.mimeType : 'video/mp4');
       return { inlineData: { mimeType: mediaType, data: encoded.base64 } };
-    } catch {
-      return null;
+    } catch (e) {
+      if (opts?.isHistorical === true && isMissingFileError(e)) {
+        return { text: formatHistoricalMediaPlaceholder(videoPart) };
+      }
+      // Contract §2.1: 编码失败必须抛错中止，禁止 getOrNull 静默丢弃
+      throw e;
     }
   }
   if (part.type === 'audio') {
+    const audioPart: UIMessagePartAudio = part as UIMessagePartAudio;
+    if (isMissingBlobMedia(audioPart) || (opts?.isHistorical === true && opts?.allowAudio === false)) {
+      return { text: formatHistoricalMediaPlaceholder(audioPart) };
+    }
     try {
-      const encoded: GoogleEncodedImage = encodeImage(part.url);
-      const mediaType: string = part.mime.startsWith('audio/') ? part.mime : 'audio/mpeg';
+      const encoded: GoogleEncodedImage = encodeImage(audioPart.url);
+      const mediaType: string = audioPart.mime.startsWith('audio/')
+        ? audioPart.mime
+        : (encoded.mimeType.startsWith('audio/') ? encoded.mimeType : 'audio/mpeg');
       return { inlineData: { mimeType: mediaType, data: encoded.base64 } };
-    } catch {
-      return null;
+    } catch (e) {
+      if (opts?.isHistorical === true && isMissingFileError(e)) {
+        return { text: formatHistoricalMediaPlaceholder(audioPart) };
+      }
+      // Contract §2.1: 编码失败必须抛错中止，禁止 getOrNull 静默丢弃
+      throw e;
     }
   }
   // reasoning/document/mini_app/tool 按 Android else -> null 丢弃
@@ -212,19 +248,37 @@ export const toGoogleFunctionResponsePart = (tool: UIMessagePartTool): JsonObjec
 
 // ===== buildContents(:729-791) =====
 
+export interface BuildGoogleContentsMediaOpts {
+  allowVideo?: boolean;
+  allowAudio?: boolean;
+}
+
 export const buildGoogleContents = (
   messages: UIMessage[],
   encodeImage: GoogleImageEncoder = missingEncoder,
+  mediaOpts?: BuildGoogleContentsMediaOpts,
 ): JsonObject[] => {
+  const uploadable: UIMessage[] = messages.filter(
+    (m: UIMessage): boolean => m.role !== 'system' && isValidToUpload(m));
+  let lastUserIndex: number = -1;
+  uploadable.forEach((m: UIMessage, idx: number): void => {
+    if (m.role === 'user') lastUserIndex = idx;
+  });
+
   const out: JsonObject[] = [];
-  for (const message of messages) {
-    if (message.role === 'system' || !isValidToUpload(message)) continue;
+  for (let idx: number = 0; idx < uploadable.length; idx++) {
+    const message: UIMessage = uploadable[idx];
+    const partOpts: GooglePartMediaOpts = {
+      isHistorical: lastUserIndex >= 0 && idx < lastUserIndex,
+      allowVideo: mediaOpts?.allowVideo,
+      allowAudio: mediaOpts?.allowAudio,
+    };
 
     if (message.role !== 'assistant') {
       // addUserMessage
       const parts: JsonValue[] = [];
       for (const part of message.parts) {
-        const block: JsonObject | null = toGooglePart(part, encodeImage);
+        const block: JsonObject | null = toGooglePart(part, encodeImage, partOpts);
         if (block !== null) parts.push(block);
       }
       out.push({
@@ -240,7 +294,7 @@ export const buildGoogleContents = (
     for (const group of groups) {
       if (group.kind === 'content') {
         for (const part of group.parts) {
-          const block: JsonObject | null = toGooglePart(part, encodeImage);
+          const block: JsonObject | null = toGooglePart(part, encodeImage, partOpts);
           if (block !== null) partsBuffer.push(block);
         }
       } else {
@@ -353,7 +407,10 @@ export const buildGoogleCompletionRequestBody = (
   req['generationConfig'] = generationConfig;
 
   // contents(:538-542)
-  req['contents'] = buildGoogleContents(messages, encodeImage) as unknown as JsonValue;
+  req['contents'] = buildGoogleContents(messages, encodeImage, {
+    allowVideo: params.model.inputModalities.indexOf('video') >= 0,
+    allowAudio: params.model.inputModalities.indexOf('audio') >= 0,
+  }) as unknown as JsonValue;
 
   // model.tools 的 Google 内置模式;image_generation 不是 Google 工具声明。
   const builtInTools: JsonValue[] = [];

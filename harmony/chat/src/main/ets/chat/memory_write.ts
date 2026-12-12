@@ -176,7 +176,12 @@ export const tombstoneMemoryRecord = (
   }
   if (existing.deleted === true) return records;
   const uid: string = (existing.uid ?? '').trim().length > 0 ? (existing.uid ?? '') : newId();
-  const tombstoned: MemoryRecord = {
+  // 仅本机记忆不会收到删除确认。保留 UID 防止在途上传的回声复活记录，不保留正文和证据。
+  const tombstoned: MemoryRecord = existing.localOnly === true && (existing.syncedRev ?? 0) === 0
+    ? makeMemoryRecord({
+      id, uid, scope: existing.scope, kind: existing.kind, assistantId: existing.assistantId,
+      agentId: existing.agentId, content: '', localOnly: true, deleted: true, updatedAt: now,
+    }) : {
     ...existing,
     uid,
     deleted: true,

@@ -354,6 +354,7 @@ struct SettingVoicePage {
   @State draftInstructions: string = '';
 
   private pageAlive: boolean = true;
+  private sampleRequest: number = 0;
   private codexCancelled: boolean = false;
   private unsubTts: (() => void) | null = null;
   private geminiKeySaveTimer: number = -1;
@@ -373,6 +374,7 @@ struct SettingVoicePage {
 
   aboutToDisappear(): void {
     this.pageAlive = false;
+    this.sampleRequest++;
     this.codexCancelled = true;
     this.geminiKeyFocused = false;
     this.flushInlineGeminiKeySave();
@@ -532,6 +534,7 @@ struct SettingVoicePage {
       return;
     }
     const profile: TtsEngineProfile = resolveActiveTtsProfile(this.settings);
+    const request: number = ++this.sampleRequest;
     sharedUnifiedTtsEngine.speakSample(profile, SAMPLE_TEXT, '', {
       onFallbackToSystem: (_reason: string): void => {
         promptAction.showToast({ message: '已改用系统声音试听', duration: 2000 });
@@ -539,7 +542,8 @@ struct SettingVoicePage {
       onError: (msg: string): void => {
         promptAction.showToast({ message: `试听失败：${msg}`, duration: 2200 });
       },
-    }).catch((err: Error): void => {
+    }, (): boolean => this.pageAlive && request === this.sampleRequest).catch((err: Error): void => {
+      if (!this.pageAlive || request !== this.sampleRequest) return;
       promptAction.showToast({ message: `试听失败：${err.message}`, duration: 2200 });
     });
   }

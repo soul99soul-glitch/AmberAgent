@@ -158,6 +158,7 @@ const defineModel = (spec: ModelRuleSpec): ModelDefinition => {
 const TEXT: Modality[] = ['text'];
 const VISION: Modality[] = ['text', 'image'];
 const OMNI: Modality[] = ['text', 'image', 'audio'];
+const FULL_MULTIMODAL: Modality[] = ['text', 'image', 'audio', 'video'];
 const IMG_OUT: Modality[] = ['text', 'image'];
 const TOOL: ModelAbility[] = ['tool'];
 const TOOL_REASONING: ModelAbility[] = ['tool', 'reasoning'];
@@ -197,30 +198,30 @@ const ALL_MODELS: ModelDefinition[] = [
   defineModel({ tokens: ['claude', 'fable|mythos', '5'], input: VISION, abilities: TOOL_REASONING, contextWindow: 1_000_000 }),
 
   // ===== Google Gemini (2.0 / 2.5 / 3 / 3.1 / 3.5 / 3.8 / 4 Carbon·Neon·Argon·Hydrogen / Decision) =====
-  defineModel({ tokens: ['gemini', '2', '0', 'flash'], input: VISION, abilities: TOOL, contextWindow: 1_000_000 }),
+  defineModel({ tokens: ['gemini', '2', '0', 'flash'], input: FULL_MULTIMODAL, abilities: TOOL, contextWindow: 1_000_000 }),
   defineModel({
     tokens: ['gemini', '2', '5', 'flash|pro'], notTokens: [['image']],
-    input: OMNI, abilities: TOOL_REASONING, contextWindow: 1_048_576,
+    input: FULL_MULTIMODAL, abilities: TOOL_REASONING, contextWindow: 1_048_576,
   }),
   defineModel({
     tokens: ['gemini', '3'], notTokens: [['image']],
-    input: OMNI, abilities: TOOL_REASONING, contextWindow: 1_048_576,
+    input: FULL_MULTIMODAL, abilities: TOOL_REASONING, contextWindow: 1_048_576,
   }),
   defineModel({
     tokens: ['gemini', '3', '1', 'pro|flash'], notTokens: [['image']],
-    input: OMNI, abilities: TOOL_REASONING, contextWindow: 1_048_576,
+    input: FULL_MULTIMODAL, abilities: TOOL_REASONING, contextWindow: 1_048_576,
   }),
   defineModel({
     tokens: ['gemini', '3', '5|8'], notTokens: [['image']],
-    input: OMNI, abilities: TOOL_REASONING, contextWindow: 1_048_576,
+    input: FULL_MULTIMODAL, abilities: TOOL_REASONING, contextWindow: 1_048_576,
   }),
   defineModel({
     tokens: ['gemini', '4'], notTokens: [['image']],
-    input: OMNI, abilities: TOOL_REASONING, contextWindow: 1_048_576,
+    input: FULL_MULTIMODAL, abilities: TOOL_REASONING, contextWindow: 1_048_576,
   }),
-  defineModel({ tokens: ['gemini', 'decision', '1'], input: OMNI, abilities: TOOL_REASONING, contextWindow: 256_000 }),
-  defineModel({ exact: 'gemini-flash-latest', input: OMNI, abilities: TOOL_REASONING, contextWindow: 1_048_576 }),
-  defineModel({ exact: 'gemini-pro-latest', input: OMNI, abilities: TOOL_REASONING, contextWindow: 1_048_576 }),
+  defineModel({ tokens: ['gemini', 'decision', '1'], input: FULL_MULTIMODAL, abilities: TOOL_REASONING, contextWindow: 256_000 }),
+  defineModel({ exact: 'gemini-flash-latest', input: FULL_MULTIMODAL, abilities: TOOL_REASONING, contextWindow: 1_048_576 }),
+  defineModel({ exact: 'gemini-pro-latest', input: FULL_MULTIMODAL, abilities: TOOL_REASONING, contextWindow: 1_048_576 }),
   defineModel({ tokens: ['gemini', '2', '5', 'flash', 'image'], type: 'image', input: VISION, output: IMG_OUT, abilities: NO_ABILITY }),
   defineModel({ tokens: ['gemini', '3', 'pro', 'image'], type: 'image', input: VISION, output: IMG_OUT, abilities: NO_ABILITY }),
   defineModel({ tokens: ['gemini', '3', '1', 'flash', 'image'], type: 'image', input: VISION, output: IMG_OUT, abilities: REASONING_ONLY }),
@@ -366,7 +367,7 @@ const mergeModalities = (lists: Modality[][]): Modality[] => {
     for (const m of list) set.add(m);
   }
   if (set.size === 0) return ['text'];
-  const order: Modality[] = ['text', 'image', 'audio'];
+  const order: Modality[] = ['text', 'image', 'audio', 'video'];
   return order.filter((m: Modality): boolean => set.has(m));
 };
 
