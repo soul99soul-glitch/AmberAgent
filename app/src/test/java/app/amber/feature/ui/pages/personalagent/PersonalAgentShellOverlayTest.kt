@@ -451,37 +451,21 @@ class PersonalAgentShellOverlayTest {
                 isStreaming = true,
             ),
         )
-        // Short paragraph followed by blank line stays withheld (< 160-char first threshold)
+        // Same-bubble blank lines and closed code fences stay withheld until bubble finishes
+        val singleBubbleWithCode = "第一段完整结论：" + "详细说明内容".repeat(28) +
+            "\n\n```kotlin\nval sampleValue = 1\n```\n\n第二段还在生成"
         assertEquals(
             "",
             app.amber.feature.ui.components.message.committedSegmentedReplyPrefix(
-                text = "第一段完整结论。\n\n第二段还在生成",
+                text = singleBubbleWithCode,
                 isStreaming = true,
             ),
         )
-        // Substantive completed paragraph (>= 160 chars) followed by blank line commits cleanly
-        val substantiveFirstParagraph = "第一段完整结论：" + "详细说明内容".repeat(28)
+        // Explicit `<amber-split/>` commits the completed preceding bubble cleanly
         assertEquals(
-            substantiveFirstParagraph,
+            "第一条气泡已经说完。",
             app.amber.feature.ui.components.message.committedSegmentedReplyPrefix(
-                text = "$substantiveFirstParagraph\n\n第二段还在生成",
-                isStreaming = true,
-            ),
-        )
-        // Code fence containing blank lines is never split mid-fence even when > 160 chars
-        val codeBody = "```kotlin\n${"val sampleValue = 1234567890\n".repeat(4)}\n${"val secondValue = 9876543210\n".repeat(4)}"
-        assertEquals(
-            "",
-            app.amber.feature.ui.components.message.committedSegmentedReplyPrefix(
-                text = codeBody,
-                isStreaming = true,
-            ),
-        )
-        // Closing a substantive code fence commits the complete fenced block
-        assertEquals(
-            "${codeBody}```",
-            app.amber.feature.ui.components.message.committedSegmentedReplyPrefix(
-                text = "${codeBody}```\n",
+                text = "第一条气泡已经说完。\n<amber-split/>\n第二条还在生成",
                 isStreaming = true,
             ),
         )

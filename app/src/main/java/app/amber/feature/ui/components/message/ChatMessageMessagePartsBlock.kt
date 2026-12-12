@@ -1274,22 +1274,16 @@ internal fun splitConversationalAssistantBubbles(
     @Suppress("UNUSED_PARAMETER") preserveExistingSplit: Boolean = false,
 ): List<String> = app.amber.core.ai.splitExplicitAssistantBubbles(text)
 
-private const val SegmentedMaxStreamingCommitsPerBubble = 4
-private val SegmentedStreamingCommitThresholds = intArrayOf(160, 280, 450, 700)
-private const val SegmentedLeadInMaxLength = 60
-
 /**
  * Segmented reply commit policy matching iOS `ChatSegmentedMarkdownCommitPolicy`:
- * - Hard cap of 4 active streaming commits per bubble (`<= 5` total visible updates including the
- *   final `isStreaming == false` flush), with escalating thresholds `[160, 280, 450, 700]` so
- *   short replies flush once and medium replies naturally land in 1–3 updates.
- * - Semantic integrity guards: never commits at a blank line right after a hanging opener
- *   (Markdown heading, horizontal rule, or short colon lead-in `<= 60` chars), never splits a
- *   loose list mid-group (`pendingListCommitEnd`), and never splits inside fenced code or `$$`
- *   display math blocks.
- * - Explicit standalone `<amber-split/>` lines commit the preceding bubble and reset the per-bubble
- *   commit counter and visible length accumulator.
- * - Once streaming finishes (`isStreaming == false`), flushes the full text immediately.
+ * - While streaming (`isStreaming == true`), holds the in-flight bubble back so a single bubble
+ *   is never revealed piecemeal with long pauses between partial segments (blank lines, headings,
+ *   lists, and closed code/math blocks do not trigger mid-bubble commits).
+ * - Commits during streaming only on an explicit standalone `<amber-split/>` marker line outside
+ *   fenced code (```` ``` ```` / `~~~`) and display math (`$$`) blocks, advancing to the preceding
+ *   bubble's `lastNonBlankContentEnd` (no leaked split tag, no empty leading bubble).
+ * - Once streaming finishes (`isStreaming == false`), flushes the full `text` immediately for a
+ *   unified entrance reveal.
  */
 internal fun committedSegmentedReplyPrefix(
     text: String,
@@ -1305,25 +1299,7 @@ internal fun committedSegmentedReplyPrefix(
     var insideMathBlock = false
     var lastNonBlankContentEnd = 0
     var hasUncommittedBlockContent = false
-    var uncommittedVisibleLength = 0
-    var commitsInCurrentBubble = 0
-    var lastNonBlankWasHangingLeadIn = false
-    var lastNonBlankWasListLine = false
-    var pendingListCommitEnd = -1
-    var pendingListVisibleLength = 0
     var committedEnd = 0
-
-    fun tryCommit(candidateEnd: Int, candidateVisibleLength: Int): Boolean {
-        if (commitsInCurrentBubble >= SegmentedMaxStreamingCommitsPerBubble) return false
-        if (candidateVisibleLength < SegmentedStreamingCommitThresholds[commitsInCurrentBubble]) {
-            return false
-        }
-        committedEnd = candidateEnd
-        commitsInCurrentBubble++
-        uncommittedVisibleLength = 0
-        hasUncommittedBlockContent = false
-        return true
-    }
 
     var lineStart = 0
     while (lineStart < text.length) {
@@ -1340,9 +1316,8 @@ internal fun committedSegmentedReplyPrefix(
         }
         val trimmed = text.substring(lineStart, lineContentEnd).trim()
 
-        // Active code fence body & closing fence (never split mid-fence)
+        // Track fenced code blocks (``` or ~~~) so `<amber-split/>` inside code is ignored.
         if (fenceChar != null) {
-            var closedFence = false
             val first = trimmed.firstOrNull()
             if (first == fenceChar) {
                 var run = 0
@@ -1350,93 +1325,45 @@ internal fun committedSegmentedReplyPrefix(
                 if (run >= fenceLen && trimmed.substring(run).isBlank()) {
                     fenceChar = null
                     fenceLen = 0
-                    closedFence = true
                 }
             }
             if (trimmed.isNotEmpty()) {
                 lastNonBlankContentEnd = lineContentEnd
                 hasUncommittedBlockContent = true
-                uncommittedVisibleLength += trimmed.length
-            }
-            if (closedFence) {
-                lastNonBlankWasHangingLeadIn = false
-                lastNonBlankWasListLine = false
-                tryCommit(lineContentEnd, uncommittedVisibleLength)
             }
             lineStart = lineEnd
             continue
         }
 
-        // Active multi-line display math block body & closing $$ (never split mid-block)
+        // Track multi-line display math blocks ($$) so `<amber-split/>` inside math is ignored.
         if (insideMathBlock) {
             if (trimmed.isNotEmpty()) {
                 lastNonBlankContentEnd = lineContentEnd
                 hasUncommittedBlockContent = true
-                uncommittedVisibleLength += trimmed.length
             }
             if (trimmed.startsWith("$$")) {
                 val singleLineMath = trimmed.length >= 4 && trimmed.endsWith("$$")
                 if (!singleLineMath) {
                     insideMathBlock = false
-                    lastNonBlankWasHangingLeadIn = false
-                    lastNonBlankWasListLine = false
-                    tryCommit(lineContentEnd, uncommittedVisibleLength)
                 }
             }
             lineStart = lineEnd
             continue
         }
 
-        // Top-level blank line
         if (trimmed.isEmpty()) {
-            if (hasUncommittedBlockContent) {
-                when {
-                    lastNonBlankWasHangingLeadIn -> Unit
-                    lastNonBlankWasListLine -> {
-                        pendingListCommitEnd = lastNonBlankContentEnd
-                        pendingListVisibleLength = uncommittedVisibleLength
-                    }
-                    else -> {
-                        if (tryCommit(lastNonBlankContentEnd, uncommittedVisibleLength)) {
-                            lastNonBlankWasHangingLeadIn = false
-                            lastNonBlankWasListLine = false
-                        }
-                    }
-                }
-            }
             lineStart = lineEnd
             continue
         }
 
-        // Standalone explicit bubble split marker (`<amber-split/>`)
+        // Explicit standalone `<amber-split/>` commits the completed preceding bubble.
         if (app.amber.core.ai.isStandaloneAssistantBubbleSplitLine(trimmed)) {
             if (hasUncommittedBlockContent) {
                 committedEnd = lastNonBlankContentEnd
                 hasUncommittedBlockContent = false
             }
-            uncommittedVisibleLength = 0
-            commitsInCurrentBubble = 0
-            lastNonBlankWasHangingLeadIn = false
-            lastNonBlankWasListLine = false
-            pendingListCommitEnd = -1
-            pendingListVisibleLength = 0
             lineStart = lineEnd
             continue
-        }
-
-        // Resolve pending loose-list candidate boundary once the next non-blank line arrives
-        val isListItem = isSegmentedListItemLine(trimmed)
-        val isIndentedContinuation = hasLeadingListIndentation(text, lineStart, lineContentEnd)
-        if (pendingListCommitEnd >= 0) {
-            if (isListItem || isIndentedContinuation) {
-                pendingListCommitEnd = -1
-                pendingListVisibleLength = 0
-            } else {
-                tryCommit(pendingListCommitEnd, pendingListVisibleLength)
-                pendingListCommitEnd = -1
-                pendingListVisibleLength = 0
-                lastNonBlankWasListLine = false
-            }
         }
 
         // Opening a fenced code block (``` or ~~~)
@@ -1449,100 +1376,29 @@ internal fun committedSegmentedReplyPrefix(
                 fenceLen = run
                 lastNonBlankContentEnd = lineContentEnd
                 hasUncommittedBlockContent = true
-                uncommittedVisibleLength += trimmed.length
-                lastNonBlankWasHangingLeadIn = false
-                lastNonBlankWasListLine = false
                 lineStart = lineEnd
                 continue
             }
         }
 
-        // Opening (or single-line) display math block ($$)
+        // Opening a display math block ($$)
         if (trimmed.startsWith("$$")) {
             val singleLineMath = trimmed.length >= 4 && trimmed.endsWith("$$")
-            lastNonBlankContentEnd = lineContentEnd
-            hasUncommittedBlockContent = true
-            uncommittedVisibleLength += trimmed.length
-            lastNonBlankWasHangingLeadIn = false
-            lastNonBlankWasListLine = false
             if (!singleLineMath) {
                 insideMathBlock = true
-            } else {
-                tryCommit(lineContentEnd, uncommittedVisibleLength)
             }
+            lastNonBlankContentEnd = lineContentEnd
+            hasUncommittedBlockContent = true
             lineStart = lineEnd
             continue
         }
 
         // Regular non-blank line
-        val isHangingLeadIn = isSegmentedHangingLeadInLine(trimmed)
         lastNonBlankContentEnd = lineContentEnd
         hasUncommittedBlockContent = true
-        uncommittedVisibleLength += trimmed.length
-        lastNonBlankWasHangingLeadIn = isHangingLeadIn
-        lastNonBlankWasListLine = isListItem || (lastNonBlankWasListLine && isIndentedContinuation)
         lineStart = lineEnd
     }
 
     val finalEnd = maxOf(committedEnd, safePrevious).coerceAtMost(text.length)
     return if (finalEnd == 0) "" else text.substring(0, finalEnd)
-}
-
-private fun isSegmentedMarkdownHeadingLine(trimmed: String): Boolean {
-    var hashes = 0
-    while (hashes < trimmed.length && hashes < 6 && trimmed[hashes] == '#') {
-        hashes++
-    }
-    return hashes in 1..6 && hashes < trimmed.length && trimmed[hashes].isWhitespace()
-}
-
-private fun isSegmentedHorizontalRuleLine(trimmed: String): Boolean {
-    if (trimmed.length < 3) return false
-    val marker = trimmed[0]
-    if (marker != '-' && marker != '*' && marker != '_') return false
-    var count = 0
-    for (i in 0 until trimmed.length) {
-        val ch = trimmed[i]
-        when {
-            ch == marker -> count++
-            ch == ' ' || ch == '\t' -> Unit
-            else -> return false
-        }
-    }
-    return count >= 3
-}
-
-private fun isSegmentedHangingLeadInLine(trimmed: String): Boolean {
-    if (isSegmentedMarkdownHeadingLine(trimmed) || isSegmentedHorizontalRuleLine(trimmed)) {
-        return true
-    }
-    if (trimmed.length > SegmentedLeadInMaxLength) return false
-    return trimmed.endsWith(':') ||
-        trimmed.endsWith('：') ||
-        trimmed.endsWith(":**") ||
-        trimmed.endsWith("：**")
-}
-
-private fun isSegmentedListItemLine(trimmed: String): Boolean {
-    if (trimmed.length < 2) return false
-    val first = trimmed[0]
-    if (first == '-' || first == '*' || first == '+') {
-        return trimmed[1] == ' ' || trimmed[1] == '\t'
-    }
-    if (first in '0'..'9') {
-        var idx = 0
-        while (idx < trimmed.length && idx < 9 && trimmed[idx] in '0'..'9') {
-            idx++
-        }
-        if (idx in 1 until trimmed.length && (trimmed[idx] == '.' || trimmed[idx] == ')')) {
-            return idx + 1 < trimmed.length && (trimmed[idx + 1] == ' ' || trimmed[idx + 1] == '\t')
-        }
-    }
-    return false
-}
-
-private fun hasLeadingListIndentation(text: String, lineStart: Int, lineContentEnd: Int): Boolean {
-    if (lineStart >= lineContentEnd) return false
-    if (text[lineStart] == '\t') return true
-    return lineStart + 1 < lineContentEnd && text[lineStart] == ' ' && text[lineStart + 1] == ' '
 }

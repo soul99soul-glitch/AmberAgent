@@ -122,11 +122,11 @@ class ChatListIndicatorsTest {
     @Test
     fun `segmented delivery withholds assistant persona header until a visible block is committed`() {
         val uncommittedDraft = UIMessage.assistant("宝宝，羊肉俺可稀罕！正在写第一段")
-        val shortParagraphWithBlankLine = UIMessage.assistant("宝宝，羊肉俺可稀罕！\n\n哎，下回干脆拿大饼卷葱爆羊肉")
-        val committedParagraph = UIMessage.assistant(
+        val multiParagraphSingleBubble = UIMessage.assistant(
             "宝宝，羊肉俺可稀罕！" + "冬天吃上一顿热腾腾的葱爆羊肉配刚烙好的大饼，再配上一碗热羊汤，那才叫舒坦。".repeat(5) +
                 "\n\n哎，下回干脆拿大饼卷葱爆羊肉",
         )
+        val committedSplitBubble = UIMessage.assistant("宝宝，羊肉俺可稀罕！\n<amber-split/>\n哎，下回干脆拿大饼卷葱爆羊肉")
         val thinkingTurn = UIMessage(
             role = MessageRole.ASSISTANT,
             parts = listOf(
@@ -135,9 +135,8 @@ class ChatListIndicatorsTest {
             ),
         )
 
-        // While streaming in SEGMENTED_BLOCKS with only uncommitted text (including short fragments
-        // below the first segmented commit threshold), ChatMessage renders no visible block yet ->
-        // must NOT claim the persona header (prevents vertical jump).
+        // While streaming in SEGMENTED_BLOCKS with only uncommitted single-bubble text (even across
+        // blank lines), ChatMessage renders no visible block yet -> must NOT claim the persona header.
         assertFalse(
             hasRenderedAssistantMessageHeader(
                 lastMessage = uncommittedDraft,
@@ -149,7 +148,7 @@ class ChatListIndicatorsTest {
         )
         assertFalse(
             hasRenderedAssistantMessageHeader(
-                lastMessage = shortParagraphWithBlankLine,
+                lastMessage = multiParagraphSingleBubble,
                 hasResolvedModel = true,
                 showModelName = true,
                 loading = true,
@@ -171,11 +170,11 @@ class ChatListIndicatorsTest {
             ),
         )
 
-        // Once a paragraph boundary commits (or a real tool card appears, or streaming ends with text),
+        // Once an explicit `<amber-split/>` completes bubble 1 (or a real tool card appears, or streaming ends),
         // ChatMessage owns the persona header; pure Reasoning + uncommitted text must NOT claim header in SEGMENTED_BLOCKS.
         assertTrue(
             hasRenderedAssistantMessageHeader(
-                lastMessage = committedParagraph,
+                lastMessage = committedSplitBubble,
                 hasResolvedModel = true,
                 showModelName = true,
                 loading = true,
