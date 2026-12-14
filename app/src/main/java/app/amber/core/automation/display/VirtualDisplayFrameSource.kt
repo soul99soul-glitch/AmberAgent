@@ -182,6 +182,9 @@ class VirtualDisplayFrameSource internal constructor(
     val droppedFrameCount: Long
         get() = droppedCount.get()
 
+    internal val activePreviewObserverCount: Int
+        get() = activePreviewObservers.get()
+
     init {
         try {
             readerPort.setListener(workerHandler, ::onImageAvailable)

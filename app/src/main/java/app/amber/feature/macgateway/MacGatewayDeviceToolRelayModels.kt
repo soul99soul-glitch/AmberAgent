@@ -2,6 +2,7 @@ package app.amber.feature.macgateway
 
 import java.util.Base64
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.Transient
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
@@ -192,6 +193,7 @@ data class DeviceCapabilitiesRequest(
     val consent: Map<String, Boolean> = emptyMap(),
     val toolSpecs: List<DeviceToolSpec>? = null,
     val lanAccel: LanAccelInfo? = null,
+    val peerDirect: PeerDirectInfo? = null,
 )
 
 enum class DevicePresenceState(
@@ -214,9 +216,12 @@ data class DeviceCapabilitiesSnapshot(
     val consent: Map<String, Boolean> = emptyMap(),
     val toolSpecs: List<DeviceToolSpec> = emptyList(),
     val lanAccel: LanAccelInfo? = null,
+    val peerDirect: PeerDirectInfo? = null,
     val live: Boolean = false,
     val updatedAtMs: Long = 0L,
     val pushReachable: Boolean = false,
+    @Transient
+    val peerDirectConnected: Boolean = false,
 ) {
     val presenceState: DevicePresenceState
         get() = when {
@@ -224,11 +229,22 @@ data class DeviceCapabilitiesSnapshot(
             pushReachable -> DevicePresenceState.STANDBY_PUSH_REACHABLE
             else -> DevicePresenceState.OFFLINE
         }
+
+    val isDirectlyOrCloudReachable: Boolean
+        get() = live || peerDirectConnected
+
+    val displayPresenceLabel: String
+        get() = if (peerDirectConnected) "直连" else presenceState.label
 }
+
+data class DeviceCapabilitiesListResult(
+    val devices: List<DeviceCapabilitiesSnapshot>,
+    val peerDirectFullSync: Boolean,
+)
 
 fun List<DeviceCapabilitiesSnapshot>.sortedByPresence(): List<DeviceCapabilitiesSnapshot> =
     sortedWith(
-        compareBy<DeviceCapabilitiesSnapshot> { it.presenceState.sortRank }
+        compareBy<DeviceCapabilitiesSnapshot> { if (it.peerDirectConnected) -1 else it.presenceState.sortRank }
             .thenByDescending { it.updatedAtMs },
     )
 
@@ -238,6 +254,8 @@ data class DeviceCallPollItem(
     val tool: String,
     val args: JsonObject = JsonObject(emptyMap()),
     val deadlineAt: Long = 0L,
+    val invocationId: String? = null,
+    val requesterDeviceId: String? = null,
 )
 
 @Serializable

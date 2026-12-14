@@ -50,6 +50,8 @@ interface CloudDeviceToolTransport {
     suspend fun pollDeviceCalls(waitSeconds: Int): List<DeviceCallPollItem>
     suspend fun submitDeviceCallResult(callId: String, request: DeviceCallResultRequest): DeviceCallResultAck
     suspend fun listDeviceCapabilities(): List<DeviceCapabilitiesSnapshot>
+    suspend fun listDeviceCapabilitiesWithPeerDirect(): DeviceCapabilitiesListResult =
+        DeviceCapabilitiesListResult(devices = listDeviceCapabilities(), peerDirectFullSync = false)
     suspend fun createRelayItem(request: RelayItemCreateRequest): RelayItemMeta
 }
 
@@ -69,6 +71,9 @@ class MacGatewayClientDeviceToolTransport(
 
     override suspend fun listDeviceCapabilities(): List<DeviceCapabilitiesSnapshot> =
         client.listDeviceCapabilities()
+
+    override suspend fun listDeviceCapabilitiesWithPeerDirect(): DeviceCapabilitiesListResult =
+        client.listDeviceCapabilitiesWithPeerDirect(peerDirectFull = true)
 
     override suspend fun createRelayItem(request: RelayItemCreateRequest): RelayItemMeta =
         client.createRelayItem(request)
@@ -94,6 +99,9 @@ class CloudDeviceToolLoop(
     private val unsupportedRetryDelayMs: Long = 300_000L,
     private val onUnauthorized: suspend (CloudDeviceToolTransport) -> Unit = {},
     private val nowMs: () -> Long = { System.currentTimeMillis() },
+    private val inboundCallHandler: (suspend (CloudDeviceToolTransport, DeviceCallPollItem) -> DeviceCallResultRequest)? = null,
+    private val onFullCapabilitiesSynced: suspend (CloudDeviceToolTransport, DeviceCapabilitiesListResult) -> Unit = { _, _ -> },
+    private val shouldPreserveRemoteVirtualScreen: () -> Boolean = { false },
 ) {
     private val _state = MutableStateFlow(CloudDeviceToolLoopState())
     val state: StateFlow<CloudDeviceToolLoopState> = _state.asStateFlow()
@@ -172,7 +180,9 @@ class CloudDeviceToolLoop(
         val tool = call.tool.trim()
         val isVirtualOperation = tool == DeviceToolContract.TOOL_VIRTUAL_SCREEN_RUN ||
             tool == DeviceToolContract.TOOL_SCREEN_RECORD
-        val busy = isVirtualOperation && virtualOperation?.isActive == true
+        // Contract §5.2: when unified K deduplication is wired, virtual-screen busy checks MUST occur
+        // AFTER K merge inside PeerDirectInvocationArbiter so duplicate K never self-rejects as busy.
+        val busy = inboundCallHandler == null && isVirtualOperation && virtualOperation?.isActive == true
         val job = scope.launch(start = CoroutineStart.LAZY) {
             try {
                 if (busy) submitCallResult(activeTransport, expectedGen, call, executor.virtualScreenBusy(call))
@@ -181,7 +191,7 @@ class CloudDeviceToolLoop(
                 handleUnauthorized(activeTransport, expectedGen)
             }
         }
-        if (isVirtualOperation && !busy) virtualOperation = job
+        if (inboundCallHandler == null && isVirtualOperation && !busy) virtualOperation = job
         callJobs += job
         job.invokeOnCompletion { synchronized(lock) { callJobs.remove(job) } }
         job.start()
@@ -237,7 +247,10 @@ class CloudDeviceToolLoop(
                 } catch (_: MacGatewayException) {
                     // Older gateways and temporary network errors must not start a disabled mailbox.
                 } finally {
-                    withContext(NonCancellable) { executor.closeRemoteVirtualScreen() }
+                    // Contract §5.2: cloud poll restart must NOT close a remote virtual screen still held by Peer Direct.
+                    if (!shouldPreserveRemoteVirtualScreen()) {
+                        withContext(NonCancellable) { executor.closeRemoteVirtualScreen() }
+                    }
                 }
             }
         }
@@ -261,7 +274,9 @@ class CloudDeviceToolLoop(
                     activeTransport.putDeviceCapabilities(executor.buildCapabilitiesRequest(appVersion))
                     // Capability listing was added after device-tool/1. Its absence doesn't disable polling.
                     try {
-                        val devices = activeTransport.listDeviceCapabilities().sortedByPresence()
+                        val listResult = activeTransport.listDeviceCapabilitiesWithPeerDirect()
+                        val devices = listResult.devices.sortedByPresence()
+                        onFullCapabilitiesSynced(activeTransport, listResult)
                         updateState(expectedGen) { it.copy(pairedDevices = devices) }
                     } catch (error: MacGatewayException) {
                         if (error is MacGatewayException.Unauthorized) throw error
@@ -332,10 +347,14 @@ class CloudDeviceToolLoop(
         expectedGen: Long,
         call: DeviceCallPollItem,
     ) {
-        val result = executor.execute(
-            item = call,
-            relayUploader = { request -> activeTransport.createRelayItem(request) },
-        )
+        val result = if (inboundCallHandler != null) {
+            inboundCallHandler.invoke(activeTransport, call)
+        } else {
+            executor.execute(
+                item = call,
+                relayUploader = { request -> activeTransport.createRelayItem(request) },
+            )
+        }
         updateState(expectedGen) { it.copy(handledCallsCount = it.handledCallsCount + 1) }
         submitCallResult(activeTransport, expectedGen, call, result)
     }

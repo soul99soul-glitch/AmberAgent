@@ -42,6 +42,9 @@ import app.amber.feature.macgateway.MacGatewayRepository
 import app.amber.feature.macgateway.MacGatewayWireJson
 import app.amber.feature.macgateway.OrchestrationFinalResult
 import app.amber.feature.macgateway.OrchestrationStepItem
+import app.amber.feature.macgateway.PeerDirectFileRouteResult
+import app.amber.feature.macgateway.PeerDirectRoutedCallResult
+import app.amber.feature.macgateway.PeerDirectWire
 import app.amber.feature.macgateway.RelayContract
 import app.amber.feature.macgateway.RelayItemCreateRequest
 import app.amber.feature.macgateway.RelayItemDetail
@@ -309,6 +312,26 @@ interface CrossDeviceToolGateway {
     suspend fun lanFetchScreenFrame(ticket: LanTicketResponse, maxEdgePx: Int): ByteArray? = null
     suspend fun continuityEnrichment(pendingTask: String? = null, conversationId: String? = null): ContinuityEnrichment = ContinuityEnrichment()
 
+    suspend fun routeDeviceCall(
+        targetDeviceId: String,
+        request: DeviceCallCreateRequest,
+    ): PeerDirectRoutedCallResult {
+        val resp = createDeviceCall(targetDeviceId, request)
+        return PeerDirectRoutedCallResult(
+            invocationId = resp.callId.ifBlank { PeerDirectWire.generateUuidV4() },
+            response = resp,
+            viaDirect = false,
+        )
+    }
+
+    suspend fun routeFileTransfer(
+        targetDeviceId: String,
+        filename: String,
+        mimeType: String,
+        sizeBytes: Long,
+        streamProvider: () -> java.io.InputStream,
+    ): PeerDirectFileRouteResult = PeerDirectFileRouteResult.FallbackToCloudAllowed("direct_unavailable")
+
     data class DelegateOutcome(
         val status: String,
         val targetLabel: String,
@@ -336,7 +359,29 @@ internal class MacGatewayCrossDeviceToolGateway(
         }
 
     override fun cachedOnlineDevices(): List<DeviceCapabilitiesSnapshot> =
-        cloudSlot().deviceToolLoopState.value.pairedDevices.filter { it.live }
+        cloudSlot().projectPairedDevices().filter { it.isDirectlyOrCloudReachable }
+
+    override suspend fun routeDeviceCall(
+        targetDeviceId: String,
+        request: DeviceCallCreateRequest,
+    ): PeerDirectRoutedCallResult {
+        val slot = cloudSlot()
+        return slot.routeDeviceCall(targetDeviceId, request, expectedGeneration = slot.connectionGeneration.value)
+    }
+
+    override suspend fun routeFileTransfer(
+        targetDeviceId: String,
+        filename: String,
+        mimeType: String,
+        sizeBytes: Long,
+        streamProvider: () -> java.io.InputStream,
+    ): PeerDirectFileRouteResult = cloudSlot().routeFileTransfer(
+        targetDeviceId = targetDeviceId,
+        filename = filename,
+        mimeType = mimeType,
+        sizeBytes = sizeBytes,
+        streamProvider = streamProvider,
+    )
 
     override suspend fun requestLanTicket(
         targetDeviceId: String,
@@ -353,19 +398,23 @@ internal class MacGatewayCrossDeviceToolGateway(
         lanClient.fetchScreenFrame(ticket, maxEdgePx)
 
     override suspend fun listDevicesForSend(): List<DeviceCapabilitiesSnapshot> {
-        val slot = cloudSlot().takeIf { it.state.value.connection != null } ?: return emptyList()
-        return slot.listPairedDeviceCapabilities(slot.connectionGeneration.value)
+        val slot = cloudSlot()
+        if (slot.state.value.connection == null) return slot.projectPairedDevices(emptyList())
+        return runCatching {
+            slot.listPairedDeviceCapabilities(slot.connectionGeneration.value)
+        }.getOrElse { slot.projectPairedDevices() }
     }
 
     override suspend fun listDevices(): List<DeviceCapabilitiesSnapshot> {
-        val slot = cloudSlot().takeIf { it.state.value.connection != null } ?: return emptyList()
+        val slot = cloudSlot()
+        if (slot.state.value.connection == null) return slot.projectPairedDevices(emptyList())
         val generation = slot.connectionGeneration.value
         val capDevices = try {
             slot.listPairedDeviceCapabilities(generation)
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (_: Exception) {
-            slot.deviceToolLoopState.value.pairedDevices
+            slot.projectPairedDevices()
         }
         val presenceById = try {
             repository.slot(GatewayEndpointRole.CLOUD)
@@ -379,16 +428,18 @@ internal class MacGatewayCrossDeviceToolGateway(
         } catch (_: Exception) {
             emptyMap()
         }
-        return capDevices.map { dev ->
-            val presence = presenceById[dev.deviceId]
-            if (presence != null) {
-                dev.copy(
-                    updatedAtMs = maxOf(dev.updatedAtMs, presence.lastActiveAtMs ?: 0L),
-                )
-            } else {
-                dev
-            }
-        }
+        return slot.projectPairedDevices(
+            capDevices.map { dev ->
+                val presence = presenceById[dev.deviceId]
+                if (presence != null) {
+                    dev.copy(
+                        updatedAtMs = maxOf(dev.updatedAtMs, presence.lastActiveAtMs ?: 0L),
+                    )
+                } else {
+                    dev
+                }
+            },
+        )
     }
 
     override suspend fun createDeviceCall(
@@ -667,7 +718,8 @@ class CrossDeviceTools(
                                 put("deviceId", d.deviceId)
                                 put("name", d.deviceName.ifBlank { CrossDeviceWave2Contract.formatPlatformLabel(d.platform) })
                                 put("platform", d.platform.ifBlank { "unknown" })
-                                put("online", d.live)
+                                put("online", d.isDirectlyOrCloudReachable)
+                                if (d.peerDirectConnected) put("direct", true)
                                 put("lastActiveAt", d.updatedAtMs)
                                 put("capabilities", buildJsonArray { d.tools.filterNot { it == "mac_run_task" }.forEach(::add) })
                                 if (d.toolSpecs.isNotEmpty()) {
@@ -791,8 +843,9 @@ class CrossDeviceTools(
                 }
                 showStep(CrossDeviceUnifiedContract.ORCH_STEP_RUNNING)
 
+                var routedDirectScreenshot: File? = null
                 val response = try {
-                    val created = gateway.createDeviceCall(
+                    val routed = gateway.routeDeviceCall(
                         targetDeviceId = deviceId,
                         request = DeviceCallCreateRequest(
                             tool = tool,
@@ -801,7 +854,12 @@ class CrossDeviceTools(
                             conversationId = conversationId?.toString(),
                         ),
                     )
-                    if (orchestrationId == null || created.callId.isBlank() ||
+                    routedDirectScreenshot = routed.directScreenshotFile
+                    val created = routed.response
+                    // Contract §5.1: NEVER send a direct invocationId into legacy Cloud GET /v2/devices/calls/{callId}.
+                    if (routed.viaDirect) {
+                        created
+                    } else if (orchestrationId == null || created.callId.isBlank() ||
                         created.status != CrossDeviceUnifiedContract.CALL_STATUS_PENDING
                     ) {
                         awaitDeviceCall(created)
@@ -859,6 +917,7 @@ class CrossDeviceTools(
                     orchestrationId = orchestrationId,
                     stepTitle = stepTitle,
                     conversationId = conversationId,
+                    directScreenshotFile = routedDirectScreenshot,
                 )
 
                 val json = buildJsonObject {
@@ -898,6 +957,7 @@ class CrossDeviceTools(
         orchestrationId: String?,
         stepTitle: String?,
         conversationId: Uuid?,
+        directScreenshotFile: File? = null,
     ): UIMessagePart.Image? {
         if (resultObj == null) return null
         val nestedShot = resultObj["screenshot"] as? JsonObject
@@ -912,10 +972,18 @@ class CrossDeviceTools(
         val relayId = (shotObj["relayId"] as? JsonPrimitive)?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
         val inlineBase64 = ((shotObj["dataBase64"] ?: shotObj["thumbnailBase64"]) as? JsonPrimitive)
             ?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
-        if (relayId == null && inlineBase64 == null) return null
+        val hasDirectFile = directScreenshotFile != null && directScreenshotFile.isFile
+        if (!hasDirectFile && relayId == null && inlineBase64 == null) return null
 
         return try {
-            val (bytes, mimeType, filename) = if (relayId != null) {
+            val (bytes, mimeType, filename) = if (hasDirectFile) {
+                val file = requireNotNull(directScreenshotFile)
+                Triple(
+                    withContext(Dispatchers.IO) { file.readBytes() },
+                    "image/jpeg",
+                    file.name.takeIf { it.isNotBlank() } ?: "virtual-screen.jpg",
+                )
+            } else if (relayId != null) {
                 val detail = gateway.getRelayItem(relayId)
                 val b64 = detail.dataBase64?.takeIf { it.isNotBlank() } ?: return null
                 val resolvedMime = detail.mimeType.ifBlank { "image/jpeg" }
@@ -1428,9 +1496,64 @@ class CrossDeviceTools(
         deviceId: String,
         conversationId: Uuid?,
     ): List<UIMessagePart> {
+        val targetDevice = gateway.cachedOnlineDevices().firstOrNull { it.deviceId == deviceId }
+        // Contract §1 & §5.1: Try Peer Direct screen.snapshot BEFORE Cloud or legacy LAN ticket.
+        if (targetDevice?.peerDirectConnected == true) {
+            val directRouted = runCatching {
+                gateway.routeDeviceCall(
+                    targetDeviceId = deviceId,
+                    request = DeviceCallCreateRequest(
+                        tool = DeviceToolContract.TOOL_SCREEN_SNAPSHOT,
+                        arguments = buildJsonObject {
+                            put("maxEdgePx", 1280)
+                            put("uploadToRelay", false)
+                        },
+                        waitSeconds = 20,
+                        conversationId = conversationId?.toString(),
+                    ),
+                )
+            }.getOrNull()
+            if (directRouted != null && directRouted.viaDirect) {
+                val resp = directRouted.response
+                val resObj = resp.result as? JsonObject
+                if (resp.status == CrossDeviceUnifiedContract.CALL_STATUS_COMPLETED) {
+                    val directBytes = directRouted.directScreenshotFile?.takeIf { it.isFile }?.let { f ->
+                        withContext(Dispatchers.IO) { f.readBytes() }
+                    } ?: (resObj?.get("dataBase64") as? JsonPrimitive)?.contentOrNull?.let {
+                        RelayContract.decodeBase64Capped(it)
+                    }
+                    if (directBytes != null && directBytes.isNotEmpty()) {
+                        val savedFile = saveBytesToChatMedia(directBytes, "remote-screen.jpg", "image/jpeg", conversationId)
+                        val imageRef = Uri.fromFile(savedFile).toString()
+                        val summaryJson = buildJsonObject {
+                            put("status", "ok")
+                            put("deviceId", deviceId)
+                            put("imageRef", imageRef)
+                            put("via", "direct")
+                            (resObj?.get("width") as? JsonPrimitive)?.intOrNull?.let { put("width", it) }
+                            (resObj?.get("height") as? JsonPrimitive)?.intOrNull?.let { put("height", it) }
+                        }
+                        return listOf(
+                            UIMessagePart.Image(url = imageRef),
+                            UIMessagePart.Text(summaryJson.toString()),
+                        )
+                    }
+                } else if (resp.error != null) {
+                    // Explicit denial/lock/error on direct channel terminates without bypassing via Cloud.
+                    return listOf(
+                        UIMessagePart.Text(
+                            buildJsonObject {
+                                put("status", "failed")
+                                put("code", resp.error.code)
+                                put("message", resp.error.message.ifBlank { "获取屏幕画面失败" })
+                            }.toString(),
+                        ),
+                    )
+                }
+            }
+        }
         // Phase 2 §3.3: prefer direct LAN screen frame (1.5s connect timeout) when advertised;
         // silently fall back to cloud `/v2/devices/screen-peek` on any failure.
-        val targetDevice = gateway.cachedOnlineDevices().firstOrNull { it.deviceId == deviceId }
         val lanBytes = if (targetDevice?.lanAccel?.isUsable() == true) {
             runCatching {
                 val ticket = gateway.requestLanTicket(
@@ -1564,6 +1687,74 @@ class CrossDeviceTools(
                 val resolved = mediaResolver.resolve(resolvedPath, conversationId?.toString())
                 val fileSize = resolved.sizeBytes ?: 0L
                 val targetDevice = gateway.cachedOnlineDevices().firstOrNull { it.deviceId == deviceId }
+
+                // Contract §1, §4.4, §5.1: Try Peer Direct streaming transfer BEFORE requiring Cloud,
+                // filtering live, reading whole file into memory, or rejecting > 8 MiB!
+                if (fileSize in 1L..app.amber.feature.macgateway.PeerDirectWire.MAX_TRANSFER_SIZE_BYTES) {
+                    val directStageFile = resolved.localFile?.takeIf { it.isFile }
+                        ?: resolveToReadableFile(resolved, fileSize)
+                    val directOutcome = try {
+                        gateway.routeFileTransfer(
+                            targetDeviceId = deviceId,
+                            filename = resolved.displayName,
+                            mimeType = resolved.mimeType,
+                            sizeBytes = directStageFile.length(),
+                            streamProvider = { java.io.FileInputStream(directStageFile) },
+                        )
+                    } finally {
+                        if (directStageFile.name.startsWith("lan-stage-")) runCatching { directStageFile.delete() }
+                    }
+                    when (directOutcome) {
+                        is PeerDirectFileRouteResult.DeliveredDirect -> {
+                            val directCard = UIMessagePart.CrossDeviceCard(
+                                kind = CrossDeviceUnifiedContract.CARD_KIND_FILE,
+                                cardId = "file:direct:${directOutcome.transferId}",
+                                sourceDeviceId = gateway.localDeviceId(),
+                                sourceDeviceName = gateway.localDeviceName(),
+                                title = resolved.displayName,
+                                status = CrossDeviceUnifiedContract.CARD_STATUS_DONE,
+                                createdAt = nowMs(),
+                                payload = buildJsonObject {
+                                    put("name", resolved.displayName)
+                                    put("mimeType", resolved.mimeType)
+                                    put("sizeBytes", directOutcome.sizeBytes)
+                                    put("localPath", resolvedPath)
+                                    put("targetDeviceId", deviceId)
+                                },
+                            )
+                            return@trackTool listOf(
+                                directCard,
+                                UIMessagePart.Text(
+                                    buildJsonObject {
+                                        put("via", "direct")
+                                        put("transferId", directOutcome.transferId)
+                                        put("name", resolved.displayName)
+                                        put("sizeBytes", directOutcome.sizeBytes)
+                                    }.toString(),
+                                ),
+                            )
+                        }
+                        is PeerDirectFileRouteResult.CommitUnconfirmed -> {
+                            // Contract §4.4: NEVER fallback to Cloud relay after transfer.commit was sent!
+                            return@trackTool listOf(
+                                UIMessagePart.Text(
+                                    buildJsonObject {
+                                        put("status", "unconfirmed")
+                                        put("transferId", directOutcome.transferId)
+                                        put("message", "暂时无法确认对方是否已收到文件，请连接同一网络后核对")
+                                    }.toString(),
+                                ),
+                            )
+                        }
+                        is PeerDirectFileRouteResult.FailedTerminal -> {
+                            error(directOutcome.message)
+                        }
+                        is PeerDirectFileRouteResult.FallbackToCloudAllowed -> {
+                            // Confirmed before commit -> allowed to fallback to legacy LAN ticket or <= 8 MiB Cloud relay.
+                        }
+                    }
+                }
+
                 // Phase 2 §3.3: prefer direct LAN streaming upload when available (mandatory for > 8 MiB).
                 val canTryLan = targetDevice?.lanAccel?.isUsable() == true
                 if (canTryLan && fileSize > RelayContract.MAX_DECODED_BYTES) {
@@ -1611,10 +1802,10 @@ class CrossDeviceTools(
                     } finally {
                         if (tempFile.name.startsWith("lan-stage-")) runCatching { tempFile.delete() }
                     }
-                    error(LanAccelClient.LARGE_FILE_LAN_REQUIRED_MESSAGE)
+                    error("请连接同一网络后重试")
                 }
                 if (fileSize > RelayContract.MAX_DECODED_BYTES) {
-                    error(LanAccelClient.LARGE_FILE_LAN_REQUIRED_MESSAGE)
+                    error("请连接同一网络后重试")
                 }
                 val rawBytes = resolved.readBytesCapped(RelayContract.MAX_DECODED_BYTES)
                 require(rawBytes.size <= RelayContract.MAX_DECODED_BYTES) {

@@ -235,17 +235,152 @@ class MacGatewayRepository(
     val deviceToolConsent: StateFlow<DeviceToolConsentState>
         get() = effectiveDeviceToolConsentStore.state
 
-    private val deviceToolLoop: CloudDeviceToolLoop? =
+    private val deviceToolExecutor: AndroidDeviceToolExecutor? =
         if (endpointRole == GatewayEndpointRole.CLOUD && deviceToolDelegate != null) {
+            AndroidDeviceToolExecutor(
+                consentProvider = { effectiveDeviceToolConsentStore.state.value },
+                delegate = deviceToolDelegate,
+                isForegroundProvider = { isForeground.value },
+                deviceNameProvider = { resolveLocalDeviceName() },
+                nowMs = nowMs,
+                peerDirectInfoProvider = { peerDirectRouter?.currentLocalPeerDirectInfo() },
+            )
+        } else {
+            null
+        }
+
+    @Volatile
+    private var peerDirectServiceActive: Boolean = false
+
+    private val peerDirectTrustStore: PeerDirectTrustStore? =
+        if (endpointRole == GatewayEndpointRole.CLOUD) {
+            val trustFile = runCatching {
+                java.io.File(context.noBackupFilesDir, "peer-direct-trust.json")
+            }.getOrNull()
+            PeerDirectTrustStore(storageFile = trustFile)
+        } else {
+            null
+        }
+
+    internal val peerDirectRouter: PeerDirectRouter? =
+        if (endpointRole == GatewayEndpointRole.CLOUD && peerDirectTrustStore != null) {
+            val baseDir = runCatching { context.noBackupFilesDir }.getOrNull()
+                ?: runCatching { context.filesDir }.getOrNull()
+                ?: java.io.File(System.getProperty("java.io.tmpdir", "/tmp"), "amber-peer-direct-fallback")
+            val identityProvider: PeerDirectIdentityProvider =
+                if (runCatching { java.security.KeyStore.getInstance("AndroidKeyStore") }.isSuccess &&
+                    runCatching { context.noBackupFilesDir }.getOrNull() != null
+                ) {
+                    AndroidPeerDirectIdentityProvider(context, nowMs)
+                } else {
+                    InMemoryPeerDirectIdentityProvider(nowMs)
+                }
+            val systemDelegate = deviceToolDelegate as? SystemAndroidDeviceToolDelegate
+            val bridgeProvider: () -> app.amber.feature.tools.VirtualScreenRemoteBridge? = {
+                systemDelegate?.virtualScreenBridgeOrNull()
+            }
+            val transferManager = PeerDirectTransferManager(
+                baseDir = baseDir,
+                nowMs = nowMs,
+                isFileReceiptAllowed = { true },
+                isScreenshotExpected = { peerId, invId ->
+                    peerDirectRouter?.isExpectingScreenshot(peerId, invId) == true
+                },
+                onTransferCommitted = { committed ->
+                    if (committed.kind == "file") {
+                        onPeerDirectFileReceived(committed)
+                    }
+                },
+            )
+            val invocationArbiter = PeerDirectInvocationArbiter(
+                storageFile = java.io.File(baseDir, "peer-direct-invocations.json"),
+                artifactCacheDir = java.io.File(baseDir, "peer-direct-exec-cache"),
+                consentProvider = { effectiveDeviceToolConsentStore.state.value },
+                nowMs = nowMs,
+                onRemoteRunAuthorized = { domainKey, requesterId, invocationId, runId ->
+                    bridgeProvider()?.authorizeRemoteRun(domainKey, requesterId, invocationId, runId)
+                },
+                remoteStopValidator = { domainKey, requesterId, runId ->
+                    val bridge = bridgeProvider()
+                    if (bridge == null) {
+                        "virtual_screen_bridge_unavailable"
+                    } else if (runId == null) {
+                        "run_id_required"
+                    } else if (bridge.currentParkedRemoteRunId != runId) {
+                        "not_remote_screen_run"
+                    } else if (!bridge.isRemoteRunOwnedByPeer(domainKey, requesterId, runId)) {
+                        "not_remote_screen_owner"
+                    } else {
+                        null
+                    }
+                },
+            )
+            val screenPublisher = PeerScreenPublisher(
+                scope = backgroundScope,
+                ownershipValidator = { domainKey, peerId, invocationId, runId ->
+                    bridgeProvider()?.isRemoteRunOwnedBy(domainKey, peerId, invocationId, runId) == true
+                },
+                allowedPackagesProvider = {
+                    runCatching {
+                        org.koin.core.context.GlobalContext.getOrNull()
+                            ?.getOrNull<app.amber.core.settings.prefs.SettingsAggregator>()
+                            ?.settingsFlow?.value?.agentRuntime?.screenAutomation?.allowedPackages.orEmpty()
+                    }.getOrDefault(emptyList())
+                },
+                consentProvider = { effectiveDeviceToolConsentStore.state.value },
+                isDeviceLockedProvider = {
+                    val kg = runCatching { context.getSystemService(android.app.KeyguardManager::class.java) }.getOrNull()
+                    kg?.isDeviceLocked == true || kg?.isKeyguardLocked == true
+                },
+            )
+            PeerDirectRouter(
+                scope = backgroundScope,
+                identityProvider = identityProvider,
+                trustStore = peerDirectTrustStore,
+                transferManager = transferManager,
+                invocationArbiter = invocationArbiter,
+                screenPublisher = screenPublisher,
+                consentProvider = { effectiveDeviceToolConsentStore.state.value },
+                localDeviceNameProvider = { resolveLocalDeviceName() },
+                virtualScreenCapableProvider = {
+                    app.amber.agent.BuildConfig.PHONE_USE_VIRTUAL_DISPLAY_ALLOWED &&
+                        effectiveDeviceToolConsentStore.state.value.isAllowed(DeviceToolContract.CONSENT_VIRTUAL_SCREEN)
+                },
+                localNetworkPermissionGrantedProvider = { PeerDirectRouter.hasLocalNetworkPermission(context) },
+                inboundToolExecutor = { item ->
+                    val exec = deviceToolExecutor
+                    if (exec != null) {
+                        exec.executeWithArtifact(item, relayUploader = null)
+                    } else {
+                        ExecutedToolWithArtifact(
+                            DeviceCallResultRequest(
+                                status = DeviceToolContract.STATUS_UNSUPPORTED,
+                                result = buildJsonObject { put("error", "executor_unavailable") },
+                                durationMs = 0L,
+                            ),
+                        )
+                    }
+                },
+                nowMs = nowMs,
+            )
+        } else {
+            null
+        }
+
+    private val peerDirectPlatformMonitor: AndroidPeerDirectPlatformMonitor? =
+        peerDirectRouter?.let { router ->
+            runCatching { AndroidPeerDirectPlatformMonitor(context, router) }.getOrNull()
+        }
+
+    private val emptyPeerDirectIds = MutableStateFlow<Set<String>>(emptySet())
+    val peerDirectConnectedPeerIds: StateFlow<Set<String>>
+        get() = peerDirectRouter?.connectedPeerIds ?: root?.peerDirectConnectedPeerIds ?: emptyPeerDirectIds
+
+    private val deviceToolLoop: CloudDeviceToolLoop? =
+        if (endpointRole == GatewayEndpointRole.CLOUD && deviceToolExecutor != null) {
             CloudDeviceToolLoop(
                 scope = backgroundScope,
-                executor = AndroidDeviceToolExecutor(
-                    consentProvider = { effectiveDeviceToolConsentStore.state.value },
-                    delegate = deviceToolDelegate,
-                    isForegroundProvider = { isForeground.value },
-                    deviceNameProvider = { resolveLocalDeviceName() },
-                    nowMs = nowMs,
-                ),
+                executor = deviceToolExecutor,
                 consentStore = effectiveDeviceToolConsentStore,
                 appVersion = appVersion,
                 onUnauthorized = { transport ->
@@ -255,6 +390,40 @@ class MacGatewayRepository(
                     }
                 },
                 nowMs = nowMs,
+                inboundCallHandler = { activeTransport, call ->
+                    val router = peerDirectRouter
+                    val conn = _state.value.connection
+                    if (router != null && conn != null) {
+                        router.executeCloudInboundCall(
+                            call = call,
+                            domain = PeerDirectDomainKey.fromConnection(conn),
+                            relayUploader = { req -> activeTransport.createRelayItem(req) },
+                        )
+                    } else {
+                        deviceToolExecutor.execute(
+                            item = call,
+                            relayUploader = { req -> activeTransport.createRelayItem(req) },
+                        )
+                    }
+                },
+                onFullCapabilitiesSynced = { activeTransport, listResult ->
+                    val sourceClient = (activeTransport as? MacGatewayClientDeviceToolTransport)?.client
+                    val conn = _state.value.connection
+                    if (listResult.peerDirectFullSync && sourceClient != null && client === sourceClient && conn != null) {
+                        peerDirectRouter?.applyVerifiedFullSync(
+                            domain = PeerDirectDomainKey.fromConnection(conn),
+                            generation = _connectionGeneration.value,
+                            snapshots = listResult.devices,
+                        )
+                    }
+                },
+                shouldPreserveRemoteVirtualScreen = {
+                    val router = peerDirectRouter
+                    router != null && (
+                        router.invocationArbiter.hasActiveVirtualScreenOperation() ||
+                            router.connectedPeerIds.value.isNotEmpty()
+                        )
+                },
             )
         } else {
             null
@@ -607,6 +776,17 @@ class MacGatewayRepository(
                 previousForeground = foreground
                 eventStreamCoordinator?.setForeground(foreground)
                 deviceEventsCoordinator?.setForeground(foreground)
+                if (endpointRole == GatewayEndpointRole.CLOUD) {
+                    peerDirectRouter?.setLifecycle(foreground, peerDirectServiceActive)
+                    if (foreground) {
+                        if (_state.value.connection != null) {
+                            peerDirectPlatformMonitor?.start()
+                            reconcilePeerDirectForegroundService(fromForeground = true)
+                        }
+                    } else if (!peerDirectServiceActive) {
+                        peerDirectPlatformMonitor?.stop()
+                    }
+                }
                 if (foreground) {
                     requestImmediatePoll(REASON_FOREGROUND)
                     deviceToolLoop?.onForeground()
@@ -732,6 +912,17 @@ class MacGatewayRepository(
                 cloudMemorySyncEnabled = memorySyncEnabled,
             )
             client?.let { activeClient ->
+                if (endpointRole == GatewayEndpointRole.CLOUD && activeConnection != null) {
+                    peerDirectRouter?.bindDomain(
+                        domain = PeerDirectDomainKey.fromConnection(activeConnection),
+                        generation = _connectionGeneration.value,
+                    )
+                    peerDirectRouter?.setLifecycle(isForeground.value, peerDirectServiceActive)
+                    if (isForeground.value) {
+                        peerDirectPlatformMonitor?.start()
+                        reconcilePeerDirectForegroundService(fromForeground = true)
+                    }
+                }
                 deviceToolLoop?.attach(MacGatewayClientDeviceToolTransport(activeClient))
                 eventStreamCoordinator?.attach(MacGatewayClientEventStreamTransport(activeClient), isForeground.value)
                 deviceEventsCoordinator?.attach(MacGatewayClientDeviceEventsTransport(activeClient), isForeground.value)
@@ -881,6 +1072,17 @@ class MacGatewayRepository(
                         cloudDialogueEnabled = enabled,
                         cloudMemorySyncEnabled = memorySyncEnabled,
                     )
+                }
+                if (endpointRole == GatewayEndpointRole.CLOUD) {
+                    peerDirectRouter?.bindDomain(
+                        domain = PeerDirectDomainKey.fromConnection(connection),
+                        generation = _connectionGeneration.value,
+                    )
+                    peerDirectRouter?.setLifecycle(isForeground.value, peerDirectServiceActive)
+                    if (isForeground.value) {
+                        peerDirectPlatformMonitor?.start()
+                        reconcilePeerDirectForegroundService(fromForeground = true)
+                    }
                 }
                 deviceToolLoop?.attach(MacGatewayClientDeviceToolTransport(pairedClient))
                 eventStreamCoordinator?.attach(MacGatewayClientEventStreamTransport(pairedClient), isForeground.value)
@@ -1054,6 +1256,8 @@ class MacGatewayRepository(
         return withContext(NonCancellable) {
             cloudRoot.effectiveDeviceToolConsentStore.update(transform).also {
                 cloudRoot.deviceToolLoop?.onConsentChanged()
+                cloudRoot.peerDirectRouter?.onConsentChanged()
+                cloudRoot.reconcilePeerDirectForegroundService(fromForeground = cloudRoot.isForeground.value)
             }
         }
     }
@@ -1061,13 +1265,202 @@ class MacGatewayRepository(
     suspend fun listPairedDeviceCapabilities(expectedGeneration: Long? = null): List<DeviceCapabilitiesSnapshot> {
         val activeClient = requireClient(expectedGeneration)
         return try {
-            val devices = activeClient.listDeviceCapabilities().sortedByPresence()
-            deviceToolLoop?.updatePairedDevices(activeClient, devices)
+            val listResult = activeClient.listDeviceCapabilitiesWithPeerDirect(peerDirectFull = true)
+            val conn = _state.value.connection
+            if (listResult.peerDirectFullSync && conn != null) {
+                peerDirectRouter?.applyVerifiedFullSync(
+                    domain = PeerDirectDomainKey.fromConnection(conn),
+                    generation = _connectionGeneration.value,
+                    snapshots = listResult.devices,
+                )
+            }
+            val devices = projectPairedDevices(listResult.devices)
+            deviceToolLoop?.updatePairedDevices(activeClient, listResult.devices.sortedByPresence())
             devices
         } catch (auth: MacGatewayException.Unauthorized) {
             forget(activeClient, auth)
             throw auth
         }
+    }
+
+    /**
+     * Unified paired-device projection merging Cloud snapshots with trusted / Peer Direct
+     * connected peers without fabricating Cloud `live = true` (Contract §1 & §6).
+     */
+    fun projectPairedDevices(
+        cloudSnapshots: List<DeviceCapabilitiesSnapshot> = deviceToolLoopState.value.pairedDevices,
+    ): List<DeviceCapabilitiesSnapshot> {
+        val router = peerDirectRouter ?: root?.peerDirectRouter ?: return cloudSnapshots.sortedByPresence()
+        return router.projectDevices(cloudSnapshots)
+    }
+
+    fun isPeerDirectConnected(deviceId: String): Boolean =
+        (peerDirectRouter ?: root?.peerDirectRouter)?.isPeerConnected(deviceId) == true
+
+    /**
+     * Routes a remote device tool call via Peer Direct first (1,200 ms budget + single Cloud
+     * redelivery with shared `invocationId` & `deadlineAt` per Contract §5.1).
+     */
+    suspend fun routeDeviceCall(
+        targetDeviceId: String,
+        request: DeviceCallCreateRequest,
+        expectedGeneration: Long? = null,
+    ): PeerDirectRoutedCallResult {
+        val cloudSlot = slot(GatewayEndpointRole.CLOUD)
+        val router = cloudSlot.peerDirectRouter
+        val activeClient = runCatching { cloudSlot.requireClient(expectedGeneration) }.getOrNull()
+        if (router == null) {
+            val resp = cloudSlot.createDeviceCall(targetDeviceId, request, expectedGeneration)
+            return PeerDirectRoutedCallResult(
+                invocationId = resp.callId.ifBlank { PeerDirectWire.generateUuidV4() },
+                response = resp,
+                viaDirect = false,
+            )
+        }
+        return router.routeDeviceCall(
+            targetDeviceId = targetDeviceId,
+            request = request,
+            cloudInitialCall = activeClient?.let { c ->
+                { req ->
+                    try {
+                        val r = c.createDeviceCall(targetDeviceId, req)
+                        cloudSlot._crossDeviceFeatures.update { it.copy(deviceCallsSupported = true) }
+                        r
+                    } catch (auth: MacGatewayException.Unauthorized) {
+                        cloudSlot.forget(c, auth)
+                        throw auth
+                    } catch (error: Exception) {
+                        if (cloudSlot.isEndpointNotFound(error)) {
+                            cloudSlot._crossDeviceFeatures.update { it.copy(deviceCallsSupported = false) }
+                        }
+                        throw error
+                    }
+                }
+            },
+            cloudRedeliveryCall = activeClient?.let { c ->
+                { redelivery ->
+                    try {
+                        c.redeliverDeviceCall(targetDeviceId, redelivery)
+                    } catch (auth: MacGatewayException.Unauthorized) {
+                        cloudSlot.forget(c, auth)
+                        throw auth
+                    }
+                }
+            },
+        )
+    }
+
+    /**
+     * Routes an outbound file transfer via Peer Direct BEFORE requiring Cloud or 8 MiB limits
+     * (Contract §1, §4.4, §5.1).
+     */
+    suspend fun routeFileTransfer(
+        targetDeviceId: String,
+        filename: String,
+        mimeType: String,
+        sizeBytes: Long,
+        streamProvider: () -> java.io.InputStream,
+        transferId: String = PeerDirectWire.generateUuidV4(),
+    ): PeerDirectFileRouteResult {
+        val router = (peerDirectRouter ?: root?.peerDirectRouter)
+            ?: return PeerDirectFileRouteResult.FallbackToCloudAllowed("router_unavailable")
+        return router.routeFileTransfer(
+            targetDeviceId = targetDeviceId,
+            filename = filename,
+            mimeType = mimeType,
+            sizeBytes = sizeBytes,
+            streamProvider = streamProvider,
+            transferId = transferId,
+        )
+    }
+
+    fun onLocalNetworkPermissionChanged() {
+        val cloudRoot = root ?: this
+        if (cloudRoot.endpointRole != GatewayEndpointRole.CLOUD) return
+        val granted = PeerDirectRouter.hasLocalNetworkPermission(context)
+        if (granted) {
+            if (cloudRoot._state.value.connection != null) {
+                cloudRoot.peerDirectPlatformMonitor?.start()
+                cloudRoot.reconcilePeerDirectForegroundService(fromForeground = cloudRoot.isForeground.value)
+                cloudRoot.peerDirectRouter?.triggerDialAttemptNow()
+            }
+        } else {
+            cloudRoot.peerDirectPlatformMonitor?.stop()
+            cloudRoot.stopPeerDirectService()
+            cloudRoot.backgroundScope.launch {
+                cloudRoot.peerDirectRouter?.setLifecycle(foreground = false, foregroundServiceActive = false)
+            }
+        }
+    }
+
+    fun stopPeerDirectServiceFromNotification() {
+        val cloudRoot = root ?: this
+        cloudRoot.peerDirectServiceActive = false
+        cloudRoot.peerDirectPlatformMonitor?.stop()
+        cloudRoot.backgroundScope.launch {
+            cloudRoot.peerDirectRouter?.setLifecycle(
+                foreground = cloudRoot.isForeground.value,
+                foregroundServiceActive = false,
+            )
+        }
+    }
+
+    internal fun reconcilePeerDirectForegroundService(fromForeground: Boolean) {
+        if (endpointRole != GatewayEndpointRole.CLOUD) return
+        val shouldRun = _state.value.connection != null &&
+            effectiveDeviceToolConsentStore.state.value.enabled &&
+            PeerDirectRouter.hasLocalNetworkPermission(context)
+        if (shouldRun && fromForeground) {
+            if (!peerDirectServiceActive) {
+                runCatching {
+                    PeerDirectService.startOrUpdate(context)
+                    peerDirectServiceActive = true
+                }
+            }
+            backgroundScope.launch {
+                peerDirectRouter?.setLifecycle(isForeground.value, peerDirectServiceActive)
+            }
+        } else if (!shouldRun && peerDirectServiceActive) {
+            stopPeerDirectService()
+        }
+    }
+
+    private fun stopPeerDirectService() {
+        peerDirectServiceActive = false
+        PeerDirectService.stop(context)
+        backgroundScope.launch {
+            peerDirectRouter?.setLifecycle(isForeground.value, false)
+        }
+    }
+
+    private fun onPeerDirectFileReceived(committed: PeerDirectTransferManager.CommittedInboundTransfer) {
+        val peerName = peerDirectRouter?.trustStore?.let { store ->
+            _state.value.connection?.let { conn ->
+                store.findByDeviceId(PeerDirectDomainKey.fromConnection(conn), committed.peerDeviceId)?.name
+            }
+        }?.ifBlank { null } ?: "直连设备"
+        val meta = RelayItemMeta(
+            id = "peer-direct:${committed.transferId}",
+            kind = if (committed.mimeType.startsWith("image/", ignoreCase = true)) {
+                RelayContract.KIND_IMAGE
+            } else {
+                RelayContract.KIND_FILE
+            },
+            sourceDeviceId = committed.peerDeviceId,
+            sourceDeviceName = peerName,
+            sourcePlatform = "",
+            targetDeviceId = _state.value.connection?.deviceId,
+            mimeType = committed.mimeType,
+            filename = committed.filename,
+            byteSize = committed.sizeBytes,
+            textPreview = committed.localFile.absolutePath,
+            createdAtMs = committed.committedAtMs,
+            expiresAtMs = committed.committedAtMs + 24L * 60L * 60L * 1_000L,
+        )
+        _slotRelayItems.update { list ->
+            if (list.any { it.id == meta.id }) list else (listOf(meta) + list).take(50)
+        }
+        rebuildAggregatedWave2Inboxes()
     }
 
     suspend fun renameDevice(
@@ -2148,6 +2541,10 @@ class MacGatewayRepository(
                     val updated = (current.filterNot { it.deviceId == snapshot.deviceId } + snapshot)
                         .sortedByPresence()
                     deviceToolLoop?.updatePairedDevices(sourceClient, updated)
+                    // Contract §1.2 & §2: SSE presence triggers a verified full-list refresh; never updates trust directly.
+                    backgroundScope.launch {
+                        runCatching { listPairedDeviceCapabilities(_connectionGeneration.value) }
+                    }
                 }
             }
 
@@ -3424,6 +3821,11 @@ class MacGatewayRepository(
         withContext(NonCancellable) {
             pairingMutex.withLock {
                 if (client !== expectedClient) return@withLock
+                if (endpointRole == GatewayEndpointRole.CLOUD) {
+                    peerDirectPlatformMonitor?.stop()
+                    stopPeerDirectService()
+                    peerDirectRouter?.unbindDomainAndClearTrust()
+                }
                 deviceToolLoop?.detach()
                 eventStreamCoordinator?.detach()
                 deviceEventsCoordinator?.detach()

@@ -72,6 +72,18 @@ data class DeviceCallCreateRequest(
     val conversationId: String? = null,
 )
 
+/**
+ * Contract §1.3 single-redelivery request shape for `POST /v2/devices/{targetDeviceId}/calls`.
+ * Deliberately omits top-level `tool` so older Cloud servers reject it cleanly instead of
+ * silently dropping `invocationId`.
+ */
+@Serializable
+data class DeviceCallRedeliveryRequest(
+    val invocationId: String,
+    val deadlineAt: Long,
+    val peerRequest: DeviceCallCreateRequest,
+)
+
 @Serializable
 data class DeviceCallError(
     val code: String = "error",

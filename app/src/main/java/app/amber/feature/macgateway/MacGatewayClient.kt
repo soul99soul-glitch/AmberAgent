@@ -890,25 +890,42 @@ class MacGatewayClient(
     }
 
     /** `GET /v2/devices/capabilities` — read paired device capability snapshots for UI/Agent awareness. */
-    suspend fun listDeviceCapabilities(): List<DeviceCapabilitiesSnapshot> {
-        val body = send(
+    suspend fun listDeviceCapabilities(): List<DeviceCapabilitiesSnapshot> =
+        listDeviceCapabilitiesWithPeerDirect(peerDirectFull = false).devices
+
+    /**
+     * `GET /v2/devices/capabilities?peerDirect=1` — reads full paired member set for Peer Direct v1
+     * trust synchronization and inspects the `X-Amber-Peer-Direct: 1` response marker (Contract §1.2).
+     */
+    suspend fun listDeviceCapabilitiesWithPeerDirect(
+        peerDirectFull: Boolean = true,
+    ): DeviceCapabilitiesListResult {
+        val query = if (peerDirectFull) mapOf("peerDirect" to "1") else emptyMap()
+        return sendWithHeaders(
             method = "GET",
             segments = listOf("v2", "devices", "capabilities"),
+            queryParameters = query,
             requireFixedPeer = true,
-        )
-        return runCatching {
-            val parsed = MacGatewayJson.parseToJsonElement(body)
-            val array = when (parsed) {
-                is JsonArray -> parsed
-                is JsonObject -> parsed["devices"]?.jsonArray
-                    ?: parsed["items"]?.jsonArray
-                    ?: throw MacGatewayException.InvalidResponse()
-                else -> throw MacGatewayException.InvalidResponse()
+        ) { payload ->
+            val devices = runCatching {
+                val parsed = MacGatewayJson.parseToJsonElement(payload.body)
+                val array = when (parsed) {
+                    is JsonArray -> parsed
+                    is JsonObject -> parsed["devices"]?.jsonArray
+                        ?: parsed["items"]?.jsonArray
+                        ?: throw MacGatewayException.InvalidResponse()
+                    else -> throw MacGatewayException.InvalidResponse()
+                }
+                MacGatewayJson.decodeFromJsonElement(ListSerializer(DeviceCapabilitiesSnapshot.serializer()), array)
+            }.getOrElse { error ->
+                if (error is MacGatewayException) throw error
+                throw MacGatewayException.InvalidResponse()
             }
-            MacGatewayJson.decodeFromJsonElement(ListSerializer(DeviceCapabilitiesSnapshot.serializer()), array)
-        }.getOrElse { error ->
-            if (error is MacGatewayException) throw error
-            throw MacGatewayException.InvalidResponse()
+            val headerVal = payload.headers[PeerDirectContract.HEADER_PEER_DIRECT]?.trim()
+            DeviceCapabilitiesListResult(
+                devices = devices,
+                peerDirectFullSync = peerDirectFull && headerVal == "1",
+            )
         }
     }
 
@@ -1301,6 +1318,34 @@ class MacGatewayClient(
             method = "POST",
             segments = listOf("v2", "devices", validTarget, "calls"),
             rawJsonBody = MacGatewayWireJson.encodeToString(DeviceCallCreateRequest.serializer(), sanitized),
+            requireFixedPeer = true,
+            singleAttempt = true,
+            longPoll = clampedWait > 0,
+        )
+        return decode(body)
+    }
+
+    /** `POST /v2/devices/{targetDeviceId}/calls` — single-attempt idempotent Peer Direct redelivery (Contract §1.3). */
+    suspend fun redeliverDeviceCall(
+        targetDeviceId: String,
+        request: DeviceCallRedeliveryRequest,
+    ): DeviceCallStatusResponse {
+        val validTarget = RelayContract.validateResourceId(targetDeviceId)
+        require(PeerDirectWire.isValidUuidV4(request.invocationId)) { "Invalid invocationId" }
+        val validTool = request.peerRequest.tool.trim()
+        require(validTool.isNotEmpty()) { "Device call tool must not be blank" }
+        val clampedWait = request.peerRequest.waitSeconds.coerceIn(0, CrossDeviceUnifiedContract.MAX_DEVICE_CALL_WAIT_SECONDS)
+        val sanitized = request.copy(
+            peerRequest = request.peerRequest.copy(
+                tool = validTool,
+                waitSeconds = clampedWait,
+                conversationId = request.peerRequest.conversationId?.trim()?.takeIf { it.isNotEmpty() },
+            ),
+        )
+        val body = send(
+            method = "POST",
+            segments = listOf("v2", "devices", validTarget, "calls"),
+            rawJsonBody = MacGatewayWireJson.encodeToString(DeviceCallRedeliveryRequest.serializer(), sanitized),
             requireFixedPeer = true,
             singleAttempt = true,
             longPoll = clampedWait > 0,

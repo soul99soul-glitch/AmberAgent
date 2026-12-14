@@ -148,6 +148,56 @@ class VirtualScreenRemoteBridge internal constructor(
     }
 
     private var parkedRemoteRunId: String? = null
+    private val remoteRunOwners = ConcurrentHashMap<String, app.amber.feature.macgateway.RemoteVirtualScreenOwnership>()
+
+    val currentParkedRemoteRunId: String?
+        get() = parkedRemoteRunId
+
+    fun authorizeRemoteRun(
+        domainKey: String,
+        peerDeviceId: String,
+        invocationId: String,
+        runId: String,
+    ) {
+        if (domainKey.isBlank() || peerDeviceId.isBlank() || invocationId.isBlank() || runId.isBlank()) return
+        remoteRunOwners.compute(runId) { _, existing ->
+            if (existing != null && existing.domainKey == domainKey && existing.peerDeviceId == peerDeviceId) {
+                existing.copy(invocationIds = existing.invocationIds + invocationId)
+            } else {
+                app.amber.feature.macgateway.RemoteVirtualScreenOwnership(
+                    domainKey = domainKey,
+                    peerDeviceId = peerDeviceId,
+                    runId = runId,
+                    invocationIds = setOf(invocationId),
+                )
+            }
+        }
+    }
+
+    fun isRemoteRunOwnedBy(
+        domainKey: String,
+        peerDeviceId: String,
+        invocationId: String,
+        runId: String,
+    ): Boolean {
+        val owner = remoteRunOwners[runId] ?: return false
+        return owner.domainKey == domainKey &&
+            owner.peerDeviceId == peerDeviceId &&
+            invocationId in owner.invocationIds
+    }
+
+    fun isRemoteRunOwnedByPeer(
+        domainKey: String,
+        peerDeviceId: String,
+        runId: String,
+    ): Boolean {
+        val owner = remoteRunOwners[runId] ?: return false
+        return owner.domainKey == domainKey && owner.peerDeviceId == peerDeviceId
+    }
+
+    fun clearRemoteRunOwnership(runId: String) {
+        remoteRunOwners.remove(runId)
+    }
 
     internal fun recordScreenshotSize(runId: String, width: Int, height: Int) {
         if (runId.isBlank() || width <= 0 || height <= 0) return
@@ -266,6 +316,7 @@ class VirtualScreenRemoteBridge internal constructor(
     suspend fun runVirtualScreenTask(
         args: JsonObject,
         timeoutMs: Long,
+        remoteOwner: Pair<String, String>? = null,
     ): VirtualScreenRemoteResult {
         val action = args.string("action")?.lowercase().orEmpty()
         if (action == "status") {
@@ -275,6 +326,13 @@ class VirtualScreenRemoteBridge internal constructor(
             val requested = args.string("runId") ?: args.string("run_id")
             val parked = parkedRemoteRunId
             if (requested != null && requested != parked) return failure("denied", "not_remote_screen_run")
+            if (remoteOwner != null) {
+                if (requested == null) return failure("denied", "run_id_required")
+                val owner = remoteRunOwners[requested]
+                if (owner != null && (owner.domainKey != remoteOwner.first || owner.peerDeviceId != remoteOwner.second)) {
+                    return failure("denied", "not_remote_screen_owner")
+                }
+            }
             val wasActive = parked != null && SharedScreenDisplays.get(parked) != null
             closeRemoteScreen()
             return VirtualScreenRemoteResult.JsonOutcome("ok", buildJsonObject { put("stopped", wasActive) })
@@ -625,6 +683,7 @@ class VirtualScreenRemoteBridge internal constructor(
     suspend fun closeRemoteScreen() {
         val id = parkedRemoteRunId ?: return
         parkedRemoteRunId = null
+        remoteRunOwners.remove(id)
         lastScreenshotSizes.remove(id)
         SharedScreenDisplays.finish(id, "remote_device_tool_finished")
     }

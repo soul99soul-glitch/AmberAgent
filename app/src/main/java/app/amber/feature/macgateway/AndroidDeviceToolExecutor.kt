@@ -97,12 +97,13 @@ interface AndroidDeviceToolDelegate {
         buildJsonObject { put("error", "device_wake_unavailable") },
     )
     suspend fun closeRemoteVirtualScreen() = Unit
-
 }
 
 data class DeviceToolExecutionOutcome(
     val status: String,
     val result: JsonElement,
+    val capturedScreenshotBytes: ByteArray? = null,
+    val capturedScreenshotFilename: String = "virtual-screen.jpg",
 )
 
 /**
@@ -116,6 +117,7 @@ class AndroidDeviceToolExecutor(
     private val isForegroundProvider: () -> Boolean = { true },
     private val deviceNameProvider: () -> String? = { null },
     private val nowMs: () -> Long = { System.currentTimeMillis() },
+    private val peerDirectInfoProvider: () -> PeerDirectInfo? = { null },
 ) {
     fun buildCapabilitiesRequest(appVersion: String): DeviceCapabilitiesRequest {
         val consent = consentProvider()
@@ -128,22 +130,33 @@ class AndroidDeviceToolExecutor(
             tools = announced,
             consent = consent.toConsentMap(),
             toolSpecs = buildToolSpecsFor(announced).takeIf { it.isNotEmpty() },
+            peerDirect = peerDirectInfoProvider()?.takeIf { it.isValidV1() },
         )
     }
 
     suspend fun execute(
         item: DeviceCallPollItem,
         relayUploader: (suspend (RelayItemCreateRequest) -> RelayItemMeta)? = null,
-    ): DeviceCallResultRequest {
+    ): DeviceCallResultRequest = executeWithArtifact(item, relayUploader).result
+
+    /**
+     * Executes [item] and retains the raw JPEG screenshot bytes and `runId` alongside the bounded
+     * JSON result so Peer Direct (binary `transfer.init`) and Cloud (targeted relay) share the
+     * exact same captured frame without re-running the tool (Contract §4.2 & §5.2).
+     */
+    suspend fun executeWithArtifact(
+        item: DeviceCallPollItem,
+        relayUploader: (suspend (RelayItemCreateRequest) -> RelayItemMeta)? = null,
+    ): ExecutedToolWithArtifact {
         currentCoroutineContext().ensureActive()
         val startedAt = nowMs()
         val tool = item.tool.trim()
         val consentKey = DeviceToolContract.consentKeyForTool(tool)
-            ?: return failure(DeviceToolContract.STATUS_UNSUPPORTED, "unsupported_tool", startedAt)
-        if (!consentProvider().isAllowed(consentKey)) return denied(startedAt)
+            ?: return ExecutedToolWithArtifact(failure(DeviceToolContract.STATUS_UNSUPPORTED, "unsupported_tool", startedAt))
+        if (!consentProvider().isAllowed(consentKey)) return ExecutedToolWithArtifact(denied(startedAt))
 
         val remaining = if (item.deadlineAt > 0L) item.deadlineAt - startedAt else 30_000L
-        if (remaining <= 0L) return failure(DeviceToolContract.STATUS_ERROR, "call_expired", startedAt)
+        if (remaining <= 0L) return ExecutedToolWithArtifact(failure(DeviceToolContract.STATUS_ERROR, "call_expired", startedAt))
         val budget = (remaining - minOf(remaining / 4, 1_500L)).coerceAtMost(45_000L)
         val authorizedUploader: (suspend (RelayItemCreateRequest) -> RelayItemMeta)? = relayUploader?.let { upload ->
             { request ->
@@ -295,7 +308,17 @@ class AndroidDeviceToolExecutor(
         } catch (_: Exception) {
             errorOutcome("tool_execution_failed")
         }
-        return recheckConsent(item, finalizeResult(outcome.status, outcome.result, startedAt))
+        val finalized = recheckConsent(item, finalizeResult(outcome.status, outcome.result, startedAt))
+        val resultObj = finalized.result as? JsonObject
+        val runId = (resultObj?.get("runId") as? JsonPrimitive)?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+            ?: ((resultObj?.get("screenshot") as? JsonObject)?.get("runId") as? JsonPrimitive)?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+        val allowed = finalized.status == DeviceToolContract.STATUS_OK
+        return ExecutedToolWithArtifact(
+            result = finalized,
+            screenshotBytes = if (allowed) outcome.capturedScreenshotBytes else null,
+            screenshotFilename = outcome.capturedScreenshotFilename,
+            runId = runId,
+        )
     }
 
     private suspend fun enrichLatestMedia(
@@ -639,8 +662,10 @@ class SystemAndroidDeviceToolDelegate(
 ) : AndroidDeviceToolDelegate {
     private var remoteBridge: VirtualScreenRemoteBridge? = null
 
-    private fun virtualScreenBridge(): VirtualScreenRemoteBridge? =
+    internal fun virtualScreenBridgeOrNull(): VirtualScreenRemoteBridge? =
         remoteBridge ?: virtualScreenBridgeProvider()?.also { remoteBridge = it }
+
+    private fun virtualScreenBridge(): VirtualScreenRemoteBridge? = virtualScreenBridgeOrNull()
 
     override suspend fun readDeviceStatus(isForeground: Boolean): JsonObject = withContext(Dispatchers.IO) {
         val batteryIntent = runCatching {
@@ -1048,7 +1073,12 @@ class SystemAndroidDeviceToolDelegate(
                 } else {
                     outcome.payload
                 }
-                DeviceToolExecutionOutcome(outcome.status, merged)
+                DeviceToolExecutionOutcome(
+                    status = outcome.status,
+                    result = merged,
+                    capturedScreenshotBytes = outcome.screenshot?.jpegBytes,
+                    capturedScreenshotFilename = outcome.screenshot?.filename ?: "virtual-screen.jpg",
+                )
             }
         }
     }
@@ -1229,7 +1259,12 @@ class SystemAndroidDeviceToolDelegate(
         } else {
             DeviceToolContract.STATUS_ERROR
         }
-        return DeviceToolExecutionOutcome(status, payload)
+        return DeviceToolExecutionOutcome(
+            status = status,
+            result = payload,
+            capturedScreenshotBytes = data.jpegBytes,
+            capturedScreenshotFilename = data.filename,
+        )
     }
 
     private suspend fun packageScreenshotPayload(

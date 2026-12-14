@@ -98,9 +98,14 @@ import app.amber.feature.macgateway.LanAccelScope
 import app.amber.feature.macgateway.LanTicketRequest
 import app.amber.feature.macgateway.MacGatewayException
 import app.amber.feature.macgateway.MacGatewayRepository
+import app.amber.feature.macgateway.PeerDirectFileRouteResult
+import app.amber.feature.macgateway.PeerDirectRouter
+import app.amber.feature.macgateway.PeerDirectWire
 import app.amber.feature.macgateway.RelayContract
 import app.amber.feature.macgateway.RelayItemCreateRequest
 import app.amber.feature.macgateway.sortedByPresence
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 import app.amber.feature.ui.components.ai.VirtualDisplayOperationPreviewThumbnail
 import app.amber.feature.ui.components.ai.formatDockedVirtualDisplayAppLabel
 import app.amber.feature.ui.components.ui.Switch
@@ -480,8 +485,25 @@ internal fun OnlineDevicesListCard(
     val workspace = workspaceColors()
     val tokens = LocalAmberTokens.current
     val loopState by repository.deviceToolLoopState.collectAsStateWithLifecycle()
+    val peerDirectIds by repository.peerDirectConnectedPeerIds.collectAsStateWithLifecycle()
     var devices by remember(connection?.gatewayId, state.generation) {
-        mutableStateOf(loopState.pairedDevices)
+        mutableStateOf(repository.projectPairedDevices(loopState.pairedDevices))
+    }
+    var localNetworkPermissionRequested by rememberSaveable { mutableStateOf(false) }
+    val localNetworkPermissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission(),
+    ) { _ ->
+        repository.onLocalNetworkPermissionChanged()
+    }
+    LaunchedEffect(connection?.gatewayId) {
+        if (connection != null &&
+            Build.VERSION.SDK_INT >= 37 &&
+            !PeerDirectRouter.hasLocalNetworkPermission(context) &&
+            !localNetworkPermissionRequested
+        ) {
+            localNetworkPermissionRequested = true
+            localNetworkPermissionLauncher.launch("android.permission.ACCESS_LOCAL_NETWORK")
+        }
     }
     var expandedDeviceId by remember(connection?.gatewayId) { mutableStateOf<String?>(null) }
     var busyDeviceId by remember { mutableStateOf<String?>(null) }
@@ -530,8 +552,8 @@ internal fun OnlineDevicesListCard(
         }
     }
 
-    LaunchedEffect(loopState.pairedDevices) {
-        devices = loopState.pairedDevices
+    LaunchedEffect(loopState.pairedDevices, peerDirectIds) {
+        devices = repository.projectPairedDevices(loopState.pairedDevices)
     }
     LaunchedEffect(connection?.gatewayId, state.generation, state.reachable) {
         if (connection == null || state.reachable == false) return@LaunchedEffect
@@ -583,6 +605,43 @@ internal fun OnlineDevicesListCard(
                 val fileSize = media.sizeBytes ?: 0L
                 val targetLabel = target.deviceName.ifBlank { "目标设备" }
 
+                // Contract §1, §4.4, §5.1: Try Peer Direct streaming transfer BEFORE Cloud or 8 MiB limits.
+                if (fileSize in 1L..PeerDirectWire.MAX_TRANSFER_SIZE_BYTES) {
+                    val directStageFile = withContext(Dispatchers.IO) {
+                        media.localFile?.takeIf { it.isFile } ?: java.io.File.createTempFile("direct-send-", ".bin", context.cacheDir).also { tmp ->
+                            java.io.FileOutputStream(tmp).use { out ->
+                                media.copyTo(out, PeerDirectWire.MAX_TRANSFER_SIZE_BYTES)
+                            }
+                        }
+                    }
+                    val directOutcome = try {
+                        repository.routeFileTransfer(
+                            targetDeviceId = target.deviceId,
+                            filename = fileName,
+                            mimeType = mimeType,
+                            sizeBytes = directStageFile.length(),
+                            streamProvider = { java.io.FileInputStream(directStageFile) },
+                        )
+                    } finally {
+                        if (directStageFile.name.startsWith("direct-send-")) runCatching { directStageFile.delete() }
+                    }
+                    when (directOutcome) {
+                        is PeerDirectFileRouteResult.DeliveredDirect -> {
+                            onNotice("已通过直连将「$fileName」发往 $targetLabel", false, null)
+                            return@launch
+                        }
+                        is PeerDirectFileRouteResult.CommitUnconfirmed -> {
+                            onNotice("暂时无法确认对方是否已收到文件，请连接同一网络后核对", true, null)
+                            return@launch
+                        }
+                        is PeerDirectFileRouteResult.FailedTerminal -> {
+                            onNotice(directOutcome.message, true) { sendFile(target, uri) }
+                            return@launch
+                        }
+                        is PeerDirectFileRouteResult.FallbackToCloudAllowed -> Unit
+                    }
+                }
+
                 // Phase 2 §3.3: stream > 8 MiB files directly over LAN when advertised (1.5s connect timeout).
                 if (fileSize > RelayContract.MAX_DECODED_BYTES) {
                     if (target.lanAccel?.isUsable() == true) {
@@ -613,7 +672,7 @@ internal fun OnlineDevicesListCard(
                             return@launch
                         }
                     }
-                    onNotice(LanAccelClient.LARGE_FILE_LAN_REQUIRED_MESSAGE, true) { sendFile(target, uri) }
+                    onNotice("请连接同一网络后重试", true) { sendFile(target, uri) }
                     return@launch
                 }
 
@@ -673,15 +732,19 @@ internal fun OnlineDevicesListCard(
                 val isExpanded = expandedDeviceId == device.deviceId
                 val busy = busyDeviceId == device.deviceId
                 val presence = device.presenceState
-                val statusDotColor = when (presence) {
-                    DevicePresenceState.ONLINE -> workspace.green
-                    DevicePresenceState.STANDBY_PUSH_REACHABLE -> workspace.amber
-                    DevicePresenceState.OFFLINE -> workspace.faint
+                val isDirect = device.peerDirectConnected
+                val statusLabel = device.displayPresenceLabel
+                val statusDotColor = when {
+                    isDirect -> workspace.green
+                    presence == DevicePresenceState.ONLINE -> workspace.green
+                    presence == DevicePresenceState.STANDBY_PUSH_REACHABLE -> workspace.amber
+                    else -> workspace.faint
                 }
-                val statusTextColor = when (presence) {
-                    DevicePresenceState.ONLINE -> workspace.green
-                    DevicePresenceState.STANDBY_PUSH_REACHABLE -> workspace.amber
-                    DevicePresenceState.OFFLINE -> workspace.muted
+                val statusTextColor = when {
+                    isDirect -> workspace.green
+                    presence == DevicePresenceState.ONLINE -> workspace.green
+                    presence == DevicePresenceState.STANDBY_PUSH_REACHABLE -> workspace.amber
+                    else -> workspace.muted
                 }
                 val displayName = device.deviceName.ifBlank {
                     CrossDeviceWave2Contract.formatPlatformLabel(device.platform)
@@ -725,22 +788,22 @@ internal fun OnlineDevicesListCard(
                         Surface(
                             modifier = Modifier.size(34.dp),
                             shape = RoundedCornerShape(9.dp),
-                            color = when (presence) {
-                                DevicePresenceState.ONLINE ->
+                            color = when {
+                                isDirect || presence == DevicePresenceState.ONLINE ->
                                     tokens.accent.copy(alpha = if (tokens.isDark) 0.18f else 0.10f)
-                                DevicePresenceState.STANDBY_PUSH_REACHABLE ->
+                                presence == DevicePresenceState.STANDBY_PUSH_REACHABLE ->
                                     workspace.amber.copy(alpha = if (tokens.isDark) 0.18f else 0.12f)
-                                DevicePresenceState.OFFLINE -> workspace.row
+                                else -> workspace.row
                             },
                         ) {
                             Box(contentAlignment = Alignment.Center) {
                                 Icon(
                                     imageVector = platformIcon,
                                     contentDescription = null,
-                                    tint = when (presence) {
-                                        DevicePresenceState.ONLINE -> tokens.accent
-                                        DevicePresenceState.STANDBY_PUSH_REACHABLE -> workspace.amber
-                                        DevicePresenceState.OFFLINE -> workspace.muted
+                                    tint = when {
+                                        isDirect || presence == DevicePresenceState.ONLINE -> tokens.accent
+                                        presence == DevicePresenceState.STANDBY_PUSH_REACHABLE -> workspace.amber
+                                        else -> workspace.muted
                                     },
                                     modifier = Modifier.size(17.dp),
                                 )
@@ -768,7 +831,7 @@ internal fun OnlineDevicesListCard(
                                         .background(statusDotColor),
                                 )
                                 Text(
-                                    text = presence.label,
+                                    text = statusLabel,
                                     style = MaterialTheme.typography.bodySmall,
                                     color = statusTextColor,
                                     maxLines = 1,
@@ -815,7 +878,7 @@ internal fun OnlineDevicesListCard(
                                         .background(statusDotColor),
                                 )
                                 Text(
-                                    text = presence.label,
+                                    text = statusLabel,
                                     style = MaterialTheme.typography.bodySmall,
                                     color = statusTextColor,
                                 )
@@ -828,8 +891,8 @@ internal fun OnlineDevicesListCard(
                                     color = workspace.muted,
                                 )
                             }
-                            val supportsScreen = features.screenPeekSupported &&
-                                device.live &&
+                            val supportsScreen = (features.screenPeekSupported || isDirect) &&
+                                device.isDirectlyOrCloudReachable &&
                                 (DeviceToolContract.TOOL_SCREEN_SNAPSHOT in device.tools &&
                                     (device.consent["screen.snapshot"] == true || device.consent["screenSnapshot"] == true) ||
                                     DeviceToolContract.TOOL_VIRTUAL_SCREEN_SCREENSHOT in device.tools &&
@@ -844,8 +907,27 @@ internal fun OnlineDevicesListCard(
                                             busyDeviceId = device.deviceId
                                             scope.launch {
                                                 try {
+                                                    val directBytes = if (isDirect) {
+                                                        runCatching {
+                                                            val routed = repository.routeDeviceCall(
+                                                                targetDeviceId = device.deviceId,
+                                                                request = app.amber.feature.macgateway.DeviceCallCreateRequest(
+                                                                    tool = DeviceToolContract.TOOL_SCREEN_SNAPSHOT,
+                                                                    arguments = buildJsonObject {
+                                                                        put("maxEdgePx", 1280)
+                                                                        put("uploadToRelay", false)
+                                                                    },
+                                                                    waitSeconds = 20,
+                                                                ),
+                                                                expectedGeneration = state.generation,
+                                                            )
+                                                            routed.directScreenshotFile?.takeIf { it.isFile }?.let { f ->
+                                                                withContext(Dispatchers.IO) { f.readBytes() }
+                                                            }
+                                                        }.getOrNull()
+                                                    } else null
                                                     // Phase 2 §3.3: try LAN screen frame first (<= 1.5s connect timeout), auto-fallback to Cloud.
-                                                    val lanBytes = if (device.lanAccel?.isUsable() == true) {
+                                                    val lanBytes = directBytes ?: if (device.lanAccel?.isUsable() == true) {
                                                         runCatching {
                                                             val ticket = repository.requestLanTicket(
                                                                 targetDeviceId = device.deviceId,
@@ -898,7 +980,7 @@ internal fun OnlineDevicesListCard(
                                         performPeek()
                                     }
                                 }
-                                if (features.relaySupported) {
+                                if (features.relaySupported || isDirect) {
                                     MultiDevicePillButton("发文件", enabled = !busy, primary = false) {
                                         fileTargetDevice = device
                                         filePicker.launch(arrayOf("*/*"))
@@ -1192,6 +1274,11 @@ internal fun LocalDeviceMultiDeviceTab(
             feedback = "未授予相册读取权限，已关闭「相册与截图」授权" to true
         }
     }
+    val localNetPermissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission(),
+    ) { _ ->
+        repository.onLocalNetworkPermissionChanged()
+    }
 
     val cloudConnected = cloudState.connection != null
     val collabStatusText = when {
@@ -1241,7 +1328,11 @@ internal fun LocalDeviceMultiDeviceTab(
                     if (!cloudConnected) {
                         onSwitchToCloudTab()
                     } else {
-                        updateConsent { it.copy(enabled = !it.enabled) }
+                        val enabling = !consent.enabled
+                        if (enabling && Build.VERSION.SDK_INT >= 37 && !PeerDirectRouter.hasLocalNetworkPermission(context)) {
+                            localNetPermissionLauncher.launch("android.permission.ACCESS_LOCAL_NETWORK")
+                        }
+                        updateConsent { it.copy(enabled = enabling) }
                     }
                 },
             )
