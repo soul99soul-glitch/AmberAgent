@@ -308,7 +308,12 @@ class AndroidDeviceToolExecutor(
         } catch (_: Exception) {
             errorOutcome("tool_execution_failed")
         }
-        val finalized = recheckConsent(item, finalizeResult(outcome.status, outcome.result, startedAt))
+        // A direct screenshot has a binary carrier even if its optional inline thumbnail was too large.
+        val status = if (item.invocationId != null && outcome.capturedScreenshotBytes != null &&
+            outcome.status == DeviceToolContract.STATUS_ERROR &&
+            (outcome.result as? JsonObject)?.get("reason") == JsonPrimitive("image_transfer_unavailable")
+        ) DeviceToolContract.STATUS_OK else outcome.status
+        val finalized = recheckConsent(item, finalizeResult(status, outcome.result, startedAt))
         val resultObj = finalized.result as? JsonObject
         val runId = (resultObj?.get("runId") as? JsonPrimitive)?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
             ?: ((resultObj?.get("screenshot") as? JsonObject)?.get("runId") as? JsonPrimitive)?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
@@ -1049,8 +1054,9 @@ class SystemAndroidDeviceToolDelegate(
                 recordingOutcome(outcome.data, relayUploader)
             }
             is VirtualScreenRemoteResult.JsonOutcome -> {
-                val merged = if (outcome.screenshot != null) {
-                    val shotJson = packageScreenshotPayload(outcome.screenshot, relayUploader)
+                val shot = outcome.screenshot?.let { packageScreenshotPayload(it, relayUploader) }
+                val merged = if (shot != null) {
+                    val shotJson = shot.first
                     val shotWidth = (shotJson["width"] as? JsonPrimitive)?.intOrNull
                     val shotHeight = (shotJson["height"] as? JsonPrimitive)?.intOrNull
                     buildJsonObject {
@@ -1076,7 +1082,7 @@ class SystemAndroidDeviceToolDelegate(
                 DeviceToolExecutionOutcome(
                     status = outcome.status,
                     result = merged,
-                    capturedScreenshotBytes = outcome.screenshot?.jpegBytes,
+                    capturedScreenshotBytes = shot?.second,
                     capturedScreenshotFilename = outcome.screenshot?.filename ?: "virtual-screen.jpg",
                 )
             }
@@ -1253,7 +1259,7 @@ class SystemAndroidDeviceToolDelegate(
         relayUploader: (suspend (RelayItemCreateRequest) -> RelayItemMeta)?,
         maxEdgePx: Int = 2048,
     ): DeviceToolExecutionOutcome {
-        val payload = packageScreenshotPayload(data, relayUploader, maxEdgePx, inlineDataKey = "dataBase64")
+        val (payload, jpeg) = packageScreenshotPayload(data, relayUploader, maxEdgePx, inlineDataKey = "dataBase64")
         val status = if ("relayId" in payload || "dataBase64" in payload) {
             DeviceToolContract.STATUS_OK
         } else {
@@ -1262,7 +1268,7 @@ class SystemAndroidDeviceToolDelegate(
         return DeviceToolExecutionOutcome(
             status = status,
             result = payload,
-            capturedScreenshotBytes = data.jpegBytes,
+            capturedScreenshotBytes = jpeg,
             capturedScreenshotFilename = data.filename,
         )
     }
@@ -1272,7 +1278,7 @@ class SystemAndroidDeviceToolDelegate(
         relayUploader: (suspend (RelayItemCreateRequest) -> RelayItemMeta)?,
         maxEdgePx: Int = 2048,
         inlineDataKey: String = "thumbnailBase64",
-    ): JsonObject = withContext(Dispatchers.IO) {
+    ): Pair<JsonObject, ByteArray> = withContext(Dispatchers.IO) {
         val scaled = if (maxOf(data.width, data.height) > maxEdgePx || data.jpegBytes.size > RelayContract.MAX_DECODED_BYTES) {
             VirtualScreenRemoteBridge.encodeScaledJpeg(data.jpegBytes, maxEdgePx, 82)
         } else {
@@ -1333,7 +1339,7 @@ class SystemAndroidDeviceToolDelegate(
                 put("thumbnailHeight", thumb.third)
                 put(inlineDataKey, Base64.getEncoder().encodeToString(thumb.first))
             }
-        }
+        } to (scaled?.first ?: data.jpegBytes)
     }
 
     private fun resolveNetworkType(): String {

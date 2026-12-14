@@ -323,6 +323,47 @@ class PeerScreenPublisherTest {
             delay(120L)
             assertEquals(0, frameSource.activePreviewObserverCount)
             assertTrue(receivedUnsubs.any { it.streamId == streamId2 && it.reason == "unavailable" })
+
+            // 7. Static screen + device lock MUST still unsubscribe and release observer without needing a new frame!
+            val streamId3 = "55555555-5555-4555-8555-555555555555"
+            readerPort.pushFrame(bright = true, seed = 300)
+            sessIos.sendControlFrame(
+                PeerDirectWire.ScreenSubscribe(
+                    streamId = streamId3,
+                    runId = "remote-vd-1",
+                    invocationId = "11111111-1111-4111-8111-111111111111",
+                    maxEdgePx = 960,
+                    maxFps = 10,
+                ),
+            )
+            delay(80L)
+            assertEquals(1, frameSource.activePreviewObserverCount)
+            sessIos.sendControlFrame(PeerDirectWire.ScreenAck(streamId3, 1L))
+            delay(50L)
+            // Lock device while screen is completely static (no new frames pushed)
+            locked.set(true)
+            delay(650L)
+            assertEquals(0, frameSource.activePreviewObserverCount)
+            assertTrue(receivedUnsubs.any { it.streamId == streamId3 && it.reason == "denied" })
+            locked.set(false)
+
+            // 8. Static screen + frameSource.close() MUST immediately emit ended and release observer!
+            val streamId4 = "66666666-6666-4666-8666-666666666666"
+            sessIos.sendControlFrame(
+                PeerDirectWire.ScreenSubscribe(
+                    streamId = streamId4,
+                    runId = "remote-vd-1",
+                    invocationId = "11111111-1111-4111-8111-111111111111",
+                    maxEdgePx = 960,
+                    maxFps = 10,
+                ),
+            )
+            delay(80L)
+            assertEquals(1, frameSource.activePreviewObserverCount)
+            frameSource.close()
+            delay(120L)
+            assertEquals(0, frameSource.activePreviewObserverCount)
+            assertTrue(receivedUnsubs.any { it.streamId == streamId4 && it.reason == "ended" })
         } finally {
             scope.cancel()
             frameSource.close()
@@ -349,6 +390,8 @@ class PeerScreenPublisherTest {
         // Record authoritative control screenshot coordinate space (1080x2400)
         bridge.recordScreenshotSize("remote-vd-active", 1080, 2400)
         bridge.authorizeRemoteRun("dom1", "phone-a", "11111111-1111-4111-8111-111111111111", "remote-vd-active")
+        bridge.authorizeRemoteRun("dom1", "phone-other", "22222222-2222-4222-8222-222222222222", "remote-vd-active")
+        assertFalse(bridge.isRemoteRunOwnedByPeer("dom1", "phone-other", "remote-vd-active"))
         assertTrue(bridge.isRemoteRunOwnedBy("dom1", "phone-a", "11111111-1111-4111-8111-111111111111", "remote-vd-active"))
         assertFalse(bridge.isRemoteRunOwnedBy("dom1", "phone-other", "11111111-1111-4111-8111-111111111111", "remote-vd-active"))
 

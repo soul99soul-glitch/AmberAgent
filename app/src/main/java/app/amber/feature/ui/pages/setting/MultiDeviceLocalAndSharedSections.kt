@@ -104,8 +104,6 @@ import app.amber.feature.macgateway.PeerDirectWire
 import app.amber.feature.macgateway.RelayContract
 import app.amber.feature.macgateway.RelayItemCreateRequest
 import app.amber.feature.macgateway.sortedByPresence
-import kotlinx.serialization.json.buildJsonObject
-import kotlinx.serialization.json.put
 import app.amber.feature.ui.components.ai.VirtualDisplayOperationPreviewThumbnail
 import app.amber.feature.ui.components.ai.formatDockedVirtualDisplayAppLabel
 import app.amber.feature.ui.components.ui.Switch
@@ -607,24 +605,13 @@ internal fun OnlineDevicesListCard(
 
                 // Contract §1, §4.4, §5.1: Try Peer Direct streaming transfer BEFORE Cloud or 8 MiB limits.
                 if (fileSize in 1L..PeerDirectWire.MAX_TRANSFER_SIZE_BYTES) {
-                    val directStageFile = withContext(Dispatchers.IO) {
-                        media.localFile?.takeIf { it.isFile } ?: java.io.File.createTempFile("direct-send-", ".bin", context.cacheDir).also { tmp ->
-                            java.io.FileOutputStream(tmp).use { out ->
-                                media.copyTo(out, PeerDirectWire.MAX_TRANSFER_SIZE_BYTES)
-                            }
-                        }
-                    }
-                    val directOutcome = try {
-                        repository.routeFileTransfer(
-                            targetDeviceId = target.deviceId,
-                            filename = fileName,
-                            mimeType = mimeType,
-                            sizeBytes = directStageFile.length(),
-                            streamProvider = { java.io.FileInputStream(directStageFile) },
-                        )
-                    } finally {
-                        if (directStageFile.name.startsWith("direct-send-")) runCatching { directStageFile.delete() }
-                    }
+                    val directOutcome = repository.routeFileTransfer(
+                        targetDeviceId = target.deviceId,
+                        filename = fileName,
+                        mimeType = mimeType,
+                        sizeBytes = fileSize,
+                        streamProvider = media::openInputStream,
+                    )
                     when (directOutcome) {
                         is PeerDirectFileRouteResult.DeliveredDirect -> {
                             onNotice("已通过直连将「$fileName」发往 $targetLabel", false, null)
@@ -665,7 +652,7 @@ internal fun OnlineDevicesListCard(
                             )
                             ticket != null && LanAccelClient().uploadFile(ticket, lanFile, mimeType)
                         } finally {
-                            if (lanFile.name.startsWith("lan-send-")) runCatching { lanFile.delete() }
+                            if (lanFile != media.localFile) runCatching { lanFile.delete() }
                         }
                         if (uploaded) {
                             onNotice("已通过局域网将「$fileName」发往 $targetLabel", false, null)
@@ -908,26 +895,10 @@ internal fun OnlineDevicesListCard(
                                             scope.launch {
                                                 try {
                                                     val directBytes = if (isDirect) {
-                                                        runCatching {
-                                                            val routed = repository.routeDeviceCall(
-                                                                targetDeviceId = device.deviceId,
-                                                                request = app.amber.feature.macgateway.DeviceCallCreateRequest(
-                                                                    tool = DeviceToolContract.TOOL_SCREEN_SNAPSHOT,
-                                                                    arguments = buildJsonObject {
-                                                                        put("maxEdgePx", 1280)
-                                                                        put("uploadToRelay", false)
-                                                                    },
-                                                                    waitSeconds = 20,
-                                                                ),
-                                                                expectedGeneration = state.generation,
-                                                            )
-                                                            routed.directScreenshotFile?.takeIf { it.isFile }?.let { f ->
-                                                                withContext(Dispatchers.IO) { f.readBytes() }
-                                                            }
-                                                        }.getOrNull()
+                                                        repository.requestPeerScreenImage(device.deviceId, state.generation)
                                                     } else null
                                                     // Phase 2 §3.3: try LAN screen frame first (<= 1.5s connect timeout), auto-fallback to Cloud.
-                                                    val lanBytes = directBytes ?: if (device.lanAccel?.isUsable() == true) {
+                                                    val lanBytes = if (!isDirect && device.lanAccel?.isUsable() == true) {
                                                         runCatching {
                                                             val ticket = repository.requestLanTicket(
                                                                 targetDeviceId = device.deviceId,
@@ -937,7 +908,7 @@ internal fun OnlineDevicesListCard(
                                                             ticket?.let { LanAccelClient().fetchScreenFrame(it, 1280) }
                                                         }.getOrNull()
                                                     } else null
-                                                    val bytes = lanBytes ?: run {
+                                                    val bytes = if (isDirect) directBytes else lanBytes ?: run {
                                                         val resp = repository.screenPeek(
                                                             DeviceScreenPeekRequest(
                                                                 deviceId = device.deviceId,

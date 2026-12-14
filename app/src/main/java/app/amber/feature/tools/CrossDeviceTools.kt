@@ -845,7 +845,7 @@ class CrossDeviceTools(
 
                 var routedDirectScreenshot: File? = null
                 val response = try {
-                    val routed = gateway.routeDeviceCall(
+                    val initial = gateway.routeDeviceCall(
                         targetDeviceId = deviceId,
                         request = DeviceCallCreateRequest(
                             tool = tool,
@@ -854,6 +854,7 @@ class CrossDeviceTools(
                             conversationId = conversationId?.toString(),
                         ),
                     )
+                    val routed = initial.pendingResult?.await() ?: initial
                     routedDirectScreenshot = routed.directScreenshotFile
                     val created = routed.response
                     // Contract §5.1: NEVER send a direct invocationId into legacy Cloud GET /v2/devices/calls/{callId}.
@@ -981,7 +982,7 @@ class CrossDeviceTools(
                 Triple(
                     withContext(Dispatchers.IO) { file.readBytes() },
                     "image/jpeg",
-                    file.name.takeIf { it.isNotBlank() } ?: "virtual-screen.jpg",
+                    "virtual-screen.jpg",
                 )
             } else if (relayId != null) {
                 val detail = gateway.getRelayItem(relayId)
@@ -1499,58 +1500,57 @@ class CrossDeviceTools(
         val targetDevice = gateway.cachedOnlineDevices().firstOrNull { it.deviceId == deviceId }
         // Contract §1 & §5.1: Try Peer Direct screen.snapshot BEFORE Cloud or legacy LAN ticket.
         if (targetDevice?.peerDirectConnected == true) {
-            val directRouted = runCatching {
-                gateway.routeDeviceCall(
+            val (routed, response) = try {
+                val r = gateway.routeDeviceCall(
                     targetDeviceId = deviceId,
                     request = DeviceCallCreateRequest(
                         tool = DeviceToolContract.TOOL_SCREEN_SNAPSHOT,
-                        arguments = buildJsonObject {
-                            put("maxEdgePx", 1280)
-                            put("uploadToRelay", false)
-                        },
-                        waitSeconds = 20,
+                        arguments = buildJsonObject { put("maxEdgePx", 1280) },
                         conversationId = conversationId?.toString(),
                     ),
                 )
-            }.getOrNull()
-            if (directRouted != null && directRouted.viaDirect) {
-                val resp = directRouted.response
-                val resObj = resp.result as? JsonObject
-                if (resp.status == CrossDeviceUnifiedContract.CALL_STATUS_COMPLETED) {
-                    val directBytes = directRouted.directScreenshotFile?.takeIf { it.isFile }?.let { f ->
-                        withContext(Dispatchers.IO) { f.readBytes() }
-                    } ?: (resObj?.get("dataBase64") as? JsonPrimitive)?.contentOrNull?.let {
-                        RelayContract.decodeBase64Capped(it)
-                    }
-                    if (directBytes != null && directBytes.isNotEmpty()) {
-                        val savedFile = saveBytesToChatMedia(directBytes, "remote-screen.jpg", "image/jpeg", conversationId)
-                        val imageRef = Uri.fromFile(savedFile).toString()
-                        val summaryJson = buildJsonObject {
-                            put("status", "ok")
-                            put("deviceId", deviceId)
-                            put("imageRef", imageRef)
-                            put("via", "direct")
-                            (resObj?.get("width") as? JsonPrimitive)?.intOrNull?.let { put("width", it) }
-                            (resObj?.get("height") as? JsonPrimitive)?.intOrNull?.let { put("height", it) }
-                        }
-                        return listOf(
-                            UIMessagePart.Image(url = imageRef),
-                            UIMessagePart.Text(summaryJson.toString()),
-                        )
-                    }
-                } else if (resp.error != null) {
-                    // Explicit denial/lock/error on direct channel terminates without bypassing via Cloud.
-                    return listOf(
-                        UIMessagePart.Text(
-                            buildJsonObject {
-                                put("status", "failed")
-                                put("code", resp.error.code)
-                                put("message", resp.error.message.ifBlank { "获取屏幕画面失败" })
-                            }.toString(),
-                        ),
-                    )
+                // The router owns fallback. A missing image or a denial never authorizes a second capture.
+                val resp = if (r.viaDirect) r.response else awaitDeviceCall(r.response)
+                r to resp
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                val unsupported = is404(error)
+                return listOf(
+                    UIMessagePart.Text(
+                        buildJsonObject {
+                            put("status", "failed")
+                            put("code", if (unsupported) "unsupported" else "screen_peek_failed")
+                            put(
+                                "message",
+                                if (unsupported) "当前云端版本暂不支持远程看屏" else "暂时无法获取对方设备的屏幕画面",
+                            )
+                        }.toString(),
+                    ),
+                )
+            }
+            val result = response.result as? JsonObject
+            val image = if (response.status == CrossDeviceUnifiedContract.CALL_STATUS_COMPLETED) {
+                materializeDeviceCallScreenshot(
+                    deviceId, targetDevice.deviceName, DeviceToolContract.TOOL_SCREEN_SNAPSHOT,
+                    JsonObject(emptyMap()), result, null, null, conversationId, routed.directScreenshotFile,
+                )
+            } else null
+            val summary = buildJsonObject {
+                if (image == null) {
+                    put("status", "failed")
+                    put("code", response.error?.code ?: "image_transfer_unavailable")
+                    put("message", response.error?.message ?: "未收到屏幕画面数据")
+                } else {
+                    put("status", "ok")
+                    put("deviceId", deviceId)
+                    put("imageRef", image.url)
+                    put("via", if (routed.viaDirect) "direct" else "cloud")
+                    result?.get("width")?.let { put("width", it) }
+                    result?.get("height")?.let { put("height", it) }
                 }
             }
+            return listOfNotNull(image, UIMessagePart.Text(summary.toString()))
         }
         // Phase 2 §3.3: prefer direct LAN screen frame (1.5s connect timeout) when advertised;
         // silently fall back to cloud `/v2/devices/screen-peek` on any failure.
@@ -1691,19 +1691,13 @@ class CrossDeviceTools(
                 // Contract §1, §4.4, §5.1: Try Peer Direct streaming transfer BEFORE requiring Cloud,
                 // filtering live, reading whole file into memory, or rejecting > 8 MiB!
                 if (fileSize in 1L..app.amber.feature.macgateway.PeerDirectWire.MAX_TRANSFER_SIZE_BYTES) {
-                    val directStageFile = resolved.localFile?.takeIf { it.isFile }
-                        ?: resolveToReadableFile(resolved, fileSize)
-                    val directOutcome = try {
-                        gateway.routeFileTransfer(
-                            targetDeviceId = deviceId,
-                            filename = resolved.displayName,
-                            mimeType = resolved.mimeType,
-                            sizeBytes = directStageFile.length(),
-                            streamProvider = { java.io.FileInputStream(directStageFile) },
-                        )
-                    } finally {
-                        if (directStageFile.name.startsWith("lan-stage-")) runCatching { directStageFile.delete() }
-                    }
+                    val directOutcome = gateway.routeFileTransfer(
+                        targetDeviceId = deviceId,
+                        filename = resolved.displayName,
+                        mimeType = resolved.mimeType,
+                        sizeBytes = fileSize,
+                        streamProvider = resolved::openInputStream,
+                    )
                     when (directOutcome) {
                         is PeerDirectFileRouteResult.DeliveredDirect -> {
                             val directCard = UIMessagePart.CrossDeviceCard(
@@ -1800,7 +1794,7 @@ class CrossDeviceTools(
                             )
                         }
                     } finally {
-                        if (tempFile.name.startsWith("lan-stage-")) runCatching { tempFile.delete() }
+                        if (tempFile != resolved.localFile) runCatching { tempFile.delete() }
                     }
                     error("请连接同一网络后重试")
                 }
@@ -2349,7 +2343,7 @@ class CrossDeviceTools(
             val base = "仅用于调用目标在线设备声明的确定性底层能力（如 device_status、读写剪贴板等）；给对方发消息、让对方思考回答或办事必须使用 send_to_device。" +
                 "Invoke a declared low-level tool on another online paired device via Amber Cloud. " +
                 "Pass orchestrationId/stepId/stepTitle/plannedSteps when chaining multiple cross-device steps so a single progress card updates in-place."
-            val peersWithSpecs = onlineDevices.filter { it.live && it.deviceId != localDeviceId && it.toolSpecs.isNotEmpty() }
+            val peersWithSpecs = onlineDevices.filter { it.isDirectlyOrCloudReachable && it.deviceId != localDeviceId && it.toolSpecs.isNotEmpty() }
             if (peersWithSpecs.isEmpty()) return base
             return buildString {
                 append(base)

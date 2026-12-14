@@ -1331,14 +1331,14 @@ internal fun ChatPageScaffold(
         slot: MacGatewayRepository = cloudSlot,
         generation: Long = slot.connectionGeneration.value,
     ): Triple<java.io.File, String, String>? {
-        val detail = slot.getRelayItem(relayId, expectedGeneration = generation)
-        val b64 = detail.dataBase64?.takeIf { it.isNotBlank() } ?: return null
-        val bytes = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-            app.amber.feature.macgateway.RelayContract.decodeBase64Capped(b64)
-        }
+        val direct = if (relayId.startsWith("peer-direct:")) {
+            slot.peerDirectInboxFile(relayId, generation) ?: return null
+        } else null
+        val detail = if (direct == null) slot.getRelayItem(relayId, expectedGeneration = generation) else null
+        val resolvedMime = detail?.mimeType?.ifBlank { mimeType } ?: mimeType
         val safeName = app.amber.feature.tools.SafeMediaSourceResolver.ensureExtension(
             app.amber.feature.tools.SafeMediaSourceResolver.sanitizeDisplayName(name),
-            detail.mimeType.ifBlank { mimeType },
+            resolvedMime,
         )
         val saved = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
             val dir = filesManager.getChatMediaDir(destination)
@@ -1347,14 +1347,19 @@ internal fun ChatPageScaffold(
             if (dest.isFile) return@withContext dest
             val staged = java.io.File.createTempFile("xdev-file-", ".tmp", dir)
             try {
-                staged.writeBytes(bytes)
+                if (direct != null) {
+                    direct.copyTo(staged, overwrite = true)
+                } else {
+                    val b64 = detail?.dataBase64?.takeIf { it.isNotBlank() } ?: return@withContext null
+                    staged.writeBytes(app.amber.feature.macgateway.RelayContract.decodeBase64Capped(b64))
+                }
                 filesManager.publishChatMediaFile(staged, dest)
                 dest
             } finally {
                 staged.delete()
             }
         }
-        return Triple(saved, safeName, detail.mimeType.ifBlank { mimeType })
+        return Triple(saved ?: return null, safeName, resolvedMime)
     }
 
     fun attachmentPart(file: java.io.File, fileName: String, mime: String): UIMessagePart {

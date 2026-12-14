@@ -120,7 +120,7 @@ class PeerDirectRoutingTest {
                     deviceId = "phone-a",
                     spkiSha256 = idIos.spkiSha256,
                     name = "iPhone",
-                    platform = "ios",
+                    platform = "android",
                     tools = listOf(DeviceToolContract.TOOL_DEVICE_STATUS),
                     consent = mapOf(DeviceToolContract.CONSENT_DEVICE_STATUS to true),
                 ),
@@ -222,6 +222,17 @@ class PeerDirectRoutingTest {
             assertEquals(CrossDeviceUnifiedContract.CALL_STATUS_COMPLETED, resOnIos.response.status)
             assertEquals(1, iosExecCount.get())
 
+            val pending = iosRouter.routeDeviceCall(
+                targetDeviceId = "phone-b",
+                request = DeviceCallCreateRequest(tool = DeviceToolContract.TOOL_DEVICE_STATUS, waitSeconds = 0),
+            )
+            assertEquals("pending", pending.response.status)
+            val terminal = requireNotNull(pending.pendingResult).await()
+            assertEquals(pending.invocationId, terminal.response.callId)
+            assertEquals("completed", terminal.response.status)
+            assertEquals(2, androidExecCount.get())
+            assertFalse(iosRouter.isExpectingScreenshot("phone-b", pending.invocationId))
+
             // Unified projection marks peerDirectConnected=true without fabricating cloud live=true!
             val projected = androidRouter.projectDevices(emptyList())
             val iosSnap = projected.first { it.deviceId == "phone-a" }
@@ -319,6 +330,43 @@ class PeerDirectRoutingTest {
         pair.client.sendText(badHello)
         startJob.join()
         assertEquals(PeerDirectSessionState.CLOSED, sessionB.state.value)
+        assertEquals(0, executedCount.get())
+
+        // 4. Mismatched platform in hello against trusted pairing record MUST fail with zero execution
+        val pairPlatform = InMemoryTransportPair(idA.certificate, idB.certificate)
+        val sessionPlatform = PeerDirectSession(
+            domain = domainB,
+            identity = idB,
+            trustStore = trustB,
+            nonceCache = PeerDirectNonceCache(nowMs = { now }),
+            transport = pairPlatform.server,
+            localHelloProvider = {
+                PeerDirectLocalHelloConfig("phone-b", "Xiaomi", "android", listOf("rpc", "transfer"), emptyList(), emptyMap())
+            },
+            callbacks = object : PeerDirectSessionCallbacks {
+                override suspend fun onRpcRequest(session: PeerDirectSession, frame: PeerDirectWire.RpcRequest) {
+                    executedCount.incrementAndGet()
+                }
+            },
+            scope = scope,
+            nowMs = { now },
+        )
+        val platformJob = scope.launch { runCatching { sessionPlatform.startAndAwaitReady(800L) } }
+        val wrongPlatformHello = PeerDirectWire.encodeTextFrame(
+            PeerDirectWire.Hello(
+                from = "phone-a",
+                to = "phone-b",
+                nonce = PeerDirectCrypto.generateNonceBase64(),
+                platform = "android", // trustB pins phone-a as "ios"
+                name = "iPhone",
+                features = listOf("rpc", "transfer"),
+                tools = emptyList(),
+                consent = emptyMap(),
+            ),
+        )
+        pairPlatform.client.sendText(wrongPlatformHello)
+        platformJob.join()
+        assertEquals(PeerDirectSessionState.CLOSED, sessionPlatform.state.value)
         assertEquals(0, executedCount.get())
         scope.cancel()
     }
@@ -491,6 +539,53 @@ class PeerDirectRoutingTest {
             }
             assertEquals(DeviceToolContract.STATUS_ERROR, afterRestart.result.status)
             assertEquals("invocation_unknown", (afterRestart.result.result as JsonObject)["error"]?.let { (it as JsonPrimitive).content })
+
+            // Advance past D (still inside D + 600_000ms retention): TERMINAL replays, UNKNOWN stays unknown, UNSEEN expires!
+            fakeClock.set(deadline + 1_000L)
+            val lateTerminalReplay = arbiter.executeOrJoin(
+                request = PeerDirectInvocationArbiter.InboundExecutionRequest(
+                    domainKey = "dom1",
+                    localDeviceId = "xiaomi",
+                    requesterDeviceId = "iphone",
+                    invocationId = invId,
+                    callId = "late-replay",
+                    tool = DeviceToolContract.TOOL_VIRTUAL_SCREEN_RUN,
+                    rawArgs = argsOrder2,
+                    deadlineAt = deadline,
+                    viaDirect = false,
+                ),
+            ) { error("Late TERMINAL replay must NOT re-execute") }
+            assertEquals(DeviceToolContract.STATUS_OK, lateTerminalReplay.result.status)
+
+            val lateUnknown = restartedArbiter.executeOrJoin(
+                request = PeerDirectInvocationArbiter.InboundExecutionRequest(
+                    domainKey = "dom1",
+                    localDeviceId = "xiaomi",
+                    requesterDeviceId = "iphone",
+                    invocationId = invCrash,
+                    callId = "late-unknown",
+                    tool = DeviceToolContract.TOOL_DEVICE_STATUS,
+                    rawArgs = JsonObject(emptyMap()),
+                    deadlineAt = deadline,
+                    viaDirect = false,
+                ),
+            ) { error("Late UNKNOWN must NOT re-execute") }
+            assertEquals("invocation_unknown", (lateUnknown.result.result as JsonObject)["error"]?.let { (it as JsonPrimitive).content })
+
+            val unseenExpired = arbiter.executeOrJoin(
+                request = PeerDirectInvocationArbiter.InboundExecutionRequest(
+                    domainKey = "dom1",
+                    localDeviceId = "xiaomi",
+                    requesterDeviceId = "iphone",
+                    invocationId = "44444444-4444-4444-8444-444444444444",
+                    callId = "unseen-expired",
+                    tool = DeviceToolContract.TOOL_DEVICE_STATUS,
+                    rawArgs = JsonObject(emptyMap()),
+                    deadlineAt = deadline,
+                    viaDirect = false,
+                ),
+            ) { error("Expired unseen call must NOT execute") }
+            assertEquals("call_expired", (unseenExpired.result.result as JsonObject)["error"]?.let { (it as JsonPrimitive).content })
             crashJob.cancel()
         } finally {
             ledgerDir.deleteRecursively()
@@ -510,7 +605,7 @@ class PeerDirectRoutingTest {
             putTrustedPeerForTest(domainA, TrustedPeerRecord("phone-b", idB.spkiSha256, "Xiaomi", "android"))
         }
         val trustB = PeerDirectTrustStore().apply {
-            putTrustedPeerForTest(domainB, TrustedPeerRecord("phone-a", idA.spkiSha256, "iPhone", "ios"))
+            putTrustedPeerForTest(domainB, TrustedPeerRecord("phone-a", idA.spkiSha256, "iPhone", "android"))
         }
 
         val dirA = Files.createTempDirectory("route-a").toFile()
@@ -658,7 +753,7 @@ class PeerDirectRoutingTest {
         try {
             val committedList = mutableListOf<PeerDirectTransferManager.CommittedInboundTransfer>()
             val transferA = PeerDirectTransferManager(dirA, nowMs = { now })
-            val transferB = PeerDirectTransferManager(
+            var transferB = PeerDirectTransferManager(
                 baseDir = dirB,
                 nowMs = { now },
                 onTransferCommitted = { committedList += it },
@@ -719,6 +814,11 @@ class PeerDirectRoutingTest {
             assertEquals(1, committedList.size)
             assertEquals("abc", committedList.single().localFile.readText(Charsets.US_ASCII))
 
+            // Recreate the receiver before retrying an init whose commit receipt may have been lost.
+            transferB = PeerDirectTransferManager(dirB, nowMs = { now }, onTransferCommitted = { committedList += it })
+            val receipt = transferB.recentFiles(domainB.storageKey).single()
+            assertEquals("abc", transferB.localInboxFile(receipt.inboxId, domainB.storageKey)?.readText())
+            assertNull(transferB.localInboxFile(receipt.inboxId, domainA.storageKey))
             // 2. Duplicate init with same transferId & metadata returns committed with ZERO duplicate registration
             val outDup = transferA.sendStream(
                 session = sessA,
@@ -762,6 +862,17 @@ class PeerDirectRoutingTest {
             assertEquals(2, committedList.size)
             assertEquals(over8MiB, committedList[1].localFile.length())
 
+            val changed = AtomicBoolean(false)
+            val badHash = transferA.sendStream(
+                session = sessA, kind = "file", filename = "changed.txt", mimeType = "text/plain",
+                sizeBytes = 3L, streamProvider = {
+                    ByteArrayInputStream(if (changed.getAndSet(true)) "xyz".toByteArray() else abcBytes)
+                },
+            ) as PeerDirectTransferManager.OutboundOutcome.FailedBeforeCommit
+            assertEquals("checksum", badHash.code)
+            assertFalse(badHash.retryableFallback)
+            assertEquals(2, committedList.size)
+
             // 5. > 512 MiB rejected immediately
             val overMax = transferA.sendStream(
                 session = sessA,
@@ -802,6 +913,164 @@ class PeerDirectRoutingTest {
             ),
         )
         assertTrue(PeerDirectNetworkCandidates.isAllowedLocalUnicastAddress(InetAddress.getByName("192.168.1.1")))
+        assertTrue(PeerDirectNetworkCandidates.isDisallowedInterfaceName("tun0"))
+        assertTrue(PeerDirectNetworkCandidates.isDisallowedInterfaceName("rmnet_data0"))
+        assertFalse(PeerDirectNetworkCandidates.isDisallowedInterfaceName("wlan0"))
+        val fe80 = InetAddress.getByName("fe80::1")
+        assertEquals(
+            "${fe80.hostAddress}%wlan0",
+            PeerDirectNetworkCandidates.formatHostWithScope(fe80, "wlan0"),
+        )
+    }
+
+    @Test
+    fun `offline cloud redelivery failure still completes when direct link remains alive before deadline`() = runBlocking {
+        val fakeClock = AtomicLong(1_800_000_000_000L)
+        val fakeMono = AtomicLong(10_000L)
+        val idProvider = InMemoryPeerDirectIdentityProvider(nowMs = { fakeClock.get() })
+        val domainA = PeerDirectDomainKey("cloud-1:fp", "phone-a")
+        val domainB = PeerDirectDomainKey("cloud-1:fp", "phone-b")
+        val idA = idProvider.getOrCreateIdentity(domainA)
+        val idB = idProvider.getOrCreateIdentity(domainB)
+        val trustA = PeerDirectTrustStore().apply {
+            putTrustedPeerForTest(domainA, TrustedPeerRecord("phone-b", idB.spkiSha256, "Xiaomi", "android"))
+        }
+        val trustB = PeerDirectTrustStore().apply {
+            putTrustedPeerForTest(domainB, TrustedPeerRecord("phone-a", idA.spkiSha256, "iPhone", "android"))
+        }
+        val dirA = Files.createTempDirectory("offline-race-a").toFile()
+        val dirB = Files.createTempDirectory("offline-race-b").toFile()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        try {
+            val basePair = InMemoryTransportPair(idA.certificate, idB.certificate)
+            val delayInboundRpc = AtomicBoolean(false)
+            val delayedServer = object : PeerDirectTransport by basePair.server {
+                override suspend fun receive(): PeerDirectTransport.RawMessage? {
+                    val msg = basePair.server.receive() ?: return null
+                    if (delayInboundRpc.get()) delay(1_350L)
+                    return msg
+                }
+            }
+            val routerA = createRouter(
+                scope = scope,
+                idProvider = idProvider,
+                trustStore = trustA,
+                baseDir = dirA,
+                consent = { DeviceToolConsentState(enabled = true, deviceStatus = true) },
+                name = "iPhone",
+                nowMs = { fakeClock.get() },
+            )
+            val routerB = createRouter(
+                scope = scope,
+                idProvider = idProvider,
+                trustStore = trustB,
+                baseDir = dirB,
+                consent = { DeviceToolConsentState(enabled = true, deviceStatus = true) },
+                name = "Xiaomi",
+                nowMs = { fakeClock.get() },
+                executor = {
+                    ExecutedToolWithArtifact(
+                        DeviceCallResultRequest(
+                            status = DeviceToolContract.STATUS_OK,
+                            result = buildJsonObject { put("alive", true) },
+                            durationMs = 5L,
+                        ),
+                    )
+                },
+            )
+            routerA.bindDomain(domainA, 1L)
+            routerB.bindDomain(domainB, 1L)
+            val jB = scope.launch { routerB.attachTransport(delayedServer, 2_000L) }
+            routerA.attachTransport(basePair.client, 2_000L)
+            jB.join()
+
+            // Delay inbound rpc.request past the 1,200 ms accept budget so Cloud redelivery is attempted;
+            // even when Cloud fails immediately (offline hotspot), still-healthy direct link completes cleanly.
+            delayInboundRpc.set(true)
+            val cloudAttempts = AtomicInteger(0)
+            val res = routerA.routeDeviceCall(
+                targetDeviceId = "phone-b",
+                request = DeviceCallCreateRequest(tool = DeviceToolContract.TOOL_DEVICE_STATUS, conversationId = "   "),
+                cloudRedeliveryCall = {
+                    cloudAttempts.incrementAndGet()
+                    throw MacGatewayException.Unreachable()
+                },
+            )
+            assertEquals(1, cloudAttempts.get())
+            assertTrue(res.viaDirect)
+            assertEquals(CrossDeviceUnifiedContract.CALL_STATUS_COMPLETED, res.response.status)
+            assertEquals(JsonPrimitive(true), (res.response.result as JsonObject)["alive"])
+            assertEquals(10_000L, fakeMono.get())
+        } finally {
+            scope.cancel()
+            dirA.deleteRecursively()
+            dirB.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `a repeated stop returns its terminal result after the run has closed`() = runBlocking {
+        var running = true
+        val arbiter = PeerDirectInvocationArbiter(
+            storageFile = null, artifactCacheDir = null, nowMs = { 1000L },
+            consentProvider = { DeviceToolConsentState(enabled = true, virtualScreen = true) },
+            remoteStopValidator = { _, _, _ -> if (running) null else "not_remote_screen_run" },
+        )
+        val request = PeerDirectInvocationArbiter.InboundExecutionRequest(
+            domainKey = "domain", localDeviceId = "here", requesterDeviceId = "peer",
+            invocationId = PeerDirectWire.generateUuidV4(), callId = "original",
+            tool = DeviceToolContract.TOOL_VIRTUAL_SCREEN_RUN,
+            rawArgs = buildJsonObject { put("action", "stop"); put("runId", "screen") },
+            deadlineAt = 61000L, viaDirect = true,
+        )
+        val first = arbiter.executeOrJoin(request) {
+            running = false
+            ExecutedToolWithArtifact(DeviceCallResultRequest("ok", buildJsonObject { put("stopped", true) }, 1L))
+        }
+        val replay = arbiter.executeOrJoin(request.copy(viaDirect = false, callId = "cloud")) { error("executed twice") }
+        assertEquals(first.result, replay.result)
+    }
+
+    @Test
+    fun `hotspot candidates must share the subnet and exclude broadcast and self`() {
+        val local = InetAddress.getByName("172.20.10.3")
+        fun allowed(host: String) = PeerDirectNetworkCandidates.onLink(InetAddress.getByName(host), local, 28)
+        assertTrue(allowed("172.20.10.1"))
+        assertFalse(allowed("172.20.10.3"))
+        assertFalse(allowed("172.20.10.15"))
+        assertFalse(allowed("172.20.10.17"))
+    }
+
+    @Test
+    fun `legacy recording keeps its uploader while peer redelivery cannot request recording`() = runBlocking {
+        val dir = Files.createTempDirectory("peer-legacy").toFile()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        try {
+            val router = createRouter(
+                scope, InMemoryPeerDirectIdentityProvider(), PeerDirectTrustStore(), dir,
+                { DeviceToolConsentState(enabled = true, screenRecord = true) }, "Android", { 1000L },
+                cloudExecutor = { _, upload ->
+                    requireNotNull(upload)(RelayItemCreateRequest(kind = "video", mimeType = "video/mp4", dataBase64 = "YQ=="))
+                    ExecutedToolWithArtifact(DeviceCallResultRequest("ok"))
+                },
+            )
+            val domain = PeerDirectDomainKey("cloud", "android")
+            val call = DeviceCallPollItem("legacy", "screen.record", deadlineAt = 31000L, requesterDeviceId = "peer")
+            var uploads = 0
+            val legacy = router.executeCloudInboundCall(call, domain) {
+                uploads++
+                RelayItemMeta(id = "video", kind = it.kind)
+            }
+            assertEquals("ok", legacy.status)
+            assertEquals(1, uploads)
+            val replay = router.executeCloudInboundCall(call.copy(invocationId = PeerDirectWire.generateUuidV4()), domain) {
+                error("unexpected recording")
+            }
+            assertEquals("unsupported", replay.status)
+        } finally {
+            scope.cancel()
+            dir.deleteRecursively()
+        }
     }
 
     private fun createRouter(
@@ -816,6 +1085,8 @@ class PeerDirectRoutingTest {
         executor: suspend (DeviceCallPollItem) -> ExecutedToolWithArtifact = {
             ExecutedToolWithArtifact(DeviceCallResultRequest(DeviceToolContract.STATUS_OK, JsonObject(emptyMap()), 1L))
         },
+        cloudExecutor: suspend (DeviceCallPollItem, (suspend (RelayItemCreateRequest) -> RelayItemMeta)?) -> ExecutedToolWithArtifact =
+            { item, _ -> executor(item) },
     ): PeerDirectRouter {
         val transfer = PeerDirectTransferManager(baseDir = baseDir, nowMs = nowMs)
         val arbiter = PeerDirectInvocationArbiter(
@@ -842,7 +1113,7 @@ class PeerDirectRoutingTest {
             localDeviceNameProvider = { name },
             virtualScreenCapableProvider = { false },
             localNetworkPermissionGrantedProvider = localNetworkPermission,
-            inboundToolExecutor = executor,
+            inboundToolExecutor = cloudExecutor,
             nowMs = nowMs,
         )
     }

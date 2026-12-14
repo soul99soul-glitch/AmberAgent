@@ -8,7 +8,15 @@ import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.launch
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.encodeToString
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -34,7 +42,7 @@ class PeerDirectTransferManager(
     private val commitRetentionMs: Long = PeerDirectContract.TRANSFER_COMMIT_RETENTION_MS,
     private val freeSpaceProvider: (File) -> Long = { dir -> dir.usableSpace },
     private val isFileReceiptAllowed: (peerDeviceId: String) -> Boolean = { true },
-    private val isScreenshotExpected: (peerDeviceId: String, invocationId: String) -> Boolean = { _, _ -> true },
+    private val isScreenshotExpected: (PeerDirectSession, String) -> Boolean = { _, _ -> true },
     private val onTransferCommitted: suspend (CommittedInboundTransfer) -> Unit = {},
 ) {
     private val tmpDir = File(baseDir, "peer-direct-tmp").apply { mkdirs() }
@@ -49,6 +57,7 @@ class PeerDirectTransferManager(
 
     private val ledgerLock = Any()
     private val committedLedger = LinkedHashMap<String, CommittedReceipt>()
+    private var lastDiskPruneMs: Long = Long.MIN_VALUE
     private val screenshotByInvocation = ConcurrentHashMap<String, CommittedInboundTransfer>()
 
     data class CommittedInboundTransfer(
@@ -63,10 +72,14 @@ class PeerDirectTransferManager(
         val invocationId: String?,
         val localFile: File,
         val committedAtMs: Long,
-    )
+    ) {
+        val inboxId: String get() = "peer-direct:${requireNotNull(localFile.parentFile).name}"
+    }
 
+    @Serializable
     private data class CommittedReceipt(
-        val key: String,
+        val domainKey: String,
+        val peerDeviceId: String,
         val transferId: String,
         val kind: String,
         val filename: String,
@@ -74,9 +87,47 @@ class PeerDirectTransferManager(
         val sizeBytes: Long,
         val sha256: String,
         val invocationId: String?,
-        val localFile: File,
         val committedAtMs: Long,
-    )
+    ) {
+        fun transfer(dir: File) = CommittedInboundTransfer(
+            domainKey, peerDeviceId, transferId, kind, filename, mimeType, sizeBytes, sha256,
+            invocationId, File(dir, "payload"), committedAtMs,
+        )
+    }
+
+    // A receipt and its bytes become visible in the same directory rename, including after process death.
+    private fun receiptDir(root: File, key: String) = File(root, PeerDirectCrypto.sha256Hex(key.toByteArray()))
+
+    private fun readReceipt(dir: File): CommittedReceipt? = runCatching {
+        val meta = File(dir, "receipt.json")
+        if (!meta.isFile) return@runCatching null
+        val receipt = MacGatewayWireJson.decodeFromString<CommittedReceipt>(meta.readText())
+        receipt.takeIf { File(dir, "payload").length() == it.sizeBytes }
+    }.getOrNull()
+
+    internal fun recentFiles(domainKey: String): List<CommittedInboundTransfer> =
+        filesDir.listFiles().orEmpty().mapNotNull { dir ->
+            val r = runCatching { readReceipt(dir) }.getOrNull() ?: return@mapNotNull null
+            if (r.domainKey != domainKey || nowMs() - r.committedAtMs >= 86_400_000L) null else r.transfer(dir)
+        }.sortedByDescending { it.committedAtMs }.take(50)
+
+    internal fun localInboxFile(id: String, domainKey: String): File? {
+        val hash = id.removePrefix("peer-direct:")
+        if (hash.length != 64 || hash.any { it !in "0123456789abcdef" }) return null
+        val dir = File(filesDir, hash)
+        val receipt = readReceipt(dir) ?: return null
+        return receipt.transfer(dir).localFile.takeIf { receipt.domainKey == domainKey }
+    }
+
+    private fun committedReceipt(key: String): CommittedReceipt? {
+        val cached = synchronized(ledgerLock) {
+            pruneExpiredReceiptsLocked()
+            committedLedger[key]
+        }
+        if (cached != null) return cached
+        val receipt = readReceipt(receiptDir(filesDir, key)) ?: readReceipt(receiptDir(screenshotsDir, key))
+        return receipt?.takeIf { nowMs() - it.committedAtMs < commitRetentionMs }
+    }
 
     sealed interface OutboundOutcome {
         data class Committed(val transferId: String, val sizeBytes: Long, val sha256: String) : OutboundOutcome
@@ -92,13 +143,15 @@ class PeerDirectTransferManager(
         val committedDeferred = CompletableDeferred<Long>()
         val cancelledDeferred = CompletableDeferred<String>()
         @Volatile var ackedOffset: Long = 0L
+        @Volatile var disconnected: Boolean = false
         private val ackWaiters = mutableListOf<Pair<Long, CompletableDeferred<Long>>>()
 
         @Synchronized
         fun onAck(state: String, nextOffset: Long) {
             when (state) {
-                "ready" -> if (!readyDeferred.isCompleted) readyDeferred.complete(nextOffset)
+                "ready" -> if (nextOffset == 0L) readyDeferred.complete(0L) else onCancel("invalid")
                 "received" -> {
+                    if (nextOffset > sizeBytes) return onCancel("invalid")
                     if (nextOffset > ackedOffset) ackedOffset = nextOffset
                     val it = ackWaiters.iterator()
                     while (it.hasNext()) {
@@ -111,8 +164,9 @@ class PeerDirectTransferManager(
                 }
                 "committed" -> {
                     if (nextOffset > ackedOffset) ackedOffset = nextOffset
-                    if (!readyDeferred.isCompleted) readyDeferred.complete(nextOffset)
-                    if (!committedDeferred.isCompleted) committedDeferred.complete(nextOffset)
+                    if (nextOffset != sizeBytes) return onCancel("invalid")
+                    committedDeferred.complete(nextOffset)
+                    readyDeferred.complete(nextOffset)
                     ackWaiters.forEach { it.second.complete(ackedOffset) }
                     ackWaiters.clear()
                 }
@@ -131,6 +185,7 @@ class PeerDirectTransferManager(
 
         @Synchronized
         fun onDisconnected() {
+            disconnected = true
             val ex = TransferDisconnectedException()
             if (!readyDeferred.isCompleted) readyDeferred.completeExceptionally(ex)
             if (!committedDeferred.isCompleted) committedDeferred.completeExceptionally(ex)
@@ -142,11 +197,12 @@ class PeerDirectTransferManager(
             val existing = synchronized(this) {
                 if (ackedOffset >= targetOffset) return ackedOffset
                 if (cancelledDeferred.isCompleted) throw TransferCancelledException(cancelledDeferred.getCompleted())
+                if (disconnected) throw TransferDisconnectedException()
                 val def = CompletableDeferred<Long>()
                 ackWaiters.add(targetOffset to def)
                 def
             }
-            return withTimeout(timeoutMs) { existing.await() }
+            return withTimeoutOrNull(timeoutMs) { existing.await() } ?: throw TransferCancelledException("timeout")
         }
     }
 
@@ -164,7 +220,10 @@ class PeerDirectTransferManager(
         var verifiedSha256: Boolean = false,
         var lastActivityMs: Long,
     ) {
+        var timeout: Job? = null
+
         fun closeAndDeleteTemp() {
+            timeout?.cancel()
             runCatching { output.close() }
             runCatching { tempFile.delete() }
         }
@@ -213,20 +272,18 @@ class PeerDirectTransferManager(
             activeOutboundBySession[session.sessionId] = state
             var commitSent = false
             try {
-                session.sendControlFrame(
-                    PeerDirectWire.TransferInit(
-                        transferId = transferId,
-                        kind = kind,
-                        filename = safeName,
-                        mimeType = mimeType,
-                        sizeBytes = sizeBytes,
-                        sha256 = sha256Hex,
-                        invocationId = invocationId,
-                    ),
+                val init = PeerDirectWire.TransferInit(
+                    transferId = transferId,
+                    kind = kind,
+                    filename = safeName,
+                    mimeType = mimeType,
+                    sizeBytes = sizeBytes,
+                    sha256 = sha256Hex,
+                    invocationId = invocationId,
                 )
-
                 val readyOffset = try {
-                    withTimeout(initReadyTimeoutMs.coerceAtLeast(100L)) {
+                    withTimeout(initReadyTimeoutMs.coerceAtLeast(1L)) {
+                        session.sendControlFrame(init)
                         state.readyDeferred.await()
                     }
                 } catch (e: TransferCancelledException) {
@@ -236,6 +293,7 @@ class PeerDirectTransferManager(
                         retryableFallback = e.code !in NON_FALLBACK_CANCEL_CODES,
                     )
                 } catch (_: Exception) {
+                    currentCoroutineContext().ensureActive()
                     runCatching { session.sendControlFrame(PeerDirectWire.TransferCancel(transferId, "timeout")) }
                     return@withLock OutboundOutcome.FailedBeforeCommit(transferId, "timeout", retryableFallback = true)
                 }
@@ -302,6 +360,9 @@ class PeerDirectTransferManager(
                 }
                 throw cancelled
             } catch (e: TransferCancelledException) {
+                if (!commitSent && e.code == "timeout") {
+                    runCatching { session.sendControlFrame(PeerDirectWire.TransferCancel(transferId, "timeout")) }
+                }
                 if (commitSent && e.code !in setOf("denied", "checksum", "no_space", "invalid", "conflict")) {
                     OutboundOutcome.CommitAckUnconfirmed(transferId)
                 } else {
@@ -373,12 +434,10 @@ class PeerDirectTransferManager(
             val key = receiptKey(domainKey, peerId, frame.transferId)
 
             // Check 10-minute commit ledger for idempotent re-init or metadata conflict
-            val existingReceipt = synchronized(ledgerLock) {
-                pruneExpiredReceiptsLocked()
-                committedLedger[key]
-            }
+            val existingReceipt = committedReceipt(key)
             if (existingReceipt != null) {
                 val matches = existingReceipt.kind == frame.kind &&
+                    existingReceipt.filename == frame.filename.trim() &&
                     existingReceipt.sizeBytes == frame.sizeBytes &&
                     existingReceipt.sha256 == frame.sha256 &&
                     existingReceipt.mimeType == frame.mimeType &&
@@ -401,7 +460,7 @@ class PeerDirectTransferManager(
             }
             val authorized = when (frame.kind) {
                 "file" -> isFileReceiptAllowed(peerId)
-                "screenshot" -> frame.invocationId != null && isScreenshotExpected(peerId, frame.invocationId)
+                "screenshot" -> frame.invocationId != null && isScreenshotExpected(session, frame.invocationId)
                 else -> false
             }
             if (!authorized) {
@@ -422,21 +481,20 @@ class PeerDirectTransferManager(
                 }
             }
 
-            // Clean any stale temp file for this transferId from an older connection
-            val tempFile = File(tmpDir, "${frame.transferId}.part")
-            if (tempFile.exists()) tempFile.delete()
-
             val freeSpace = freeSpaceProvider(tmpDir)
             if (freeSpace < frame.sizeBytes + FREE_SPACE_MARGIN_BYTES) {
                 session.sendControlFrame(PeerDirectWire.TransferCancel(frame.transferId, "no_space"))
                 return@withLock
             }
 
-            val output = withContext(Dispatchers.IO) {
-                tmpDir.mkdirs()
-                FileOutputStream(tempFile)
+            val tempFile = try {
+                File.createTempFile("peer-", ".part", tmpDir)
+            } catch (_: java.io.IOException) {
+                session.sendControlFrame(PeerDirectWire.TransferCancel(frame.transferId, "no_space"))
+                return@withLock
             }
-            activeInboundBySession[session.sessionId] = InboundTransferState(
+            val output = FileOutputStream(tempFile)
+            val state = InboundTransferState(
                 sessionId = session.sessionId,
                 domainKey = domainKey,
                 peerDeviceId = peerId,
@@ -447,6 +505,21 @@ class PeerDirectTransferManager(
                 digest = MessageDigest.getInstance("SHA-256"),
                 lastActivityMs = nowMs(),
             )
+            activeInboundBySession[session.sessionId] = state
+            state.timeout = CoroutineScope(currentCoroutineContext()).launch {
+                var remaining = stallTimeoutMs
+                while (remaining > 0) {
+                    delay(remaining)
+                    mutex.withLock {
+                        if (activeInboundBySession[session.sessionId] !== state) return@launch
+                        remaining = stallTimeoutMs - (nowMs() - state.lastActivityMs)
+                        if (remaining <= 0) {
+                            state.timeout = null
+                            abortInboundLocked(session, state, "timeout")
+                        }
+                    }
+                }
+            }
             session.sendControlFrame(PeerDirectWire.TransferAck(frame.transferId, "ready", 0L))
         }
     }
@@ -467,7 +540,7 @@ class PeerDirectTransferManager(
             }
             if (frame.seq != state.expectedSeq ||
                 frame.value != state.writtenBytes ||
-                state.writtenBytes + frame.payload.size.toLong() > state.init.sizeBytes
+                frame.payload.size.toLong() != minOf(PeerDirectWire.MAX_TRANSFER_CHUNK_BYTES.toLong(), state.init.sizeBytes - state.writtenBytes)
             ) {
                 abortInboundLocked(session, state, "invalid")
                 return@withLock
@@ -512,10 +585,7 @@ class PeerDirectTransferManager(
             val domainKey = session.domain.storageKey
             val key = receiptKey(domainKey, peerId, frame.transferId)
 
-            val existing = synchronized(ledgerLock) {
-                pruneExpiredReceiptsLocked()
-                committedLedger[key]
-            }
+            val existing = committedReceipt(key)
             if (existing != null) {
                 session.sendControlFrame(
                     PeerDirectWire.TransferAck(frame.transferId, "committed", existing.sizeBytes),
@@ -536,7 +606,7 @@ class PeerDirectTransferManager(
             // Re-check authorization before committing to final storage
             val authorized = when (state.init.kind) {
                 "file" -> isFileReceiptAllowed(peerId)
-                "screenshot" -> state.init.invocationId != null && isScreenshotExpected(peerId, state.init.invocationId)
+                "screenshot" -> state.init.invocationId != null && isScreenshotExpected(session, state.init.invocationId)
                 else -> false
             }
             if (!authorized) {
@@ -544,48 +614,27 @@ class PeerDirectTransferManager(
                 return@withLock
             }
 
-            val finalFile = withContext(Dispatchers.IO) {
-                state.output.flush()
-                state.output.close()
-                val targetDir = if (state.init.kind == "screenshot") screenshotsDir else filesDir
-                targetDir.mkdirs()
-                val dest = allocateNonCollidingFile(targetDir, state.init.transferId, state.safeFilename)
-                if (!state.tempFile.renameTo(dest)) {
-                    state.tempFile.copyTo(dest, overwrite = false)
-                    state.tempFile.delete()
-                }
-                dest
-            }
-
-            activeInboundBySession.remove(session.sessionId, state)
-
-            val committedAt = nowMs()
             val receipt = CommittedReceipt(
-                key = key,
-                transferId = frame.transferId,
-                kind = state.init.kind,
-                filename = state.safeFilename,
-                mimeType = state.init.mimeType,
-                sizeBytes = state.init.sizeBytes,
-                sha256 = state.init.sha256,
-                invocationId = state.init.invocationId,
-                localFile = finalFile,
-                committedAtMs = committedAt,
+                domainKey, peerId, frame.transferId, state.init.kind, state.safeFilename,
+                state.init.mimeType, state.init.sizeBytes, state.init.sha256, state.init.invocationId, nowMs(),
             )
-            val transferRecord = CommittedInboundTransfer(
-                domainKey = domainKey,
-                peerDeviceId = peerId,
-                transferId = frame.transferId,
-                kind = state.init.kind,
-                filename = state.safeFilename,
-                mimeType = state.init.mimeType,
-                sizeBytes = state.init.sizeBytes,
-                sha256 = state.init.sha256,
-                invocationId = state.init.invocationId,
-                localFile = finalFile,
-                committedAtMs = committedAt,
-            )
-
+            val root = if (state.init.kind == "screenshot") screenshotsDir else filesDir
+            val destination = receiptDir(root, key)
+            val staged = File(tmpDir, state.tempFile.name + ".commit")
+            try {
+                state.output.fd.sync()
+                state.output.close()
+                if (!staged.mkdir() || !state.tempFile.renameTo(File(staged, "payload"))) throw java.io.IOException()
+                File(staged, "receipt.json").writeText(MacGatewayWireJson.encodeToString(receipt))
+                if (!staged.renameTo(destination)) throw java.io.IOException()
+            } catch (_: java.io.IOException) {
+                staged.deleteRecursively()
+                abortInboundLocked(session, state, if (destination.exists()) "conflict" else "no_space")
+                return@withLock
+            }
+            state.timeout?.cancel()
+            activeInboundBySession.remove(session.sessionId, state)
+            val transferRecord = receipt.transfer(destination)
             synchronized(ledgerLock) {
                 committedLedger[key] = receipt
             }
@@ -661,6 +710,21 @@ class PeerDirectTransferManager(
                 it.remove()
             }
         }
+        if (lastDiskPruneMs == Long.MIN_VALUE || now - lastDiskPruneMs >= commitRetentionMs) {
+            lastDiskPruneMs = now
+            pruneExpiredDirLocked(screenshotsDir, now, commitRetentionMs)
+            pruneExpiredDirLocked(filesDir, now, INBOX_RETENTION_MS)
+        }
+    }
+
+    private fun pruneExpiredDirLocked(root: File, now: Long, maxAgeMs: Long) {
+        root.listFiles().orEmpty().forEach { dir ->
+            if (!dir.isDirectory) return@forEach
+            val receipt = readReceipt(dir)
+            if (receipt != null && now - receipt.committedAtMs >= maxAgeMs) {
+                runCatching { dir.deleteRecursively() }
+            }
+        }
     }
 
     private fun receiptKey(domainKey: String, peerId: String, transferId: String): String =
@@ -668,9 +732,10 @@ class PeerDirectTransferManager(
 
     companion object {
         private const val MAX_INFLIGHT_CHUNKS = 4
+        private const val INBOX_RETENTION_MS = 86_400_000L
         private const val FREE_SPACE_MARGIN_BYTES = 16L * 1024L * 1024L
         private val MIME_REGEX = Regex("^[a-zA-Z0-9!#$&^_.+-]+/[a-zA-Z0-9!#$&^_.+-]+$")
-        private val NON_FALLBACK_CANCEL_CODES = setOf("denied", "checksum", "no_space", "conflict")
+        private val NON_FALLBACK_CANCEL_CODES = setOf("denied", "checksum", "no_space", "conflict", "invalid", "cancelled")
 
         fun sanitizeFilename(raw: String): String? {
             val trimmed = raw.trim()
@@ -713,23 +778,6 @@ class PeerDirectTransferManager(
                 total += n
             }
             return total
-        }
-
-        private fun allocateNonCollidingFile(dir: File, transferId: String, safeFilename: String): File {
-            val prefix = transferId.take(8)
-            var candidate = File(dir, "${prefix}_$safeFilename")
-            var suffix = 1
-            while (candidate.exists()) {
-                val dot = safeFilename.lastIndexOf('.')
-                val name = if (dot > 0) {
-                    "${prefix}_${safeFilename.substring(0, dot)}_$suffix${safeFilename.substring(dot)}"
-                } else {
-                    "${prefix}_${safeFilename}_$suffix"
-                }
-                candidate = File(dir, name)
-                suffix++
-            }
-            return candidate
         }
     }
 }

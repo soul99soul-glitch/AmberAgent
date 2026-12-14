@@ -3,7 +3,6 @@ package app.amber.feature.macgateway
 import android.graphics.Bitmap
 import app.amber.core.automation.display.ActiveVirtualDisplayRun
 import app.amber.core.automation.display.VirtualDisplayFrameSource
-import app.amber.core.automation.display.VirtualDisplayFrameStats
 import app.amber.core.automation.display.VirtualDisplayRunControlState
 import app.amber.core.automation.display.VirtualDisplayRunRegistry
 import app.amber.core.automation.display.VirtualDisplaySession
@@ -16,6 +15,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
@@ -23,6 +23,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 
 /**
  * Authorized remote-run ownership record linking `(domainKey, peerDeviceId, invocationId, runId)`
@@ -132,6 +133,7 @@ class PeerScreenPublisher(
         private const val SLOW_ACK_STREAK_DOWN = 2
         private const val FAST_ACK_STREAK_UP = 10
         private const val WRITE_STALL_THRESHOLD_MS = 150L
+        private const val IDLE_HEALTH_CHECK_INTERVAL_MS = 500L
     }
 
     private class ActiveSubscription(
@@ -229,7 +231,7 @@ class PeerScreenPublisher(
 
         // Cleanly tear down replaced stream for the same runId
         if (replaced != null) {
-            teardownSubscription(replaced, notifyPeerReason = "ended")
+            teardownSubscription(replaced, notifyPeerReason = "ended".takeIf { replaced.streamId != frame.streamId })
         }
     }
 
@@ -320,7 +322,12 @@ class PeerScreenPublisher(
         try {
             sub.frameSource.latestStats.collect { stats ->
                 if (sub.closed.get()) return@collect
-                if (stats == null) return@collect
+                if (stats == null) {
+                    if (sub.frameSource.isClosed) {
+                        endSubscription(sub, "ended")
+                    }
+                    return@collect
+                }
                 if (stats.unobservable) {
                     endSubscription(sub, "unavailable")
                     return@collect
@@ -398,9 +405,11 @@ class PeerScreenPublisher(
                     if (waitDelayMs > 0L) {
                         delay(waitDelayMs)
                     } else {
-                        // Wait for next frame stat or ack signal
-                        val sig = sub.wakeChannel.receiveCatching()
-                        if (sig.isClosed) break
+                        // Wait for next frame stat or ack signal, waking periodically to detect lock/close on static screens.
+                        val sig = withTimeoutOrNull(IDLE_HEALTH_CHECK_INTERVAL_MS) {
+                            sub.wakeChannel.receiveCatching()
+                        }
+                        if (sig != null && sig.isClosed) break
                     }
                     continue
                 }
@@ -419,6 +428,10 @@ class PeerScreenPublisher(
 
                 val encoded = frameEncoder.encode(sub.frameSource, effectiveEdge, jpegQuality)
                 if (encoded == null) continue
+                checkRuntimeStillValid(sub)?.let {
+                    endSubscription(sub, it)
+                    return
+                }
 
                 // Drop frame and step down tier if payload exceeds 512 KiB or dimensions violate negotiated cap
                 if (encoded.jpegBytes.isEmpty() ||
@@ -508,6 +521,7 @@ class PeerScreenPublisher(
 
     private fun checkRuntimeStillValid(sub: ActiveSubscription): String? {
         if (sub.session.state.value != PeerDirectSessionState.READY) return "ended"
+        if (!ownershipValidator(sub.session.domain.storageKey, sub.session.peerDeviceId, sub.invocationId, sub.runId)) return "denied"
         if (!consentProvider().isAllowed(DeviceToolContract.CONSENT_VIRTUAL_SCREEN)) return "denied"
         if (isDeviceLockedProvider()) return "denied"
         val current = activeRunResolver(sub.runId) ?: return "ended"
@@ -545,8 +559,10 @@ class PeerScreenPublisher(
         sub.pumpJob?.cancel()
         runCatching { sub.observerToken.close() }
         if (notifyPeerReason != null && sub.session.state.value == PeerDirectSessionState.READY) {
-            runCatching {
-                sub.session.sendControlFrame(PeerDirectWire.ScreenUnsubscribe(sub.streamId, notifyPeerReason))
+            withContext(NonCancellable) {
+                runCatching {
+                    sub.session.sendControlFrame(PeerDirectWire.ScreenUnsubscribe(sub.streamId, notifyPeerReason))
+                }
             }
         }
     }

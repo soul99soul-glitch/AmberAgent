@@ -41,16 +41,24 @@ class PeerDirectService : Service() {
             ?: DEFAULT_STATUS_TEXT
         ensureNotificationChannel()
         val notification = buildNotification(statusText)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(
-                NOTIFICATION_ID,
-                notification,
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE,
-            )
-        } else {
-            startForeground(NOTIFICATION_ID, notification)
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE)
+            } else {
+                startForeground(NOTIFICATION_ID, notification)
+            }
+        } catch (_: SecurityException) {
+            stopAfterRejectedStart(startId)
+        } catch (_: IllegalStateException) {
+            // The app can leave the foreground between startForegroundService and promotion.
+            stopAfterRejectedStart(startId)
         }
         return START_NOT_STICKY
+    }
+
+    private fun stopAfterRejectedStart(startId: Int) {
+        GlobalContext.getOrNull()?.getOrNull<MacGatewayRepository>()?.onPeerDirectServiceRejectedStart()
+        stopSelf(startId)
     }
 
     override fun onDestroy() {

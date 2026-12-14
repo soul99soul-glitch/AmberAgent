@@ -147,7 +147,7 @@ class VirtualScreenRemoteBridge internal constructor(
         }
     }
 
-    private var parkedRemoteRunId: String? = null
+    @Volatile private var parkedRemoteRunId: String? = null
     private val remoteRunOwners = ConcurrentHashMap<String, app.amber.feature.macgateway.RemoteVirtualScreenOwnership>()
 
     val currentParkedRemoteRunId: String?
@@ -159,9 +159,10 @@ class VirtualScreenRemoteBridge internal constructor(
         invocationId: String,
         runId: String,
     ) {
-        if (domainKey.isBlank() || peerDeviceId.isBlank() || invocationId.isBlank() || runId.isBlank()) return
+        if (domainKey.isBlank() || peerDeviceId.isBlank() || invocationId.isBlank()) return
         remoteRunOwners.compute(runId) { _, existing ->
-            if (existing != null && existing.domainKey == domainKey && existing.peerDeviceId == peerDeviceId) {
+            if (existing != null) {
+                if (existing.domainKey != domainKey || existing.peerDeviceId != peerDeviceId) return@compute existing
                 existing.copy(invocationIds = existing.invocationIds + invocationId)
             } else {
                 app.amber.feature.macgateway.RemoteVirtualScreenOwnership(
@@ -697,6 +698,7 @@ class VirtualScreenRemoteBridge internal constructor(
         }
         SharedScreenDisplays.finish(active.runId, reason)
         if (parkedRemoteRunId == active.runId) parkedRemoteRunId = null
+        remoteRunOwners.remove(active.runId)
         lastScreenshotSizes.remove(active.runId)
         return null
     }

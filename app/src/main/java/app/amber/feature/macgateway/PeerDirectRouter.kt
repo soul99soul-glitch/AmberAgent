@@ -11,7 +11,6 @@ import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
 import android.net.wifi.WifiManager
 import android.os.Build
-import android.util.Log
 import androidx.core.content.ContextCompat
 import java.io.File
 import java.io.InputStream
@@ -24,12 +23,15 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 import javax.net.ssl.SSLServerSocket
 import javax.net.ssl.SSLSocket
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
@@ -37,7 +39,6 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.selects.select
@@ -50,7 +51,6 @@ import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
-import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
@@ -88,6 +88,7 @@ data class PeerDirectRoutedCallResult(
     val directTransferId: String? = null,
     val directScreenshotFile: File? = null,
     val redeliveredToCloud: Boolean = false,
+    val pendingResult: Deferred<PeerDirectRoutedCallResult>? = null,
 )
 
 sealed interface PeerDirectFileRouteResult {
@@ -134,6 +135,19 @@ object PeerDirectNetworkCandidates {
         }
     }
 
+    internal fun onLink(address: InetAddress, local: InetAddress, prefix: Int): Boolean {
+        val candidate = address.address
+        val own = local.address
+        if (candidate.size != own.size || prefix !in 1..candidate.size * 8 || address == local) return false
+        var broadcast = address is Inet4Address && prefix < 31
+        for (index in candidate.indices) {
+            val mask = (0xff shl (8 - (prefix - index * 8).coerceIn(0, 8))) and 0xff
+            if (((candidate[index].toInt() xor own[index].toInt()) and mask) != 0) return false
+            if ((candidate[index].toInt() or mask) and 0xff != 0xff) broadcast = false
+        }
+        return !broadcast
+    }
+
     /**
      * Converts Android `DhcpInfo.gateway` (little-endian 32-bit int) into an [Inet4Address].
      */
@@ -146,6 +160,22 @@ object PeerDirectNetworkCandidates {
             ((gatewayInt ushr 24) and 0xFF).toByte(),
         )
         return runCatching { InetAddress.getByAddress(bytes) }.getOrNull()
+    }
+
+    internal fun isDisallowedInterfaceName(name: String?): Boolean {
+        val lower = name?.trim()?.lowercase().orEmpty()
+        if (lower.isEmpty()) return false
+        return lower.startsWith("tun") || lower.startsWith("tap") || lower.startsWith("ppp") ||
+            lower.startsWith("ipsec") || lower.startsWith("rmnet") || lower.startsWith("ccmni") ||
+            lower.startsWith("pdp") || lower.startsWith("lo")
+    }
+
+    internal fun formatHostWithScope(addr: InetAddress, interfaceName: String?): String? {
+        if (addr is Inet6Address && addr.isLinkLocalAddress && addr.scopeId == 0) {
+            val iface = interfaceName?.takeIf { it.isNotBlank() } ?: return null
+            return "${addr.hostAddress}%$iface"
+        }
+        return addr.hostAddress?.takeIf { it.isNotBlank() }
     }
 
     /**
@@ -165,7 +195,10 @@ object PeerDirectNetworkCandidates {
         fun addIfAllowed(addr: InetAddress?) {
             if (addr == null) return
             if (!isAllowedLocalUnicastAddress(addr, localSelfAddresses)) return
-            val host = addr.hostAddress?.takeIf { it.isNotBlank() } ?: return
+            if (linkProperties != null && linkProperties.linkAddresses.none {
+                    onLink(addr, it.address, it.prefixLength)
+                }) return
+            val host = formatHostWithScope(addr, linkProperties?.interfaceName) ?: return
             if (seenHosts.add(host)) {
                 result += PeerDirectCandidate(
                     host = host,
@@ -334,7 +367,7 @@ class PeerDirectInvocationArbiter(
         }
 
         // 2. Enforce static direct/redelivery tool allowlist intersection (§4.2)
-        if (request.viaDirect && tool !in PeerDirectContract.DIRECT_ANDROID_TOOLS) {
+        if ((request.viaDirect || request.invocationId != null) && tool !in PeerDirectContract.DIRECT_ANDROID_TOOLS) {
             return ExecutedToolWithArtifact(
                 DeviceCallResultRequest(
                     status = DeviceToolContract.STATUS_UNSUPPORTED,
@@ -363,55 +396,11 @@ class PeerDirectInvocationArbiter(
             )
         }
 
-        // 3b. Enforce targeted remote stop ownership for android_virtual_screen_run(action=stop) (§6)
-        if (tool == DeviceToolContract.TOOL_VIRTUAL_SCREEN_RUN &&
-            ((request.rawArgs["action"] as? JsonPrimitive)?.contentOrNull?.trim()?.lowercase() == "stop") &&
-            request.requesterDeviceId != null
-        ) {
-            val requestedRunId = ((request.rawArgs["runId"] ?: request.rawArgs["run_id"]) as? JsonPrimitive)
-                ?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
-            if (request.viaDirect && requestedRunId == null) {
-                return ExecutedToolWithArtifact(
-                    DeviceCallResultRequest(
-                        status = DeviceToolContract.STATUS_DENIED,
-                        result = buildJsonObject { put("error", "run_id_required") },
-                        durationMs = 0L,
-                    ),
-                )
-            }
-            val stopDeny = remoteStopValidator?.invoke(request.domainKey, request.requesterDeviceId, requestedRunId)
-            if (stopDeny != null) {
-                return ExecutedToolWithArtifact(
-                    DeviceCallResultRequest(
-                        status = DeviceToolContract.STATUS_DENIED,
-                        result = buildJsonObject { put("error", stopDeny) },
-                        durationMs = 0L,
-                    ),
-                )
-            }
-        }
-
-        // 4. Validate deadlineAt (§5.2)
-        if (request.deadlineAt > 0L) {
-            if (now >= request.deadlineAt) {
-                return ExecutedToolWithArtifact(
-                    DeviceCallResultRequest(
-                        status = DeviceToolContract.STATUS_ERROR,
-                        result = buildJsonObject { put("error", "call_expired") },
-                        durationMs = 0L,
-                    ),
-                )
-            }
-            val maxAllowedWindow = PeerDirectContract.defaultDeadlineWindowMs(tool) + DEADLINE_SKEW_TOLERANCE_MS
-            if (request.invocationId != null && request.deadlineAt - now > maxAllowedWindow) {
-                return ExecutedToolWithArtifact(
-                    DeviceCallResultRequest(
-                        status = DeviceToolContract.STATUS_ERROR,
-                        result = buildJsonObject { put("error", "invalid_deadline") },
-                        durationMs = 0L,
-                    ),
-                )
-            }
+        // 4. Validate invocationId & deadlineAt syntax (§5.2)
+        if (request.invocationId != null && (!PeerDirectWire.isValidUuidV4(request.invocationId) || request.deadlineAt <= 0L)) {
+            return ExecutedToolWithArtifact(DeviceCallResultRequest(
+                DeviceToolContract.STATUS_ERROR, buildJsonObject { put("error", "invalid_invocation") }, 0L,
+            ))
         }
 
         val normalizedArgs = normalizeInboundArgs(tool, request.rawArgs, request.requesterDeviceId)
@@ -425,6 +414,15 @@ class PeerDirectInvocationArbiter(
         val invocationId = request.invocationId
         val requesterId = request.requesterDeviceId
         if (invocationId == null || requesterId == null) {
+            if (request.deadlineAt > 0L && now >= request.deadlineAt) {
+                return ExecutedToolWithArtifact(
+                    DeviceCallResultRequest(
+                        status = DeviceToolContract.STATUS_ERROR,
+                        result = buildJsonObject { put("error", "call_expired") },
+                        durationMs = 0L,
+                    ),
+                )
+            }
             return executeLegacyWithRateLimit(
                 requesterId = requesterId ?: "cloud-legacy",
                 localDeviceId = request.localDeviceId,
@@ -442,7 +440,7 @@ class PeerDirectInvocationArbiter(
         val key = "${request.domainKey}|$requesterId|${request.localDeviceId}|$invocationId"
         val reqHash = canonicalRequestHash(tool, normalizedArgs, effectiveDeadline)
 
-        // 5. Atomic claim or join in serialized transaction
+        // 5. Atomic claim or join in serialized transaction (lookup K BEFORE deadline expiry so D+600s replay works!)
         var claimedDeferred: CompletableDeferred<ExecutedToolWithArtifact>? = null
         var joinDeferred: CompletableDeferred<ExecutedToolWithArtifact>? = null
         var immediateReplay: ExecutedToolWithArtifact? = null
@@ -475,10 +473,10 @@ class PeerDirectInvocationArbiter(
                     }
                     EntryState.RUNNING -> {
                         val existingInFlight = inFlightByKey[key]
-                        if (existingInFlight != null) {
+                        if (existingInFlight != null && now < existing.deadlineAt) {
                             joinDeferred = existingInFlight
                         } else {
-                            // Running entry with no in-flight deferred => unknown
+                            // Running entry past deadline or with no in-flight deferred => unknown (§5.2)
                             entries[key] = existing.copy(state = EntryState.UNKNOWN)
                             persistLocked()
                             return ExecutedToolWithArtifact(
@@ -492,6 +490,53 @@ class PeerDirectInvocationArbiter(
                     }
                 }
             } else {
+                // UNSEEN invocation: enforce deadlineAt bounds before claiming (§5.2)
+                if (now >= effectiveDeadline) {
+                    return ExecutedToolWithArtifact(
+                        DeviceCallResultRequest(
+                            status = DeviceToolContract.STATUS_ERROR,
+                            result = buildJsonObject { put("error", "call_expired") },
+                            durationMs = 0L,
+                        ),
+                    )
+                }
+                val maxAllowedWindow = PeerDirectContract.defaultDeadlineWindowMs(tool) + DEADLINE_SKEW_TOLERANCE_MS
+                if (effectiveDeadline - now > maxAllowedWindow) {
+                    return ExecutedToolWithArtifact(
+                        DeviceCallResultRequest(
+                            status = DeviceToolContract.STATUS_ERROR,
+                            result = buildJsonObject { put("error", "invalid_deadline") },
+                            durationMs = 0L,
+                        ),
+                    )
+                }
+                // Once stopped, the run no longer exists. Only the first claim checks its ownership.
+                if (tool == DeviceToolContract.TOOL_VIRTUAL_SCREEN_RUN &&
+                    (request.rawArgs["action"] as? JsonPrimitive)?.contentOrNull?.trim()?.lowercase() == "stop"
+                ) {
+                    val requestedRunId = ((request.rawArgs["runId"] ?: request.rawArgs["run_id"]) as? JsonPrimitive)
+                        ?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+                    if (requestedRunId == null) {
+                        return ExecutedToolWithArtifact(
+                            DeviceCallResultRequest(
+                                status = DeviceToolContract.STATUS_DENIED,
+                                result = buildJsonObject { put("error", "run_id_required") },
+                                durationMs = 0L,
+                            ),
+                        )
+                    }
+                    val stopDeny = remoteStopValidator?.invoke(request.domainKey, requesterId, requestedRunId)
+                    if (stopDeny != null) {
+                        return ExecutedToolWithArtifact(
+                            DeviceCallResultRequest(
+                                status = DeviceToolContract.STATUS_DENIED,
+                                result = buildJsonObject { put("error", stopDeny) },
+                                durationMs = 0L,
+                            ),
+                        )
+                    }
+                }
+
                 // First claim: check rate limit & virtual screen busy BEFORE persisting RUNNING
                 val rateError = tryAcquireRateLimit(requesterId, request.localDeviceId, tool, normalizedArgs, now)
                 if (rateError != null) {
@@ -564,9 +609,8 @@ class PeerDirectInvocationArbiter(
         // Case C: We are the sole claimer — execute once, persist TERMINAL, then wake all waiters!
         val ownDeferred = requireNotNull(claimedDeferred)
         val isVirtualOp = isVirtualScreenOperation(tool)
-        onAccepted()
-
         val executed: ExecutedToolWithArtifact = try {
+            onAccepted()
             val pollItem = DeviceCallPollItem(
                 callId = invocationId,
                 tool = tool,
@@ -585,17 +629,14 @@ class PeerDirectInvocationArbiter(
                     durationMs = 0L,
                 ),
             )
-            mutex.withLock {
-                entries[key]?.let { entries[key] = it.copy(state = EntryState.UNKNOWN) }
-                inFlightByKey.remove(key)
-                persistLocked()
+            withContext(NonCancellable) {
+                mutex.withLock {
+                    entries[key]?.let { entries[key] = it.copy(state = EntryState.UNKNOWN) }
+                    inFlightByKey.remove(key)
+                    persistLocked()
+                }
+                ownDeferred.complete(unknown)
             }
-            ownDeferred.complete(unknown)
-            if (isVirtualOp) {
-                activeVirtualKey = null
-                virtualScreenMutex.unlock()
-            }
-            releaseConcurrencySlot(requesterId, request.localDeviceId)
             throw cancelled
         } catch (_: Throwable) {
             ExecutedToolWithArtifact(
@@ -622,24 +663,26 @@ class PeerDirectInvocationArbiter(
         }
 
         val cachedScreenshotPath = executed.screenshotBytes?.let { bytes ->
-            saveCachedScreenshot(invocationId, bytes)
+            saveCachedScreenshot(PeerDirectCrypto.sha256Hex(key.toByteArray()), bytes)
         }
 
-        mutex.withLock {
-            val prev = entries[key]
-            if (prev != null) {
-                entries[key] = prev.copy(
-                    state = EntryState.TERMINAL,
-                    resultStatus = executed.result.status,
-                    resultPayload = executed.result.result,
-                    durationMs = executed.result.durationMs ?: 0L,
-                    cachedScreenshotPath = cachedScreenshotPath,
-                    cachedScreenshotFilename = executed.screenshotFilename,
-                    runId = executed.runId,
-                )
-                persistLocked()
+        withContext(NonCancellable) {
+            mutex.withLock {
+                val prev = entries[key]
+                if (prev != null) {
+                    entries[key] = prev.copy(
+                        state = EntryState.TERMINAL,
+                        resultStatus = executed.result.status,
+                        resultPayload = executed.result.result,
+                        durationMs = executed.result.durationMs ?: 0L,
+                        cachedScreenshotPath = cachedScreenshotPath,
+                        cachedScreenshotFilename = executed.screenshotFilename,
+                        runId = executed.runId,
+                    )
+                    persistLocked()
+                }
+                inFlightByKey.remove(key)
             }
-            inFlightByKey.remove(key)
         }
         ownDeferred.complete(executed)
         return recheckConsentForOutcome(executed, consentKey)
@@ -825,11 +868,7 @@ class PeerDirectInvocationArbiter(
             val text = json.encodeToString(PersistedLedger(entries))
             val tmp = File(file.parentFile, "${file.name}.tmp")
             tmp.writeText(text, Charsets.UTF_8)
-            if (!tmp.renameTo(file)) {
-                file.writeText(text, Charsets.UTF_8)
-                tmp.delete()
-            }
-            true
+            tmp.renameTo(file)
         }.getOrDefault(false)
     }
 
@@ -903,7 +942,7 @@ class PeerDirectInvocationArbiter(
             )
             else -> {
                 val obj = result.result as? JsonObject
-                val code = ((obj?.get("error") ?: obj?.get("reason")) as? JsonPrimitive)
+                val code = ((obj?.get("code") ?: obj?.get("error")) as? JsonPrimitive)
                     ?.contentOrNull?.trim()?.take(64)?.ifEmpty { null }
                     ?: "device_error"
                 val message = extractSanitizedErrorMessage(result.result, "设备执行失败")
@@ -918,7 +957,7 @@ class PeerDirectInvocationArbiter(
 
         private fun extractSanitizedErrorMessage(element: JsonElement, fallback: String): String {
             val obj = element as? JsonObject ?: return fallback
-            val candidate = ((obj["message"] ?: obj["hint"] ?: obj["reason"] ?: obj["error"]) as? JsonPrimitive)
+            val candidate = (obj["message"] as? JsonPrimitive)
                 ?.contentOrNull?.trim()
             return candidate?.take(240)?.ifEmpty { null } ?: fallback
         }
@@ -981,7 +1020,7 @@ class PeerDirectRouter(
     private val localDeviceNameProvider: () -> String,
     private val virtualScreenCapableProvider: () -> Boolean,
     private val localNetworkPermissionGrantedProvider: () -> Boolean,
-    private val inboundToolExecutor: suspend (DeviceCallPollItem) -> ExecutedToolWithArtifact,
+    private val inboundToolExecutor: suspend (DeviceCallPollItem, (suspend (RelayItemCreateRequest) -> RelayItemMeta)?) -> ExecutedToolWithArtifact,
     private val dialer: PeerDirectDialer = SocketPeerDirectDialer(),
     private val nowMs: () -> Long = { System.currentTimeMillis() },
     private val monoMs: () -> Long = { System.nanoTime() / 1_000_000L },
@@ -1001,6 +1040,7 @@ class PeerDirectRouter(
     private val consecutiveDialFailures = AtomicInteger(0)
 
     private val sessionsByPeer = ConcurrentHashMap<String, PeerDirectSession>()
+    private val sessionGenerationById = ConcurrentHashMap<String, Long>()
     private val lastVerifiedHostByPeer = ConcurrentHashMap<String, String>()
     private val discoveredCandidates = ConcurrentHashMap<String, PeerDirectCandidate>()
 
@@ -1016,7 +1056,8 @@ class PeerDirectRouter(
         val targetDeviceId: String,
         val acceptedDeferred: CompletableDeferred<Unit> = CompletableDeferred(),
         val terminalDeferred: CompletableDeferred<Pair<DeviceCallStatusResponse, String?>> = CompletableDeferred(),
-        @Volatile var sessionId: String? = null,
+        val sessionId: String,
+        val expectsScreenshot: Boolean,
     )
 
     private val outboundRpcWaiters = ConcurrentHashMap<String, OutboundRpcWaiter>()
@@ -1024,14 +1065,10 @@ class PeerDirectRouter(
 
     private var serverSocket: SSLServerSocket? = null
     private var acceptJob: Job? = null
-    private var dialLoopJob: Job? = null
-    private var coalesceJob: Job? = null
+    private val dialLoopJob = AtomicReference<Job?>(null)
+    private val coalesceJob = AtomicReference<Job?>(null)
 
     private val sessionCallbacks = object : PeerDirectSessionCallbacks {
-        override suspend fun onReady(session: PeerDirectSession) {
-            handleSessionReady(session)
-        }
-
         override suspend fun onClosed(session: PeerDirectSession, reason: String) {
             handleSessionClosed(session, reason)
         }
@@ -1116,12 +1153,14 @@ class PeerDirectRouter(
         val switching = stateMutex.withLock {
             val prev = activeDomain
             val changed = prev != null && prev != domain
+            if (changed) trustStore.clearDomain(requireNotNull(prev))
             activeDomain = domain
             activeGeneration = generation
             activeIdentity = runCatching { identityProvider.getOrCreateIdentity(domain) }.getOrNull()
             changed
         }
         if (switching) {
+            stopListener()
             closeAllSessions("domain_switched")
             nonceCache.clearAll()
             discoveredCandidates.clear()
@@ -1157,13 +1196,13 @@ class PeerDirectRouter(
         generation: Long,
         snapshots: List<DeviceCapabilitiesSnapshot>,
     ): PeerDirectTrustStore.SyncResult {
-        val identity = stateMutex.withLock {
+        val result = stateMutex.withLock {
             if (activeDomain != domain || activeGeneration != generation) {
                 return PeerDirectTrustStore.SyncResult(accepted = false, rejectionReason = "stale_generation")
             }
-            activeIdentity ?: identityProvider.getOrCreateIdentity(domain).also { activeIdentity = it }
+            val identity = activeIdentity ?: return PeerDirectTrustStore.SyncResult(false, rejectionReason = "no_identity")
+            trustStore.replaceFromFullSync(domain, identity.spkiSha256, snapshots)
         }
-        val result = trustStore.replaceFromFullSync(domain, identity.spkiSha256, snapshots)
         if (result.accepted && result.removedPeerIds.isNotEmpty()) {
             for (removedPeer in result.removedPeerIds) {
                 sessionsByPeer.remove(removedPeer)?.close(1000, "peer_removed_from_pairing")
@@ -1187,6 +1226,7 @@ class PeerDirectRouter(
             consecutiveDialFailures.set(0)
             reconcileListenerAndDial()
         } else if (!nowActive && prevActive) {
+            networkGeneration.incrementAndGet()
             stopListener()
             closeAllSessions("lifecycle_inactive")
         }
@@ -1197,20 +1237,18 @@ class PeerDirectRouter(
         if (!consent.enabled || !consent.virtualScreen) {
             screenPublisher.onConsentRevokedOrLocked("denied")
         }
-        // Refresh active sessions when consent decreases so peers immediately observe reduced capabilities.
-        if (!consent.enabled) {
-            closeAllSessions("consent_disabled")
-            stopListener()
-        } else {
-            reconcileListenerAndDial()
-        }
+        // hello is immutable. Reconnect so changes to advertised permissions reach the peer.
+        closeAllSessions("consent_changed")
+        reconcileListenerAndDial()
     }
 
     fun isPeerConnected(deviceId: String): Boolean =
         sessionsByPeer[deviceId]?.state?.value == PeerDirectSessionState.READY
 
-    fun isExpectingScreenshot(peerDeviceId: String, invocationId: String): Boolean =
-        outboundRpcWaiters[invocationId]?.targetDeviceId == peerDeviceId
+    fun isExpectingScreenshot(sessionId: String, invocationId: String): Boolean {
+        val waiter = outboundRpcWaiters[invocationId] ?: return false
+        return waiter.sessionId == sessionId && waiter.expectsScreenshot && !waiter.terminalDeferred.isCompleted
+    }
 
     /**
      * Merges Cloud device snapshots with trusted/direct-connected peers so offline/hotspot peers
@@ -1231,8 +1269,8 @@ class PeerDirectRouter(
                 snap.copy(
                     deviceName = snap.deviceName.ifBlank { direct.name },
                     platform = snap.platform.ifBlank { direct.platform },
-                    tools = direct.tools.ifEmpty { snap.tools },
-                    consent = direct.consent.ifEmpty { snap.consent },
+                    tools = direct.tools,
+                    consent = direct.consent,
                     toolSpecs = direct.toolSpecs.ifEmpty { snap.toolSpecs },
                     peerDirectConnected = true,
                 )
@@ -1275,35 +1313,37 @@ class PeerDirectRouter(
         coalesceMs: Long = PeerDirectContract.NETWORK_COALESCE_MS,
     ) {
         if (networkChanged) {
-            networkGeneration.incrementAndGet()
+            val nextGen = networkGeneration.incrementAndGet()
             discoveredCandidates.clear()
+            lastVerifiedHostByPeer.clear()
             consecutiveDialFailures.set(0)
-            scope.launch { closeAllSessions("network_changed") }
+            dialLoopJob.getAndSet(null)?.cancel()
+            scope.launch { closeSessionsBeforeGeneration(nextGen, "network_changed") }
         }
         candidates.forEach { c ->
             discoveredCandidates["${c.host}:${c.port}"] = c
         }
-        coalesceJob?.cancel()
-        coalesceJob = scope.launch(Dispatchers.Default) {
+        val nextCoalesce = scope.launch(Dispatchers.Default) {
             if (coalesceMs > 0L) delay(coalesceMs)
             triggerDialAttemptNow()
         }
+        coalesceJob.getAndSet(nextCoalesce)?.cancel()
     }
 
     /** Direct entry for tests & production triggers to immediately run bounded dial attempts. */
     fun triggerDialAttemptNow() {
         val domain = activeDomain ?: return
         val identity = activeIdentity ?: return
-        if (!localNetworkPermissionGrantedProvider()) return
+        if (!isActiveWindow() || !localNetworkPermissionGrantedProvider()) return
         val trustedPeers = trustStore.peersFor(domain)
         if (trustedPeers.isEmpty()) return
         if (trustedPeers.all { isPeerConnected(it.deviceId) }) return
 
         val gen = networkGeneration.get()
-        dialLoopJob?.cancel()
-        dialLoopJob = scope.launch(Dispatchers.IO) {
+        val nextDial = scope.launch(Dispatchers.IO) {
             runBoundedDialCandidates(domain, identity, gen)
         }
+        dialLoopJob.getAndSet(nextDial)?.cancel()
     }
 
     /**
@@ -1316,6 +1356,7 @@ class PeerDirectRouter(
     ): PeerDirectSession {
         val domain = activeDomain ?: throw IllegalStateException("No active PeerDirect domain")
         val identity = activeIdentity ?: identityProvider.getOrCreateIdentity(domain).also { activeIdentity = it }
+        val generation = networkGeneration.get()
         val session = PeerDirectSession(
             domain = domain,
             identity = identity,
@@ -1323,13 +1364,22 @@ class PeerDirectRouter(
             nonceCache = nonceCache,
             transport = transport,
             localHelloProvider = { buildLocalHelloConfig(domain) },
-            callbacks = sessionCallbacks,
+            callbacks = object : PeerDirectSessionCallbacks by sessionCallbacks {
+                override suspend fun onReady(session: PeerDirectSession) {
+                    handleSessionReady(session, generation)
+                }
+            },
             scope = scope,
             monoMs = monoMs,
             nowMs = nowMs,
         )
-        session.startAndAwaitReady(handshakeTimeoutMs)
-        return session
+        try {
+            session.startAndAwaitReady(handshakeTimeoutMs)
+            return session
+        } catch (error: Throwable) {
+            session.close(PeerDirectWire.WS_CLOSE_PROTOCOL_ERROR, "handshake_failed")
+            throw error
+        }
     }
 
     /**
@@ -1352,6 +1402,7 @@ class PeerDirectRouter(
         val normalizedRequest = request.copy(
             tool = request.tool.trim(),
             waitSeconds = request.waitSeconds.coerceIn(0, CrossDeviceUnifiedContract.MAX_DEVICE_CALL_WAIT_SECONDS),
+            conversationId = request.conversationId?.trim()?.takeIf { it.isNotEmpty() },
         )
 
         val domain = activeDomain
@@ -1383,7 +1434,9 @@ class PeerDirectRouter(
         )
 
         // Confirmed ZERO bytes sent over direct link -> safe to use original Cloud call!
-        if (session == null || session.state.value != PeerDirectSessionState.READY) {
+        if (session == null || session.state.value != PeerDirectSessionState.READY ||
+            monoMs() - routeStartMono >= PeerDirectContract.ROUTE_CONNECT_BUDGET_MS
+        ) {
             val cloudResp = cloudInitialCall?.invoke(normalizedRequest)
                 ?: DeviceCallStatusResponse(
                     callId = "",
@@ -1398,144 +1451,117 @@ class PeerDirectRouter(
             )
         }
 
+        if (normalizedRequest.tool !in session.peerHello?.tools.orEmpty()) {
+            return PeerDirectRoutedCallResult(
+                invocationId,
+                DeviceCallStatusResponse(invocationId, error = DeviceCallError("device_denied", "目标设备未开放这项操作")),
+                viaDirect = true,
+            )
+        }
         // Register waiter BEFORE writing to socket
         val waiter = OutboundRpcWaiter(
             invocationId = invocationId,
             targetDeviceId = targetDeviceId,
             sessionId = session.sessionId,
+            expectsScreenshot = normalizedRequest.tool in setOf(
+                DeviceToolContract.TOOL_SCREEN_SNAPSHOT, DeviceToolContract.TOOL_VIRTUAL_SCREEN_RUN,
+                DeviceToolContract.TOOL_VIRTUAL_SCREEN_SCREENSHOT,
+            ),
         )
         outboundRpcWaiters[invocationId] = waiter
 
-        var handedToSocket = false
-        try {
-            handedToSocket = true
-            session.sendControlFrame(
-                PeerDirectWire.RpcRequest(
-                    invocationId = invocationId,
-                    deadlineAt = deadlineAt,
-                    request = normalizedRequest,
-                ),
-            )
-        } catch (cancelled: CancellationException) {
-            outboundRpcWaiters.remove(invocationId, waiter)
-            throw cancelled
-        } catch (_: Exception) {
-            // Once write started, treat as potentially delivered!
-        }
-
-        // Wait up to remaining 1,200 ms monotonic budget for accepted/progress or terminal response
-        val remainingAckBudget = (PeerDirectContract.ROUTE_CONNECT_BUDGET_MS - (monoMs() - routeStartMono)).coerceAtLeast(1L)
-        val firstSignal = try {
-            withTimeoutOrNull(remainingAckBudget) {
-                select<String> {
-                    waiter.terminalDeferred.onAwait { "terminal" }
-                    waiter.acceptedDeferred.onAwait { "accepted" }
+        suspend fun finishRoute(): PeerDirectRoutedCallResult {
+            try {
+                val remaining = PeerDirectContract.ROUTE_CONNECT_BUDGET_MS - (monoMs() - routeStartMono)
+                val accepted = try {
+                    withTimeoutOrNull(remaining.coerceAtLeast(1L)) {
+                        session.sendControlFrame(PeerDirectWire.RpcRequest(invocationId, deadlineAt, normalizedRequest))
+                        waiter.acceptedDeferred.await()
+                        true
+                    } == true
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    false
                 }
-            }
-        } catch (cancelled: CancellationException) {
-            outboundRpcWaiters.remove(invocationId, waiter)
-            throw cancelled
-        } catch (_: Exception) {
-            // Session dropped after socket write -> proceed to single Cloud redelivery if still within D.
-            null
-        }
-
-        if (firstSignal == "terminal") {
-            val (resp, transferId) = waiter.terminalDeferred.await()
-            outboundRpcWaiters.remove(invocationId, waiter)
-            return materializeDirectResult(invocationId, resp, transferId)
-        }
-
-        if (firstSignal == "accepted") {
-            if (normalizedRequest.waitSeconds == 0) {
-                return PeerDirectRoutedCallResult(
-                    invocationId = invocationId,
-                    response = DeviceCallStatusResponse(
-                        callId = invocationId,
-                        status = CrossDeviceUnifiedContract.CALL_STATUS_PENDING,
-                        result = null,
-                        error = null,
-                    ),
-                    viaDirect = true,
-                )
-            }
-            // Accepted and link healthy -> wait up to tool deadline D (NOT 1.2s!)
-            val waitBudget = (deadlineAt - nowMs()).coerceAtLeast(1L)
-            val directOutcome = try {
-                withTimeoutOrNull(waitBudget) {
-                    waiter.terminalDeferred.await()
+                if (accepted) {
+                    val terminal = try {
+                        withTimeoutOrNull(deadlineAt - nowMs()) { waiter.terminalDeferred.await() }
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (_: java.io.IOException) {
+                        null
+                    }
+                    if (terminal != null) return materializeDirectResult(invocationId, terminal.first, terminal.second)
                 }
-            } catch (_: Exception) {
-                null // Session dropped mid-flight after accepted -> single Cloud redelivery if still within D
-            }
-            if (directOutcome != null) {
-                outboundRpcWaiters.remove(invocationId, waiter)
-                return materializeDirectResult(invocationId, directOutcome.first, directOutcome.second)
-            }
-        }
-
-        // Direct link timed out before accepted (1.2s) OR dropped mid-flight after write ->
-        // Single Cloud redelivery with exact same (I, D, R) if still within D!
-        val nowAfterDirect = nowMs()
-        if (handedToSocket && nowAfterDirect < deadlineAt && cloudRedeliveryCall != null) {
-            val redeliveryReq = DeviceCallRedeliveryRequest(
-                invocationId = invocationId,
-                deadlineAt = deadlineAt,
-                peerRequest = normalizedRequest,
-            )
-            return coroutineScope {
-                val cloudJob = async {
-                    runCatching { cloudRedeliveryCall(redeliveryReq) }
+                fun completedDirect(): PeerDirectRoutedCallResult? {
+                    if (!waiter.terminalDeferred.isCompleted || waiter.terminalDeferred.isCancelled) return null
+                    val (response, tid) = waiter.terminalDeferred.getCompleted()
+                    return materializeDirectResult(invocationId, response, tid)
                 }
-                val result = if (!waiter.terminalDeferred.isCompleted && session.state.value == PeerDirectSessionState.READY) {
-                    select<PeerDirectRoutedCallResult> {
-                        waiter.terminalDeferred.onAwait { (resp, tid) ->
-                            cloudJob.cancel()
-                            materializeDirectResult(invocationId, resp, tid)
-                        }
-                        cloudJob.onAwait { cloudRes ->
-                            cloudRes.fold(
-                                onSuccess = { resp ->
-                                    PeerDirectRoutedCallResult(
-                                        invocationId = invocationId,
-                                        response = resp,
-                                        viaDirect = false,
-                                        redeliveredToCloud = true,
-                                    )
-                                },
-                                onFailure = {
-                                    // Cloud failed or rejected redelivery (e.g. older server 400/404):
-                                    // Check if direct delivered meanwhile; otherwise preserve I as unknown.
-                                    if (waiter.terminalDeferred.isCompleted && !waiter.terminalDeferred.isCancelled) {
-                                        val (dResp, tid) = waiter.terminalDeferred.getCompleted()
-                                        materializeDirectResult(invocationId, dResp, tid)
+                completedDirect()?.let { return it }
+                if (nowMs() >= deadlineAt || cloudRedeliveryCall == null || domain != activeDomain ||
+                    trustStore.findByDeviceId(domain, targetDeviceId) == null
+                ) return unknownOutcome(invocationId)
+
+                // Once queued, only a single redelivery of the original request is safe.
+                return coroutineScope {
+                    val cloud = async {
+                        runCatching { cloudRedeliveryCall(DeviceCallRedeliveryRequest(invocationId, deadlineAt, normalizedRequest)) }
+                    }
+                    try {
+                        select<PeerDirectRoutedCallResult> {
+                            waiter.terminalDeferred.onAwait { (resp, tid) ->
+                                cloud.cancel()
+                                materializeDirectResult(invocationId, resp, tid)
+                            }
+                            cloud.onAwait { result ->
+                                completedDirect()?.let { return@onAwait it }
+                                val cloudResp = result.getOrNull()?.takeIf { it.callId.isNotBlank() }
+                                if (cloudResp != null) {
+                                    PeerDirectRoutedCallResult(invocationId, cloudResp, viaDirect = false, redeliveredToCloud = true)
+                                } else {
+                                    // Cloud redelivery failed/unavailable; if the direct link is still alive, wait out remaining deadline.
+                                    val remainingMs = deadlineAt - nowMs()
+                                    val directTerminal = if (remainingMs > 0L) {
+                                        try {
+                                            withTimeoutOrNull(remainingMs) { waiter.terminalDeferred.await() }
+                                        } catch (_: java.io.IOException) {
+                                            null
+                                        }
+                                    } else null
+                                    if (directTerminal != null) {
+                                        materializeDirectResult(invocationId, directTerminal.first, directTerminal.second)
                                     } else {
                                         unknownOutcome(invocationId)
                                     }
-                                },
-                            )
+                                }
+                            }
                         }
+                    } catch (_: java.io.IOException) {
+                        // The socket closed while the Cloud request was in flight.
+                        cloudResult(invocationId, cloud.await().getOrNull())
                     }
-                } else {
-                    cloudJob.await().fold(
-                        onSuccess = { resp ->
-                            PeerDirectRoutedCallResult(
-                                invocationId = invocationId,
-                                response = resp,
-                                viaDirect = false,
-                                redeliveredToCloud = true,
-                            )
-                        },
-                        onFailure = { unknownOutcome(invocationId) },
-                    )
                 }
+            } finally {
                 outboundRpcWaiters.remove(invocationId, waiter)
-                result
             }
         }
 
-        outboundRpcWaiters.remove(invocationId, waiter)
-        return unknownOutcome(invocationId)
+        if (normalizedRequest.waitSeconds == 0) {
+            return PeerDirectRoutedCallResult(
+                invocationId = invocationId,
+                response = DeviceCallStatusResponse(invocationId, CrossDeviceUnifiedContract.CALL_STATUS_PENDING),
+                viaDirect = true,
+                pendingResult = scope.async { finishRoute() },
+            )
+        }
+        return finishRoute()
+    }
+
+    private fun cloudResult(invocationId: String, response: DeviceCallStatusResponse?): PeerDirectRoutedCallResult {
+        if (response == null || response.callId.isBlank()) return unknownOutcome(invocationId)
+        return PeerDirectRoutedCallResult(invocationId, response, viaDirect = false, redeliveredToCloud = true)
     }
 
     /**
@@ -1561,7 +1587,7 @@ class PeerDirectRouter(
         ) ?: return PeerDirectFileRouteResult.FallbackToCloudAllowed("direct_not_connected")
 
         val initBudget = (PeerDirectContract.ROUTE_CONNECT_BUDGET_MS - (monoMs() - routeStart))
-            .coerceIn(150L, PeerDirectContract.ROUTE_CONNECT_BUDGET_MS)
+            .coerceIn(1L, PeerDirectContract.ROUTE_CONNECT_BUDGET_MS)
         return when (
             val outcome = transferManager.sendStream(
                 session = session,
@@ -1589,7 +1615,10 @@ class PeerDirectRouter(
                             "denied" -> "对方设备未允许接收该文件"
                             "no_space" -> "对方设备存储空间不足"
                             "checksum" -> "文件校验失败，请重试"
-                            else -> "直连文件发送失败（${outcome.code}）"
+                            "conflict" -> "文件传输发生冲突，请重试"
+                            "busy" -> "对方正在传输其他文件，请稍后重试"
+                            "cancelled" -> "文件传输已取消"
+                            else -> "直连文件发送失败，请重试"
                         },
                     )
                 }
@@ -1618,9 +1647,10 @@ class PeerDirectRouter(
                 viaDirect = false,
             ),
             executorBlock = { normalized ->
-                inboundToolExecutor(normalized)
+                inboundToolExecutor(normalized, relayUploader.takeIf { call.invocationId == null })
             },
         )
+        if (call.invocationId == null) return executed.result
         // Adapt cached screenshot bytes for Cloud channel via targeted relay upload if needed (never re-runs tap!).
         return adaptResultForCloudChannel(call, executed, relayUploader)
     }
@@ -1670,12 +1700,14 @@ class PeerDirectRouter(
                 }
             },
             executorBlock = { normalized ->
-                inboundToolExecutor(normalized)
+                inboundToolExecutor(normalized, null)
             },
         )
 
         // Emit running progress with runId when available (so iOS can subscribe immediately)
-        if (!executed.runId.isNullOrBlank() && frame.request.tool == DeviceToolContract.TOOL_VIRTUAL_SCREEN_RUN) {
+        if (executed.result.status == DeviceToolContract.STATUS_OK && !executed.runId.isNullOrBlank() &&
+            frame.request.tool == DeviceToolContract.TOOL_VIRTUAL_SCREEN_RUN
+        ) {
             runCatching {
                 session.sendControlFrame(PeerDirectWire.RpcProgress(invocationId, "running", runId = executed.runId))
             }
@@ -1737,7 +1769,6 @@ class PeerDirectRouter(
 
         // Only attach a requester-bound relay when requesterDeviceId is authenticated
         val recipient = call.requesterDeviceId?.takeIf { it.isNotBlank() }
-            ?: (call.args["targetDeviceId"] as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotBlank() }
             ?: return executed.result
 
         val uploaded = runCatching {
@@ -1813,31 +1844,36 @@ class PeerDirectRouter(
     // Session Registry, Tie-Breaking, Listener & Dialer
     // -------------------------------------------------------------------------
 
-    private suspend fun handleSessionReady(candidate: PeerDirectSession) {
+    private suspend fun handleSessionReady(candidate: PeerDirectSession, generation: Long) {
         val peerId = candidate.peerDeviceId
         var toClose: PeerDirectSession? = null
         var winner: PeerDirectSession = candidate
 
         stateMutex.withLock {
+            check(
+                networkGeneration.get() == generation &&
+                    activeDomain == candidate.domain &&
+                    trustStore.findByDeviceId(candidate.domain, peerId) != null,
+            )
             val existing = sessionsByPeer[peerId]
             if (existing != null && existing !== candidate && existing.state.value == PeerDirectSessionState.READY) {
                 if (PeerDirectSession.shouldPreferCandidate(existing, candidate)) {
-                    // Migrate waiters before closing superseded session (§3)
-                    migrateWaiters(fromSessionId = existing.sessionId, toSessionId = candidate.sessionId)
                     sessionsByPeer[peerId] = candidate
+                    sessionGenerationById[candidate.sessionId] = generation
                     toClose = existing
                     winner = candidate
                 } else {
-                    migrateWaiters(fromSessionId = candidate.sessionId, toSessionId = existing.sessionId)
                     toClose = candidate
                     winner = existing
                 }
             } else {
                 sessionsByPeer[peerId] = candidate
+                sessionGenerationById[candidate.sessionId] = generation
                 winner = candidate
             }
         }
 
+        // Unsent callers wait by peer. Sent calls stay on their original socket so close triggers same-ID recovery.
         if (winner === candidate) {
             consecutiveDialFailures.set(0)
             publishConnectedPeers()
@@ -1848,6 +1884,7 @@ class PeerDirectRouter(
 
     private suspend fun handleSessionClosed(session: PeerDirectSession, reason: String) {
         val peerId = session.peerDeviceId
+        sessionGenerationById.remove(session.sessionId)
         stateMutex.withLock {
             if (peerId.isNotEmpty() && sessionsByPeer[peerId] === session) {
                 sessionsByPeer.remove(peerId)
@@ -1864,14 +1901,6 @@ class PeerDirectRouter(
             }
         }
         publishConnectedPeers()
-    }
-
-    private fun migrateWaiters(fromSessionId: String, toSessionId: String) {
-        outboundRpcWaiters.values.forEach { waiter ->
-            if (waiter.sessionId == fromSessionId) {
-                waiter.sessionId = toSessionId
-            }
-        }
     }
 
     private fun publishConnectedPeers() {
@@ -1916,7 +1945,7 @@ class PeerDirectRouter(
             platform = DeviceToolContract.PLATFORM_ANDROID,
             features = features,
             tools = announced,
-            consent = consent.toConsentMap(),
+            consent = if (consent.enabled) consent.toConsentMap() else emptyMap(),
             toolSpecs = toolSpecsJson,
         )
     }
@@ -1926,6 +1955,7 @@ class PeerDirectRouter(
         budgetRemainingMs: () -> Long,
     ): PeerDirectSession? {
         sessionsByPeer[targetDeviceId]?.takeIf { it.state.value == PeerDirectSessionState.READY }?.let { return it }
+        if (!isActiveWindow() || discoveredCandidates.isEmpty() && lastVerifiedHostByPeer.isEmpty()) return null
         val rem = budgetRemainingMs()
         if (rem <= 20L) return null
 
@@ -1972,6 +2002,7 @@ class PeerDirectRouter(
             val jobs = candidates.map { candidate ->
                 launch(Dispatchers.IO) {
                     if (networkGeneration.get() != expectedNetGen) return@launch
+                    val started = monoMs()
                     val transport = runCatching {
                         dialer.dial(
                             candidate = candidate,
@@ -1987,7 +2018,9 @@ class PeerDirectRouter(
                         return@launch
                     }
                     runCatching {
-                        val session = attachTransport(transport, PeerDirectContract.HANDSHAKE_TIMEOUT_MS)
+                        val remaining = PeerDirectContract.HANDSHAKE_TIMEOUT_MS - (monoMs() - started)
+                        check(remaining > 0 && isActiveWindow() && activeDomain == domain)
+                        val session = attachTransport(transport, remaining)
                         lastVerifiedHostByPeer[session.peerDeviceId] = candidate.host
                         anySucceeded.set(true)
                     }.onFailure {
@@ -2015,12 +2048,13 @@ class PeerDirectRouter(
 
     private fun selectTopTwoCandidates(): List<PeerDirectCandidate> {
         val all = discoveredCandidates.values.toList()
-        val gateway = all.firstOrNull { it.source == PeerDirectCandidateSource.HOTSPOT_GATEWAY }
+        val gateways = all.filter { it.source == PeerDirectCandidateSource.HOTSPOT_GATEWAY }.sortedBy { ':' in it.host }
+        val gateway = gateways.firstOrNull()
         val discovered = all.firstOrNull { it.source != PeerDirectCandidateSource.HOTSPOT_GATEWAY }
             ?: lastVerifiedHostByPeer.values.firstOrNull()?.let { host ->
                 PeerDirectCandidate(host = host, port = listenPort, source = PeerDirectCandidateSource.LAST_VERIFIED)
             }
-        return listOfNotNull(gateway, discovered).distinctBy { "${it.host}:${it.port}" }.take(2)
+        return listOfNotNull(gateway, discovered ?: gateways.getOrNull(1)).distinctBy { "${it.host}:${it.port}" }.take(2)
     }
 
     private fun isActiveWindow(): Boolean = isForeground || serviceActive
@@ -2033,7 +2067,7 @@ class PeerDirectRouter(
             localNetworkPermissionGrantedProvider() &&
             trustStore.peersFor(domain).isNotEmpty() &&
             isActiveWindow()
-        if (allowed && domain != null && identity != null) {
+        if (allowed) {
             startListenerIfNeeded(domain, identity)
             triggerDialAttemptNow()
         } else {
@@ -2046,13 +2080,8 @@ class PeerDirectRouter(
         identity: PeerDirectIdentityMaterial,
     ) = stateMutex.withLock {
         if (serverSocket != null && acceptJob?.isActive == true) return@withLock
-        val sslContext = PeerDirectTlsFactory.createMutualTls13Context(
-            identity = identity,
-            domain = domain,
-            trustStore = trustStore,
-            nowMs = nowMs,
-        )
         val server = runCatching {
+            val sslContext = PeerDirectTlsFactory.createMutualTls13Context(identity, domain, trustStore, nowMs)
             SocketPeerDirectWebSocketTransport.createServerSocket(sslContext, listenPort)
         }.getOrNull() ?: return@withLock
         serverSocket = server
@@ -2064,13 +2093,24 @@ class PeerDirectRouter(
                     } catch (_: Exception) {
                         break
                     }
+                    val started = monoMs()
+                    val generation = networkGeneration.get()
                     launch(Dispatchers.IO) {
                         runCatching {
+                            val iface = NetworkInterface.getByInetAddress(raw.localAddress)
+                            check(iface != null && !iface.isLoopback && !iface.isPointToPoint &&
+                                !PeerDirectNetworkCandidates.isDisallowedInterfaceName(iface.name) &&
+                                PeerDirectNetworkCandidates.isAllowedLocalUnicastAddress(raw.inetAddress) &&
+                                iface.interfaceAddresses.any {
+                                    PeerDirectNetworkCandidates.onLink(raw.inetAddress, it.address, it.networkPrefixLength.toInt())
+                                })
                             val transport = SocketPeerDirectWebSocketTransport.acceptTls13(
                                 sslSocket = raw,
                                 handshakeTimeoutMs = PeerDirectContract.HANDSHAKE_TIMEOUT_MS.toInt(),
                             )
-                            attachTransport(transport, PeerDirectContract.HANDSHAKE_TIMEOUT_MS)
+                            val remaining = PeerDirectContract.HANDSHAKE_TIMEOUT_MS - (monoMs() - started)
+                            check(remaining > 0 && isActiveWindow() && activeDomain == domain && networkGeneration.get() == generation)
+                            attachTransport(transport, remaining)
                         }.onFailure {
                             runCatching { raw.close() }
                         }
@@ -2090,8 +2130,8 @@ class PeerDirectRouter(
     }
 
     private suspend fun closeAllSessions(reason: String) {
-        dialLoopJob?.cancel()
-        dialLoopJob = null
+        coalesceJob.getAndSet(null)?.cancel()
+        dialLoopJob.getAndSet(null)?.cancel()
         val snapshot = stateMutex.withLock {
             val all = sessionsByPeer.values.toList()
             sessionsByPeer.clear()
@@ -2099,6 +2139,18 @@ class PeerDirectRouter(
         }
         snapshot.forEach { it.close(1000, reason) }
         publishConnectedPeers()
+    }
+
+    private suspend fun closeSessionsBeforeGeneration(minGeneration: Long, reason: String) {
+        val snapshot = stateMutex.withLock {
+            val stale = sessionsByPeer.entries
+                .filter { (_, sess) -> (sessionGenerationById[sess.sessionId] ?: 0L) < minGeneration }
+                .map { it.key to it.value }
+            stale.forEach { (peerId, sess) -> sessionsByPeer.remove(peerId, sess) }
+            stale.map { it.second }
+        }
+        snapshot.forEach { it.close(1000, reason) }
+        if (snapshot.isNotEmpty()) publishConnectedPeers()
     }
 
     private fun materializeDirectResult(
@@ -2166,8 +2218,9 @@ class AndroidPeerDirectPlatformMonitor(
     private val nsdManager = context.getSystemService(NsdManager::class.java)
     private val started = AtomicBoolean(false)
 
-    private var networkCallback: ConnectivityManager.NetworkCallback? = null
-    private var discoveryListener: NsdManager.DiscoveryListener? = null
+    private val wifiLinks = ConcurrentHashMap<Network, LinkProperties>()
+    @Volatile private var networkCallback: ConnectivityManager.NetworkCallback? = null
+    @Volatile private var discoveryListener: NsdManager.DiscoveryListener? = null
     private var registrationListener: NsdManager.RegistrationListener? = null
 
     fun start() {
@@ -2181,6 +2234,7 @@ class AndroidPeerDirectPlatformMonitor(
         if (!started.compareAndSet(true, false)) return
         networkCallback?.let { cb -> runCatching { cm?.unregisterNetworkCallback(cb) } }
         networkCallback = null
+        wifiLinks.clear()
         discoveryListener?.let { l -> runCatching { nsdManager?.stopServiceDiscovery(l) } }
         discoveryListener = null
         registrationListener?.let { l -> runCatching { nsdManager?.unregisterService(l) } }
@@ -2196,15 +2250,20 @@ class AndroidPeerDirectPlatformMonitor(
             .build()
         val cb = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
-                val lp = runCatching { manager.getLinkProperties(network) }.getOrNull()
-                pushWifiGateways(network, lp, networkChanged = true)
+                if (networkCallback === this) router.updateCandidates(emptyList(), networkChanged = true)
             }
 
             override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
-                pushWifiGateways(network, linkProperties, networkChanged = false)
+                if (networkCallback !== this) return
+                val previous = wifiLinks.put(network, linkProperties)
+                val changed = previous != null && (previous.linkAddresses != linkProperties.linkAddresses ||
+                    previous.routes != linkProperties.routes)
+                pushWifiGateways(network, linkProperties, networkChanged = changed)
             }
 
             override fun onLost(network: Network) {
+                if (networkCallback !== this) return
+                wifiLinks.remove(network)
                 router.updateCandidates(emptyList(), networkChanged = true)
             }
         }
@@ -2215,7 +2274,7 @@ class AndroidPeerDirectPlatformMonitor(
     @Suppress("DEPRECATION")
     private fun pushWifiGateways(network: Network, lp: LinkProperties?, networkChanged: Boolean) {
         val selfAddrs = PeerDirectNetworkCandidates.enumerateLocalInterfaceAddresses()
-        val legacyDhcp = runCatching { wifiManager?.dhcpInfo?.gateway }.getOrNull()
+        val legacyDhcp = if (Build.VERSION.SDK_INT < 31) runCatching { wifiManager?.dhcpInfo?.gateway }.getOrNull() else null
         val candidates = PeerDirectNetworkCandidates.extractGatewayCandidates(
             linkProperties = lp,
             network = network,
@@ -2252,6 +2311,7 @@ class AndroidPeerDirectPlatformMonitor(
             override fun onServiceLost(serviceInfo: NsdServiceInfo) = Unit
             override fun onServiceFound(serviceInfo: NsdServiceInfo) {
                 if (serviceInfo.serviceName == instanceName) return
+                val discovery = this
                 runCatching {
                     @Suppress("DEPRECATION")
                     nsd.resolveService(
@@ -2259,15 +2319,22 @@ class AndroidPeerDirectPlatformMonitor(
                         object : NsdManager.ResolveListener {
                             override fun onResolveFailed(info: NsdServiceInfo, errorCode: Int) = Unit
                             override fun onServiceResolved(info: NsdServiceInfo) {
+                                if (discoveryListener !== discovery || info.port != PeerDirectContract.PORT) return
                                 val host = info.host ?: return
+                                val network = if (Build.VERSION.SDK_INT >= 33) info.network else null
+                                val link = wifiLinks.entries.firstOrNull { (candidate, properties) ->
+                                    (network == null || network == candidate) && properties.linkAddresses.any {
+                                        PeerDirectNetworkCandidates.onLink(host, it.address, it.prefixLength)
+                                    }
+                                } ?: return
                                 val selfAddrs = PeerDirectNetworkCandidates.enumerateLocalInterfaceAddresses()
                                 if (!PeerDirectNetworkCandidates.isAllowedLocalUnicastAddress(host, selfAddrs)) return
-                                val hostStr = host.hostAddress ?: return
+                                val hostStr = PeerDirectNetworkCandidates.formatHostWithScope(host, link.value.interfaceName) ?: return
                                 router.updateCandidates(
                                     listOf(
                                         PeerDirectCandidate(
                                             host = hostStr,
-                                            port = info.port.takeIf { it in 1..65535 } ?: PeerDirectContract.PORT,
+                                            network = link.key,
                                             source = PeerDirectCandidateSource.NSD_MDNS,
                                         ),
                                     ),

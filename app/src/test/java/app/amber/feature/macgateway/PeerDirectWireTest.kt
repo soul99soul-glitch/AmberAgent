@@ -317,6 +317,55 @@ class PeerDirectWireTest {
         assertNull(store.findByDeviceId(domain, "iphone-a"))
     }
 
+    @Test
+    fun `full membership without our pin cannot revoke or replace trust`() {
+        val domain = PeerDirectDomainKey("cloud", "self")
+        val store = PeerDirectTrustStore()
+        val pin = InMemoryPeerDirectIdentityProvider().getOrCreateIdentity(domain).spkiSha256
+        for (snapshots in listOf(emptyList(), listOf(DeviceCapabilitiesSnapshot(deviceId = "self")))) {
+            assertFalse(store.replaceFromFullSync(domain, pin, snapshots).accepted)
+        }
+    }
+
+    @Test
+    fun `reject conflicting RPC identities and incomplete hello capabilities`() {
+        val mismatched = RPC_RESPONSE_LINE.replaceFirst("11111111-", "22222222-")
+        for (raw in listOf(mismatched, HELLO_PHONE_A.replace("rpc", "screen"), HELLO_PHONE_A.replace("transfer", "screen"))) {
+            assertWireError(PeerDirectWire.WireErrorKind.PROTOCOL_ERROR) { PeerDirectWire.decodeTextFrame(raw.toByteArray()) }
+        }
+    }
+
+    @Test
+    fun `empty error message encodes safely and empty binary payload returns protocol error 1002`() {
+        val inv = "11111111-1111-4111-8111-111111111111"
+        val encoded = PeerDirectWire.encodeTextFrame(
+            PeerDirectWire.RpcResponse(
+                invocationId = inv,
+                response = DeviceCallStatusResponse(
+                    callId = inv,
+                    status = CrossDeviceUnifiedContract.CALL_STATUS_FAILED,
+                    error = DeviceCallError(code = "device_error", message = ""),
+                ),
+            ),
+        )
+        val decoded = PeerDirectWire.decodeTextFrame(encoded) as PeerDirectWire.RpcResponse
+        assertTrue(decoded.response.error!!.message.isNotEmpty())
+
+        assertWireError(PeerDirectWire.WireErrorKind.PROTOCOL_ERROR) {
+            PeerDirectWire.encodeBinaryFrame(
+                PeerDirectWire.BinaryFrame(
+                    kind = PeerDirectWire.BINARY_KIND_TRANSFER_CHUNK,
+                    id = "00112233-4455-4677-8899-aabbccddeeff",
+                    seq = 1L,
+                    value = 0L,
+                    width = 0,
+                    height = 0,
+                    payload = ByteArray(0),
+                ),
+            )
+        }
+    }
+
     private fun assertWireError(expected: PeerDirectWire.WireErrorKind, block: () -> Unit) {
         try {
             block()

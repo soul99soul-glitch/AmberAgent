@@ -274,7 +274,11 @@ object PeerDirectCrypto {
             throw CertificateException("Peer self-signed certificate verification failed", e)
         }
         val keyUsage = cert.keyUsage
-        if (keyUsage != null && (keyUsage.isEmpty() || !keyUsage[0])) {
+        val eku = cert.extendedKeyUsage.orEmpty()
+        if (cert.basicConstraints >= 0 || "1.3.6.1.5.5.7.3.1" !in eku || "1.3.6.1.5.5.7.3.2" !in eku) {
+            throw CertificateException("Peer certificate must be a dual-use TLS leaf")
+        }
+        if (keyUsage == null || keyUsage.isEmpty() || !keyUsage[0]) {
             throw CertificateException("Peer certificate missing digitalSignature key usage")
         }
     }
@@ -687,6 +691,7 @@ class PeerDirectTrustStore(
         seenPins.add(localSpkiSha256)
         val nextMap = LinkedHashMap<String, TrustedPeerRecord>()
 
+        var verifiedSelf = false
         for (snap in snapshots) {
             val id = snap.deviceId.trim()
             if (id.isEmpty()) {
@@ -703,6 +708,7 @@ class PeerDirectTrustStore(
                 if (peerInfo.spkiSha256 != localSpkiSha256) {
                     return@synchronized SyncResult(accepted = false, rejectionReason = "local_pin_mismatch")
                 }
+                verifiedSelf = true
                 continue
             }
             if (!seenPins.add(peerInfo.spkiSha256)) {
@@ -724,6 +730,7 @@ class PeerDirectTrustStore(
             )
         }
 
+        if (!verifiedSelf) return@synchronized SyncResult(accepted = false, rejectionReason = "missing_local_pin")
         val removed = existing.keys - nextMap.keys
         domains[domain.storageKey] = nextMap
         persistToDiskLocked()

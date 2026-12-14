@@ -27,6 +27,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -398,7 +399,8 @@ class SocketPeerDirectWebSocketTransport private constructor(
         ) {
             val nonce = ByteArray(16).also(SecureRandom()::nextBytes)
             val wsKey = Base64.getEncoder().encodeToString(nonce)
-            val hostHeader = if (':' in host && !host.startsWith('[')) "[$host]:$port" else "$host:$port"
+            val cleanHost = host.substringBefore('%')
+            val hostHeader = if (':' in cleanHost && !cleanHost.startsWith('[')) "[$cleanHost]:$port" else "$cleanHost:$port"
             val req = buildString {
                 append("GET / HTTP/1.1\r\n")
                 append("Host: ").append(hostHeader).append("\r\n")
@@ -622,51 +624,50 @@ class PeerDirectSession(
     suspend fun startAndAwaitReady(
         handshakeTimeoutMs: Long = PeerDirectContract.HANDSHAKE_TIMEOUT_MS,
     ) {
-        val peerCert = transport.peerCertificate
-        PeerDirectCrypto.validateSelfSignedP256LeafCert(peerCert, nowMs())
-        val peerPin = PeerDirectCrypto.spkiSha256(peerCert.publicKey)
-        val trustedPeer = trustStore.findByPin(domain, peerPin)
-            ?: throw SecurityException("Unknown peer SPKI pin")
-        if (trustedPeer.deviceId == domain.localDeviceId) {
-            throw SecurityException("Peer certificate matches local deviceId")
-        }
-        peerDeviceId = trustedPeer.deviceId
-
-        val localConfig = localHelloProvider(trustedPeer.deviceId)
-        val localNonce = nonceGenerator()
-        val localNonceRaw = PeerDirectCrypto.decodeNonceStrict(localNonce)
-            ?: throw IllegalStateException("Generated invalid nonce")
-
-        val localHello = PeerDirectWire.Hello(
-            v = PeerDirectContract.VERSION,
-            from = localConfig.localDeviceId,
-            to = trustedPeer.deviceId,
-            nonce = localNonce,
-            platform = localConfig.platform,
-            name = localConfig.localName,
-            features = localConfig.features,
-            tools = localConfig.tools,
-            consent = localConfig.consent,
-            toolSpecs = localConfig.toolSpecs,
-        )
-        val localHelloRaw = PeerDirectWire.encodeTextFrame(localHello)
-
-        writerJob = scope.launch(Dispatchers.IO) { writerLoop() }
-        readerJob = scope.launch(Dispatchers.IO) {
-            runSessionReaderLoop(
-                expectedPeerId = trustedPeer.deviceId,
-                peerCert = peerCert,
-                localNonce = localNonce,
-                localNonceRaw = localNonceRaw,
-                localHelloRaw = localHelloRaw,
-            )
-        }
-
-        // Send our hello immediately
-        enqueueControlText(localHelloRaw)
-
         try {
-            withTimeout(handshakeTimeoutMs.coerceAtLeast(50L)) {
+            val peerCert = transport.peerCertificate
+            PeerDirectCrypto.validateSelfSignedP256LeafCert(peerCert, nowMs())
+            val peerPin = PeerDirectCrypto.spkiSha256(peerCert.publicKey)
+            val trustedPeer = trustStore.findByPin(domain, peerPin)
+                ?: throw SecurityException("Unknown peer SPKI pin")
+            if (trustedPeer.deviceId == domain.localDeviceId) {
+                throw SecurityException("Peer certificate matches local deviceId")
+            }
+            peerDeviceId = trustedPeer.deviceId
+
+            val localConfig = localHelloProvider(trustedPeer.deviceId)
+            val localNonce = nonceGenerator()
+            val localNonceRaw = PeerDirectCrypto.decodeNonceStrict(localNonce)
+                ?: throw IllegalStateException("Generated invalid nonce")
+
+            val localHello = PeerDirectWire.Hello(
+                v = PeerDirectContract.VERSION,
+                from = localConfig.localDeviceId,
+                to = trustedPeer.deviceId,
+                nonce = localNonce,
+                platform = localConfig.platform,
+                name = localConfig.localName,
+                features = localConfig.features,
+                tools = localConfig.tools,
+                consent = localConfig.consent,
+                toolSpecs = localConfig.toolSpecs,
+            )
+            val localHelloRaw = PeerDirectWire.encodeTextFrame(localHello)
+
+            writerJob = scope.launch(Dispatchers.IO) { writerLoop() }
+            readerJob = scope.launch(Dispatchers.IO) {
+                runSessionReaderLoop(
+                    expectedPeerId = trustedPeer.deviceId,
+                    expectedPlatform = trustedPeer.platform.trim().lowercase(),
+                    peerCert = peerCert,
+                    localNonce = localNonce,
+                    localNonceRaw = localNonceRaw,
+                    localHelloRaw = localHelloRaw,
+                )
+            }
+
+            withTimeout(handshakeTimeoutMs.coerceAtLeast(1L)) {
+                enqueueControlText(localHelloRaw)
                 readyDeferred.await()
             }
         } catch (error: Throwable) {
@@ -694,6 +695,7 @@ class PeerDirectSession(
         val done = CompletableDeferred<Unit>()
         transferQueue.add(OutboundItem.Binary(raw, done))
         writerSignal.trySend(Unit)
+        if (closed.get()) failQueuedItems(IOException("PeerDirectSession closed"))
         done.await()
     }
 
@@ -709,6 +711,7 @@ class PeerDirectSession(
         val prev = latestScreenFrame.getAndSet(OutboundItem.Binary(raw, done))
         prev?.completion?.complete(Unit)
         writerSignal.trySend(Unit)
+        if (closed.get()) failQueuedItems(IOException("PeerDirectSession closed"))
         done.await()
     }
 
@@ -722,8 +725,11 @@ class PeerDirectSession(
         writerJob?.cancel()
         readerJob?.cancel()
         writerSignal.close()
-        runCatching { transport.close(code, reason) }
-        callbacks.onClosed(this, reason)
+        // This may be the reader or writer cancelling itself. Cleanup must still wake RPC and transfer waiters.
+        withContext(NonCancellable) {
+            runCatching { transport.close(code, reason) }
+            callbacks.onClosed(this@PeerDirectSession, reason)
+        }
     }
 
     private suspend fun enqueueControlText(rawUtf8: ByteArray) {
@@ -731,6 +737,7 @@ class PeerDirectSession(
         val done = CompletableDeferred<Unit>()
         controlQueue.add(OutboundItem.Text(rawUtf8, done))
         writerSignal.trySend(Unit)
+        if (closed.get()) failQueuedItems(IOException("PeerDirectSession closed"))
         done.await()
     }
 
@@ -796,6 +803,7 @@ class PeerDirectSession(
 
     private suspend fun runSessionReaderLoop(
         expectedPeerId: String,
+        expectedPlatform: String,
         peerCert: X509Certificate,
         localNonce: String,
         localNonceRaw: ByteArray,
@@ -831,6 +839,7 @@ class PeerDirectSession(
                                     }
                                     if (frame.v != PeerDirectContract.VERSION ||
                                         frame.from != expectedPeerId ||
+                                        frame.platform != expectedPlatform ||
                                         frame.to != domain.localDeviceId ||
                                         frame.from == frame.to
                                     ) {
@@ -999,8 +1008,9 @@ class PeerDirectSession(
                         }
                     }
                 }
-                if (shouldCloseReason != null) {
-                    close(1001, shouldCloseReason!!)
+                val closeReason = shouldCloseReason
+                if (closeReason != null) {
+                    close(1001, closeReason)
                     break
                 }
                 pingToSend?.let { seq ->

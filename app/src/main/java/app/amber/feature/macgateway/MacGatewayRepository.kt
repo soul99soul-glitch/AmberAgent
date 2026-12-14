@@ -282,9 +282,9 @@ class MacGatewayRepository(
             val transferManager = PeerDirectTransferManager(
                 baseDir = baseDir,
                 nowMs = nowMs,
-                isFileReceiptAllowed = { true },
-                isScreenshotExpected = { peerId, invId ->
-                    peerDirectRouter?.isExpectingScreenshot(peerId, invId) == true
+                isFileReceiptAllowed = { peerId -> isPeerDirectConnected(peerId) },
+                isScreenshotExpected = { session, invId ->
+                    peerDirectRouter?.isExpectingScreenshot(session.sessionId, invId) == true
                 },
                 onTransferCommitted = { committed ->
                     if (committed.kind == "file") {
@@ -298,7 +298,8 @@ class MacGatewayRepository(
                 consentProvider = { effectiveDeviceToolConsentStore.state.value },
                 nowMs = nowMs,
                 onRemoteRunAuthorized = { domainKey, requesterId, invocationId, runId ->
-                    bridgeProvider()?.authorizeRemoteRun(domainKey, requesterId, invocationId, runId)
+                    bridgeProvider()?.takeIf { it.currentParkedRemoteRunId == runId }
+                        ?.authorizeRemoteRun(domainKey, requesterId, invocationId, runId)
                 },
                 remoteStopValidator = { domainKey, requesterId, runId ->
                     val bridge = bridgeProvider()
@@ -347,10 +348,10 @@ class MacGatewayRepository(
                         effectiveDeviceToolConsentStore.state.value.isAllowed(DeviceToolContract.CONSENT_VIRTUAL_SCREEN)
                 },
                 localNetworkPermissionGrantedProvider = { PeerDirectRouter.hasLocalNetworkPermission(context) },
-                inboundToolExecutor = { item ->
+                inboundToolExecutor = { item, uploader ->
                     val exec = deviceToolExecutor
                     if (exec != null) {
-                        exec.executeWithArtifact(item, relayUploader = null)
+                        exec.executeWithArtifact(item, relayUploader = uploader)
                     } else {
                         ExecutedToolWithArtifact(
                             DeviceCallResultRequest(
@@ -394,6 +395,9 @@ class MacGatewayRepository(
                     val router = peerDirectRouter
                     val conn = _state.value.connection
                     if (router != null && conn != null) {
+                        if ((activeTransport as? MacGatewayClientDeviceToolTransport)?.client !== client) {
+                            throw CancellationException("Pairing changed")
+                        }
                         router.executeCloudInboundCall(
                             call = call,
                             domain = PeerDirectDomainKey.fromConnection(conn),
@@ -619,6 +623,7 @@ class MacGatewayRepository(
         root?._recentCrossDeviceActivities ?: MutableStateFlow(emptyList())
     val recentCrossDeviceActivities: StateFlow<List<CrossDeviceActivityItem>> = _recentCrossDeviceActivities.asStateFlow()
 
+    private val directInbox = MutableStateFlow<List<RelayItemMeta>>(emptyList())
     private val _slotRelayItems = MutableStateFlow<List<RelayItemMeta>>(emptyList())
     private val _slotCallReceipts = MutableStateFlow<List<CrossDeviceCallReceipt>>(emptyList())
     private val screenPeekRelayIds = MutableStateFlow<Set<String>>(emptySet())
@@ -917,6 +922,7 @@ class MacGatewayRepository(
                         domain = PeerDirectDomainKey.fromConnection(activeConnection),
                         generation = _connectionGeneration.value,
                     )
+                    restorePeerInbox(activeConnection)
                     peerDirectRouter?.setLifecycle(isForeground.value, peerDirectServiceActive)
                     if (isForeground.value) {
                         peerDirectPlatformMonitor?.start()
@@ -1048,6 +1054,7 @@ class MacGatewayRepository(
                     _handoffSupported.value = true
                     handoffClockOffsetMs = 0L
                     lastInboxSinceMs = 0L
+                    directInbox.value = emptyList()
                     _slotRelayItems.value = emptyList()
                     _slotCallReceipts.value = emptyList()
                     synchronized(deviceCallTargetsLock) { deviceCallTargets.clear() }
@@ -1078,6 +1085,7 @@ class MacGatewayRepository(
                         domain = PeerDirectDomainKey.fromConnection(connection),
                         generation = _connectionGeneration.value,
                     )
+                    restorePeerInbox(connection)
                     peerDirectRouter?.setLifecycle(isForeground.value, peerDirectServiceActive)
                     if (isForeground.value) {
                         peerDirectPlatformMonitor?.start()
@@ -1267,7 +1275,7 @@ class MacGatewayRepository(
         return try {
             val listResult = activeClient.listDeviceCapabilitiesWithPeerDirect(peerDirectFull = true)
             val conn = _state.value.connection
-            if (listResult.peerDirectFullSync && conn != null) {
+            if (listResult.peerDirectFullSync && conn != null && client === activeClient) {
                 peerDirectRouter?.applyVerifiedFullSync(
                     domain = PeerDirectDomainKey.fromConnection(conn),
                     generation = _connectionGeneration.value,
@@ -1308,7 +1316,11 @@ class MacGatewayRepository(
     ): PeerDirectRoutedCallResult {
         val cloudSlot = slot(GatewayEndpointRole.CLOUD)
         val router = cloudSlot.peerDirectRouter
-        val activeClient = runCatching { cloudSlot.requireClient(expectedGeneration) }.getOrNull()
+        val activeClient = try {
+            cloudSlot.requireClient(expectedGeneration)
+        } catch (_: MacGatewayException.Unreachable) {
+            null
+        }
         if (router == null) {
             val resp = cloudSlot.createDeviceCall(targetDeviceId, request, expectedGeneration)
             return PeerDirectRoutedCallResult(
@@ -1382,11 +1394,14 @@ class MacGatewayRepository(
             if (cloudRoot._state.value.connection != null) {
                 cloudRoot.peerDirectPlatformMonitor?.start()
                 cloudRoot.reconcilePeerDirectForegroundService(fromForeground = cloudRoot.isForeground.value)
-                cloudRoot.peerDirectRouter?.triggerDialAttemptNow()
+                cloudRoot.backgroundScope.launch {
+                    cloudRoot.peerDirectRouter?.setLifecycle(cloudRoot.isForeground.value, cloudRoot.peerDirectServiceActive)
+                }
             }
         } else {
             cloudRoot.peerDirectPlatformMonitor?.stop()
-            cloudRoot.stopPeerDirectService()
+            cloudRoot.peerDirectServiceActive = false
+            PeerDirectService.stop(context)
             cloudRoot.backgroundScope.launch {
                 cloudRoot.peerDirectRouter?.setLifecycle(foreground = false, foregroundServiceActive = false)
             }
@@ -1399,7 +1414,22 @@ class MacGatewayRepository(
         cloudRoot.peerDirectPlatformMonitor?.stop()
         cloudRoot.backgroundScope.launch {
             cloudRoot.peerDirectRouter?.setLifecycle(
-                foreground = cloudRoot.isForeground.value,
+                foreground = false,
+                foregroundServiceActive = false,
+            )
+        }
+    }
+
+    fun onPeerDirectServiceRejectedStart() {
+        val cloudRoot = root ?: this
+        cloudRoot.peerDirectServiceActive = false
+        val fg = cloudRoot.isForeground.value
+        if (!fg) {
+            cloudRoot.peerDirectPlatformMonitor?.stop()
+        }
+        cloudRoot.backgroundScope.launch {
+            cloudRoot.peerDirectRouter?.setLifecycle(
+                foreground = fg,
                 foregroundServiceActive = false,
             )
         }
@@ -1433,14 +1463,26 @@ class MacGatewayRepository(
         }
     }
 
+    private suspend fun restorePeerInbox(connection: MacGatewayConnection) {
+        val domain = PeerDirectDomainKey.fromConnection(connection)
+        val files = withContext(Dispatchers.IO) { peerDirectRouter?.transferManager?.recentFiles(domain.storageKey) }
+        files?.asReversed()?.forEach(::onPeerDirectFileReceived)
+    }
+
+    internal suspend fun peerDirectInboxFile(id: String, generation: Long): java.io.File? {
+        val connection = _state.value.connection ?: return null
+        val domain = PeerDirectDomainKey.fromConnection(connection)
+        val file = withContext(Dispatchers.IO) { peerDirectRouter?.transferManager?.localInboxFile(id, domain.storageKey) }
+        return file.takeIf { generation == _connectionGeneration.value }
+    }
+
     private fun onPeerDirectFileReceived(committed: PeerDirectTransferManager.CommittedInboundTransfer) {
-        val peerName = peerDirectRouter?.trustStore?.let { store ->
-            _state.value.connection?.let { conn ->
-                store.findByDeviceId(PeerDirectDomainKey.fromConnection(conn), committed.peerDeviceId)?.name
-            }
-        }?.ifBlank { null } ?: "直连设备"
+        val domain = _state.value.connection?.let(PeerDirectDomainKey::fromConnection) ?: return
+        if (domain.storageKey != committed.domainKey) return
+        val peerName = peerDirectRouter?.trustStore?.findByDeviceId(domain, committed.peerDeviceId)
+            ?.name?.ifBlank { null } ?: "直连设备"
         val meta = RelayItemMeta(
-            id = "peer-direct:${committed.transferId}",
+            id = committed.inboxId,
             kind = if (committed.mimeType.startsWith("image/", ignoreCase = true)) {
                 RelayContract.KIND_IMAGE
             } else {
@@ -1453,11 +1495,10 @@ class MacGatewayRepository(
             mimeType = committed.mimeType,
             filename = committed.filename,
             byteSize = committed.sizeBytes,
-            textPreview = committed.localFile.absolutePath,
             createdAtMs = committed.committedAtMs,
             expiresAtMs = committed.committedAtMs + 24L * 60L * 60L * 1_000L,
         )
-        _slotRelayItems.update { list ->
+        directInbox.update { list ->
             if (list.any { it.id == meta.id }) list else (listOf(meta) + list).take(50)
         }
         rebuildAggregatedWave2Inboxes()
@@ -2007,7 +2048,7 @@ class MacGatewayRepository(
         owner._incomingReturnResultHandoffs.value = allHandoffs.filter { it.item.isReturnResult }
 
         owner._incomingRelayItems.value = cloudSlots
-            .flatMap { slot -> slot._slotRelayItems.value.filter(slot::isVisibleRelayInboxItem) }
+            .flatMap { slot -> slot.directInbox.value + slot._slotRelayItems.value.filter(slot::isVisibleRelayInboxItem) }
             .distinctBy { it.id }
             .sortedByDescending { it.createdAtMs }
 
@@ -2879,6 +2920,32 @@ class MacGatewayRepository(
             activeTaskStatus = activeTaskStatus,
             activeTaskLabel = activeTaskLabel,
         )
+    }
+
+    internal suspend fun requestPeerScreenImage(deviceId: String, generation: Long): ByteArray? {
+        val routed = routeDeviceCall(
+            deviceId,
+            DeviceCallCreateRequest(DeviceToolContract.TOOL_SCREEN_SNAPSHOT, buildJsonObject { put("maxEdgePx", 1280) }),
+            generation,
+        )
+        var response = routed.response
+        if (!routed.viaDirect && response.status == CrossDeviceUnifiedContract.CALL_STATUS_PENDING &&
+            response.callId.isNotBlank()
+        ) {
+            withTimeoutOrNull(60_000L) {
+                while (response.status == CrossDeviceUnifiedContract.CALL_STATUS_PENDING) {
+                    delay(1_500L)
+                    response = getDeviceCall(response.callId, generation)
+                }
+            }
+        }
+        if (response.status != CrossDeviceUnifiedContract.CALL_STATUS_COMPLETED) return null
+        routed.directScreenshotFile?.let { return withContext(Dispatchers.IO) { it.readBytes() } }
+        val obj = response.result as? JsonObject ?: return null
+        val relayId = (obj["relayId"] as? JsonPrimitive)?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+        val encoded = if (relayId != null) getRelayItem(relayId, generation).dataBase64
+            else (obj["dataBase64"] as? JsonPrimitive)?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+        return encoded?.let(RelayContract::decodeBase64Capped)
     }
 
     /**
@@ -3849,6 +3916,7 @@ class MacGatewayRepository(
                     _handoffSupported.value = true
                     handoffClockOffsetMs = 0L
                     lastInboxSinceMs = 0L
+                    directInbox.value = emptyList()
                     _slotRelayItems.value = emptyList()
                     _slotCallReceipts.value = emptyList()
                     synchronized(deviceCallTargetsLock) { deviceCallTargets.clear() }

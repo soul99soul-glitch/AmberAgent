@@ -330,7 +330,7 @@ object PeerDirectWire {
                     "error",
                     buildJsonObject {
                         put("code", err.code.take(64).ifBlank { "error" })
-                        put("message", err.message.take(240))
+                        put("message", err.message.take(240).ifBlank { "failed" })
                     },
                 )
             }
@@ -424,6 +424,9 @@ object PeerDirectWire {
             s
         }
         if (features.toSet().size != features.size) protocolError("Duplicate features")
+        if ("rpc" !in features || "transfer" !in features || ("screen" in features && platform != "android")) {
+            protocolError("Invalid platform capabilities")
+        }
         val toolsArr = obj.reqArray("tools")
         if (toolsArr.size > 64) protocolError("Too many tools")
         val tools = toolsArr.map { elem ->
@@ -543,6 +546,7 @@ object PeerDirectWire {
         }
         respObj.requireKeys(required = setOf("callId", "status", "result", "error"))
         val callId = respObj.reqUuidV4("callId")
+        if (callId != invocationId) protocolError("Mismatched response callId")
         val status = respObj.reqString("status")
         if (status !in RESPONSE_STATUSES) protocolError("Invalid response.status")
         val resultElem = respObj["result"] ?: protocolError("Missing response.result")
@@ -555,7 +559,7 @@ object PeerDirectWire {
                 val code = errorElem.reqString("code")
                 if (code.isEmpty() || code.length > 64) protocolError("Invalid error.code")
                 val msg = errorElem.reqString("message")
-                if (msg.length > 240) protocolError("Invalid error.message")
+                if (msg.isEmpty() || msg.length > 240) protocolError("Invalid error.message")
                 DeviceCallError(code = code, message = msg)
             }
             else -> protocolError("response.error must be object or null")
@@ -777,7 +781,8 @@ object PeerDirectWire {
         if (value < 0L) protocolError("Binary frame value must be non-negative")
         when (kind) {
             BINARY_KIND_SCREEN_FRAME -> {
-                if (payloadBytes !in 1..MAX_SCREEN_FRAME_PAYLOAD_BYTES) {
+                if (payloadBytes < 1) protocolError("Screen frame payload must be non-empty")
+                if (payloadBytes > MAX_SCREEN_FRAME_PAYLOAD_BYTES) {
                     throw WireException(WireErrorKind.MESSAGE_TOO_BIG, "Screen frame payload size out of range: $payloadBytes")
                 }
                 if (width !in 1..65535 || height !in 1..65535) {
@@ -785,7 +790,8 @@ object PeerDirectWire {
                 }
             }
             BINARY_KIND_TRANSFER_CHUNK -> {
-                if (payloadBytes !in 1..MAX_TRANSFER_CHUNK_BYTES) {
+                if (payloadBytes < 1) protocolError("Transfer chunk payload must be non-empty")
+                if (payloadBytes > MAX_TRANSFER_CHUNK_BYTES) {
                     throw WireException(WireErrorKind.MESSAGE_TOO_BIG, "Transfer chunk size out of range: $payloadBytes")
                 }
                 if (width != 0 || height != 0) {

@@ -1,6 +1,5 @@
 package app.amber.feature.macgateway
 
-import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -17,6 +16,7 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
@@ -109,7 +109,7 @@ class CloudDeviceToolLoop(
     private val lock = Any()
     private val sessionMutex = Mutex()
     private val generation = AtomicLong(0L)
-    private val needsAnnouncement = AtomicBoolean(true)
+    private val needsAnnouncement = MutableStateFlow(true)
     private val seenCallIds = LinkedHashSet<String>()
 
     @Volatile
@@ -148,7 +148,7 @@ class CloudDeviceToolLoop(
     fun setEventStreamLive(live: Boolean) = synchronized(lock) {
         if (eventStreamLive.value == live) return@synchronized
         if (live) {
-            needsAnnouncement.set(true)
+            needsAnnouncement.value = true
             inFlightPoll?.cancel()
         }
         eventStreamLive.value = live
@@ -213,7 +213,8 @@ class CloudDeviceToolLoop(
         if (loopJob?.isActive == true &&
             _state.value.connectionState in setOf(CloudDeviceToolConnectionState.CONNECTING, CloudDeviceToolConnectionState.LIVE)
         ) {
-            needsAnnouncement.set(true)
+            needsAnnouncement.value = true
+            inFlightPoll?.cancel()
         } else {
             restartLocked(current)
         }
@@ -224,7 +225,7 @@ class CloudDeviceToolLoop(
         loopJob?.cancel()
         cancelCallJobsLocked()
         val enabled = consentStore.state.value.enabled
-        needsAnnouncement.set(true)
+        needsAnnouncement.value = true
         _state.update {
             it.copy(
                 connectionState = if (enabled) CloudDeviceToolConnectionState.CONNECTING else CloudDeviceToolConnectionState.STOPPED,
@@ -239,6 +240,11 @@ class CloudDeviceToolLoop(
                         runLoop(activeTransport, gen)
                     } else {
                         activeTransport.putDeviceCapabilities(executor.buildCapabilitiesRequest(appVersion))
+                        val list = activeTransport.listDeviceCapabilitiesWithPeerDirect()
+                        if (generation.get() == gen) {
+                            onFullCapabilitiesSynced(activeTransport, list)
+                            updateState(gen) { it.copy(pairedDevices = list.devices.sortedByPresence()) }
+                        }
                     }
                 } catch (cancelled: CancellationException) {
                     throw cancelled
@@ -270,7 +276,7 @@ class CloudDeviceToolLoop(
         var backoffMs = minimumBackoff
         while (isActive && generation.get() == expectedGen) {
             try {
-                if (needsAnnouncement.getAndSet(false)) {
+                if (needsAnnouncement.compareAndSet(true, false)) {
                     activeTransport.putDeviceCapabilities(executor.buildCapabilitiesRequest(appVersion))
                     // Capability listing was added after device-tool/1. Its absence doesn't disable polling.
                     try {
@@ -289,7 +295,7 @@ class CloudDeviceToolLoop(
                         it.copy(connectionState = CloudDeviceToolConnectionState.LIVE, lastPollAtMs = nowMs(), lastError = null)
                     }
                     // Wait until SSE disconnects or a new announcement is needed; no redundant long-poll.
-                    eventStreamLive.first { !it || needsAnnouncement.get() || generation.get() != expectedGen }
+                    combine(eventStreamLive, needsAnnouncement) { live, refresh -> !live || refresh }.first { it }
                     continue
                 }
                 val pollStarted = nowMs()
@@ -315,13 +321,13 @@ class CloudDeviceToolLoop(
             } catch (auth: MacGatewayException.Unauthorized) {
                 throw auth
             } catch (_: MacGatewayException.NotFound) {
-                needsAnnouncement.set(true)
+                needsAnnouncement.value = true
                 updateState(expectedGen) {
                     it.copy(connectionState = CloudDeviceToolConnectionState.UNSUPPORTED, lastError = null)
                 }
                 delay(unsupportedRetryDelayMs.coerceAtLeast(1_000L))
             } catch (error: Exception) {
-                needsAnnouncement.set(true)
+                needsAnnouncement.value = true
                 updateState(expectedGen) {
                     it.copy(connectionState = CloudDeviceToolConnectionState.OFFLINE, lastError = error.javaClass.simpleName)
                 }
