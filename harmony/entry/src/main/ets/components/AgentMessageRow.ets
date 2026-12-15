@@ -15,7 +15,8 @@ import {
 import type { UIMessagePartCrossDeviceCard } from '@amber/chat-domain';
 import { CrossDeviceCardView, type CrossDeviceCardAction } from './CrossDeviceCardView.ets';
 import {
-  splitCompletedExplicitAssistantBubbles,
+  committedSegmentedReplyPrefix,
+  splitCommittedSegmentedAssistantBubbles,
   splitExplicitAssistantBubbles,
   stripAssistantBubbleSplitMarkers,
 } from '../platform_impl/chat/AssistantBubbleSplit.ets';
@@ -132,6 +133,7 @@ struct ParagraphBubbleCard {
   @Prop codeBlockAutoCollapse: boolean = false;
   @Prop showLineNumbers: boolean = false;
   @Prop streamKey: string = '';
+  @Prop revealKey: string = '';
   @Prop animateReveal: boolean = false;
   @Prop conversationId: string = '';
   @Prop trackRevealForTimingGate: boolean = false;
@@ -140,8 +142,15 @@ struct ParagraphBubbleCard {
   @State private revealOpacity: number = 1;
   @State private revealOffsetY: number = 0;
   @State private revealScale: number = 1;
+  private shouldAnimateReveal: boolean = false;
   private revealTimer: number = -1;
   private revealLeaseId: number = 0;
+
+  private markBubbleRevealed(): void {
+    if (this.viewState !== null && this.revealKey.length > 0) {
+      this.viewState.revealedBubbleKeys.add(this.revealKey);
+    }
+  }
 
   private finishRevealLease(): void {
     if (this.revealLeaseId > 0 && this.conversationId.length > 0) {
@@ -152,7 +161,10 @@ struct ParagraphBubbleCard {
   }
 
   aboutToAppear(): void {
-    if (this.animateReveal && !this.reduceMotion) {
+    const alreadyRevealed: boolean = this.viewState !== null && this.revealKey.length > 0
+      && this.viewState.revealedBubbleKeys.has(this.revealKey);
+    this.shouldAnimateReveal = this.animateReveal && !this.reduceMotion && !alreadyRevealed;
+    if (this.shouldAnimateReveal) {
       this.revealOpacity = 0;
       this.revealOffsetY = 16;
       this.revealScale = 0.97;
@@ -163,6 +175,7 @@ struct ParagraphBubbleCard {
       this.revealOpacity = 1;
       this.revealOffsetY = 0;
       this.revealScale = 1;
+      this.markBubbleRevealed();
     }
   }
 
@@ -202,10 +215,12 @@ struct ParagraphBubbleCard {
     .translate({ y: this.revealOffsetY })
     .scale({ x: this.revealScale, y: this.revealScale, centerX: '0%', centerY: '50%' })
     .onAppear((): void => {
-      if (!this.animateReveal || this.reduceMotion) {
+      if (!this.shouldAnimateReveal || this.reduceMotion) {
+        this.markBubbleRevealed();
         this.finishRevealLease();
         return;
       }
+      this.markBubbleRevealed();
       if (this.revealTimer !== -1) clearTimeout(this.revealTimer);
       // 延迟一帧确保首帧 opacity=0 已提交到合成器，再执行 520ms 柔和淡入上浮
       this.revealTimer = setTimeout((): void => {
@@ -872,13 +887,53 @@ export struct AgentMessageRow {
     })
   }
 
+  private hasFollowingVisibleBlock(blocks: MessagePartBlock[], index: number): boolean {
+    for (let i: number = index + 1; i < blocks.length; i++) {
+      const next: MessagePartBlock = blocks[i];
+      if (next.kind === 'content') {
+        if (next.part.type === 'text') {
+          if (next.part.text.trim().length > 0) return true;
+        } else {
+          return true;
+        }
+      } else if (next.kind === 'thinking') {
+        const steps: ThinkingStep[] = (next as Record<string, Object>)['steps'] as ThinkingStep[];
+        for (const step of steps) {
+          if (step.kind === 'tool') return true;
+          if (step.kind === 'reasoning' && this.turnRole === 'none' && this.showThinkingContent) return true;
+        }
+      } else {
+        return true;
+      }
+    }
+    return false;
+  }
+
   private isActiveTailTextBlock(bi: number): boolean {
-    return this.streaming && this.isLastTextBlock(this.getBlocks(), bi);
+    const blocks: MessagePartBlock[] = this.getBlocks();
+    return this.streaming && !this.hasFollowingVisibleBlock(blocks, bi) && this.isLastTextBlock(blocks, bi);
+  }
+
+  private shouldAnimateParagraphBubble(): boolean {
+    return this.streaming || this.sawStream || (this.viewState !== null && this.viewState.sawStream) || this.animateEntrance;
   }
 
   private visibleParagraphsForBlock(bi: number, partIndex: number): string[] {
     const raw: string = this.contentTextAt(partIndex);
-    return splitCompletedExplicitAssistantBubbles(raw, this.isActiveTailTextBlock(bi));
+    const activeStreaming: boolean = this.isActiveTailTextBlock(bi);
+    const commitKey: string = `${this.message.id}#${partIndex}`;
+    const prevLen: number = this.viewState !== null
+      ? (this.viewState.segmentedCommittedLengths.get(commitKey) ?? 0)
+      : 0;
+    if (activeStreaming) {
+      const prefix: string = committedSegmentedReplyPrefix(raw, true, prevLen);
+      if (this.viewState !== null && prefix.length > prevLen) {
+        this.viewState.segmentedCommittedLengths.set(commitKey, prefix.length);
+      }
+    } else if (this.viewState !== null && raw.length > prevLen) {
+      this.viewState.segmentedCommittedLengths.set(commitKey, raw.length);
+    }
+    return splitCommittedSegmentedAssistantBubbles(raw, activeStreaming, prevLen);
   }
 
   private explicitAssistantBubblesForBlock(bi: number, partIndex: number): string[] {
@@ -946,7 +1001,7 @@ export struct AgentMessageRow {
   @Builder
   private ParagraphBubbleTextBlock(bi: number, partIndex: number): void {
     if (this.hasEmbeddedWidgetSyntax(partIndex)) {
-      if (!(this.streaming && this.isLastTextBlock(this.getBlocks(), bi))) {
+      if (!this.isActiveTailTextBlock(bi)) {
         Column() {
           WidgetMessageContent({
             viewState: this.viewState,
@@ -1018,9 +1073,10 @@ export struct AgentMessageRow {
             codeBlockAutoCollapse: this.codeBlockAutoCollapse,
             showLineNumbers: this.showLineNumbers,
             streamKey: `${this.streamKeyTag}${this.message.id}#${partIndex}#p${pi}`,
-            animateReveal: this.streaming || this.sawStream || this.animateEntrance,
+            revealKey: `${this.message.id}:${partIndex}:p:${pi}`,
+            animateReveal: this.shouldAnimateParagraphBubble(),
             conversationId: this.smartUiConversationId,
-            trackRevealForTimingGate: (this.streaming || this.sawStream || this.animateEntrance)
+            trackRevealForTimingGate: this.shouldAnimateParagraphBubble()
               && !this.message.id.startsWith('xdev-return-'),
             onVisibleGrow: (): void => { this.onTextGrow(); },
           })
@@ -1199,8 +1255,7 @@ export struct AgentMessageRow {
                 },
                 fontSize: this.bodyFontSize(),
                 fontColor: INK,
-                streaming: this.streaming && this.textDeltasLive &&
-                  this.isLastTextBlock(this.getBlocks(), bi),
+                streaming: this.isActiveTailTextBlock(bi) && this.textDeltasLive,
                 chatFontFamily: this.chatFontFamily,
                 enableLatexRendering: this.enableLatexRendering,
                 codeBlockAutoCollapse: this.codeBlockAutoCollapse,
@@ -1237,7 +1292,7 @@ export struct AgentMessageRow {
                 MarkdownText({
                   viewState: this.viewState,
                   content: this.cleanAssistantTextAt(bi, block.index), fontSize: this.bodyFontSize(), fontColor: INK,
-                  streaming: this.streaming && this.textDeltasLive && this.isLastTextBlock(this.getBlocks(), bi),
+                  streaming: this.isActiveTailTextBlock(bi) && this.textDeltasLive,
                   chatFontFamily: this.chatFontFamily, enableLatexRendering: this.enableLatexRendering,
                   codeBlockAutoCollapse: this.codeBlockAutoCollapse, showLineNumbers: this.showLineNumbers,
                   streamKey: `${this.streamKeyTag}${this.message.id}#${block.index}`,

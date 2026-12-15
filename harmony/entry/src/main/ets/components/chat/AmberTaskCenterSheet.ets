@@ -6,7 +6,12 @@
 // - 零工程/调试字段（过滤 UUID、generation/terminal、原始报错与占位标题）
 
 import type { PersonalTodoItem, TaskInboxEntry, TaskInboxProjection } from '@amber/chat-domain';
-import { RECENT_DONE_COMPACT_LIMIT, formatRelativeTaskTime } from '@amber/chat-domain';
+import {
+  RECENT_DONE_COMPACT_LIMIT,
+  formatRelativeTaskTime,
+  formatTodoDeadlineLabel,
+  isTodoOverdue,
+} from '@amber/chat-domain';
 import { getPersonalTodoStore } from '../../platform_impl/PersonalTodoRuntime.ets';
 import {
   ACCENT,
@@ -132,6 +137,26 @@ export struct AmberTaskCenterSheet {
     const rel: string = formatRelativeTaskTime(entry.sortTimestampMs);
     if (rel.length > 0) pieces.push(rel);
     return pieces.join(' · ');
+  }
+
+  private deadlineBadgeText(entry: TaskInboxEntry): string {
+    return formatTodoDeadlineLabel(entry.dueAtMs ?? null, entry.remindAtMs ?? null, entry.completed);
+  }
+
+  private deadlineBadgeColor(entry: TaskInboxEntry): string {
+    if (isTodoOverdue(entry.dueAtMs ?? null, entry.completed)) return ERROR;
+    if (!entry.completed && (entry.dueAtMs ?? null) !== null) return this.accentColorStore;
+    return INK3;
+  }
+
+  private deadlineBadgeBgColor(entry: TaskInboxEntry): string {
+    if (isTodoOverdue(entry.dueAtMs ?? null, entry.completed)) {
+      return this.darkMode ? '#2A1F1D' : '#FFF0EE';
+    }
+    if (!entry.completed && (entry.dueAtMs ?? null) !== null) {
+      return accentSoftBg(this.accentColorStore);
+    }
+    return SURFACE2;
   }
 
   @Builder
@@ -268,7 +293,9 @@ export struct AmberTaskCenterSheet {
             .width('100%')
         }
 
-        if ((entry.statusBadge !== null && entry.statusBadge.length > 0) || this.metaLineText(entry).length > 0) {
+        if ((entry.statusBadge !== null && entry.statusBadge.length > 0)
+          || this.deadlineBadgeText(entry).length > 0
+          || this.metaLineText(entry).length > 0) {
           Row({ space: 6 }) {
             if (entry.statusBadge !== null && entry.statusBadge.length > 0) {
               Text(entry.statusBadge)
@@ -280,6 +307,21 @@ export struct AmberTaskCenterSheet {
                 .borderRadius(6)
                 .backgroundColor(this.badgeBgColor(entry))
                 .maxLines(1)
+            }
+            if (this.deadlineBadgeText(entry).length > 0) {
+              Row({ space: 3 }) {
+                Icon({ name: 'clock', iconSize: 10.5, color: this.deadlineBadgeColor(entry) })
+                Text(this.deadlineBadgeText(entry))
+                  .fontSize(11)
+                  .fontFamily(FONT_SANS_MEDIUM)
+                  .fontWeight(FontWeight.Medium)
+                  .fontColor(this.deadlineBadgeColor(entry))
+                  .maxLines(1)
+              }
+              .padding({ left: 6, right: 6, top: 2, bottom: 2 })
+              .borderRadius(6)
+              .backgroundColor(this.deadlineBadgeBgColor(entry))
+              .alignItems(VerticalAlign.Center)
             }
             if (this.metaLineText(entry).length > 0) {
               Text(this.metaLineText(entry))
@@ -400,7 +442,7 @@ export struct AmberTaskCenterSheet {
             edgeEffect: SwipeEdgeEffect.Spring,
           })
         }, (entry: TaskInboxEntry): string =>
-          `${entry.id}-${entry.pinned}-${entry.completed}-${entry.statusTone}-${entry.sortTimestampMs}-${entry.title}`)
+          `${entry.id}-${entry.pinned}-${entry.completed}-${entry.statusTone}-${entry.sortTimestampMs}-${entry.dueAtMs ?? 0}-${entry.remindAtMs ?? 0}-${entry.title}`)
       }
 
       if (this.inbox.suggestedItems.length > 0) {
@@ -425,7 +467,7 @@ export struct AmberTaskCenterSheet {
             edgeEffect: SwipeEdgeEffect.Spring,
           })
         }, (entry: TaskInboxEntry): string =>
-          `${entry.id}-${entry.pinned}-${entry.completed}-${entry.sortTimestampMs}-${entry.title}`)
+          `${entry.id}-${entry.pinned}-${entry.completed}-${entry.sortTimestampMs}-${entry.dueAtMs ?? 0}-${entry.remindAtMs ?? 0}-${entry.title}`)
       }
 
       if (this.inbox.recentDoneItems.length > 0) {
@@ -450,7 +492,7 @@ export struct AmberTaskCenterSheet {
             edgeEffect: SwipeEdgeEffect.Spring,
           })
         }, (entry: TaskInboxEntry): string =>
-          `${entry.id}-${entry.pinned}-${entry.completed}-${entry.sortTimestampMs}-${entry.title}`)
+          `${entry.id}-${entry.pinned}-${entry.completed}-${entry.sortTimestampMs}-${entry.dueAtMs ?? 0}-${entry.remindAtMs ?? 0}-${entry.title}`)
 
         if (this.inbox.recentDoneItems.length > RECENT_DONE_COMPACT_LIMIT) {
           ListItem() {

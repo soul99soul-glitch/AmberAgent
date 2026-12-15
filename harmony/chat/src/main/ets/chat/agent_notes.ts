@@ -12,8 +12,64 @@ import { newId } from './ids.ts';
 import { DEFAULT_AGENT_SOUL_NAME } from './agent_soul.ts';
 import type { SpecialistBot } from './specialist_bot.ts';
 import { DEFAULT_SPECIALIST_BOT_EMOJI } from './specialist_bot.ts';
+import {
+  NOTES_WALL_INSIGHT_RETENTION_MS,
+  NOTES_WALL_MAX_GRID_NOTES,
+  RECOGNIZED_PROACTIVE_SOURCE_LABELS,
+  isInsightProactiveMeta,
+  isNearDuplicateProactiveEvent,
+  isProactiveCardExpired,
+  isScheduleProactiveMeta,
+  type ProactiveDedupCandidate,
+  type ProactiveEventMetaLike,
+} from './proactive_contract.ts';
 
 export type AgentNoteSourceKind = 'cron' | 'heartbeat' | 'cloud_proactive' | 'bot_note';
+export type AgentNoteCategory = 'insight' | 'followup' | 'reminder' | 'discovery';
+
+export const parseAgentNoteCategory = (raw: string | null | undefined): AgentNoteCategory | null => {
+  const lower: string = typeof raw === 'string' ? raw.trim().toLowerCase() : '';
+  if (lower === 'insight') return 'insight';
+  if (lower === 'followup') return 'followup';
+  if (lower === 'reminder') return 'reminder';
+  if (lower === 'discovery') return 'discovery';
+  return null;
+};
+
+export const agentNoteCategoryBadge = (category: AgentNoteCategory): string => {
+  if (category === 'insight') return '洞察留言';
+  if (category === 'followup') return '主动跟进';
+  if (category === 'reminder') return '关键提醒';
+  return '新发现';
+};
+
+export type AgentNotesStoreErrorCode =
+  | 'empty_content'
+  | 'duplicate_note'
+  | 'daily_quota_exceeded'
+  | 'storage_error';
+
+export class AgentNotesStoreError extends Error {
+  readonly code: AgentNotesStoreErrorCode;
+  readonly existingId: string | null;
+  readonly reason: string | null;
+  readonly limit: number | null;
+
+  constructor(
+    code: AgentNotesStoreErrorCode,
+    message: string,
+    existingId: string | null = null,
+    reason: string | null = null,
+    limit: number | null = null,
+  ) {
+    super(message);
+    this.name = 'AgentNotesStoreError';
+    this.code = code;
+    this.existingId = existingId;
+    this.reason = reason;
+    this.limit = limit;
+  }
+}
 
 export interface AgentNoteItem {
   id: string;
@@ -29,6 +85,9 @@ export interface AgentNoteItem {
   read: boolean;
   archived: boolean;
   sourceKind: AgentNoteSourceKind;
+  dedupKey?: string | null;
+  category?: AgentNoteCategory | null;
+  isUserRequested?: boolean;
 }
 
 export interface AgentNotesState {
@@ -36,6 +95,7 @@ export interface AgentNotesState {
   pinnedCloudSignalIds: string[];
   readCloudSignalIds: string[];
   archivedCloudSignalIds: string[];
+  archivedNoteIds?: string[];
 }
 
 export interface AgentNoteAddInput {
@@ -49,6 +109,9 @@ export interface AgentNoteAddInput {
   sourceKind?: AgentNoteSourceKind;
   pinned?: boolean;
   id?: string | null;
+  dedupKey?: string | null;
+  category?: AgentNoteCategory | null;
+  isUserRequested?: boolean;
 }
 
 export interface AgentNotesPersistencePort {
@@ -79,14 +142,23 @@ export interface CloudProactiveCardItem {
   conversationId: string | null;
   feedbackState: string | null;
   checkPrompt?: string | null;
+  sourceLabel?: string | null;
+  category?: string | null;
+  topicKey?: string | null;
+  expiresAtMs?: number | null;
+  seq?: number | null;
 }
 
 export const LEAVE_NOTE_TOOL_NAME: string = 'leave_note';
 export const NOTE_MAX_TITLE_LENGTH: number = 120;
 export const NOTE_MAX_BODY_LENGTH: number = 4000;
 export const NOTE_MAX_AUTHOR_LENGTH: number = 48;
+export const NOTE_MAX_DEDUP_KEY_LENGTH: number = 128;
 export const NOTE_MAX_STORED_NOTES: number = 240;
 export const NOTE_MAX_TRACKED_CLOUD_IDS: number = 500;
+export const NOTE_DEDUP_WINDOW_MS: number = NOTES_WALL_INSIGHT_RETENTION_MS;
+export const NOTE_MAX_AUTO_NOTES_PER_DAY: number = 3;
+export const NOTE_TITLE_SIMILARITY_THRESHOLD: number = 0.72;
 
 const parseSourceKind = (raw: string): AgentNoteSourceKind => {
   const lower: string = raw.trim().toLowerCase();
@@ -146,6 +218,9 @@ const cloneNoteItem = (item: AgentNoteItem): AgentNoteItem => ({
   read: item.read,
   archived: item.archived,
   sourceKind: item.sourceKind,
+  dedupKey: item.dedupKey ?? null,
+  category: item.category ?? null,
+  isUserRequested: item.isUserRequested === true,
 });
 
 export const emptyAgentNotesState = (): AgentNotesState => ({
@@ -153,6 +228,7 @@ export const emptyAgentNotesState = (): AgentNotesState => ({
   pinnedCloudSignalIds: [],
   readCloudSignalIds: [],
   archivedCloudSignalIds: [],
+  archivedNoteIds: [],
 });
 
 const cloneNotesState = (state: AgentNotesState): AgentNotesState => ({
@@ -160,6 +236,7 @@ const cloneNotesState = (state: AgentNotesState): AgentNotesState => ({
   pinnedCloudSignalIds: state.pinnedCloudSignalIds.slice(),
   readCloudSignalIds: state.readCloudSignalIds.slice(),
   archivedCloudSignalIds: state.archivedCloudSignalIds.slice(),
+  archivedNoteIds: (state.archivedNoteIds ?? []).slice(),
 });
 
 const readStr = (obj: JsonObject, key: string): string => {
@@ -194,21 +271,33 @@ const readStrArr = (obj: JsonObject, key: string): string[] => {
   return out;
 };
 
-const noteItemToJson = (item: AgentNoteItem): JsonObject => ({
-  id: item.id,
-  authorBotId: item.authorBotId,
-  authorName: item.authorName,
-  authorAvatarEmoji: item.authorAvatarEmoji,
-  isMainPersona: item.isMainPersona,
-  title: item.title,
-  body: item.body,
-  createdAtMs: item.createdAtMs,
-  conversationId: item.conversationId,
-  pinned: item.pinned,
-  read: item.read,
-  archived: item.archived,
-  sourceKind: item.sourceKind,
-});
+const noteItemToJson = (item: AgentNoteItem): JsonObject => {
+  const out: JsonObject = {
+    id: item.id,
+    authorBotId: item.authorBotId,
+    authorName: item.authorName,
+    authorAvatarEmoji: item.authorAvatarEmoji,
+    isMainPersona: item.isMainPersona,
+    title: item.title,
+    body: item.body,
+    createdAtMs: item.createdAtMs,
+    conversationId: item.conversationId,
+    pinned: item.pinned,
+    read: item.read,
+    archived: item.archived,
+    sourceKind: item.sourceKind,
+  };
+  if (typeof item.dedupKey === 'string' && item.dedupKey.trim().length > 0) {
+    out['dedupKey'] = item.dedupKey.trim();
+  }
+  if (item.category !== null && item.category !== undefined) {
+    out['category'] = item.category;
+  }
+  if (item.isUserRequested === true) {
+    out['isUserRequested'] = true;
+  }
+  return out;
+};
 
 export const serializeAgentNotesEnvelope = (state: AgentNotesState): string => {
   const payload: JsonObject = {
@@ -217,6 +306,7 @@ export const serializeAgentNotesEnvelope = (state: AgentNotesState): string => {
     pinnedCloudSignalIds: state.pinnedCloudSignalIds,
     readCloudSignalIds: state.readCloudSignalIds,
     archivedCloudSignalIds: state.archivedCloudSignalIds,
+    archivedNoteIds: state.archivedNoteIds ?? [],
   };
   return JSON.stringify(payload);
 };
@@ -244,6 +334,7 @@ export const parseAgentNotesEnvelope = (raw: string | null): AgentNotesState => 
       seenIds.add(id);
       const titleRaw: string = sanitizeNoteTitle(readStr(obj, 'title'));
       const authorRaw: string = sanitizeNoteSingleLine(readStr(obj, 'authorName'), NOTE_MAX_AUTHOR_LENGTH);
+      const dedupRaw: string | null = readNullableStr(obj, 'dedupKey');
       notes.push({
         id,
         authorBotId: readNullableStr(obj, 'authorBotId'),
@@ -258,6 +349,9 @@ export const parseAgentNotesEnvelope = (raw: string | null): AgentNotesState => 
         read: readBool(obj, 'read', false),
         archived: readBool(obj, 'archived', false),
         sourceKind: parseSourceKind(readStr(obj, 'sourceKind')),
+        dedupKey: dedupRaw !== null ? sanitizeNoteSingleLine(dedupRaw, NOTE_MAX_DEDUP_KEY_LENGTH) : null,
+        category: parseAgentNoteCategory(readNullableStr(obj, 'category')),
+        isUserRequested: readBool(obj, 'isUserRequested', false),
       });
       if (notes.length >= NOTE_MAX_STORED_NOTES) break;
     }
@@ -266,10 +360,120 @@ export const parseAgentNotesEnvelope = (raw: string | null): AgentNotesState => 
       pinnedCloudSignalIds: capCloudIds(readStrArr(root, 'pinnedCloudSignalIds')),
       readCloudSignalIds: capCloudIds(readStrArr(root, 'readCloudSignalIds')),
       archivedCloudSignalIds: capCloudIds(readStrArr(root, 'archivedCloudSignalIds')),
+      archivedNoteIds: capCloudIds(readStrArr(root, 'archivedNoteIds')),
     };
   } catch {
     throw new Error('无法读取动态便签数据，已保留原文件');
   }
+};
+
+// ===== 便签标题相似度与 72h 去重护栏（对齐 iOS AgentNotesStore.swift）=====
+
+const BOILERPLATE_TITLE_PREFIXES: ReadonlyArray<string> = [
+  '会前准备：', '会前准备:', '会议准备：', '会议准备:',
+  '主动提醒：', '主动提醒:', '提醒：', '提醒:',
+];
+
+const isCjkCharCode = (code: number): boolean =>
+  (code >= 0x4E00 && code <= 0x9FFF)
+  || (code >= 0x3400 && code <= 0x4DBF)
+  || (code >= 0x3040 && code <= 0x30FF)
+  || (code >= 0xAC00 && code <= 0xD7AF);
+
+const isAsciiAlphaNumCode = (code: number): boolean =>
+  (code >= 0x30 && code <= 0x39)
+  || (code >= 0x61 && code <= 0x7A)
+  || (code >= 0x41 && code <= 0x5A);
+
+export const normalizedNoteTitleForDedup = (raw: string): string => {
+  let text: string = stripNoteMarkdownSyntax(raw).toLowerCase().trim();
+  for (let i: number = 0; i < BOILERPLATE_TITLE_PREFIXES.length; i++) {
+    const prefix: string = BOILERPLATE_TITLE_PREFIXES[i];
+    if (text.startsWith(prefix)) {
+      text = text.substring(prefix.length).trimStart();
+      break;
+    }
+  }
+  let out: string = '';
+  for (let i: number = 0; i < text.length; i++) {
+    const code: number = text.charCodeAt(i);
+    if (isCjkCharCode(code) || isAsciiAlphaNumCode(code)) {
+      out += text.charAt(i);
+    }
+  }
+  return out;
+};
+
+const noteSimilarityTokens = (normalized: string): Set<string> => {
+  const tokens: Set<string> = new Set<string>();
+  let asciiBuf: string = '';
+  let cjkBuf: string = '';
+
+  const flushAscii = (): void => {
+    if (asciiBuf.length >= 2) tokens.add(asciiBuf);
+    asciiBuf = '';
+  };
+  const flushCjk = (): void => {
+    if (cjkBuf.length === 1) {
+      tokens.add(cjkBuf);
+    } else if (cjkBuf.length >= 2) {
+      for (let i: number = 0; i < cjkBuf.length - 1; i++) {
+        tokens.add(cjkBuf.substring(i, i + 2));
+      }
+    }
+    cjkBuf = '';
+  };
+
+  for (let i: number = 0; i < normalized.length; i++) {
+    const code: number = normalized.charCodeAt(i);
+    const ch: string = normalized.charAt(i);
+    if (isCjkCharCode(code)) {
+      flushAscii();
+      cjkBuf += ch;
+    } else if (isAsciiAlphaNumCode(code)) {
+      flushCjk();
+      asciiBuf += ch;
+    } else {
+      flushAscii();
+      flushCjk();
+    }
+  }
+  flushAscii();
+  flushCjk();
+  return tokens;
+};
+
+export const noteTitleSimilarity = (lhs: string, rhs: string): number => {
+  const a: string = normalizedNoteTitleForDedup(lhs);
+  const b: string = normalizedNoteTitleForDedup(rhs);
+  if (a.length === 0 || b.length === 0) return 0;
+  if (a === b) return 1.0;
+  const shorterLen: number = Math.min(a.length, b.length);
+  if (shorterLen >= 4 && (a.includes(b) || b.includes(a))) return 0.90;
+  const tokensA: Set<string> = noteSimilarityTokens(a);
+  const tokensB: Set<string> = noteSimilarityTokens(b);
+  if (tokensA.size === 0 || tokensB.size === 0) return 0;
+  let intersection: number = 0;
+  tokensA.forEach((tok: string): void => {
+    if (tokensB.has(tok)) intersection++;
+  });
+  return (2.0 * intersection) / (tokensA.size + tokensB.size);
+};
+
+export const isSimilarNoteTitle = (lhs: string, rhs: string): boolean =>
+  noteTitleSimilarity(lhs, rhs) >= NOTE_TITLE_SIMILARITY_THRESHOLD;
+
+const isWithinDedupWindow = (createdAtMs: number, nowMs: number, windowMs: number): boolean => {
+  const delta: number = nowMs - createdAtMs;
+  return delta >= 0 && delta < windowMs;
+};
+
+const isSameLocalCalendarDay = (aMs: number, bMs: number): boolean => {
+  const da: Date = new Date(aMs);
+  const db: Date = new Date(bMs);
+  return da.getFullYear() === db.getFullYear()
+    && da.getMonth() === db.getMonth()
+    && da.getDate() === db.getDate();
 };
 
 class NotesStoreMutex {
@@ -376,7 +580,7 @@ export class AgentNotesStore {
       const rawTitle: string = sanitizeNoteTitle(input.title);
       const cleanTitle: string = rawTitle.length > 0 ? rawTitle : deriveNoteTitleFromBody(cleanBody);
       if (cleanTitle.length === 0 || cleanBody.length === 0) {
-        throw new Error('便签标题与内容不能为空');
+        throw new AgentNotesStoreError('empty_content', '便签标题与内容不能为空');
       }
       const explicitId: string | null = typeof input.id === 'string' && input.id.trim().length > 0
         ? input.id.trim()
@@ -398,6 +602,112 @@ export class AgentNotesStore {
       const cleanConvId: string | null = typeof input.conversationId === 'string' && input.conversationId.trim().length > 0
         ? input.conversationId.trim()
         : null;
+      const cleanDedupKey: string | null = typeof input.dedupKey === 'string' && input.dedupKey.trim().length > 0
+        ? sanitizeNoteSingleLine(input.dedupKey, NOTE_MAX_DEDUP_KEY_LENGTH)
+        : null;
+      const category: AgentNoteCategory | null = input.category ?? null;
+      const isUserRequested: boolean = input.isUserRequested === true;
+      const sourceKind: AgentNoteSourceKind = input.sourceKind ?? 'bot_note';
+      const now: number = this.clock();
+
+      // Never resurrect an explicitly archived note ID on retry
+      const archivedIds: string[] = this.stateValue.archivedNoteIds ?? [];
+      if (explicitId !== null && archivedIds.indexOf(explicitId) >= 0) {
+        return {
+          id: explicitId,
+          authorBotId: cleanBotId,
+          authorName: cleanAuthor,
+          authorAvatarEmoji: cleanEmoji,
+          isMainPersona: input.isMainPersona !== false,
+          title: cleanTitle,
+          body: cleanBody,
+          createdAtMs: now,
+          conversationId: cleanConvId,
+          pinned: false,
+          read: true,
+          archived: true,
+          sourceKind,
+          dedupKey: cleanDedupKey,
+          category,
+          isUserRequested,
+        };
+      }
+
+      // Guardrail 1: Explicit dedupKey deduplication within 72h rolling window (including archived notes).
+      if (cleanDedupKey !== null) {
+        const dupByKey: AgentNoteItem | undefined = this.stateValue.notes.find(
+          (note: AgentNoteItem): boolean =>
+            note.dedupKey === cleanDedupKey
+            && isWithinDedupWindow(note.createdAtMs, now, NOTE_DEDUP_WINDOW_MS),
+        );
+        if (dupByKey !== undefined) {
+          throw new AgentNotesStoreError(
+            'duplicate_note',
+            '72 小时内已存在相同或高度相似的便签，已自动去重跳过',
+            dupByKey.id,
+            'dedup_key',
+          );
+        }
+      }
+
+      // Guardrail 2: Normalized title & event similarity deduplication within 72h for automated notes.
+      if (!isUserRequested && explicitId === null) {
+        const candidateDedup: ProactiveDedupCandidate = {
+          title: cleanTitle,
+          body: cleanBody,
+          dedupKey: cleanDedupKey,
+          category,
+          isSchedule: category === 'reminder',
+        };
+        const dupBySimilarity: AgentNoteItem | undefined = this.stateValue.notes.find(
+          (note: AgentNoteItem): boolean => {
+            if (!isWithinDedupWindow(note.createdAtMs, now, NOTE_DEDUP_WINDOW_MS)) return false;
+            if (isSimilarNoteTitle(cleanTitle, note.title)) return true;
+            return isNearDuplicateProactiveEvent(
+              {
+                title: note.title,
+                body: note.body,
+                dedupKey: note.dedupKey ?? null,
+                category: note.category ?? null,
+                isSchedule: note.category === 'reminder',
+              },
+              candidateDedup,
+            );
+          },
+        );
+        if (dupBySimilarity !== undefined) {
+          throw new AgentNotesStoreError(
+            'duplicate_note',
+            '72 小时内已存在相同或高度相似的便签，已自动去重跳过',
+            dupBySimilarity.id,
+            'similar_title',
+          );
+        }
+      }
+
+      // Guardrail 3: Daily auto-note quota (<= 3/day, user-requested & explicit-ID writes exempt).
+      const countsTowardAutoQuota: boolean = explicitId === null
+        && !isUserRequested
+        && (sourceKind === 'bot_note' || sourceKind === 'heartbeat');
+      if (countsTowardAutoQuota) {
+        let autoCountToday: number = 0;
+        for (const note of this.stateValue.notes) {
+          if (note.isUserRequested !== true
+            && (note.sourceKind === 'bot_note' || note.sourceKind === 'heartbeat')
+            && isSameLocalCalendarDay(note.createdAtMs, now)) {
+            autoCountToday++;
+          }
+        }
+        if (autoCountToday >= NOTE_MAX_AUTO_NOTES_PER_DAY) {
+          throw new AgentNotesStoreError(
+            'daily_quota_exceeded',
+            `今日自动留言已达上限（${NOTE_MAX_AUTO_NOTES_PER_DAY} 条/天），为避免打扰已跳过`,
+            null,
+            'daily_quota',
+            NOTE_MAX_AUTO_NOTES_PER_DAY,
+          );
+        }
+      }
 
       const item: AgentNoteItem = {
         id: explicitId ?? this.idGenerator(),
@@ -407,12 +717,15 @@ export class AgentNotesStore {
         isMainPersona: input.isMainPersona !== false,
         title: cleanTitle,
         body: cleanBody,
-        createdAtMs: this.clock(),
+        createdAtMs: now,
         conversationId: cleanConvId,
         pinned: input.pinned === true,
         read: false,
         archived: false,
-        sourceKind: input.sourceKind ?? 'bot_note',
+        sourceKind,
+        dedupKey: cleanDedupKey,
+        category,
+        isUserRequested,
       };
       const nextNotes: AgentNoteItem[] = [item].concat(this.stateValue.notes).slice(0, NOTE_MAX_STORED_NOTES);
       await this.commitLocked({
@@ -420,6 +733,7 @@ export class AgentNotesStore {
         pinnedCloudSignalIds: this.stateValue.pinnedCloudSignalIds,
         readCloudSignalIds: this.stateValue.readCloudSignalIds,
         archivedCloudSignalIds: this.stateValue.archivedCloudSignalIds,
+        archivedNoteIds: archivedIds,
       });
       return cloneNoteItem(item);
     });
@@ -481,11 +795,33 @@ export class AgentNotesStore {
       updated.read = true;
       updated.pinned = false;
       nextNotes[idx] = updated;
+      const nextArchivedIds: string[] = capCloudIds((this.stateValue.archivedNoteIds ?? []).concat([id]));
       await this.commitLocked({
         notes: nextNotes,
         pinnedCloudSignalIds: this.stateValue.pinnedCloudSignalIds,
         readCloudSignalIds: this.stateValue.readCloudSignalIds,
         archivedCloudSignalIds: this.stateValue.archivedCloudSignalIds,
+        archivedNoteIds: nextArchivedIds,
+      });
+      return true;
+    });
+  }
+
+  async deleteNote(id: string): Promise<boolean> {
+    await this.ensureLoaded();
+    return this.mutex.withLock(async (): Promise<boolean> => {
+      const idx: number = this.stateValue.notes.findIndex((n: AgentNoteItem): boolean => n.id === id);
+      if (idx < 0) return false;
+      const nextNotes: AgentNoteItem[] = this.stateValue.notes.filter(
+        (n: AgentNoteItem): boolean => n.id !== id,
+      );
+      const nextArchivedIds: string[] = capCloudIds((this.stateValue.archivedNoteIds ?? []).concat([id]));
+      await this.commitLocked({
+        notes: nextNotes,
+        pinnedCloudSignalIds: this.stateValue.pinnedCloudSignalIds,
+        readCloudSignalIds: this.stateValue.readCloudSignalIds,
+        archivedCloudSignalIds: this.stateValue.archivedCloudSignalIds,
+        archivedNoteIds: nextArchivedIds,
       });
       return true;
     });
@@ -544,10 +880,19 @@ export class AgentNotesStore {
   }
 
   private async commitLocked(next: AgentNotesState): Promise<void> {
+    const normalized: AgentNotesState = {
+      notes: next.notes,
+      pinnedCloudSignalIds: next.pinnedCloudSignalIds,
+      readCloudSignalIds: next.readCloudSignalIds,
+      archivedCloudSignalIds: next.archivedCloudSignalIds,
+      archivedNoteIds: next.archivedNoteIds !== undefined
+        ? next.archivedNoteIds
+        : (this.stateValue.archivedNoteIds ?? []),
+    };
     if (this.persistence !== null) {
-      await this.persistence.writeAtomic(serializeAgentNotesEnvelope(next));
+      await this.persistence.writeAtomic(serializeAgentNotesEnvelope(normalized));
     }
-    this.stateValue = next;
+    this.stateValue = normalized;
     this.emit();
   }
 }
@@ -577,23 +922,38 @@ export const createLeaveNoteTool = (deps: LeaveNoteToolDeps): AgentTool => {
 
   return makeAgentTool({
     name: LEAVE_NOTE_TOOL_NAME,
-    description: 'Leave a warm, human-readable sticky note on the user\'s Notes wall (动态) when you finish a meaningful finding, spot an overlooked detail, or want to leave a concise briefing they can revisit later.',
+    description: 'Leave a concise, high-value, human-readable note on the user\'s Notes wall (动态) only when you have a genuine insight, meaningful discovery, or timely follow-up. Never use for repetitive routine meeting prep or template filler.',
     parameters: (): ReturnType<typeof makeInputSchemaObj> => makeInputSchemaObj({
       title: {
         type: 'string',
-        description: 'Short, natural human-readable headline for the note (e.g. 本周餐饮预算超支提醒, GTA VI 发售信息已核对).',
+        description: 'Short, natural human-readable headline for the note (ideally <= 18 chars, e.g. 明晚体检前需禁食, 本周餐饮预算超支).',
       },
       body: {
         type: 'string',
-        description: 'Concise, warm, plain-language note content with key takeaways. Avoid raw logs, JSON, or UUIDs.',
+        description: 'Concise, warm, plain-language or Markdown note content leading directly with the key insight or takeaway. Never use generic templates, raw logs, JSON, or UUIDs.',
+      },
+      dedup_key: {
+        type: 'string',
+        description: 'Optional stable deduplication key (e.g. event:<id>, todo:<id>, topic:<slug>) to prevent posting duplicate notes on the same topic within 72 hours.',
+      },
+      category: {
+        type: 'string',
+        enum: ['insight', 'followup', 'reminder', 'discovery'],
+        description: 'Optional note category: insight (cross-source connection), followup (open-loop check-in), reminder (timely key prep/reminder), or discovery (meaningful new finding).',
+      },
+      user_requested: {
+        type: 'boolean',
+        description: 'Optional. Set true only when the user explicitly asked to leave this note right now; bypasses the daily automatic note cap. Defaults to false.',
       },
     }, ['title', 'body']),
     needsApproval: false,
     allowsAutoApproval: true,
     systemPrompt: (): string => [
       'Notes wall (`leave_note`):',
-      '- When you uncover a useful discovery, finish researching something worth revisiting, or spot an overlooked item, you may call `leave_note(title, body)` to post a crisp human-readable note on the user\'s "动态" wall.',
-      '- Keep the tone natural and concise; never post raw logs, internal IDs, or routine chit-chat.',
+      '- Only post a note when there is genuine new information value: a cross-source insight (`category="insight"`), an important open-loop follow-up (`category="followup"`), a key timely reminder (`category="reminder"`), or a concrete new discovery (`category="discovery"`).',
+      '- STRICTLY FORBIDDEN: repetitive meeting prep notes for routine/recurring meetings, zero-delta status broadcasts, or generic boilerplate/template phrasing.',
+      '- When tracking a recurring topic, event, or todo, pass a stable `dedup_key` (e.g. `event:<id>`, `todo:<id>`, `topic:<slug>`) so the same subject is never spammed within 72 hours.',
+      '- Prefer silence over low-value filler; keep the tone natural, warm, and concise (short headline, direct takeaway first, no raw logs or internal IDs).',
     ].join('\n'),
     execute: async (input: JsonValue): Promise<UIMessagePart[]> => {
       const obj: JsonObject | null = typeof input === 'object' && input !== null && !Array.isArray(input)
@@ -608,6 +968,28 @@ export const createLeaveNoteTool = (deps: LeaveNoteToolDeps): AgentTool => {
           message: '留便签需要提供非空的 title 和 body。',
         });
       }
+      const dedupKey: string | null = obj !== null
+        ? (readNullableStr(obj, 'dedup_key') ?? readNullableStr(obj, 'dedupKey'))
+        : null;
+      const rawCategory: string = obj !== null ? readStr(obj, 'category').trim() : '';
+      let category: AgentNoteCategory | null = null;
+      if (rawCategory.length > 0) {
+        const parsedCat: AgentNoteCategory | null = parseAgentNoteCategory(rawCategory);
+        if (parsedCat === null) {
+          return noteTextResult({
+            ok: false,
+            error: 'invalid_category',
+            message: 'category 仅支持 insight、followup、reminder 或 discovery。',
+          });
+        }
+        category = parsedCat;
+      }
+      let isUserRequested: boolean = false;
+      if (obj !== null) {
+        const rawReq: JsonValue | undefined = obj['user_requested'] !== undefined ? obj['user_requested'] : obj['userRequested'];
+        if (typeof rawReq === 'boolean') isUserRequested = rawReq;
+        else if (typeof rawReq === 'string') isUserRequested = rawReq.trim().toLowerCase() === 'true';
+      }
       const author: NoteAuthorDescriptor = authorProvider();
       try {
         const created: AgentNoteItem = await deps.notesStore.add({
@@ -619,20 +1001,51 @@ export const createLeaveNoteTool = (deps: LeaveNoteToolDeps): AgentTool => {
           isMainPersona: author.isMainPersona,
           conversationId: convId,
           sourceKind: 'bot_note',
+          dedupKey,
+          category,
+          isUserRequested,
         });
+        const notePayload: JsonObject = {
+          id: created.id,
+          title: created.title,
+          body: created.body,
+          author_name: created.authorName,
+          is_main_persona: created.isMainPersona,
+          created_at_ms: created.createdAtMs,
+        };
+        if (created.dedupKey !== null && created.dedupKey !== undefined && created.dedupKey.length > 0) {
+          notePayload['dedup_key'] = created.dedupKey;
+        }
+        if (created.category !== null && created.category !== undefined) {
+          notePayload['category'] = created.category;
+        }
         return noteTextResult({
           ok: true,
           status: 'posted',
-          note: {
-            id: created.id,
-            title: created.title,
-            body: created.body,
-            author_name: created.authorName,
-            is_main_persona: created.isMainPersona,
-            created_at_ms: created.createdAtMs,
-          },
+          note: notePayload,
         });
       } catch (err) {
+        if (err instanceof AgentNotesStoreError) {
+          if (err.code === 'duplicate_note') {
+            return noteTextResult({
+              ok: false,
+              status: 'skipped_duplicate',
+              error: 'duplicate_note',
+              reason: err.reason ?? 'duplicate',
+              existing_note_id: err.existingId ?? '',
+              message: '72 小时内已有相同或高度相似的便签，已自动去重跳过。',
+            });
+          }
+          if (err.code === 'daily_quota_exceeded') {
+            return noteTextResult({
+              ok: false,
+              status: 'quota_exceeded',
+              error: 'daily_quota_exceeded',
+              limit: err.limit ?? NOTE_MAX_AUTO_NOTES_PER_DAY,
+              message: `今日自动主动留言已达上限（${err.limit ?? NOTE_MAX_AUTO_NOTES_PER_DAY} 条/天），为避免打扰本次已跳过。`,
+            });
+          }
+        }
         const msg: string = err instanceof Error ? err.message : '保存便签失败。';
         return noteTextResult({ ok: false, error: 'storage_error', message: msg });
       }
@@ -958,6 +1371,9 @@ export interface NotesWallEntry {
   pinned: boolean;
   read: boolean;
   sourceKind: AgentNoteSourceKind;
+  category: AgentNoteCategory | null;
+  dedupKey: string | null;
+  sourceBadgeLabel: string | null;
   cloudCard: CloudProactiveCardItem | null;
 }
 
@@ -973,7 +1389,134 @@ export interface BuildNotesWallProjectionParams {
   mainConversationId?: string;
   mainPersonaName?: string;
   specialistBots?: SpecialistBot[];
+  nowMs?: number;
 }
+
+const cloudCardMeta = (card: CloudProactiveCardItem | null): ProactiveEventMetaLike | null => {
+  if (card === null) return null;
+  return {
+    sourceLabel: card.sourceLabel ?? null,
+    category: card.category ?? null,
+    topicKey: card.topicKey ?? null,
+    expiresAtMs: card.expiresAtMs ?? null,
+  };
+};
+
+const resolveEntrySourceBadgeLabel = (
+  sourceKind: AgentNoteSourceKind,
+  category: AgentNoteCategory | null,
+  card: CloudProactiveCardItem | null,
+): string | null => {
+  if (card !== null) {
+    const rawLabel: string = typeof card.sourceLabel === 'string' ? card.sourceLabel.trim() : '';
+    if (rawLabel.length > 0 && RECOGNIZED_PROACTIVE_SOURCE_LABELS.indexOf(rawLabel) >= 0) {
+      return rawLabel;
+    }
+    const meta: ProactiveEventMetaLike | null = cloudCardMeta(card);
+    if (isInsightProactiveMeta(meta)) return '洞察留言';
+    if (isScheduleProactiveMeta(meta, card.title, card.text)) return '日程提醒';
+  }
+  if (category !== null) return agentNoteCategoryBadge(category);
+  if (sourceKind === 'cron') return '定时巡检';
+  if (sourceKind === 'heartbeat') return '主动关怀';
+  if (sourceKind === 'cloud_proactive') return '主动发现';
+  return null;
+};
+
+export const buildContinueNotePrompt = (entry: NotesWallEntry): string => {
+  if (entry.cloudCard !== null && typeof entry.cloudCard.checkPrompt === 'string'
+    && entry.cloudCard.checkPrompt.trim().length > 0) {
+    return entry.cloudCard.checkPrompt.trim();
+  }
+  const cleanTitle: string = entry.title.trim();
+  const cleanBody: string = stripNoteMarkdownSyntax(sanitizeNoteBody(entry.body))
+    .replace(/\s+/g, ' ')
+    .trim();
+  const brief: string = cleanBody.length > 120 ? `${cleanBody.substring(0, 119)}…` : cleanBody;
+  if (cleanTitle.length > 0 && brief.length > 0 && brief !== cleanTitle) {
+    return `关于「${cleanTitle}」（${brief}），我想接着聊聊：`;
+  }
+  if (cleanTitle.length > 0) {
+    return `关于「${cleanTitle}」，我想接着聊聊：`;
+  }
+  if (brief.length > 0) {
+    return `关于这条动态「${brief}」，我想接着聊聊：`;
+  }
+  return '接着聊聊刚才这条动态：';
+};
+
+const isScheduleWallEntry = (entry: NotesWallEntry): boolean => {
+  if (entry.cloudCard !== null) {
+    return isScheduleProactiveMeta(cloudCardMeta(entry.cloudCard), entry.title, entry.body);
+  }
+  return entry.category === 'reminder' || isScheduleProactiveMeta(null, entry.title, entry.body);
+};
+
+const isCollapsibleDedupWallEntry = (entry: NotesWallEntry): boolean => {
+  if (entry.isCloudCard) {
+    const meta: ProactiveEventMetaLike | null = cloudCardMeta(entry.cloudCard);
+    // Cloud cards without explicit meta default to collapsible insight/proactive cards
+    if (meta === null || ((meta.sourceLabel ?? '').trim().length === 0 && (meta.category ?? '').trim().length === 0 && (meta.topicKey ?? '').trim().length === 0)) {
+      return true;
+    }
+    return isInsightProactiveMeta(meta) || isScheduleProactiveMeta(meta, entry.title, entry.body);
+  }
+  return entry.sourceKind === 'bot_note' || entry.sourceKind === 'heartbeat' || entry.sourceKind === 'cron';
+};
+
+const toDedupCandidate = (entry: NotesWallEntry): ProactiveDedupCandidate => ({
+  title: entry.title,
+  body: stripNoteMarkdownSyntax(sanitizeNoteBody(entry.body)),
+  topicKey: entry.cloudCard?.topicKey ?? null,
+  dedupKey: entry.dedupKey,
+  sourceLabel: entry.cloudCard?.sourceLabel ?? entry.sourceBadgeLabel,
+  category: entry.cloudCard?.category ?? entry.category,
+  isSchedule: isScheduleWallEntry(entry),
+});
+
+export const isNearDuplicateNotesWallEntry = (
+  existing: NotesWallEntry,
+  candidate: NotesWallEntry,
+): boolean => isNearDuplicateProactiveEvent(toDedupCandidate(existing), toDedupCandidate(candidate));
+
+const collapseNearDuplicateWallEntries = (sorted: NotesWallEntry[]): NotesWallEntry[] => {
+  const kept: NotesWallEntry[] = [];
+  for (let i: number = 0; i < sorted.length; i++) {
+    const candidate: NotesWallEntry = sorted[i];
+    if (candidate.pinned) {
+      kept.push(candidate);
+      continue;
+    }
+    if (!isCollapsibleDedupWallEntry(candidate)) {
+      kept.push(candidate);
+      continue;
+    }
+    const candidateIsSchedule: boolean = isScheduleWallEntry(candidate);
+    let hasWinner: boolean = false;
+    for (let j: number = 0; j < kept.length; j++) {
+      const existing: NotesWallEntry = kept[j];
+      const existingIsSchedule: boolean = isScheduleWallEntry(existing);
+      const sameExactKey: boolean = (existing.dedupKey !== null && existing.dedupKey === candidate.dedupKey)
+        || (existing.cloudCard?.topicKey !== undefined && existing.cloudCard?.topicKey !== null
+          && existing.cloudCard.topicKey.trim().length > 0
+          && existing.cloudCard.topicKey.trim().toLowerCase() === (candidate.cloudCard?.topicKey ?? '').trim().toLowerCase());
+      if (!sameExactKey && candidateIsSchedule !== existingIsSchedule) {
+        continue;
+      }
+      const withinWindow: boolean = existing.createdAtMs === 0
+        || candidate.createdAtMs === 0
+        || Math.abs(existing.createdAtMs - candidate.createdAtMs) < NOTES_WALL_INSIGHT_RETENTION_MS;
+      if (withinWindow && isNearDuplicateNotesWallEntry(existing, candidate)) {
+        hasWinner = true;
+        break;
+      }
+    }
+    if (!hasWinner) {
+      kept.push(candidate);
+    }
+  }
+  return kept;
+};
 
 export const findNotesWallEntryById = (
   projection: NotesWallProjection,
@@ -992,6 +1535,8 @@ export const findNotesWallEntryById = (
 
 export const buildNotesWallProjection = (params: BuildNotesWallProjectionParams): NotesWallProjection => {
   const notesState: AgentNotesState = params.notesState;
+  const hasExplicitNow: boolean = typeof params.nowMs === 'number' && Number.isFinite(params.nowMs);
+  const nowMs: number = hasExplicitNow ? Math.floor(params.nowMs as number) : Date.now();
   const mainConvId: string | null = typeof params.mainConversationId === 'string' && params.mainConversationId.trim().length > 0
     ? params.mainConversationId.trim()
     : null;
@@ -1033,6 +1578,7 @@ export const buildNotesWallProjection = (params: BuildNotesWallProjectionParams)
     const convId: string | null = (note.conversationId !== null && note.conversationId.trim().length > 0)
       ? note.conversationId.trim()
       : (liveBot !== undefined ? liveBot.conversationId : mainConvId);
+    const category: AgentNoteCategory | null = note.category ?? null;
 
     allEntries.push({
       id: `note:${note.id}`,
@@ -1049,26 +1595,50 @@ export const buildNotesWallProjection = (params: BuildNotesWallProjectionParams)
       pinned: note.pinned,
       read: note.read,
       sourceKind: note.sourceKind,
+      category,
+      dedupKey: note.dedupKey ?? null,
+      sourceBadgeLabel: resolveEntrySourceBadgeLabel(note.sourceKind, category, null),
       cloudCard: null,
     });
   }
 
-  // 2. Cloud Proactive cards projected directly onto the wall.
+  // 2. Cloud Proactive cards deduplicated by signalId (latest receivedAtMs / seq wins) & TTL filtered.
+  const latestBySignalId: Map<string, CloudProactiveCardItem> = new Map<string, CloudProactiveCardItem>();
   for (const card of params.cloudCards) {
     const signalId: string = card.signalId.trim();
     if (signalId.length === 0) continue;
-    const feedback: string = (card.feedbackState ?? '').trim().toLowerCase();
-    if (feedback === 'dismiss' || feedback === 'mute_topic') continue;
-    if (archivedCloudSet.has(signalId)) continue;
+    const prev: CloudProactiveCardItem | undefined = latestBySignalId.get(signalId);
+    const curSeq: number = card.seq ?? 0;
+    const prevSeq: number = prev?.seq ?? 0;
+    if (prev === undefined
+      || card.receivedAtMs > prev.receivedAtMs
+      || (card.receivedAtMs === prev.receivedAtMs && curSeq >= prevSeq)) {
+      latestBySignalId.set(signalId, card);
+    }
+  }
 
+  latestBySignalId.forEach((card: CloudProactiveCardItem, signalId: string): void => {
+    const feedback: string = (card.feedbackState ?? '').trim().toLowerCase();
+    if (feedback === 'dismiss' || feedback === 'mute_topic') return;
+    if (archivedCloudSet.has(signalId)) return;
+
+    const cleanBody: string = sanitizeNoteBody(card.text);
     const titleCandidate: string = sanitizeNoteTitle(card.title);
-    const cleanTitle: string = titleCandidate.length > 0 ? titleCandidate : '主动发现';
+    const cleanTitle: string = titleCandidate.length > 0
+      ? titleCandidate
+      : (deriveNoteTitleFromBody(cleanBody) || '主动发现');
 
     const isRead: boolean = feedback.length > 0 || readCloudSet.has(signalId);
     const isPinned: boolean = pinnedCloudSet.has(signalId);
+    const allowAgeExpiry: boolean = hasExplicitNow || card.receivedAtMs >= 1_000_000_000_000;
+    if (!isPinned && isProactiveCardExpired(cloudCardMeta(card), cleanTitle, cleanBody, card.receivedAtMs, nowMs, allowAgeExpiry)) {
+      return;
+    }
+
     const convId: string | null = card.conversationId !== null && card.conversationId.trim().length > 0
       ? card.conversationId.trim()
       : mainConvId;
+    const parsedCat: AgentNoteCategory | null = parseAgentNoteCategory(card.category);
 
     allEntries.push({
       id: `cloud:${signalId}`,
@@ -1085,23 +1655,35 @@ export const buildNotesWallProjection = (params: BuildNotesWallProjectionParams)
       pinned: isPinned,
       read: isRead,
       sourceKind: 'cloud_proactive',
+      category: parsedCat,
+      dedupKey: typeof card.topicKey === 'string' && card.topicKey.trim().length > 0 ? card.topicKey.trim() : null,
+      sourceBadgeLabel: resolveEntrySourceBadgeLabel('cloud_proactive', parsedCat, card),
       cloudCard: card,
     });
-  }
-
-  allEntries.sort((a: NotesWallEntry, b: NotesWallEntry): number => {
-    if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
-    return b.createdAtMs - a.createdAtMs;
   });
 
-  const focusIndex: number = allEntries.findIndex((e: NotesWallEntry): boolean => e.pinned || !e.read);
-  const focusNote: NotesWallEntry | null = focusIndex >= 0 ? allEntries[focusIndex] : null;
-  const gridNotes: NotesWallEntry[] = focusIndex >= 0
-    ? allEntries.filter((_e: NotesWallEntry, idx: number): boolean => idx !== focusIndex)
-    : allEntries;
+  // Sort: pinned > unread > newest > highest seq > id (ensures pinned/unread/newest wins dedup)
+  allEntries.sort((a: NotesWallEntry, b: NotesWallEntry): number => {
+    if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
+    if (a.read !== b.read) return a.read ? 1 : -1;
+    if (a.createdAtMs !== b.createdAtMs) return b.createdAtMs - a.createdAtMs;
+    const seqA: number = a.cloudCard?.seq ?? 0;
+    const seqB: number = b.cloudCard?.seq ?? 0;
+    if (seqA !== seqB) return seqB - seqA;
+    return a.id < b.id ? -1 : (a.id > b.id ? 1 : 0);
+  });
 
-  let unreadCount: number = 0;
-  for (const entry of allEntries) {
+  const deduplicated: NotesWallEntry[] = collapseNearDuplicateWallEntries(allEntries);
+
+  const focusIndex: number = deduplicated.findIndex((e: NotesWallEntry): boolean => e.pinned || !e.read);
+  const focusNote: NotesWallEntry | null = focusIndex >= 0 ? deduplicated[focusIndex] : null;
+  const remaining: NotesWallEntry[] = focusIndex >= 0
+    ? deduplicated.filter((_e: NotesWallEntry, idx: number): boolean => idx !== focusIndex)
+    : deduplicated;
+  const gridNotes: NotesWallEntry[] = remaining.slice(0, NOTES_WALL_MAX_GRID_NOTES);
+
+  let unreadCount: number = focusNote !== null && !focusNote.read ? 1 : 0;
+  for (const entry of gridNotes) {
     if (!entry.read) unreadCount++;
   }
 

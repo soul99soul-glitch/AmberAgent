@@ -3,6 +3,10 @@
 
 export const ASSISTANT_BUBBLE_SPLIT_TAG: string = '<amber-split/>';
 
+export const SEGMENTED_STREAMING_COMMIT_THRESHOLDS: ReadonlyArray<number> = [160, 280, 450, 700];
+export const SEGMENTED_MAX_STREAMING_COMMITS_PER_BUBBLE: number = 4;
+const SEGMENTED_LEAD_IN_MAX_LENGTH: number = 60;
+
 export const ASSISTANT_BUBBLE_SPLIT_PROMPT: string =
   '气泡分条节奏：\n' +
   '- 讲同一件事（包含说明、步骤、小标题、列表、代码块、总结等）时，保持在同一个气泡里完整说完，正常用空行分段即可，不要拆条。\n' +
@@ -246,3 +250,321 @@ export const stripAssistantBubbleSplitMarkers = (
  */
 export const isStandaloneAssistantBubbleSplitLine = (trimmedLine: string): boolean =>
   STANDALONE_SPLIT_TAG_RE.test(trimmedLine);
+
+const isSegmentedMarkdownHeadingLine = (trimmed: string): boolean => {
+  let hashes: number = 0;
+  while (hashes < trimmed.length && hashes < 6 && trimmed.charAt(hashes) === '#') {
+    hashes++;
+  }
+  if (hashes < 1 || hashes > 6 || hashes >= trimmed.length) return false;
+  const ch: string = trimmed.charAt(hashes);
+  return ch === ' ' || ch === '\t';
+};
+
+const isSegmentedHorizontalRuleLine = (trimmed: string): boolean => {
+  if (trimmed.length < 3) return false;
+  const marker: string = trimmed.charAt(0);
+  if (marker !== '-' && marker !== '*' && marker !== '_') return false;
+  let count: number = 0;
+  for (let i: number = 0; i < trimmed.length; i++) {
+    const ch: string = trimmed.charAt(i);
+    if (ch === marker) {
+      count++;
+    } else if (ch !== ' ' && ch !== '\t') {
+      return false;
+    }
+  }
+  return count >= 3;
+};
+
+const isSegmentedHangingLeadInLine = (trimmed: string): boolean => {
+  if (isSegmentedMarkdownHeadingLine(trimmed) || isSegmentedHorizontalRuleLine(trimmed)) {
+    return true;
+  }
+  if (trimmed.length > SEGMENTED_LEAD_IN_MAX_LENGTH) return false;
+  return trimmed.endsWith(':')
+    || trimmed.endsWith('：')
+    || trimmed.endsWith(':**')
+    || trimmed.endsWith('：**');
+};
+
+const isSegmentedListItemLine = (trimmed: string): boolean => {
+  if (trimmed.length < 2) return false;
+  const first: string = trimmed.charAt(0);
+  if (first === '-' || first === '*' || first === '+') {
+    const second: string = trimmed.charAt(1);
+    return second === ' ' || second === '\t';
+  }
+  if (first >= '0' && first <= '9') {
+    let idx: number = 0;
+    while (idx < trimmed.length && idx < 9) {
+      const ch: string = trimmed.charAt(idx);
+      if (ch < '0' || ch > '9') break;
+      idx++;
+    }
+    if (idx >= 1 && idx < trimmed.length) {
+      const sep: string = trimmed.charAt(idx);
+      if ((sep === '.' || sep === ')') && idx + 1 < trimmed.length) {
+        const after: string = trimmed.charAt(idx + 1);
+        return after === ' ' || after === '\t';
+      }
+    }
+  }
+  return false;
+};
+
+const hasLeadingListIndentation = (text: string, lineStart: number, lineContentEnd: number): boolean => {
+  if (lineStart >= lineContentEnd) return false;
+  const first: string = text.charAt(lineStart);
+  if (first === '\t') return true;
+  return lineStart + 1 < lineContentEnd && first === ' ' && text.charAt(lineStart + 1) === ' ';
+};
+
+/**
+ * Segmented reply streaming commit policy aligned with iOS `ChatSegmentedMarkdownCommitPolicy`
+ * and Android `committedSegmentedReplyPrefix`:
+ * - Hard cap of 4 active streaming commits per bubble (`<= 5` total visible updates including the
+ *   immediate final flush when `streaming=false`), with escalating thresholds `[160, 280, 450, 700]`.
+ * - Groups short Markdown blocks and keeps headings, horizontal rules, short colon lead-ins (`<= 60`
+ *   chars), and loose lists attached to their content.
+ * - Never splits mid-line or inside fenced code (` ``` ` / `~~~`) or `$$` display math blocks.
+ * - Explicit `<amber-split/>` markers outside code/math immediately commit the preceding bubble
+ *   and reset the per-bubble commit budget for the next bubble.
+ */
+export const committedSegmentedReplyPrefix = (
+  text: string,
+  streaming: boolean,
+  previouslyCommittedLength: number = 0,
+): string => {
+  if (!streaming) return text;
+  if (text.length === 0) return '';
+
+  const scannedLimit: number = text.endsWith('\r') ? text.length - 1 : text.length;
+  const safePrevious: number = Math.min(Math.max(0, Math.floor(previouslyCommittedLength)), scannedLimit);
+
+  let fenceChar: string = '';
+  let fenceLen: number = 0;
+  let insideMath: boolean = false;
+  let lastNonBlankContentEnd: number = 0;
+  let uncommittedVisibleLength: number = 0;
+  let commitsInCurrentBubble: number = 0;
+  let needsFollowingContent: boolean = false;
+  let inList: boolean = false;
+  let pendingListCommitEnd: number = -1;
+  let pendingListVisibleLength: number = 0;
+  let committedEnd: number = 0;
+
+  const tryCommit = (candidateEnd: number, candidateVisibleLength: number): boolean => {
+    if (candidateEnd <= committedEnd) return false;
+    if (commitsInCurrentBubble >= SEGMENTED_MAX_STREAMING_COMMITS_PER_BUBBLE) return false;
+    const threshold: number = SEGMENTED_STREAMING_COMMIT_THRESHOLDS[commitsInCurrentBubble];
+    if (candidateVisibleLength < threshold) return false;
+    committedEnd = candidateEnd;
+    commitsInCurrentBubble++;
+    uncommittedVisibleLength = 0;
+    return true;
+  };
+
+  const resetBubbleState = (newCommittedEnd: number): void => {
+    committedEnd = Math.max(committedEnd, newCommittedEnd);
+    commitsInCurrentBubble = 0;
+    uncommittedVisibleLength = 0;
+    needsFollowingContent = false;
+    inList = false;
+    pendingListCommitEnd = -1;
+    pendingListVisibleLength = 0;
+  };
+
+  let lineStart: number = 0;
+  while (lineStart < text.length) {
+    let lineContentEnd: number = lineStart;
+    while (lineContentEnd < text.length) {
+      const ch: string = text.charAt(lineContentEnd);
+      if (ch === '\n' || ch === '\r') break;
+      lineContentEnd++;
+    }
+    if (lineContentEnd >= text.length) {
+      // Incomplete trailing line: never commit mid-line.
+      break;
+    }
+    const breakChar: string = text.charAt(lineContentEnd);
+    if (breakChar === '\r' && lineContentEnd + 1 >= text.length) {
+      // Hold a trailing CR until we know whether LF follows in the next chunk.
+      break;
+    }
+    const lineEnd: number = (breakChar === '\r' && lineContentEnd + 1 < text.length && text.charAt(lineContentEnd + 1) === '\n')
+      ? lineContentEnd + 2
+      : lineContentEnd + 1;
+    const rawLine: string = text.substring(lineStart, lineContentEnd);
+    const trimmed: string = rawLine.trim();
+
+    // 1. Inside fenced code block
+    if (fenceChar.length > 0) {
+      let closedFence: boolean = false;
+      if (trimmed.length >= fenceLen && isAllSameChar(trimmed, fenceChar)) {
+        fenceChar = '';
+        fenceLen = 0;
+        closedFence = true;
+      }
+      if (trimmed.length > 0) {
+        lastNonBlankContentEnd = lineContentEnd;
+        uncommittedVisibleLength += trimmed.length;
+      }
+      needsFollowingContent = false;
+      if (closedFence && !insideMath && !inList) {
+        tryCommit(lineContentEnd, uncommittedVisibleLength);
+      }
+      lineStart = lineEnd;
+      continue;
+    }
+
+    // 2. Inside display math block
+    if (insideMath) {
+      if (trimmed.length > 0) {
+        lastNonBlankContentEnd = lineContentEnd;
+        uncommittedVisibleLength += trimmed.length;
+      }
+      needsFollowingContent = false;
+      if (trimmed.includes('$$')) {
+        insideMath = false;
+        if (!inList) {
+          tryCommit(lineContentEnd, uncommittedVisibleLength);
+        }
+      }
+      lineStart = lineEnd;
+      continue;
+    }
+
+    // 3. Blank line at top level
+    if (trimmed.length === 0) {
+      if (!needsFollowingContent && lastNonBlankContentEnd > committedEnd) {
+        if (inList) {
+          pendingListCommitEnd = lastNonBlankContentEnd;
+          pendingListVisibleLength = uncommittedVisibleLength;
+        } else {
+          tryCommit(lastNonBlankContentEnd, uncommittedVisibleLength);
+        }
+      }
+      lineStart = lineEnd;
+      continue;
+    }
+
+    // 4. Explicit standalone <amber-split/> line
+    if (trimmed.charAt(0) === '<' && isStandaloneAssistantBubbleSplitLine(trimmed)) {
+      resetBubbleState(lastNonBlankContentEnd);
+      lineStart = lineEnd;
+      continue;
+    }
+
+    // 5. Resolve pending loose-list boundary before counting the next non-blank line
+    const isListItem: boolean = isSegmentedListItemLine(trimmed);
+    const isIndentedCont: boolean = hasLeadingListIndentation(text, lineStart, lineContentEnd);
+    if (pendingListCommitEnd >= 0) {
+      if (isListItem || isIndentedCont) {
+        pendingListCommitEnd = -1;
+        pendingListVisibleLength = 0;
+      } else {
+        tryCommit(pendingListCommitEnd, pendingListVisibleLength);
+        pendingListCommitEnd = -1;
+        pendingListVisibleLength = 0;
+        inList = false;
+      }
+    }
+
+    // 6. Inline <amber-split/> inside a completed line
+    if (rawLine.includes('<') && SPLIT_TAG_RE.test(rawLine)) {
+      const globalRe: RegExp = /<amber-split\s*\/?>/gi;
+      let match: RegExpExecArray | null = null;
+      let lastTagEndInLine: number = 0;
+      let lastContentEndBeforeTag: number = lastNonBlankContentEnd;
+      let nextMatch: RegExpExecArray | null = globalRe.exec(rawLine);
+      while (nextMatch !== null) {
+        match = nextMatch;
+        const beforePart: string = rawLine.substring(lastTagEndInLine, match.index);
+        if (beforePart.trim().length > 0) {
+          const trimmedBeforeEnd: number = lastTagEndInLine + beforePart.trimEnd().length;
+          lastContentEndBeforeTag = lineStart + trimmedBeforeEnd;
+        }
+        lastTagEndInLine = match.index + match[0].length;
+        nextMatch = globalRe.exec(rawLine);
+      }
+      resetBubbleState(lastContentEndBeforeTag);
+      const afterLastTag: string = rawLine.substring(lastTagEndInLine).trim();
+      if (afterLastTag.length > 0) {
+        lastNonBlankContentEnd = lineContentEnd;
+        uncommittedVisibleLength = afterLastTag.length;
+        needsFollowingContent = isSegmentedHangingLeadInLine(afterLastTag);
+        inList = isSegmentedListItemLine(afterLastTag);
+      }
+      lineStart = lineEnd;
+      continue;
+    }
+
+    // 7. Opening fenced code block (``` or ~~~)
+    const firstChar: string = trimmed.charAt(0);
+    if (firstChar === '`' || firstChar === '~') {
+      const run: number = countLeadingChar(trimmed, firstChar);
+      if (run >= 3) {
+        fenceChar = firstChar;
+        fenceLen = run;
+        lastNonBlankContentEnd = lineContentEnd;
+        uncommittedVisibleLength += trimmed.length;
+        needsFollowingContent = false;
+        inList = false;
+        lineStart = lineEnd;
+        continue;
+      }
+    }
+
+    // 8. Opening (or single-line) display math block ($$)
+    if (trimmed.startsWith('$$')) {
+      const singleLineMath: boolean = trimmed.length >= 4 && trimmed.endsWith('$$');
+      lastNonBlankContentEnd = lineContentEnd;
+      uncommittedVisibleLength += trimmed.length;
+      needsFollowingContent = false;
+      inList = false;
+      if (!singleLineMath) {
+        insideMath = true;
+      } else {
+        tryCommit(lineContentEnd, uncommittedVisibleLength);
+      }
+      lineStart = lineEnd;
+      continue;
+    }
+
+    // 9. Regular non-blank Markdown line
+    lastNonBlankContentEnd = lineContentEnd;
+    uncommittedVisibleLength += trimmed.length;
+    needsFollowingContent = isSegmentedHangingLeadInLine(trimmed);
+    inList = isListItem || (inList && isIndentedCont);
+    lineStart = lineEnd;
+  }
+
+  const finalEnd: number = Math.min(Math.max(committedEnd, safePrevious), scannedLimit);
+  return finalEnd > 0 ? text.substring(0, finalEnd) : '';
+};
+
+/**
+ * Splits assistant text into visible bubbles for `paragraphBubbleMode`:
+ * - While `streaming=true`, reveals only the coalesced committed prefix (`<= 4` streaming commits
+ *   per bubble + explicit `<amber-split/>` whole-bubble commits), keeping trailing orphan headings
+ *   and standalone horizontal rules suppressed until following content commits.
+ * - Once `streaming=false`, flushes the full text immediately (`<= 5` total updates per bubble).
+ */
+export const splitCommittedSegmentedAssistantBubbles = (
+  text: string,
+  streaming: boolean,
+  previouslyCommittedLength: number = 0,
+): string[] => {
+  if (text.trim().length === 0) return [];
+  if (!streaming) return splitExplicitAssistantBubbles(text, false);
+  const committedPrefix: string = committedSegmentedReplyPrefix(text, true, previouslyCommittedLength);
+  if (committedPrefix.trim().length === 0) return [];
+  const scanned: ExplicitScanResult = scanExplicitStructure(committedPrefix, false);
+  const rawSegments: string[] = scanned.completedSegments.slice();
+  if (scanned.trailingSegment.length > 0) {
+    rawSegments.push(scanned.trailingSegment);
+  }
+  if (rawSegments.length === 0) return [];
+  return applyBubbleGuardrails(rawSegments, false);
+};

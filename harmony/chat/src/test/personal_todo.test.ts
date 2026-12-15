@@ -5,6 +5,9 @@ import {
   createPersonalTodoTools,
   buildTaskInboxProjection,
   computeTaskInboxBadgeCount,
+  formatTodoDeadlineLabel,
+  isTodoOverdue,
+  mergePersonalTodosLww,
   cloudTodoExternalId,
   localTodoExternalId,
   subAgentTodoExternalId,
@@ -268,5 +271,98 @@ describe('Task Inbox projection, sanitization & real-time badge sync', () => {
       }),
       0,
     );
+  });
+
+  it('supports due_at / remind_at deadlines across tools, persistence, LWW sync, and inbox display without breaking legacy JSON', async () => {
+    const nowMs = Date.parse('2026-12-15T09:00:00+08:00');
+    const dueIso = '2026-12-16T08:00:00+08:00';
+    const remindIso = '2026-12-15T21:30:00+08:00';
+    const dueMs = Date.parse(dueIso);
+    const remindMs = Date.parse(remindIso);
+
+    const port = new MemoryPersistence();
+    const store = new PersonalTodoStore({ persistence: port, clock: () => nowMs });
+    const [addTool] = createPersonalTodoTools({ todoStore: store, conversationId: 'conv-main' });
+
+    // Rejects timezone-less due_at
+    const badRes = JSON.parse(((await addTool.execute({
+      title: '明天体检',
+      due_at: '2026-12-16T08:00:00',
+    }))[0] as { text: string }).text);
+    assert.equal(badRes.ok, false);
+    assert.equal(badRes.error, 'invalid_arguments');
+
+    // Accepts ISO8601 due_at and remind_at with timezone
+    const okRes = JSON.parse(((await addTool.execute({
+      title: '明天上午年度体检',
+      note: '需要空腹',
+      due_at: dueIso,
+      remind_at: remindIso,
+    }))[0] as { text: string }).text);
+    assert.equal(okRes.ok, true);
+    assert.equal(okRes.todo.due_at_ms, dueMs);
+    assert.equal(okRes.todo.remind_at_ms, remindMs);
+    assert.ok(typeof okRes.todo.due_at === 'string' && okRes.todo.due_at.endsWith('Z'));
+
+    // Persistence round-trip keeps dueAtMs and remindAtMs
+    const reloaded = new PersonalTodoStore({ persistence: port });
+    await reloaded.ensureLoaded();
+    const saved = reloaded.list()[0];
+    assert.equal(saved.dueAtMs, dueMs);
+    assert.equal(saved.remindAtMs, remindMs);
+
+    // LWW sync exports & imports dueAtMs and remindAtMs cleanly
+    const pushed = mergePersonalTodosLww(reloaded.list(), {}, [], 'dev-hm');
+    assert.equal(pushed.toPush.length, 1);
+    assert.equal(pushed.toPush[0].dueAtMs, dueMs);
+    assert.equal(pushed.toPush[0].remindAtMs, remindMs);
+
+    const pulled = mergePersonalTodosLww([], {}, [{
+      id: 'remote-todo-1',
+      title: '提交报销单',
+      status: 'open',
+      dueAtMs: nowMs - 3_600_000,
+      remindAtMs: nowMs - 7_200_000,
+      updatedAtMs: nowMs,
+    }], 'dev-hm');
+    assert.equal(pulled.mergedItems.length, 1);
+    assert.equal(pulled.mergedItems[0].dueAtMs, nowMs - 3_600_000);
+    assert.equal(pulled.mergedItems[0].remindAtMs, nowMs - 7_200_000);
+
+    // Legacy JSON without dueAtMs / remindAtMs still loads safely
+    const legacy = parsePersonalTodoEnvelope(JSON.stringify({
+      version: 1,
+      items: [{
+        id: 'legacy-1',
+        title: '旧待办',
+        note: '',
+        kind: 'todo',
+        completed: false,
+        pinned: false,
+        resultSummary: '',
+        createdAtMs: 1000,
+        updatedAtMs: 1000,
+        completedAtMs: null,
+        conversationId: null,
+        sourceLabel: null,
+      }],
+      pinnedExternalIds: [],
+      completedExternalIds: [],
+      dismissedExternalIds: [],
+    }));
+    assert.equal(legacy.items.length, 1);
+    assert.equal(legacy.items[0].dueAtMs, null);
+    assert.equal(legacy.items[0].remindAtMs, null);
+
+    // Inbox projection & deadline formatting / overdue status
+    const proj = buildTaskInboxProjection({ todoState: reloaded.snapshot(), externalTasks: [] });
+    assert.equal(proj.activeItems[0].dueAtMs, dueMs);
+    assert.equal(proj.activeItems[0].remindAtMs, remindMs);
+    assert.equal(isTodoOverdue(dueMs, false, nowMs), false);
+    assert.equal(isTodoOverdue(nowMs - 60_000, false, nowMs), true);
+    assert.equal(isTodoOverdue(nowMs - 60_000, true, nowMs), false);
+    assert.ok(formatTodoDeadlineLabel(dueMs, remindMs, false, nowMs).includes('截止'));
+    assert.ok(formatTodoDeadlineLabel(nowMs - 3_600_000, null, false, nowMs).includes('已逾期'));
+    assert.ok(formatTodoDeadlineLabel(null, remindMs, false, nowMs).includes('提醒'));
   });
 });

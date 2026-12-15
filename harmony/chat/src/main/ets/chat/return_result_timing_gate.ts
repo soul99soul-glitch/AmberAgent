@@ -11,7 +11,7 @@ import type { KeyValueStore } from './kv_store.ts';
 import type { ConversationHandoffItem } from './conversation_handoff.ts';
 import { normalizeRoundtripId } from './conversation_handoff.ts';
 import {
-  splitCompletedExplicitAssistantBubbles,
+  splitCommittedSegmentedAssistantBubbles,
   splitExplicitAssistantBubbles,
 } from './assistant_bubble_split.ts';
 
@@ -72,7 +72,7 @@ export const hasPendingParagraphBubbleReveal = (
   }
   if (lastText.length === 0 || hasEmbeddedWidgetSyntax(lastText, enableGenerativeWidgets)) return false;
   return splitExplicitAssistantBubbles(lastText, false).length
-    > splitCompletedExplicitAssistantBubbles(lastText, true).length;
+    > splitCommittedSegmentedAssistantBubbles(lastText, true).length;
 };
 
 export class ReturnResultTimingGateController {

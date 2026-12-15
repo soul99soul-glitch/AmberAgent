@@ -37,6 +37,16 @@ export class MessageRowViewState {
     return this.miniAppModifyRequestValues ??= new Map<string, string>();
   }
 
+  private revealedBubbleKeyValues?: Set<string>;
+  get revealedBubbleKeys(): Set<string> {
+    return this.revealedBubbleKeyValues ??= new Set<string>();
+  }
+
+  private segmentedCommittedLengthValues?: Map<string, number>;
+  get segmentedCommittedLengths(): Map<string, number> {
+    return this.segmentedCommittedLengthValues ??= new Map<string, number>();
+  }
+
   static copyTextValues(values: Record<string, string>): Record<string, string> {
     const copy: Record<string, string> = {};
     for (const key of Object.keys(values)) copy[key] = values[key];

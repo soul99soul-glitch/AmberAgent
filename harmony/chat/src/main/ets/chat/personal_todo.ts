@@ -25,6 +25,8 @@ export interface PersonalTodoItem {
   createdAtMs: number;
   updatedAtMs: number;
   completedAtMs: number | null;
+  dueAtMs?: number | null;
+  remindAtMs?: number | null;
   conversationId: string | null;
   sourceLabel: string | null;
 }
@@ -43,6 +45,8 @@ export interface PersonalTodoAddInput {
   kind?: PersonalTodoKind;
   resultSummary?: string;
   pinned?: boolean;
+  dueAtMs?: number | null;
+  remindAtMs?: number | null;
   conversationId?: string | null;
   sourceLabel?: string | null;
 }
@@ -128,6 +132,11 @@ const capDistinctIds = (values: string[]): string[] => {
   return clean.slice(clean.length - TODO_MAX_TRACKED_EXTERNAL_IDS);
 };
 
+const normalizeOptionalEpochMs = (raw: number | null | undefined): number | null => {
+  if (typeof raw !== 'number' || !Number.isFinite(raw) || raw <= 0) return null;
+  return Math.floor(raw);
+};
+
 const cloneTodoItem = (item: PersonalTodoItem): PersonalTodoItem => ({
   id: item.id,
   title: item.title,
@@ -139,6 +148,8 @@ const cloneTodoItem = (item: PersonalTodoItem): PersonalTodoItem => ({
   createdAtMs: item.createdAtMs,
   updatedAtMs: item.updatedAtMs,
   completedAtMs: item.completedAtMs,
+  dueAtMs: normalizeOptionalEpochMs(item.dueAtMs),
+  remindAtMs: normalizeOptionalEpochMs(item.remindAtMs),
   conversationId: item.conversationId,
   sourceLabel: item.sourceLabel,
 });
@@ -210,20 +221,27 @@ const readStringArrayField = (obj: JsonObject, key: string): string[] => {
   return out;
 };
 
-const todoItemToJson = (item: PersonalTodoItem): JsonObject => ({
-  id: item.id,
-  title: item.title,
-  note: item.note,
-  kind: item.kind,
-  completed: item.completed,
-  pinned: item.pinned,
-  resultSummary: item.resultSummary,
-  createdAtMs: item.createdAtMs,
-  updatedAtMs: item.updatedAtMs,
-  completedAtMs: item.completedAtMs,
-  conversationId: item.conversationId,
-  sourceLabel: item.sourceLabel,
-});
+const todoItemToJson = (item: PersonalTodoItem): JsonObject => {
+  const out: JsonObject = {
+    id: item.id,
+    title: item.title,
+    note: item.note,
+    kind: item.kind,
+    completed: item.completed,
+    pinned: item.pinned,
+    resultSummary: item.resultSummary,
+    createdAtMs: item.createdAtMs,
+    updatedAtMs: item.updatedAtMs,
+    completedAtMs: item.completedAtMs,
+    conversationId: item.conversationId,
+    sourceLabel: item.sourceLabel,
+  };
+  const dueAtMs: number | null = normalizeOptionalEpochMs(item.dueAtMs);
+  if (dueAtMs !== null) out['dueAtMs'] = dueAtMs;
+  const remindAtMs: number | null = normalizeOptionalEpochMs(item.remindAtMs);
+  if (remindAtMs !== null) out['remindAtMs'] = remindAtMs;
+  return out;
+};
 
 export const serializePersonalTodoEnvelope = (state: PersonalTodoState): string => {
   const tombs: JsonObject = {};
@@ -279,6 +297,8 @@ export const parsePersonalTodoEnvelope = (raw: string | null): PersonalTodoState
         createdAtMs: Math.max(0, readNumField(obj, 'createdAtMs', 0)),
         updatedAtMs: Math.max(0, readNumField(obj, 'updatedAtMs', 0)),
         completedAtMs: readNullableNumField(obj, 'completedAtMs'),
+        dueAtMs: normalizeOptionalEpochMs(readNullableNumField(obj, 'dueAtMs')),
+        remindAtMs: normalizeOptionalEpochMs(readNullableNumField(obj, 'remindAtMs')),
         conversationId: readNullableStringField(obj, 'conversationId'),
         sourceLabel: readNullableStringField(obj, 'sourceLabel'),
       });
@@ -419,6 +439,8 @@ export class PersonalTodoStore {
         createdAtMs: now,
         updatedAtMs: now,
         completedAtMs: isDone ? now : null,
+        dueAtMs: normalizeOptionalEpochMs(input.dueAtMs),
+        remindAtMs: normalizeOptionalEpochMs(input.remindAtMs),
         conversationId: cleanConvId,
         sourceLabel: cleanSource,
       };
@@ -469,6 +491,8 @@ export class PersonalTodoStore {
       createdAtMs: existing.createdAtMs,
       updatedAtMs: now,
       completedAtMs: completed ? now : null,
+      dueAtMs: normalizeOptionalEpochMs(existing.dueAtMs),
+      remindAtMs: normalizeOptionalEpochMs(existing.remindAtMs),
       conversationId: existing.conversationId,
       sourceLabel: existing.sourceLabel,
     };
@@ -536,6 +560,8 @@ export class PersonalTodoStore {
         createdAtMs: existing.createdAtMs,
         updatedAtMs: this.nextItemTimestamp(existing),
         completedAtMs: existing.completedAtMs,
+        dueAtMs: normalizeOptionalEpochMs(existing.dueAtMs),
+        remindAtMs: normalizeOptionalEpochMs(existing.remindAtMs),
         conversationId: existing.conversationId,
         sourceLabel: existing.sourceLabel,
       };
@@ -577,6 +603,8 @@ export class PersonalTodoStore {
         createdAtMs: existing.createdAtMs,
         updatedAtMs: this.nextItemTimestamp(existing),
         completedAtMs: null,
+        dueAtMs: normalizeOptionalEpochMs(existing.dueAtMs),
+        remindAtMs: normalizeOptionalEpochMs(existing.remindAtMs),
         conversationId: cleanConvId,
         sourceLabel: cleanSource,
       };
@@ -778,6 +806,22 @@ const textResult = (payload: JsonObject): UIMessagePart[] => [
   { type: 'text', text: JSON.stringify(payload), metadata: null },
 ];
 
+const ISO8601_WITH_TZ_RE: RegExp = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/;
+
+export const parseTodoIso8601EpochMs = (raw: JsonValue | undefined): number | null => {
+  if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) {
+    return Math.floor(raw);
+  }
+  if (typeof raw !== 'string') return null;
+  const trimmed: string = raw.trim();
+  if (trimmed.length === 0 || !ISO8601_WITH_TZ_RE.test(trimmed)) return null;
+  const parsed: number = Date.parse(trimmed);
+  return Number.isFinite(parsed) && parsed > 0 ? Math.floor(parsed) : null;
+};
+
+export const formatTodoIso8601EpochMs = (ms: number): string =>
+  new Date(Math.floor(ms)).toISOString().replace(/\.\d{3}Z$/, 'Z');
+
 const todoItemToToolJson = (item: PersonalTodoItem): JsonObject => {
   const isDone: boolean = isPersonalTodoDoneBucket(item);
   const out: JsonObject = {
@@ -792,6 +836,16 @@ const todoItemToToolJson = (item: PersonalTodoItem): JsonObject => {
   if (item.note.length > 0) out['note'] = item.note;
   if (item.resultSummary.length > 0) out['result_summary'] = item.resultSummary;
   if (item.completedAtMs !== null) out['completed_at_ms'] = item.completedAtMs;
+  const dueAtMs: number | null = normalizeOptionalEpochMs(item.dueAtMs);
+  if (dueAtMs !== null) {
+    out['due_at_ms'] = dueAtMs;
+    out['due_at'] = formatTodoIso8601EpochMs(dueAtMs);
+  }
+  const remindAtMs: number | null = normalizeOptionalEpochMs(item.remindAtMs);
+  if (remindAtMs !== null) {
+    out['remind_at_ms'] = remindAtMs;
+    out['remind_at'] = formatTodoIso8601EpochMs(remindAtMs);
+  }
   if (item.sourceLabel !== null && item.sourceLabel.length > 0) out['source_label'] = item.sourceLabel;
   return out;
 };
@@ -842,6 +896,14 @@ export const createPersonalTodoTools = (deps: PersonalTodoToolsDeps): AgentTool[
         type: 'boolean',
         description: 'Optional. Pin urgent or high-priority items to the top. Defaults to false.',
       },
+      due_at: {
+        type: 'string',
+        description: 'Optional ISO8601 deadline or event time with timezone (e.g. 2026-12-13T08:00:00+08:00).',
+      },
+      remind_at: {
+        type: 'string',
+        description: 'Optional ISO8601 proactive reminder time with timezone (e.g. 2026-12-12T21:30:00+08:00).',
+      },
     }, ['title']),
     needsApproval: false,
     allowsAutoApproval: true,
@@ -849,6 +911,7 @@ export const createPersonalTodoTools = (deps: PersonalTodoToolsDeps): AgentTool[
       'Tasks inbox & recap (`todo_add` / `todo_complete` / `todo_list`):',
       '- Use distilled, natural human-readable titles (never raw placeholders or IDs).',
       '- Record with `todo_add(kind="todo")` when the user delegates a concrete task or asks to track/follow up on something; call `todo_complete(..., result_summary=...)` once finished.',
+      '- Whenever the user mentions a concrete date, deadline, appointment, or preparation time (e.g. a medical exam requiring fasting the night before), ALWAYS pass structured ISO8601 `due_at` and/or `remind_at` so Amber can remind them on time.',
       '- When you finish a substantial multi-step task directly in chat, you may file a brief recap via `todo_add(kind="done", title=..., result_summary=...)`.',
       '- When you spot a genuinely overlooked follow-up or high-value next action from conversation or memory, surface it via `todo_add(kind="suggested", title=..., note=...)`.',
       '- Never record casual chit-chat or trivial greetings.',
@@ -881,6 +944,36 @@ export const createPersonalTodoTools = (deps: PersonalTodoToolsDeps): AgentTool[
         ? (readStringField(obj, 'result_summary').trim() || readStringField(obj, 'resultSummary').trim())
         : '';
       const pinned: boolean = readInputBool(obj, 'pinned', false);
+      const rawDueAt: JsonValue | undefined = obj !== null
+        ? (obj['due_at'] !== undefined ? obj['due_at'] : (obj['dueAt'] !== undefined ? obj['dueAt'] : obj['due_at_ms']))
+        : undefined;
+      let dueAtMs: number | null = null;
+      if (rawDueAt !== undefined && rawDueAt !== null) {
+        const parsedDue: number | null = parseTodoIso8601EpochMs(rawDueAt);
+        if (parsedDue === null) {
+          return textResult({
+            ok: false,
+            error: 'invalid_arguments',
+            message: 'due_at 必须是带时区的 ISO8601 时间（例如 2026-12-13T08:00:00+08:00）。',
+          });
+        }
+        dueAtMs = parsedDue;
+      }
+      const rawRemindAt: JsonValue | undefined = obj !== null
+        ? (obj['remind_at'] !== undefined ? obj['remind_at'] : (obj['remindAt'] !== undefined ? obj['remindAt'] : obj['remind_at_ms']))
+        : undefined;
+      let remindAtMs: number | null = null;
+      if (rawRemindAt !== undefined && rawRemindAt !== null) {
+        const parsedRemind: number | null = parseTodoIso8601EpochMs(rawRemindAt);
+        if (parsedRemind === null) {
+          return textResult({
+            ok: false,
+            error: 'invalid_arguments',
+            message: 'remind_at 必须是带时区的 ISO8601 时间（例如 2026-12-12T21:30:00+08:00）。',
+          });
+        }
+        remindAtMs = parsedRemind;
+      }
       try {
         const sourceRaw: string | null = sourceProvider();
         const created: PersonalTodoItem = await deps.todoStore.add({
@@ -889,6 +982,8 @@ export const createPersonalTodoTools = (deps: PersonalTodoToolsDeps): AgentTool[
           kind,
           resultSummary,
           pinned,
+          dueAtMs,
+          remindAtMs,
           conversationId: convId,
           sourceLabel: sourceRaw !== null && sourceRaw.trim().length > 0 ? sourceRaw.trim() : null,
         });
@@ -1060,6 +1155,8 @@ export interface TaskInboxEntry {
   completed: boolean;
   canToggleComplete: boolean;
   sortTimestampMs: number;
+  dueAtMs?: number | null;
+  remindAtMs?: number | null;
   todoItem: PersonalTodoItem | null;
 }
 
@@ -1187,6 +1284,8 @@ export const buildTaskInboxProjection = (params: BuildTaskInboxProjectionParams)
     const resolvedSource: string | null = resolveReadableConversationSource(
       convId, mainConvId, bots, item.sourceLabel,
     );
+    const itemDueAtMs: number | null = normalizeOptionalEpochMs(item.dueAtMs);
+    const itemRemindAtMs: number | null = normalizeOptionalEpochMs(item.remindAtMs);
     if (isPersonalTodoDoneBucket(item)) {
       const summaryRaw: string = item.resultSummary.trim().length > 0 ? item.resultSummary.trim() : item.note.trim();
       doneList.push({
@@ -1204,6 +1303,8 @@ export const buildTaskInboxProjection = (params: BuildTaskInboxProjectionParams)
         completed: true,
         canToggleComplete: true,
         sortTimestampMs: item.completedAtMs ?? item.updatedAtMs,
+        dueAtMs: itemDueAtMs,
+        remindAtMs: itemRemindAtMs,
         todoItem: item,
       });
     } else if (item.kind === 'suggested') {
@@ -1223,6 +1324,8 @@ export const buildTaskInboxProjection = (params: BuildTaskInboxProjectionParams)
         completed: false,
         canToggleComplete: true,
         sortTimestampMs: item.updatedAtMs,
+        dueAtMs: itemDueAtMs,
+        remindAtMs: itemRemindAtMs,
         todoItem: item,
       });
     } else {
@@ -1242,6 +1345,8 @@ export const buildTaskInboxProjection = (params: BuildTaskInboxProjectionParams)
         completed: false,
         canToggleComplete: true,
         sortTimestampMs: item.updatedAtMs,
+        dueAtMs: itemDueAtMs,
+        remindAtMs: itemRemindAtMs,
         todoItem: item,
       });
     }
@@ -1348,4 +1453,48 @@ export const formatRelativeTaskTime = (timestampMs: number, nowMs: number = Date
   if (diff < 7 * 86_400_000) return `${Math.floor(diff / 86_400_000)} 天前`;
   const d: Date = new Date(timestampMs);
   return `${d.getMonth() + 1}/${d.getDate()}`;
+};
+
+const pad2 = (n: number): string => (n < 10 ? `0${n}` : `${n}`);
+
+export const isTodoOverdue = (
+  dueAtMs: number | null | undefined,
+  completed: boolean,
+  nowMs: number = Date.now(),
+): boolean => {
+  if (completed) return false;
+  const due: number | null = normalizeOptionalEpochMs(dueAtMs);
+  return due !== null && due < nowMs;
+};
+
+export const formatTodoDeadlineLabel = (
+  dueAtMs: number | null | undefined,
+  remindAtMs: number | null | undefined = null,
+  completed: boolean = false,
+  nowMs: number = Date.now(),
+): string => {
+  const due: number | null = normalizeOptionalEpochMs(dueAtMs);
+  const remind: number | null = normalizeOptionalEpochMs(remindAtMs);
+  const target: number | null = due ?? remind;
+  if (target === null) return '';
+
+  const d: Date = new Date(target);
+  const nowDate: Date = new Date(nowMs);
+  const startOfToday: number = new Date(nowDate.getFullYear(), nowDate.getMonth(), nowDate.getDate()).getTime();
+  const startOfTargetDay: number = new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
+  const dayOffset: number = Math.round((startOfTargetDay - startOfToday) / 86_400_000);
+  const hm: string = `${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+  const datePart: string = dayOffset === 0
+    ? '今天'
+    : (dayOffset === 1
+      ? '明天'
+      : (dayOffset === -1 ? '昨天' : `${d.getMonth() + 1}/${d.getDate()}`));
+
+  if (due !== null) {
+    if (!completed && due < nowMs) {
+      return `已逾期 · ${datePart} ${hm}`;
+    }
+    return `${datePart} ${hm} 截止`;
+  }
+  return `${datePart} ${hm} 提醒`;
 };

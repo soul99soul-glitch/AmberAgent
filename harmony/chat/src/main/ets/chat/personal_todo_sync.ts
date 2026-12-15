@@ -19,6 +19,7 @@ export interface SyncTodoItem {
   notes?: string;
   status: SyncTodoStatus;
   dueAtMs?: number;
+  remindAtMs?: number;
   priority?: number;
   sourceDeviceId?: string;
   updatedAtMs: number;
@@ -46,6 +47,7 @@ export interface RawSyncTodoItem {
   notes?: string;
   status?: string;
   dueAtMs?: number;
+  remindAtMs?: number;
   priority?: number;
   sourceDeviceId?: string;
   updatedAtMs?: number;
@@ -142,6 +144,9 @@ export const normalizeSyncTodoItem = (raw: RawSyncTodoItem | null | undefined): 
   if (typeof raw.dueAtMs === 'number' && Number.isFinite(raw.dueAtMs) && raw.dueAtMs > 0) {
     item.dueAtMs = Math.floor(raw.dueAtMs);
   }
+  if (typeof raw.remindAtMs === 'number' && Number.isFinite(raw.remindAtMs) && raw.remindAtMs > 0) {
+    item.remindAtMs = Math.floor(raw.remindAtMs);
+  }
   if (typeof raw.priority === 'number' && Number.isFinite(raw.priority)) {
     item.priority = Math.floor(raw.priority);
   }
@@ -207,7 +212,16 @@ export const personalTodoToSyncItem = (
   if (item.pinned) {
     out.priority = Math.max(1, remote?.priority ?? 0);
   }
-  if (remote?.dueAtMs !== undefined) out.dueAtMs = remote.dueAtMs;
+  if (typeof item.dueAtMs === 'number' && Number.isFinite(item.dueAtMs) && item.dueAtMs > 0) {
+    out.dueAtMs = Math.floor(item.dueAtMs);
+  } else if (remote?.dueAtMs !== undefined) {
+    out.dueAtMs = remote.dueAtMs;
+  }
+  if (typeof item.remindAtMs === 'number' && Number.isFinite(item.remindAtMs) && item.remindAtMs > 0) {
+    out.remindAtMs = Math.floor(item.remindAtMs);
+  } else if (remote?.remindAtMs !== undefined) {
+    out.remindAtMs = remote.remindAtMs;
+  }
   if (sourceDeviceId !== undefined && sourceDeviceId.trim().length > 0) {
     out.sourceDeviceId = sourceDeviceId.trim();
   }
@@ -230,6 +244,13 @@ export const syncTodoToPersonalTodo = (
   const completedAtMs: number | null = completed
     ? (existing?.completedAtMs ?? updatedAtMs)
     : null;
+  const localModified: number = existing !== undefined ? Math.max(existing.updatedAtMs, existing.createdAtMs) : 0;
+  const dueAtMs: number | null = remote.dueAtMs !== undefined
+    ? remote.dueAtMs
+    : (updatedAtMs === localModified ? (existing?.dueAtMs ?? null) : null);
+  const remindAtMs: number | null = remote.remindAtMs !== undefined
+    ? remote.remindAtMs
+    : (existing?.remindAtMs ?? null);
   return {
     id: remote.id,
     title: sanitizeTodoSingleLine(remote.title, TODO_MAX_TITLE_LENGTH),
@@ -241,6 +262,8 @@ export const syncTodoToPersonalTodo = (
     createdAtMs,
     updatedAtMs,
     completedAtMs,
+    dueAtMs,
+    remindAtMs,
     conversationId: existing?.conversationId ?? null,
     sourceLabel: existing?.sourceLabel ?? '跨端同步',
   };
@@ -253,6 +276,8 @@ const todoEquivalent = (a: PersonalTodoItem, b: PersonalTodoItem): boolean =>
   && a.kind === b.kind
   && a.completed === b.completed
   && a.pinned === b.pinned
+  && (a.dueAtMs ?? null) === (b.dueAtMs ?? null)
+  && (a.remindAtMs ?? null) === (b.remindAtMs ?? null)
   && a.updatedAtMs === b.updatedAtMs;
 
 const deletedTodoForSync = (

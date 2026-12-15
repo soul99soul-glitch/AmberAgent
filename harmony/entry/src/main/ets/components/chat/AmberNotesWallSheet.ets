@@ -7,7 +7,6 @@
 // - 卡片预览解析 Markdown 内联样式（绝不裸露 **、###、[文本](链接)）；点击弹出详情 Sheet（showClose: false + 自定义关闭钮），
 //   正文复用对话气泡 MarkdownText 完整排版，底部提供「接着聊」「置顶」「知道了」
 
-import { promptAction } from '@kit.ArkUI';
 import type {
   NotePreviewInlineSpan,
   NotesWallEntry,
@@ -182,13 +181,28 @@ export struct AmberNotesWallSheet {
     }
   }
 
-  private markEntryRead(entry: NotesWallEntry): void {
-    const store = getAgentNotesStore();
-    if (entry.isCloudCard) {
-      store.markCloudCardRead(entry.rawId).catch((): void => {});
-    } else {
-      store.markRead(entry.rawId).catch((): void => {});
+  private showFeedbackToast(message: string): void {
+    try {
+      this.getUIContext().getPromptAction().showToast({ message });
+    } catch {
+      // Ignore toast display error if UI context is already detaching
     }
+  }
+
+  private markEntryRead(entry: NotesWallEntry, showFeedback: boolean = false): void {
+    const store = getAgentNotesStore();
+    const update: Promise<boolean> = entry.isCloudCard
+      ? store.markCloudCardRead(entry.rawId)
+      : store.markRead(entry.rawId);
+    update.then((changed: boolean): void => {
+      if (showFeedback && changed) {
+        this.showFeedbackToast('已标记为已读');
+      }
+    }).catch((): void => {
+      if (showFeedback) {
+        this.showFeedbackToast('暂时无法更新已读状态，请重试');
+      }
+    });
   }
 
   private toggleEntryPin(entry: NotesWallEntry): void {
@@ -196,7 +210,9 @@ export struct AmberNotesWallSheet {
     const update: Promise<boolean> = entry.isCloudCard
       ? store.toggleCloudCardPinned(entry.rawId)
       : store.togglePinned(entry.rawId);
-    update.catch((): void => { promptAction.showToast({ message: '暂时无法更新置顶，请重试' }); });
+    update.then((pinned: boolean): void => {
+      this.showFeedbackToast(pinned ? '已置顶到动态顶部' : '已取消置顶');
+    }).catch((): void => { this.showFeedbackToast('暂时无法更新置顶，请重试'); });
   }
 
   private async archiveEntry(entry: NotesWallEntry): Promise<void> {
@@ -205,18 +221,83 @@ export struct AmberNotesWallSheet {
     try {
       archived = entry.isCloudCard ? await store.archiveCloudCard(entry.rawId) : await store.archive(entry.rawId);
     } catch {
-      promptAction.showToast({ message: '暂时无法归档，请重试' });
+      this.showFeedbackToast('暂时无法归档，请重试');
       return;
     }
     if (this.selectedNote?.id === entry.id) this.detailOpen = false;
+    if (archived) {
+      this.showFeedbackToast('已归档这条动态');
+    }
     if (archived && entry.isCloudCard) {
       await this.cloudDialogue.dismissProactiveCard(entry.rawId, entry.conversationId ?? '');
     }
   }
 
+  private async deleteLocalEntry(entry: NotesWallEntry): Promise<void> {
+    if (entry.isCloudCard) {
+      await this.archiveEntry(entry);
+      return;
+    }
+    const store = getAgentNotesStore();
+    let deleted: boolean;
+    try {
+      deleted = await store.deleteNote(entry.rawId);
+    } catch {
+      this.showFeedbackToast('暂时无法删除，请重试');
+      return;
+    }
+    if (this.selectedNote?.id === entry.id) this.detailOpen = false;
+    if (deleted) {
+      this.showFeedbackToast('已删除这条便签');
+    }
+  }
+
   private continueEntryInChat(entry: NotesWallEntry): void {
+    if (!entry.read) {
+      this.markEntryRead(entry, false);
+    }
     this.detailOpen = false;
     this.onContinueInChat(entry);
+  }
+
+  private entryMetaText(entry: NotesWallEntry): string {
+    const parts: string[] = [];
+    if (entry.sourceBadgeLabel !== null && entry.sourceBadgeLabel.trim().length > 0) {
+      parts.push(entry.sourceBadgeLabel.trim());
+    }
+    const rel: string = formatRelativeTaskTime(entry.createdAtMs);
+    if (rel.length > 0) parts.push(rel);
+    return parts.join(' · ');
+  }
+
+  private stickyCardMenu(entry: NotesWallEntry): MenuElement[] {
+    const items: MenuElement[] = [
+      {
+        value: '接着聊',
+        action: (): void => { this.continueEntryInChat(entry); },
+      },
+    ];
+    if (!entry.read) {
+      items.push({
+        value: '标记已读',
+        action: (): void => { this.markEntryRead(entry, true); },
+      });
+    }
+    items.push({
+      value: entry.pinned ? '取消置顶' : '置顶',
+      action: (): void => { this.toggleEntryPin(entry); },
+    });
+    items.push({
+      value: '归档',
+      action: (): void => { this.archiveEntry(entry).catch((): void => {}); },
+    });
+    if (!entry.isCloudCard) {
+      items.push({
+        value: '删除',
+        action: (): void => { this.deleteLocalEntry(entry).catch((): void => {}); },
+      });
+    }
+    return items;
   }
 
   private splitIntoStaggeredColumns(notes: NotesWallEntry[]): StaggeredNoteColumns {
@@ -238,7 +319,11 @@ export struct AmberNotesWallSheet {
   }
 
   private focusCardFill(): string {
-    return this.darkMode ? '#241E18' : '#F8EFE1';
+    return this.darkMode ? '#262019' : '#F8EFE1';
+  }
+
+  private helperMedallionFill(): string {
+    return this.darkMode ? '#2F2820' : '#EFE5D5';
   }
 
   private stickyPaperFill(seedKey: string): string {
@@ -249,9 +334,9 @@ export struct AmberNotesWallSheet {
     const bucket: number = Math.abs(hash) % 4;
     if (this.darkMode) {
       if (bucket === 0) return SURFACE;
-      if (bucket === 1) return '#221F1A';
-      if (bucket === 2) return '#241D18';
-      return '#1D221D';
+      if (bucket === 1) return '#231F1A';
+      if (bucket === 2) return '#261E19';
+      return '#1D231E';
     }
     if (bucket === 0) return '#FFFAF0';
     if (bucket === 1) return '#F7F2E8';
@@ -288,11 +373,20 @@ export struct AmberNotesWallSheet {
   @Builder
   private AuthorAvatar(entry: NotesWallEntry, diameter: number): void {
     if (this.isCloudPixelHelperEntry(entry)) {
-      SubAgentAvatar({
-        subagentId: this.cloudHelperIdentity(entry).avatarIdentity,
-        name: this.cloudHelperIdentity(entry).displayName,
-        avatarSize: diameter,
-      })
+      Row() {
+        SubAgentAvatar({
+          subagentId: this.cloudHelperIdentity(entry).avatarIdentity,
+          name: this.cloudHelperIdentity(entry).displayName,
+          avatarSize: Math.max(16, Math.round(diameter * 0.78)),
+        })
+      }
+      .width(diameter)
+      .height(diameter)
+      .borderRadius(Math.max(7, Math.round(diameter * 0.3)))
+      .backgroundColor(this.helperMedallionFill())
+      .border({ width: 0.5, color: LINE })
+      .justifyContent(FlexAlign.Center)
+      .alignItems(VerticalAlign.Center)
     } else if (entry.isMainPersona) {
       AmberPersonaMedallion({
         medallionSize: diameter,
@@ -344,75 +438,173 @@ export struct AmberNotesWallSheet {
 
   @Builder
   private FocusPostcard(entry: NotesWallEntry): void {
-    Column({ space: 8 }) {
-      Row({ space: 10 }) {
-        this.AuthorAvatar(entry, 34)
-        Column({ space: 1 }) {
-          Text(this.displayAuthorName(entry))
-            .fontSize(13)
-            .fontFamily(FONT_SANS_SEMIBOLD)
-            .fontWeight(FontWeight.Medium)
-            .fontColor(INK)
-            .maxLines(1)
-            .textOverflow({ overflow: TextOverflow.Ellipsis })
-          if (formatRelativeTaskTime(entry.createdAtMs).length > 0) {
-            Text(formatRelativeTaskTime(entry.createdAtMs))
-              .fontSize(11.5)
-              .fontFamily(FONT_SANS)
-              .fontColor(INK4)
-              .maxLines(1)
+    Column({ space: 10 }) {
+      Column({ space: 8 }) {
+        Row({ space: 10 }) {
+          this.AuthorAvatar(entry, 34)
+          Column({ space: 2 }) {
+            Row({ space: 5 }) {
+              Text(this.displayAuthorName(entry))
+                .fontSize(13)
+                .fontFamily(FONT_SANS_SEMIBOLD)
+                .fontWeight(FontWeight.Medium)
+                .fontColor(INK)
+                .maxLines(1)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
+                .constraintSize({ maxWidth: '64%' })
+              if (this.isCloudPixelHelperEntry(entry)) {
+                Text('捎来消息')
+                  .fontSize(11.5)
+                  .fontFamily(FONT_SANS)
+                  .fontColor(INK3)
+                  .maxLines(1)
+              }
+            }
+            .alignItems(VerticalAlign.Center)
+
+            if (this.entryMetaText(entry).length > 0) {
+              Row({ space: 6 }) {
+                if (entry.sourceBadgeLabel !== null && entry.sourceBadgeLabel.trim().length > 0) {
+                  Text(entry.sourceBadgeLabel.trim())
+                    .fontSize(10.5)
+                    .fontFamily(FONT_SANS_MEDIUM)
+                    .fontColor(this.accentColorStore)
+                    .padding({ left: 6, right: 6, top: 1.5, bottom: 1.5 })
+                    .borderRadius(999)
+                    .backgroundColor(accentSoftBg(this.accentColorStore))
+                    .maxLines(1)
+                }
+                if (formatRelativeTaskTime(entry.createdAtMs).length > 0) {
+                  Text(formatRelativeTaskTime(entry.createdAtMs))
+                    .fontSize(11)
+                    .fontFamily(FONT_SANS)
+                    .fontColor(INK4)
+                    .maxLines(1)
+                }
+              }
+              .alignItems(VerticalAlign.Center)
+            }
+          }
+          .alignItems(HorizontalAlign.Start)
+          .layoutWeight(1)
+
+          if (entry.pinned) {
+            Icon({ name: 'pin_fill', iconSize: 14, color: this.accentColorStore })
+          }
+          if (!entry.read) {
+            Column()
+              .width(8)
+              .height(8)
+              .borderRadius(999)
+              .backgroundColor(this.accentColorStore)
           }
         }
-        .alignItems(HorizontalAlign.Start)
-        .layoutWeight(1)
+        .width('100%')
+        .alignItems(VerticalAlign.Center)
 
-        if (entry.pinned) {
-          Icon({ name: 'pin_fill', iconSize: 14, color: this.accentColorStore })
+        if (entry.title.length > 0) {
+          Text(entry.title)
+            .fontSize(15.5)
+            .lineHeight(21.5)
+            .fontFamily(FONT_SANS_SEMIBOLD)
+            .fontWeight(FontWeight.Bold)
+            .fontColor(INK)
+            .maxLines(2)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+            .width('100%')
         }
-        if (!entry.read) {
-          Column()
-            .width(8)
-            .height(8)
-            .borderRadius(999)
-            .backgroundColor(this.accentColorStore)
+
+        if (this.shouldShowBodyPreview(entry)) {
+          this.MarkdownPreviewText(entry, 13, 19.5, 3)
         }
       }
       .width('100%')
+      .alignItems(HorizontalAlign.Start)
+      .onClick((): void => { this.openDetail(entry); })
+
+      // 轻分割线 + 快捷操作底栏（置顶 / 知道了 / 接着聊）
+      Row()
+        .width('100%')
+        .height(0.5)
+        .backgroundColor(LINE)
+        .opacity(0.75)
+
+      Row({ space: 8 }) {
+        Row({ space: 4 }) {
+          Icon({
+            name: entry.pinned ? 'pin_fill' : 'pin',
+            iconSize: 12.5,
+            color: entry.pinned ? this.accentColorStore : INK3,
+          })
+          Text(entry.pinned ? '已置顶' : '置顶')
+            .fontSize(11.5)
+            .fontFamily(FONT_SANS_MEDIUM)
+            .fontColor(entry.pinned ? this.accentColorStore : INK3)
+            .maxLines(1)
+        }
+        .height(30)
+        .padding({ left: 9, right: 10 })
+        .borderRadius(999)
+        .backgroundColor(entry.pinned ? accentSoftBg(this.accentColorStore) : SURFACE2)
+        .alignItems(VerticalAlign.Center)
+        .accessibilityText(entry.pinned ? '取消置顶' : '置顶便签')
+        .onClick((): void => { this.toggleEntryPin(entry); })
+
+        Row({ space: 4 }) {
+          Icon({ name: 'check_circle', iconSize: 12.5, color: INK3 })
+          Text('知道了')
+            .fontSize(11.5)
+            .fontFamily(FONT_SANS_MEDIUM)
+            .fontColor(INK3)
+            .maxLines(1)
+        }
+        .height(30)
+        .padding({ left: 9, right: 10 })
+        .borderRadius(999)
+        .backgroundColor(SURFACE2)
+        .alignItems(VerticalAlign.Center)
+        .accessibilityText('归档这条动态')
+        .onClick((): void => { this.archiveEntry(entry).catch((): void => {}); })
+
+        Blank()
+
+        Row({ space: 5 }) {
+          Icon({ name: 'ph_chatCircleDots', iconSize: 13, color: this.accentColorStore })
+          Text('接着聊')
+            .fontSize(12)
+            .fontFamily(FONT_SANS_SEMIBOLD)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(this.accentColorStore)
+            .maxLines(1)
+        }
+        .height(30)
+        .padding({ left: 12, right: 12 })
+        .borderRadius(999)
+        .backgroundColor(accentSoftBg(this.accentColorStore))
+        .border({ width: 0.5, color: accentEdge(this.accentColorStore) })
+        .alignItems(VerticalAlign.Center)
+        .accessibilityText('围绕这条动态接着聊')
+        .onClick((): void => { this.continueEntryInChat(entry); })
+      }
+      .width('100%')
       .alignItems(VerticalAlign.Center)
-
-      if (entry.title.length > 0) {
-        Text(entry.title)
-          .fontSize(15.5)
-          .lineHeight(21)
-          .fontFamily(FONT_SANS_SEMIBOLD)
-          .fontWeight(FontWeight.Bold)
-          .fontColor(INK)
-          .maxLines(2)
-          .textOverflow({ overflow: TextOverflow.Ellipsis })
-          .width('100%')
-      }
-
-      if (this.shouldShowBodyPreview(entry)) {
-        this.MarkdownPreviewText(entry, 13, 19, 3)
-      }
     }
     .width('100%')
-    .padding({ left: 15, right: 15, top: 13, bottom: 13 })
+    .padding({ left: 15, right: 15, top: 13, bottom: 11 })
     .borderRadius(18)
     .backgroundColor(this.focusCardFill())
-    .border({ width: 0.75, color: accentEdge(this.accentColorStore) })
-    .onClick((): void => { this.openDetail(entry); })
+    .border({ width: 0.75, color: (entry.pinned || !entry.read) ? accentEdge(this.accentColorStore) : LINE })
   }
 
   @Builder
   private StickyNoteCard(entry: NotesWallEntry): void {
     Column({ space: 7 }) {
       Row({ space: 6 }) {
-        this.AuthorAvatar(entry, 22)
+        this.AuthorAvatar(entry, 24)
         Text(this.displayAuthorName(entry))
           .fontSize(11.5)
           .fontFamily(FONT_SANS_MEDIUM)
-          .fontColor(INK3)
+          .fontColor(INK2)
           .maxLines(1)
           .textOverflow({ overflow: TextOverflow.Ellipsis })
           .layoutWeight(1)
@@ -421,8 +613,8 @@ export struct AmberNotesWallSheet {
         }
         if (!entry.read) {
           Column()
-            .width(6)
-            .height(6)
+            .width(6.5)
+            .height(6.5)
             .borderRadius(999)
             .backgroundColor(this.accentColorStore)
         }
@@ -430,10 +622,21 @@ export struct AmberNotesWallSheet {
       .width('100%')
       .alignItems(VerticalAlign.Center)
 
+      if (entry.sourceBadgeLabel !== null && entry.sourceBadgeLabel.trim().length > 0) {
+        Text(entry.sourceBadgeLabel.trim())
+          .fontSize(10)
+          .fontFamily(FONT_SANS_MEDIUM)
+          .fontColor(!entry.read ? this.accentColorStore : INK3)
+          .padding({ left: 6, right: 6, top: 1.5, bottom: 1.5 })
+          .borderRadius(999)
+          .backgroundColor(!entry.read ? accentSoftBg(this.accentColorStore) : SURFACE2)
+          .maxLines(1)
+      }
+
       if (entry.title.length > 0) {
         Text(entry.title)
           .fontSize(13.5)
-          .lineHeight(18.5)
+          .lineHeight(19)
           .fontFamily(FONT_SANS_SEMIBOLD)
           .fontWeight(FontWeight.Medium)
           .fontColor(INK)
@@ -446,17 +649,33 @@ export struct AmberNotesWallSheet {
         this.MarkdownPreviewText(entry, 12.5, 18, 4)
       }
 
-      if (formatRelativeTaskTime(entry.createdAtMs).length > 0) {
-        Text(formatRelativeTaskTime(entry.createdAtMs))
-          .fontSize(10.5)
-          .fontFamily(FONT_SANS)
-          .fontColor(INK4)
-          .maxLines(1)
-          .width('100%')
+      Row({ space: 6 }) {
+        if (formatRelativeTaskTime(entry.createdAtMs).length > 0) {
+          Text(formatRelativeTaskTime(entry.createdAtMs))
+            .fontSize(10.5)
+            .fontFamily(FONT_SANS)
+            .fontColor(INK4)
+            .maxLines(1)
+            .layoutWeight(1)
+        } else {
+          Blank()
+        }
+        Row() {
+          Icon({ name: 'more', iconSize: 13, color: INK3 })
+        }
+        .width(24)
+        .height(22)
+        .borderRadius(999)
+        .justifyContent(FlexAlign.Center)
+        .alignItems(VerticalAlign.Center)
+        .accessibilityText('更多便签操作')
+        .bindMenu(this.stickyCardMenu(entry))
       }
+      .width('100%')
+      .alignItems(VerticalAlign.Center)
     }
     .width('100%')
-    .padding({ left: 12, right: 12, top: 11, bottom: 11 })
+    .padding({ left: 12, right: 12, top: 11, bottom: 9 })
     .borderRadius(16)
     .backgroundColor(this.stickyPaperFill(entry.id))
     .border({
@@ -578,11 +797,13 @@ export struct AmberNotesWallSheet {
             .fontColor(INK)
             .maxLines(1)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
-          if (formatRelativeTaskTime(content.entry.createdAtMs).length > 0) {
-            Text(formatRelativeTaskTime(content.entry.createdAtMs))
+          if (this.entryMetaText(content.entry).length > 0) {
+            Text(this.entryMetaText(content.entry))
               .fontSize(12)
               .fontFamily(FONT_SANS)
               .fontColor(INK4)
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
           }
         }
         .alignItems(HorizontalAlign.Start)
@@ -687,7 +908,22 @@ export struct AmberNotesWallSheet {
         .border({ width: 0.75, color: LINE })
         .justifyContent(FlexAlign.Center)
         .alignItems(VerticalAlign.Center)
-        .onClick((): void => { this.archiveEntry(content.entry); })
+        .onClick((): void => { this.archiveEntry(content.entry).catch((): void => {}); })
+
+        if (!content.entry.isCloudCard) {
+          Row() {
+            Icon({ name: 'trash', iconSize: 15, color: INK3 })
+          }
+          .width(42)
+          .height(42)
+          .borderRadius(999)
+          .backgroundColor(SURFACE)
+          .border({ width: 0.75, color: LINE })
+          .justifyContent(FlexAlign.Center)
+          .alignItems(VerticalAlign.Center)
+          .accessibilityText('删除这条便签')
+          .onClick((): void => { this.deleteLocalEntry(content.entry).catch((): void => {}); })
+        }
       }
       .width('100%')
       .padding({ top: 4 })

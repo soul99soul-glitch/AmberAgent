@@ -3,7 +3,11 @@ import { test } from 'node:test';
 import {
   ASSISTANT_BUBBLE_SPLIT_PROMPT,
   ASSISTANT_BUBBLE_SPLIT_TAG,
+  SEGMENTED_MAX_STREAMING_COMMITS_PER_BUBBLE,
+  SEGMENTED_STREAMING_COMMIT_THRESHOLDS,
+  committedSegmentedReplyPrefix,
   isStandaloneAssistantBubbleSplitLine,
+  splitCommittedSegmentedAssistantBubbles,
   splitCompletedExplicitAssistantBubbles,
   splitExplicitAssistantBubbles,
   stripAssistantBubbleSplitMarkers,
@@ -246,4 +250,86 @@ test('copy, quote, export, specialist preview, RDB search plainText, and episode
   // Episode summary
   const epSummary = deterministicEpisodeSummary([assistantMsg]);
   assert.equal(epSummary.summary.includes('amber-split'), false);
+});
+
+test('committedSegmentedReplyPrefix coalesces blocks with <=4 streaming commits per bubble and reserves final flush', () => {
+  assert.deepEqual(Array.from(SEGMENTED_STREAMING_COMMIT_THRESHOLDS), [160, 280, 450, 700]);
+  assert.equal(SEGMENTED_MAX_STREAMING_COMMITS_PER_BUBBLE, 4);
+
+  // Short multi-paragraph reply (<160 chars) stays buffered while streaming, flushes as 1 whole bubble on finish
+  const shortReply = '第一段简短回复。\n\n第二段依然很短。\n\n';
+  assert.equal(committedSegmentedReplyPrefix(shortReply, true), '');
+  assert.deepEqual(splitCommittedSegmentedAssistantBubbles(shortReply, true), []);
+  assert.deepEqual(splitCommittedSegmentedAssistantBubbles(shortReply, false), [shortReply.trim()]);
+
+  // Long single-bubble reply with many paragraphs caps streaming commits at 4 (<=5 total updates including finish)
+  const paragraphs: string[] = [];
+  for (let i = 0; i < 16; i++) {
+    paragraphs.push(`第 ${i + 1} 段：${'这是一段长度足够触发阈值合并测试的自然语言内容。'.repeat(6)}`);
+  }
+  let built = '';
+  let prevLen = 0;
+  let streamingCommitCount = 0;
+  for (const para of paragraphs) {
+    built += `${para}\n\n`;
+    const committed = committedSegmentedReplyPrefix(built, true, prevLen);
+    if (committed.length > prevLen) {
+      streamingCommitCount++;
+      prevLen = committed.length;
+    }
+  }
+  assert.equal(streamingCommitCount, 4);
+  assert.ok(prevLen < built.length);
+  // Final flush delivers full text immediately as the 5th update
+  assert.equal(committedSegmentedReplyPrefix(built, false, prevLen), built);
+});
+
+test('committedSegmentedReplyPrefix protects headings, colon lead-ins, loose lists, code/math fences, and resets on <amber-split/>', () => {
+  const pad = '这是一段足够长的正文内容用于测试提交边界保护规则。'.repeat(8); // > 160 chars
+
+  // Heading before blank line is never stranded without its body
+  const hangingHeading = `### 重点总结\n\n`;
+  assert.equal(committedSegmentedReplyPrefix(hangingHeading, true), '');
+  const headingWithLongBody = `### 重点总结\n\n${pad}\n\n`;
+  assert.equal(committedSegmentedReplyPrefix(headingWithLongBody, true), `### 重点总结\n\n${pad}`);
+
+  // Short colon lead-in (<=60 chars) stays attached to its content
+  const colonLeadIn = `${pad}\n**接下来需要注意：**\n\n`;
+  assert.equal(committedSegmentedReplyPrefix(colonLeadIn, true), '');
+
+  // Loose list never splits mid-list; commits only once a non-list paragraph follows
+  const looseListMid = `- 第一项：${'条目说明文字。'.repeat(16)}\n\n- 第二项：${'条目说明文字。'.repeat(16)}\n\n`;
+  assert.equal(committedSegmentedReplyPrefix(looseListMid, true), '');
+  const looseListClosed = `${looseListMid}列表之后的新段落。\n`;
+  assert.equal(
+    committedSegmentedReplyPrefix(looseListClosed, true),
+    looseListMid.trimEnd(),
+  );
+
+  // Code fence containing blank lines and <amber-split/> never commits mid-fence
+  const unclosedFence = `\`\`\`ts\n${pad}\n\n<amber-split/>\n\nconst x = 1;\n`;
+  assert.equal(committedSegmentedReplyPrefix(unclosedFence, true), '');
+  const closedFence = `${unclosedFence}\`\`\`\n`;
+  assert.equal(committedSegmentedReplyPrefix(closedFence, true), closedFence.trimEnd());
+
+  // Display math block never commits mid-block
+  const unclosedMath = `$$\n${pad}\n\n<amber-split/>\n`;
+  assert.equal(committedSegmentedReplyPrefix(unclosedMath, true), '');
+  const closedMath = `${unclosedMath}$$\n`;
+  assert.equal(committedSegmentedReplyPrefix(closedMath, true), closedMath.trimEnd());
+
+  // Explicit <amber-split/> commits short bubble immediately and resets the per-bubble commit budget
+  const multiBubble = `先说一句简短的。\n<amber-split/>\n${pad}\n\n尾巴还在写`;
+  assert.deepEqual(splitCommittedSegmentedAssistantBubbles(multiBubble, true), [
+    '先说一句简短的。',
+    pad,
+  ]);
+  assert.deepEqual(splitCommittedSegmentedAssistantBubbles(multiBubble, false), [
+    '先说一句简短的。',
+    `${pad}\n\n尾巴还在写`,
+  ]);
+
+  // Trailing CR waits for possible LF before committing the line
+  assert.equal(committedSegmentedReplyPrefix('第一句\n<amber-split/>\r', true), '');
+  assert.equal(committedSegmentedReplyPrefix('第一句\n<amber-split/>\r\n', true), '第一句');
 });

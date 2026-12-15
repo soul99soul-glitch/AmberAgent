@@ -1719,12 +1719,18 @@ export {
   validateHeartbeatIntervalInput, normalizeProactiveRestraintSnapshot,
   normalizeProactiveSummary, buildProactiveRestraintPatch,
   formatHeartbeatIntervalLabel,
+  NOTES_WALL_INSIGHT_RETENTION_MS, NOTES_WALL_PREP_CARD_TTL_MS,
+  NOTES_WALL_CLOUD_MAX_AGE_MS, NOTES_WALL_MAX_GRID_NOTES,
+  RECOGNIZED_PROACTIVE_SOURCE_LABELS,
+  isInsightProactiveMeta, isScheduleProactiveMeta, isCountdownPrepProactive,
+  extractCountdownMinutes, isProactiveCardExpired, isNearDuplicateProactiveEvent,
 } from './chat/proactive_contract.ts';
 export type {
   ProactiveMutedTopicDto, ProactiveRestraintSnapshot, ProactiveSummaryDto,
   ProactiveRestraintDraft, ProactiveRestraintPatchPayload,
   ProactiveRestraintPatchBuildResult, HeartbeatIntervalValidation,
   ProactiveFeedbackResultDto, RawProactiveSummaryPayload,
+  ProactiveEventMetaLike, ProactiveDedupCandidate,
 } from './chat/proactive_contract.ts';
 
 export { buildPersonaStatusPrompt, cleanPersonaStatus, PersonaStatusRequest,
@@ -1787,8 +1793,10 @@ export {
   sanitizeTodoSingleLine, sanitizeTodoMultiLine,
   emptyPersonalTodoState, serializePersonalTodoEnvelope, parsePersonalTodoEnvelope,
   PersonalTodoStore, createPersonalTodoTools,
+  parseTodoIso8601EpochMs, formatTodoIso8601EpochMs,
   isPlaceholderTaskTitle, sanitizeExternalTaskDisplayText, resolveReadableConversationSource,
-  buildTaskInboxProjection, computeTaskInboxBadgeCount, formatRelativeTaskTime,
+  buildTaskInboxProjection, computeTaskInboxBadgeCount,
+  formatRelativeTaskTime, isTodoOverdue, formatTodoDeadlineLabel,
 } from './chat/personal_todo.ts';
 export type {
   PersonalTodoKind, PersonalTodoItem, PersonalTodoState,
@@ -1801,15 +1809,20 @@ export type {
 export {
   LEAVE_NOTE_TOOL_NAME,
   NOTE_MAX_TITLE_LENGTH, NOTE_MAX_BODY_LENGTH, NOTE_MAX_AUTHOR_LENGTH,
-  NOTE_MAX_STORED_NOTES, NOTE_MAX_TRACKED_CLOUD_IDS,
+  NOTE_MAX_DEDUP_KEY_LENGTH, NOTE_MAX_STORED_NOTES, NOTE_MAX_TRACKED_CLOUD_IDS,
+  NOTE_DEDUP_WINDOW_MS, NOTE_MAX_AUTO_NOTES_PER_DAY, NOTE_TITLE_SIMILARITY_THRESHOLD,
+  parseAgentNoteCategory, agentNoteCategoryBadge, AgentNotesStoreError,
   sanitizeNoteSingleLine, sanitizeNoteMultiLine, deriveNoteTitleFromBody,
+  normalizedNoteTitleForDedup, noteTitleSimilarity, isSimilarNoteTitle,
   emptyAgentNotesState, serializeAgentNotesEnvelope, parseAgentNotesEnvelope,
   AgentNotesStore, createLeaveNoteTool,
   sanitizeNoteBody, parseNotePreviewMarkdown, flattenNotePreviewSpans,
-  stripNoteMarkdownSyntax, findNotesWallEntryById, buildNotesWallProjection,
+  stripNoteMarkdownSyntax, buildContinueNotePrompt, isNearDuplicateNotesWallEntry,
+  findNotesWallEntryById, buildNotesWallProjection,
 } from './chat/agent_notes.ts';
 export type {
-  AgentNoteSourceKind, AgentNoteItem, AgentNotesState, AgentNoteAddInput,
+  AgentNoteSourceKind, AgentNoteCategory, AgentNotesStoreErrorCode,
+  AgentNoteItem, AgentNotesState, AgentNoteAddInput,
   AgentNotesPersistencePort, AgentNotesStoreOptions, NoteAuthorDescriptor,
   CloudProactiveCardItem, LeaveNoteToolDeps,
   NotePreviewSpanKind, NotePreviewInlineSpan, NotePreviewLine,
@@ -1818,7 +1831,9 @@ export type {
 
 export {
   ASSISTANT_BUBBLE_SPLIT_TAG, ASSISTANT_BUBBLE_SPLIT_PROMPT,
+  SEGMENTED_STREAMING_COMMIT_THRESHOLDS, SEGMENTED_MAX_STREAMING_COMMITS_PER_BUBBLE,
   splitExplicitAssistantBubbles, splitCompletedExplicitAssistantBubbles,
+  committedSegmentedReplyPrefix, splitCommittedSegmentedAssistantBubbles,
   stripAssistantBubbleSplitMarkers, isStandaloneAssistantBubbleSplitLine,
 } from './chat/assistant_bubble_split.ts';
 

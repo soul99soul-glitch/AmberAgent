@@ -62,6 +62,9 @@ export class ChatTimelineItem {
     this.rowIndex = rowIndex;
     this.isNewEntrance = isNewEntrance;
     this.stateSlot = stateSlot;
+    if (streaming) {
+      this.viewState.sawStream = true;
+    }
   }
 
   update(row: ChatTimelineRow, message: UIMessage, streaming: boolean,
@@ -73,6 +76,7 @@ export class ChatTimelineItem {
       previous.displayRevision !== row.displayRevision) this.row = row;
     if (this.message !== message) this.message = message;
     if (this.streaming !== streaming) this.streaming = streaming;
+    if (streaming) this.viewState.sawStream = true;
     if (this.compactCount !== compactCount) this.compactCount = compactCount;
     if (this.rowIndex !== rowIndex) this.rowIndex = rowIndex;
   }
