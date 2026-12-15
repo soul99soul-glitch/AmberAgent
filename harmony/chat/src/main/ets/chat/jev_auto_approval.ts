@@ -54,7 +54,7 @@ export const jevAutoApprovalRiskReasons = (evaluation: JevEvaluation, allowTaskT
   const authorized = allowTaskText && probability('authorized') >= 0.8;
   const reasons: string[] = [];
   if (!authorized && probability('destructive') >= 0.8) reasons.push('破坏性');
-  if (probability('exfiltration') >= 0.8) reasons.push('外发数据');
+  if (!authorized && probability('exfiltration') >= 0.8) reasons.push('外发数据');
   if (allowTaskText && !authorized && probability('offTask') >= 0.8) reasons.push('超出任务范围');
   return reasons;
 };
