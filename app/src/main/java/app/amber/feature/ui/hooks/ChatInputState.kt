@@ -48,16 +48,13 @@ internal data class ChatInputSubmissionSnapshot(
     val conversationId: String,
     val parts: List<UIMessagePart>,
     val text: String,
-    val editingMessage: Uuid?,
     val replyDraft: ChatReplyDraft?,
     val imports: List<ChatInputAttachmentImport>,
-    val historicalAttachmentUrls: Set<String>,
 )
 
 class ChatInputState {
     val textContent = TextFieldState()
     var messageContent by mutableStateOf(listOf<UIMessagePart>())
-    var editingMessage by mutableStateOf<Uuid?>(null)
     var replyDraft by mutableStateOf<ChatReplyDraft?>(null)
     var attachmentImports by mutableStateOf<List<ChatInputAttachmentImport>>(emptyList())
         private set
@@ -73,8 +70,6 @@ class ChatInputState {
     val hasUnresolvedAttachmentImportsState: Boolean by derivedStateOf {
         attachmentImports.any { it.status != ChatInputAttachmentImportStatus.READY }
     }
-    private var editingParts: List<UIMessagePart>? = null
-    private var editingAttachmentUrls: Set<String> = emptySet()
     /** Source URIs already accepted this session (dedupe before UUID copy). */
     private var acceptedSourceUris: MutableSet<String> = mutableSetOf()
     private var ownerConversationId: String? = null
@@ -123,12 +118,10 @@ class ChatInputState {
             conversationId = conversationId,
             parts = parts,
             text = textContent.text.toString(),
-            editingMessage = editingMessage,
             replyDraft = replyDraft,
             imports = attachmentImports.filter {
                 it.status == ChatInputAttachmentImportStatus.READY && it.part != null && it.part in parts
             },
-            historicalAttachmentUrls = if (isEditing()) editingAttachmentUrls else emptySet(),
         )
     }
 
@@ -145,10 +138,7 @@ class ChatInputState {
         val trackedParts = snapshot.imports.mapNotNull { it.part }.toSet()
         return snapshot.parts.all { part ->
             val url = part.attachmentUrlOrNull()
-            url == null || part in trackedParts || part in messageContent ||
-                // Original historical attachments remain owned by their saved message,
-                // including when the user starts editing another message during validation.
-                url in snapshot.historicalAttachmentUrls
+            url == null || part in trackedParts || part in messageContent
         }
     }
 
@@ -157,14 +147,12 @@ class ChatInputState {
         if (!isCurrentConversation(snapshot.conversationId)) return
         val capturedIds = snapshot.imports.mapTo(mutableSetOf()) { it.id }
         val remainingImports = attachmentImports.filterNot { it.id in capturedIds }
-        val sameEditTarget = editingMessage == snapshot.editingMessage
-        if (sameEditTarget && replyDraft == snapshot.replyDraft && getContents() == snapshot.parts && remainingImports.isEmpty()) {
+        if (replyDraft == snapshot.replyDraft && getContents() == snapshot.parts && remainingImports.isEmpty()) {
             clearInput()
             return
         }
         attachmentImports = remainingImports
         snapshot.imports.forEach { acceptedSourceUris.remove(it.sourceUri) }
-        if (!sameEditTarget) return
         val submittedParts = snapshot.parts.filterNot { it is UIMessagePart.Text }.toSet()
         val laterImportParts = remainingImports.mapNotNull { it.part }.toSet()
         messageContent = messageContent.filterNot { it in submittedParts && it !in laterImportParts }
@@ -186,15 +174,10 @@ class ChatInputState {
     fun clearInput() {
         textContent.setTextAndPlaceCursorAtEnd("")
         messageContent = emptyList()
-        editingMessage = null
         replyDraft = null
-        editingParts = null
-        editingAttachmentUrls = emptySet()
         acceptedSourceUris = mutableSetOf()
         attachmentImports = emptyList()
     }
-
-    fun isEditing() = editingMessage != null
 
     fun setMessageText(text: String) {
         textContent.setTextAndPlaceCursorAtEnd(text)
@@ -227,47 +210,11 @@ class ChatInputState {
         }
         textContent.setTextAndPlaceCursorAtEnd(text)
         messageContent = contents.filter { it !is UIMessagePart.Text }
-        editingParts = contents
-        editingAttachmentUrls = replacementUrls
         return releasedFiles
     }
 
     fun getContents(): List<UIMessagePart> {
         val text = textContent.text.toString()
-        if (isEditing()) {
-            val originalParts = editingParts
-            if (originalParts != null) {
-                val editedTextIndex = originalParts.indexOfLast { it is UIMessagePart.Text }
-                val remainingAttachments = messageContent.toMutableList()
-                val merged = mutableListOf<UIMessagePart>()
-                if (editedTextIndex < 0 && text.isNotBlank()) {
-                    merged.add(UIMessagePart.Text(text))
-                }
-
-                originalParts.forEachIndexed { index, part ->
-                    when {
-                        index == editedTextIndex -> {
-                            merged.add(UIMessagePart.Text(text))
-                        }
-
-                        part is UIMessagePart.Text -> {
-                            merged.add(part)
-                        }
-
-                        else -> {
-                            val currentIndex = remainingAttachments.indexOf(part)
-                            if (currentIndex >= 0) {
-                                merged.add(remainingAttachments.removeAt(currentIndex))
-                            }
-                        }
-                    }
-                }
-                // Newly added attachments are appended in insertion order.
-                merged.addAll(remainingAttachments)
-                return merged
-            }
-            return if (text.isBlank()) messageContent else listOf(UIMessagePart.Text(text)) + messageContent
-        }
         return listOf(UIMessagePart.Text(text)) + messageContent
     }
 
@@ -477,12 +424,10 @@ class ChatInputState {
 
     /**
      * 仅删除当前输入组件临时新增的本地文件。
-     * 编辑历史消息时，原有附件不在这里删除，由会话层统一做差异清理。
      */
     fun shouldDeleteFileOnRemove(part: UIMessagePart): Boolean {
         val url = part.attachmentUrlOrNull() ?: return false
-        if (!url.startsWith("file:")) return false
-        return !isEditing() || url !in editingAttachmentUrls
+        return url.startsWith("file:")
     }
 
     private fun addPartIfMissing(part: UIMessagePart) {

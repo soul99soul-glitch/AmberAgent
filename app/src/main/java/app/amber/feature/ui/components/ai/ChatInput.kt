@@ -181,8 +181,8 @@ internal fun ChatInput(
     onUpdateSettings: (Settings) -> Unit,
     onUpdateSearchService: (Int) -> Unit,
     onCancelClick: () -> Unit,
-    onSendClick: suspend (PendingUserMessageMode, List<UIMessagePart>, Uuid?, ChatReplyDraft?) -> Boolean,
-    onLongSendClick: suspend (PendingUserMessageMode, List<UIMessagePart>, Uuid?, ChatReplyDraft?) -> Boolean,
+    onSendClick: suspend (PendingUserMessageMode, List<UIMessagePart>, ChatReplyDraft?) -> Boolean,
+    onLongSendClick: suspend (PendingUserMessageMode, List<UIMessagePart>, ChatReplyDraft?) -> Boolean,
     onCompactContext: () -> Unit = {},
     onStartVoiceCall: (() -> Unit)? = null,
     isCloudOrMacTarget: Boolean = false,
@@ -283,7 +283,7 @@ internal fun ChatInput(
         return true
     }
 
-    fun prepareSend(onSubmit: suspend (List<UIMessagePart>, Uuid?, ChatReplyDraft?) -> Boolean) {
+    fun prepareSend(onSubmit: suspend (List<UIMessagePart>, ChatReplyDraft?) -> Boolean) {
         ChatSendTransitionTracker.start(
             conversationId = conversation.id.toString(),
             preSendLatestMessageId = conversation.currentMessages.lastOrNull()?.id?.toString(),
@@ -304,8 +304,8 @@ internal fun ChatInput(
         } else if (showUnresolvedAttachmentImport()) {
             return
         } else {
-            prepareSend { parts, editingMessage, replyDraft ->
-                onSendClick(PendingUserMessageMode.FOLLOWUP, parts, editingMessage, replyDraft)
+            prepareSend { parts, replyDraft ->
+                onSendClick(PendingUserMessageMode.FOLLOWUP, parts, replyDraft)
             }
         }
     }
@@ -317,8 +317,8 @@ internal fun ChatInput(
             return
         } else {
             val queueMode = if (loading) PendingUserMessageMode.STEER else PendingUserMessageMode.FOLLOWUP
-            prepareSend { parts, editingMessage, replyDraft ->
-                onLongSendClick(queueMode, parts, editingMessage, replyDraft)
+            prepareSend { parts, replyDraft ->
+                onLongSendClick(queueMode, parts, replyDraft)
             }
         }
     }
@@ -570,7 +570,7 @@ internal fun ChatInput(
                             )
                         }
 
-                        if (onStartVoiceCall != null && state.isEmptyState && !loading && !state.isEditing()) {
+                        if (onStartVoiceCall != null && state.isEmptyState && !loading) {
                             Box(
                                 modifier = Modifier
                                     .clip(CircleShape)
@@ -607,7 +607,6 @@ internal fun ChatInput(
                 if (state.messageContent.isNotEmpty() || state.attachmentImports.isNotEmpty()) {
                     MediaFileInputRow(
                         state = state,
-                        submissionOwner = submissionOwner,
                         isCloudOrMacTarget = isCloudOrMacTarget,
                         onRetryAttachment = { importer.retryAttachmentImport(conversationId, it) },
                     )

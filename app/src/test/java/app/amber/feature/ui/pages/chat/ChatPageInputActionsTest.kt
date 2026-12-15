@@ -1,25 +1,25 @@
 package app.amber.feature.ui.pages.chat
 
 import android.app.Application
-import android.net.Uri
 import app.amber.agent.R
 import app.amber.ai.provider.Modality
 import app.amber.ai.provider.Model
+import app.amber.ai.provider.ProviderCatalog
 import app.amber.ai.provider.ProviderSetting
 import app.amber.ai.ui.UIMessagePart
-import app.amber.ai.provider.ProviderCatalog
 import app.amber.core.ai.vision.ImageAttachmentStrings
 import app.amber.core.ai.vision.ImageAttachmentValidator
-import app.amber.core.settings.Settings
-import app.amber.review.ReflectionFixture
-import kotlinx.coroutines.CoroutineStart
-import kotlinx.coroutines.async
 import app.amber.core.service.PendingUserMessageMode
+import app.amber.core.settings.Settings
 import app.amber.feature.bot.SpecialistBot
 import app.amber.feature.macgateway.GatewayEndpointRole
 import app.amber.feature.ui.components.ai.ChatInputSubmissionOwner
-import app.amber.feature.ui.hooks.ChatInputAttachmentKind
 import app.amber.feature.ui.hooks.ChatInputState
+import app.amber.review.ReflectionFixture
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.async
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -27,8 +27,6 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
-import kotlinx.coroutines.CompletableDeferred
-import kotlinx.coroutines.runBlocking
 import kotlin.uuid.Uuid
 
 @RunWith(RobolectricTestRunner::class)
@@ -45,126 +43,245 @@ class ChatPageInputActionsTest {
     }
 
     @Test
-    fun editingWithCloudOrMacSelectedChecksTheLocalModelsVideoSupport() = runBlocking {
+    fun sheetEditWithCloudOrMacSelectedStillValidatesLocalModelsVideoSupport() = runBlocking {
         val model = Model(modelId = "text-only", inputModalities = listOf(Modality.TEXT))
         val settings = Settings(providers = listOf(ProviderSetting.Google().addModel(model)), chatModelId = model.id)
         val catalog = ReflectionFixture.allocate<ProviderCatalog>()
-        val input = ChatInputState()
+        val input = ChatInputState().apply { bindToConversation("conversation-a") }
         val video = UIMessagePart.Video("data:video/mp4;base64,AQID", mime = "video/mp4")
-        suspend fun issue(role: GatewayEndpointRole) = ImageAttachmentValidator.firstBlockingIssueForSend(
-            listOf(video), settings, catalog, isCloudOrMacTarget = usesRemoteAttachmentValidation(role, input),
+        val draft = ChatMessageEditDraft(
+            conversationId = "conversation-a",
+            messageId = Uuid.random(),
+            originalParts = listOf(UIMessagePart.Text("old caption"), video),
+            initialText = "old caption",
+        )
+        var edits = 0
+        val actions = ChatPageInputActions(
+            input = input,
+            submission = ChatInputSubmissionOwner(input),
+            configurationIssue = null,
+            generating = false,
+            cloudDialogueMode = true,
+            conversationId = "conversation-a",
+            showError = { error("sheet errors stay inside sheet") },
+            sendMessage = { _, _, _, _, _ -> error("new send") },
+            editMessage = { _, _, _ -> edits++; true },
         )
 
-        assertFalse(usesRemoteAttachmentValidation(null, input))
-        for (role in GatewayEndpointRole.entries) {
-            assertEquals(null, issue(role))
-            input.editingMessage = Uuid.random()
-            assertEquals(ImageAttachmentStrings.english().mediaModelMissingVideo, issue(role)?.message)
-            input.clearInput()
-            assertTrue(usesRemoteAttachmentValidation(role, input))
-        }
-    }
+        val result = actions.submitMessageEdit(
+            draft = draft,
+            editedText = "new caption",
+            regenerate = true,
+            validateLocalAttachments = { parts ->
+                ImageAttachmentValidator.firstBlockingIssueForSend(
+                    parts, settings, catalog, isCloudOrMacTarget = false,
+                )?.message
+            },
+            resolveMessage = ::resolveRes,
+        )
 
-    @Test
-    fun unresolvedEditShowsImportFeedbackBeforeEmptyOrModelGateForBothActions() = runBlocking {
-        val input = ChatInputState().apply { bindToConversation("conversation-a") }
-        val messageId = Uuid.random()
-        input.editingMessage = messageId
-        val attachment = requireNotNull(input.beginAttachmentImport(
-            conversationId = "conversation-a",
-            sourceUri = Uri.parse("content://picked/pending-image"),
-            displayName = "pending.png",
-            mimeType = "image/png",
-            kind = ChatInputAttachmentKind.IMAGE,
-        ))
-        val errors = mutableListOf<Int>()
-        var edits = 0
-        val actions = actions(input, errors) { _, _, _ -> edits++; true }
-
-        actions.confirmEdit(false) { error("save-only must work offline") }
-        actions.confirmEdit(true) { error("must fail before validation") }
-        assertEquals(listOf(R.string.parity_attachment_importing, R.string.parity_attachment_importing), errors)
-        assertTrue(input.failAttachmentImport("conversation-a", attachment.id, "copy failed"))
-        actions.confirmEdit(false) { error("save-only must work offline") }
-        actions.confirmEdit(true) { error("must fail before validation") }
-
-        assertEquals(listOf(
-            R.string.parity_attachment_importing,
-            R.string.parity_attachment_importing,
-            R.string.parity_attachment_import_failed_short,
-            R.string.parity_attachment_import_failed_short,
-        ), errors)
+        assertEquals(
+            ChatMessageEditSubmitResult.Rejected(ImageAttachmentStrings.english().mediaModelMissingVideo),
+            result,
+        )
         assertEquals(0, edits)
-        assertEquals(messageId, input.editingMessage)
-        assertEquals(attachment.id, input.attachmentImports.single().id)
     }
 
     @Test
-    fun savingAnEditNeedsNoModelButRegeneratingRetainsTheRejectedDraft() = runBlocking {
+    fun savingAnEditNeedsNoModelButRegeneratingRejectsWithoutTouchingMainComposer() = runBlocking {
         val input = ChatInputState().apply {
             bindToConversation("conversation-a")
-            setMessageText("edited draft")
-            editingMessage = Uuid.random()
+            setMessageText("unsent composer draft")
         }
-        val messageId = requireNotNull(input.editingMessage)
-        val errors = mutableListOf<Int>()
+        val messageId = Uuid.random()
+        val draft = ChatMessageEditDraft(
+            conversationId = "conversation-a",
+            messageId = messageId,
+            originalParts = listOf(UIMessagePart.Text("original")),
+            initialText = "original",
+        )
         val edits = mutableListOf<Triple<List<UIMessagePart>, Uuid, Boolean>>()
-        val actions = actions(input, errors) { parts, id, regenerate ->
+        val actions = actions(input) { parts, id, regenerate ->
             edits += Triple(parts, id, regenerate)
             true
         }
 
-        actions.confirmEdit(true) { error("must fail before validation") }
-        assertEquals(listOf(R.string.chat_setup_missing_model), errors)
+        val regenResult = actions.submitMessageEdit(
+            draft = draft,
+            editedText = "edited draft",
+            regenerate = true,
+            validateLocalAttachments = { error("must fail before media validation") },
+            resolveMessage = ::resolveRes,
+        )
+        assertEquals(ChatMessageEditSubmitResult.Rejected("res:${R.string.chat_setup_missing_model}"), regenResult)
         assertTrue(edits.isEmpty())
-        assertEquals("edited draft", input.textContent.text.toString())
-        assertEquals(messageId, input.editingMessage)
+        assertEquals("unsent composer draft", input.textContent.text.toString())
 
-        actions.confirmEdit(false) { error("save-only must work offline") }
+        val saveOnlyResult = actions.submitMessageEdit(
+            draft = draft,
+            editedText = "edited draft",
+            regenerate = false,
+            validateLocalAttachments = { error("save-only must work offline") },
+            resolveMessage = ::resolveRes,
+        )
+        assertEquals(ChatMessageEditSubmitResult.Saved, saveOnlyResult)
         assertEquals(listOf(Triple(listOf(UIMessagePart.Text("edited draft")), messageId, false)), edits)
-        assertTrue(input.isEmpty())
+        assertEquals("unsent composer draft", input.textContent.text.toString())
     }
 
     @Test
-    fun editedMediaUsesSendValidationAndOnlyConsumesTheAcceptedSnapshot() = runBlocking {
-        val input = ChatInputState().apply {
-            bindToConversation("conversation-a")
-            editingMessage = Uuid.random()
-            setContents(listOf(UIMessagePart.Text("draft"), UIMessagePart.Video("file:///missing.mp4")))
-        }
-        val original = input.getContents()
-        val target = input.editingMessage
+    fun sheetEditIsSingleFlightAndPreservesDraftOnFailure() = runBlocking {
+        val input = ChatInputState().apply { bindToConversation("conversation-a") }
+        val video = UIMessagePart.Video("file:///missing.mp4")
+        val target = Uuid.random()
+        val draft = ChatMessageEditDraft(
+            conversationId = "conversation-a",
+            messageId = target,
+            originalParts = listOf(UIMessagePart.Text("draft"), video),
+            initialText = "draft",
+        )
         var edits = 0
         val admitted = CompletableDeferred<Boolean>()
         val actions = ChatPageInputActions(
-            input = input, submission = ChatInputSubmissionOwner(input), configurationIssue = null,
-            generating = false, conversationId = "conversation-a",
-            showError = { error("unexpected error") }, sendMessage = { _, _, _, _, _ -> error("new send") },
+            input = input,
+            submission = ChatInputSubmissionOwner(input),
+            configurationIssue = null,
+            generating = false,
+            conversationId = "conversation-a",
+            showError = { error("unexpected error") },
+            sendMessage = { _, _, _, _, _ -> error("new send") },
             editMessage = { parts, id, _ ->
-                assertEquals(original, parts)
+                assertEquals(listOf(UIMessagePart.Text("updated"), video), parts)
                 assertEquals(target, id)
                 edits++
                 admitted.await()
             },
         )
-        actions.confirmEdit(true) { parts ->
-            ImageAttachmentValidator.firstBlockingIssueForSend(
-                parts, Settings(), ReflectionFixture.allocate<ProviderCatalog>(),
-            ) == null
-        }
+
+        val blockedMedia = actions.submitMessageEdit(
+            draft = draft,
+            editedText = "updated",
+            regenerate = true,
+            validateLocalAttachments = { parts ->
+                ImageAttachmentValidator.firstBlockingIssueForSend(
+                    parts, Settings(), ReflectionFixture.allocate<ProviderCatalog>(), isCloudOrMacTarget = false,
+                )?.message
+            },
+            resolveMessage = ::resolveRes,
+        )
+        assertTrue(blockedMedia is ChatMessageEditSubmitResult.Rejected)
         assertEquals(0, edits)
-        assertEquals(original, input.getContents())
+
         val pending = async(start = CoroutineStart.UNDISPATCHED) {
-            actions.confirmEdit(true) { true }
+            actions.submitMessageEdit(
+                draft = draft,
+                editedText = "updated",
+                regenerate = true,
+                validateLocalAttachments = { null },
+                resolveMessage = ::resolveRes,
+            )
         }
+        assertTrue(actions.isSubmittingMessageEdit)
         assertEquals(1, edits)
-        assertEquals(original, input.getContents())
-        actions.confirmEdit(false) { error("already saving") }
+        assertEquals(
+            ChatMessageEditSubmitResult.Busy,
+            actions.submitMessageEdit(
+                draft = draft,
+                editedText = "updated",
+                regenerate = false,
+                validateLocalAttachments = { error("already saving") },
+                resolveMessage = ::resolveRes,
+            ),
+        )
         admitted.complete(false)
-        pending.await()
+        assertEquals(
+            ChatMessageEditSubmitResult.Rejected("res:${R.string.chat_message_edit_failed}"),
+            pending.await(),
+        )
+        assertFalse(actions.isSubmittingMessageEdit)
         assertEquals(1, edits)
-        assertEquals(original, input.getContents())
-        assertEquals(target, input.editingMessage)
+    }
+
+    @Test
+    fun sheetEditBlocksWhileGeneratingAndAcrossConversationSwitch() = runBlocking {
+        val input = ChatInputState().apply { bindToConversation("conversation-a") }
+        val draft = ChatMessageEditDraft(
+            conversationId = "conversation-a",
+            messageId = Uuid.random(),
+            originalParts = listOf(UIMessagePart.Text("hello")),
+            initialText = "hello",
+        )
+        var edits = 0
+        val actions = ChatPageInputActions(
+            input = input,
+            submission = ChatInputSubmissionOwner(input),
+            configurationIssue = null,
+            generating = true,
+            conversationId = "conversation-a",
+            showError = { error("unexpected error") },
+            sendMessage = { _, _, _, _, _ -> error("new send") },
+            editMessage = { _, _, _ -> edits++; true },
+        )
+
+        assertEquals(
+            ChatMessageEditSubmitResult.Rejected("res:${R.string.chat_page_edit_generating}"),
+            actions.submitMessageEdit(
+                draft = draft,
+                editedText = "edited",
+                regenerate = true,
+                validateLocalAttachments = { error("must block while generating") },
+                resolveMessage = ::resolveRes,
+            ),
+        )
+        assertEquals(0, edits)
+
+        // Switching conversations during suspended validation must reject before persisting.
+        val releaseValidation = CompletableDeferred<Unit>()
+        actions.update(
+            configurationIssue = null,
+            generating = false,
+            cloudDialogueMode = false,
+            conversationId = "conversation-a",
+            sendStage = null,
+            isFollowupTargetActive = { false },
+            nextSendRevision = { 1L },
+            hideKeyboard = {},
+            showError = { error("unexpected error") },
+            sendMessage = { _, _, _, _, _ -> error("new send") },
+            editMessage = { _, _, _ -> edits++; true },
+        )
+        val pending = async(start = CoroutineStart.UNDISPATCHED) {
+            actions.submitMessageEdit(
+                draft = draft,
+                editedText = "edited",
+                regenerate = true,
+                validateLocalAttachments = {
+                    releaseValidation.await()
+                    null
+                },
+                resolveMessage = ::resolveRes,
+            )
+        }
+        actions.update(
+            configurationIssue = null,
+            generating = false,
+            cloudDialogueMode = false,
+            conversationId = "conversation-b",
+            sendStage = null,
+            isFollowupTargetActive = { false },
+            nextSendRevision = { 1L },
+            hideKeyboard = {},
+            showError = { error("unexpected error") },
+            sendMessage = { _, _, _, _, _ -> error("new send") },
+            editMessage = { _, _, _ -> edits++; true },
+        )
+        releaseValidation.complete(Unit)
+
+        assertEquals(
+            ChatMessageEditSubmitResult.Rejected("res:${R.string.error_title_operation}"),
+            pending.await(),
+        )
+        assertEquals(0, edits)
     }
 
     @Test
@@ -178,6 +295,7 @@ class ChatPageInputActionsTest {
             submission = ChatInputSubmissionOwner(input),
             configurationIssue = ChatConfigurationIssue.MissingModel,
             generating = false,
+            conversationId = "conversation-a",
             showError = { errors += it },
             sendMessage = { _, answer, mode, _, _ ->
                 assertTrue(answer)
@@ -188,17 +306,33 @@ class ChatPageInputActionsTest {
             editMessage = { _, _, _ -> edits++; true },
         )
         val parts = listOf(UIMessagePart.Text("/deepread https://example.org/article"))
+        val draft = ChatMessageEditDraft(
+            conversationId = "conversation-a",
+            messageId = Uuid.random(),
+            originalParts = parts,
+            initialText = "/deepread https://example.org/article",
+        )
 
-        assertFalse(actions.send(PendingUserMessageMode.FOLLOWUP, parts, null))
-        assertFalse(actions.send(PendingUserMessageMode.FOLLOWUP, parts, Uuid.random()))
+        assertFalse(actions.send(PendingUserMessageMode.FOLLOWUP, parts))
+        assertEquals(
+            ChatMessageEditSubmitResult.Rejected("res:${R.string.chat_setup_missing_model}"),
+            actions.submitMessageEdit(
+                draft = draft,
+                editedText = "/deepread https://example.org/article",
+                regenerate = true,
+                validateLocalAttachments = { null },
+                resolveMessage = ::resolveRes,
+            ),
+        )
         assertEquals(0, sends)
         assertEquals(0, edits)
-        assertEquals(List(2) { R.string.chat_setup_missing_model }, errors)
+        assertEquals(listOf(R.string.chat_setup_missing_model), errors)
     }
+
+    private fun resolveRes(resId: Int): String = "res:$resId"
 
     private fun actions(
         input: ChatInputState,
-        errors: MutableList<Int>,
         edit: suspend (List<UIMessagePart>, Uuid, Boolean) -> Boolean,
     ) = ChatPageInputActions(
         conversationId = "conversation-a",
@@ -206,7 +340,7 @@ class ChatPageInputActionsTest {
         submission = ChatInputSubmissionOwner(input),
         configurationIssue = ChatConfigurationIssue.MissingModel,
         generating = false,
-        showError = { errors += it },
+        showError = { error("unexpected main-composer error") },
         sendMessage = { _, _, _, _, _ -> error("Edit confirmation must not submit a new message") },
         editMessage = edit,
     )

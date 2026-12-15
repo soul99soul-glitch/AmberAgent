@@ -1306,6 +1306,11 @@
   <string name="chat_page_queue_resume">キューを再開</string>
   <string name="chat_page_queue_title">キューのメッセージ</string>
   <string name="chat_page_queued_message_count">%1$d件をキューに追加済み</string>
+  <string name="chat_message_edit_empty_error">メッセージを入力してください</string>
+  <string name="chat_message_edit_failed">保存に失敗しました。もう一度お試しください。</string>
+  <string name="chat_message_edit_placeholder">メッセージを入力…</string>
+  <string name="chat_message_edit_preserved_attachments">元の添付ファイル %1$d 件を保持</string>
+  <string name="chat_message_edit_title">メッセージを編集</string>
   <string name="chat_page_save_and_regenerate">保存して再生成</string>
   <string name="chat_page_save_only">保存のみ</string>
   <string name="chat_page_saved_to_workspace">Workspace に保存しました</string>

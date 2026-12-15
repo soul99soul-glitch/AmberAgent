@@ -76,6 +76,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
@@ -220,6 +221,7 @@ internal fun ChatPageScaffold(
     )
     val soulState by agentSoulStore.state.collectAsStateWithLifecycle()
     var agentSoulSheetOpen by rememberSaveable { mutableStateOf(false) }
+    var messageEditDraft by remember(conversation.id) { mutableStateOf<ChatMessageEditDraft?>(null) }
     val localAsyncTaskCoordinator: app.amber.core.service.LocalAsyncTaskCoordinator = koinInject()
     val stage = checkNotNull(LocalPersonalAgentStage.current)
     val dialogueRole = stage.dialogueRole
@@ -514,7 +516,7 @@ internal fun ChatPageScaffold(
                 val parts = listOf(app.amber.ai.ui.UIMessagePart.Text(text))
                 var accepted: Boolean? = null
                 cloudScope.launch(start = CoroutineStart.UNDISPATCHED) {
-                    accepted = inputActions.send(PendingUserMessageMode.FOLLOWUP, parts, null)
+                    accepted = inputActions.send(PendingUserMessageMode.FOLLOWUP, parts)
                 }
                 accepted ?: true
             }
@@ -617,7 +619,7 @@ internal fun ChatPageScaffold(
     }
     val isCloudHostSelected = dialogueRole == app.amber.feature.macgateway.GatewayEndpointRole.CLOUD
     val isMacHostSelected = dialogueRole == app.amber.feature.macgateway.GatewayEndpointRole.MAC
-    val effectiveModelDialogueRole = dialogueRole.takeUnless { inputState.isEditing() }
+    val effectiveModelDialogueRole = dialogueRole
     LaunchedEffect(
         isCloudHostSelected,
         cloudGatewayState.connection?.gatewayId,
@@ -632,7 +634,6 @@ internal fun ChatPageScaffold(
         }
     }
     val canChooseChatModel = when {
-        inputState.isEditing() -> true
         dialogueRole == null -> true
         isCloudHostSelected -> cloudGatewayState.connection != null
         isMacHostSelected -> true
@@ -1240,7 +1241,7 @@ internal fun ChatPageScaffold(
     ) {
         app.amber.feature.ui.components.message.ChatMessageInteractionCallbacks(
             canReply = { msg ->
-                !inputState.isEditing() && canOfferQuoteReply(
+                canOfferQuoteReply(
                     message = msg,
                     isCloudHost = remoteGateway != null,
                     cloudSupportsReplyRef = remoteSupportsReplyRef,
@@ -1920,6 +1921,7 @@ internal fun ChatPageScaffold(
                 workspaceSheetOpen ||
                 stageState.drawerOpen ||
                 agentSoulSheetOpen ||
+                messageEditDraft != null ||
                 modelPickerOpen ||
                 shelfOpen ||
                 recapOpen ||
@@ -2109,6 +2111,12 @@ internal fun ChatPageScaffold(
                             onExitPreview = { previewMode = false },
                             jumpTarget = jumpTarget,
                             onJumpTargetConsumed = { jumpTarget = null },
+                            onEditMessage = { msg ->
+                                if (composerInputFocused) {
+                                    focusManager.clearFocus(force = false)
+                                }
+                                messageEditDraft = ChatMessageEditDraft.fromMessage(conversationIdString, msg)
+                            },
                             timelineHighlight = timelineHighlight,
                         )
                         if (voiceCallActiveOnConversation) {
@@ -2926,6 +2934,44 @@ internal fun ChatPageScaffold(
 
             if (agentSoulSheetOpen) {
                 AgentSoulSheet(onDismiss = { agentSoulSheetOpen = false })
+            }
+
+            messageEditDraft?.let { editDraft ->
+                val providerCatalog = koinInject<app.amber.ai.provider.ProviderCatalog>()
+                val attachmentStrings = remember(context) {
+                    app.amber.core.ai.vision.ImageAttachmentStrings.from(context)
+                }
+                ChatMessageEditSheet(
+                    draft = editDraft,
+                    generating = loadingJob != null,
+                    submitting = inputActions.isSubmittingMessageEdit,
+                    onSubmit = { editedText, regenerate ->
+                        inputActions.submitMessageEdit(
+                            draft = editDraft,
+                            editedText = editedText,
+                            regenerate = regenerate,
+                            validateLocalAttachments = { parts ->
+                                withContext(Dispatchers.IO) {
+                                    app.amber.core.ai.vision.ImageAttachmentValidator.firstBlockingIssueForSend(
+                                        parts = parts,
+                                        settings = setting,
+                                        providerCatalog = providerCatalog,
+                                        strings = attachmentStrings,
+                                        isCloudOrMacTarget = false,
+                                    )?.message
+                                }
+                            },
+                            resolveMessage = context::getString,
+                        )
+                    },
+                    onDismiss = {
+                        if (messageEditDraft?.messageId == editDraft.messageId &&
+                            messageEditDraft?.conversationId == editDraft.conversationId
+                        ) {
+                            messageEditDraft = null
+                        }
+                    },
+                )
             }
 
             stage.workspaceSheet(

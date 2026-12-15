@@ -1306,6 +1306,11 @@
   <string name="chat_page_queue_resume">Продолжить очередь</string>
   <string name="chat_page_queue_title">Сообщения в очереди</string>
   <string name="chat_page_queued_message_count">%1$d в очереди</string>
+  <string name="chat_message_edit_empty_error">Сообщение не может быть пустым</string>
+  <string name="chat_message_edit_failed">Не удалось сохранить изменения. Попробуйте снова.</string>
+  <string name="chat_message_edit_placeholder">Введите сообщение…</string>
+  <string name="chat_message_edit_preserved_attachments">Сохранено исходных вложений: %1$d</string>
+  <string name="chat_message_edit_title">Редактировать сообщение</string>
   <string name="chat_page_save_and_regenerate">Сохранить и создать заново</string>
   <string name="chat_page_save_only">Только сохранить</string>
   <string name="chat_page_saved_to_workspace">Сохранено в Workspace</string>

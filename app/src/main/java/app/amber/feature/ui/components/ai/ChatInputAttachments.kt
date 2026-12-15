@@ -108,7 +108,6 @@ import org.koin.compose.koinInject
 @Composable
 internal fun MediaFileInputRow(
     state: ChatInputState,
-    submissionOwner: ChatInputSubmissionOwner,
     isCloudOrMacTarget: Boolean = false,
     onRetryAttachment: (ChatInputAttachmentImport) -> Unit = {},
 ) {
@@ -123,12 +122,6 @@ internal fun MediaFileInputRow(
     }
     val displayNameByFileName = remember(managedFiles) {
         managedFiles.associate { it.relativePath.substringAfterLast('/') to it.displayName }
-    }
-
-    fun removalAction(part: UIMessagePart, remove: () -> Unit): (() -> Unit)? {
-        if (!submissionOwner.canRemoveAttachment(part)) return null
-        // The submission can start before the next recomposition disables the chip.
-        return { if (submissionOwner.canRemoveAttachment(part)) remove() }
     }
 
     fun removePart(part: UIMessagePart, url: String) {
@@ -181,7 +174,7 @@ internal fun MediaFileInputRow(
                                 displayNameByFileName = displayNameByFileName,
                                 toaster = toaster,
                                 attachmentStrings = attachmentStrings,
-                                onRemove = removalAction(part) { removeImport(import) },
+                                onRemove = { removeImport(import) },
                             )
                         }
                     }
@@ -199,7 +192,7 @@ internal fun MediaFileInputRow(
                     displayNameByFileName = displayNameByFileName,
                     toaster = toaster,
                     attachmentStrings = attachmentStrings,
-                    onRemove = removalAction(part) { removePart(part, part.attachmentUrl()) },
+                    onRemove = { removePart(part, part.attachmentUrl()) },
                 )
             }
         }

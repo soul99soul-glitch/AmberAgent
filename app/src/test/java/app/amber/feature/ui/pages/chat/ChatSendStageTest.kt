@@ -141,61 +141,57 @@ class ChatSendStageTest {
         // 1. Config issue fails -> keeps draft & focus, no stage, no keyboard hide.
         assertFalse(
             makeActions(configurationIssue = ChatConfigurationIssue.MissingModel)
-                .send(PendingUserMessageMode.FOLLOWUP, parts, null),
+                .send(PendingUserMessageMode.FOLLOWUP, parts),
         )
         assertFalse(stage.isPending)
         assertEquals("hello", input.textContent.text.toString())
 
         // 2. Rejected send -> no stage, no keyboard hide.
         sendAccepted = false
-        assertFalse(makeActions().send(PendingUserMessageMode.FOLLOWUP, parts, null))
+        assertFalse(makeActions().send(PendingUserMessageMode.FOLLOWUP, parts))
         assertFalse(stage.isPending)
         sendAccepted = true
 
-        // 3. Edit message -> must never trigger stage or hide via send stage.
-        assertTrue(makeActions().send(PendingUserMessageMode.FOLLOWUP, parts, Uuid.random()))
+        // 3. STEER mode -> must never trigger stage.
+        assertTrue(makeActions().send(PendingUserMessageMode.STEER, parts))
         assertFalse(stage.isPending)
 
-        // 4. STEER mode -> must never trigger stage.
-        assertTrue(makeActions().send(PendingUserMessageMode.STEER, parts, null))
+        // 4. Interjection while generating -> must never trigger stage.
+        assertTrue(makeActions(generating = true).send(PendingUserMessageMode.FOLLOWUP, parts))
         assertFalse(stage.isPending)
 
-        // 5. Interjection while generating -> must never trigger stage.
-        assertTrue(makeActions(generating = true).send(PendingUserMessageMode.FOLLOWUP, parts, null))
-        assertFalse(stage.isPending)
-
-        // 6. Cloud targeted followup (interjection to an active cloud task) -> must never trigger stage.
+        // 5. Cloud targeted followup (interjection to an active cloud task) -> must never trigger stage.
         followupActive = true
-        assertTrue(makeActions(cloudDialogueMode = true).send(PendingUserMessageMode.FOLLOWUP, parts, null))
+        assertTrue(makeActions(cloudDialogueMode = true).send(PendingUserMessageMode.FOLLOWUP, parts))
         assertFalse(stage.isPending)
         followupActive = false
 
-        // 7. longSend -> must never trigger stage.
-        assertTrue(makeActions().longSend(PendingUserMessageMode.FOLLOWUP, parts, null))
+        // 6. longSend -> must never trigger stage.
+        assertTrue(makeActions().longSend(PendingUserMessageMode.FOLLOWUP, parts))
         assertFalse(stage.isPending)
 
         assertEquals(0, hideCount)
 
-        // 8. Normal local send accepted -> arms stage with host="local" and hides keyboard.
-        assertTrue(makeActions().send(PendingUserMessageMode.FOLLOWUP, parts, null))
+        // 7. Normal local send accepted -> arms stage with host="local" and hides keyboard.
+        assertTrue(makeActions().send(PendingUserMessageMode.FOLLOWUP, parts))
         assertTrue(stage.isPending)
         assertEquals(SendStageIntent("local", "conv-1", 1L, submittedMessageId), stage.pendingIntent)
         assertEquals(1, hideCount)
 
-        // 9. Normal cloud send accepted -> arms stage with host="cloud" and increments sendRevision.
-        assertTrue(makeActions(cloudDialogueMode = true).send(PendingUserMessageMode.FOLLOWUP, parts, null))
+        // 8. Normal cloud send accepted -> arms stage with host="cloud" and increments sendRevision.
+        assertTrue(makeActions(cloudDialogueMode = true).send(PendingUserMessageMode.FOLLOWUP, parts))
         assertTrue(stage.isPending)
         assertEquals(SendStageIntent("cloud", "conv-1", 2L, submittedMessageId), stage.pendingIntent)
         assertEquals(2, hideCount)
 
-        // 10. Suggestion direct send (idle) -> arms stage and hides keyboard like normal send.
+        // 9. Suggestion direct send (idle) -> arms stage and hides keyboard like normal send.
         stage.reset()
         assertTrue(makeActions().sendSuggestion("帮我总结一下"))
         assertTrue(stage.isPending)
         assertEquals(SendStageIntent("local", "conv-1", 3L, submittedMessageId), stage.pendingIntent)
         assertEquals(3, hideCount)
 
-        // 11. Suggestion direct send while generating -> must not arm stage.
+        // 10. Suggestion direct send while generating -> must not arm stage.
         stage.reset()
         assertTrue(makeActions(generating = true).sendSuggestion("继续补充"))
         assertFalse(stage.isPending)
@@ -219,8 +215,8 @@ class ChatSendStageTest {
             hideKeyboard = { hidden++ }, showError = {}, editMessage = { _, _, _ -> false },
             sendMessage = { _, _, _, _, _ -> calls++; echo },
         )
-        suspend fun submit() = owner.submit("conv", validate = { true }) { parts, edit, reply ->
-            actions.send(PendingUserMessageMode.FOLLOWUP, parts, edit, reply)
+        suspend fun submit() = owner.submit("conv", validate = { true }) { parts, reply ->
+            actions.send(PendingUserMessageMode.FOLLOWUP, parts, reply)
         }
 
         val rejected = async(start = CoroutineStart.UNDISPATCHED) { submit() }

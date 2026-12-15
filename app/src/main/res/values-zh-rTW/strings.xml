@@ -1349,6 +1349,11 @@
   <string name="chat_page_queue_resume">繼續佇列</string>
   <string name="chat_page_queue_title">排隊訊息</string>
   <string name="chat_page_queued_message_count">已排隊 %1$d 則</string>
+  <string name="chat_message_edit_empty_error">訊息內容不能為空</string>
+  <string name="chat_message_edit_failed">儲存失敗，請重試</string>
+  <string name="chat_message_edit_placeholder">輸入訊息內容…</string>
+  <string name="chat_message_edit_preserved_attachments">保留原有 %1$d 個附件</string>
+  <string name="chat_message_edit_title">編輯訊息</string>
   <string name="chat_page_save_and_regenerate">儲存並重新生成</string>
   <string name="chat_page_save_only">僅儲存</string>
   <string name="chat_page_saved_to_workspace">已儲存至 Workspace</string>

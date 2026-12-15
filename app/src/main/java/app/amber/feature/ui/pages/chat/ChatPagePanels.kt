@@ -18,7 +18,6 @@ import app.amber.core.model.Conversation
 import kotlinx.coroutines.flow.StateFlow
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -27,7 +26,6 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.Button
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -309,56 +307,6 @@ internal fun ChatStageShelfBody(
                     Text(stringResource(R.string.screen_process_migrate, legacy.size))
                 }
             }
-        }
-    }
-}
-
-@Composable
-internal fun UserMessageEditConfirmBar(
-    generating: Boolean,
-    cancelEnabled: Boolean,
-    onSaveOnly: () -> Unit,
-    onSaveAndRegenerate: () -> Unit,
-    onCancelEdit: () -> Unit,
-) {
-    val workspace = workspaceColors()
-    FlowRow(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(horizontal = 12.dp, vertical = 4.dp),
-        horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.End),
-        verticalArrangement = Arrangement.Center,
-    ) {
-        Text(
-            text = stringResource(if (generating) R.string.chat_page_edit_generating else R.string.edit),
-            style = if (generating) MaterialTheme.typography.labelSmall else MaterialTheme.typography.labelMedium,
-            color = workspace.muted,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-            modifier = Modifier
-                .weight(1f, fill = true)
-                .align(Alignment.CenterVertically),
-        )
-        TextButton(
-            onClick = onCancelEdit,
-            enabled = cancelEnabled,
-            modifier = Modifier.align(Alignment.CenterVertically),
-        ) {
-            Text(stringResource(R.string.chat_page_cancel), maxLines = 1, overflow = TextOverflow.Ellipsis)
-        }
-        TextButton(
-            onClick = onSaveOnly,
-            enabled = !generating,
-            modifier = Modifier.align(Alignment.CenterVertically),
-        ) {
-            Text(stringResource(R.string.chat_page_save_only), maxLines = 1, overflow = TextOverflow.Ellipsis)
-        }
-        Button(
-            onClick = onSaveAndRegenerate,
-            enabled = !generating,
-            modifier = Modifier.align(Alignment.CenterVertically),
-        ) {
-            Text(stringResource(R.string.chat_page_save_and_regenerate), maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
     }
 }

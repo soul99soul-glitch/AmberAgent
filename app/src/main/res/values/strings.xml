@@ -1420,6 +1420,11 @@ What would you like to talk about today?</string>
   <string name="chat_page_queue_resume">Resume queue</string>
   <string name="chat_page_queue_title">Queued messages</string>
   <string name="chat_page_queued_message_count">%1$d queued</string>
+  <string name="chat_message_edit_empty_error">Message cannot be empty</string>
+  <string name="chat_message_edit_failed">Failed to save changes. Please try again.</string>
+  <string name="chat_message_edit_placeholder">Enter message…</string>
+  <string name="chat_message_edit_preserved_attachments">Keeping %1$d original attachment(s)</string>
+  <string name="chat_message_edit_title">Edit message</string>
   <string name="chat_page_save_and_regenerate">Save and regenerate</string>
   <string name="chat_page_save_only">Save only</string>
   <string name="chat_page_saved_to_workspace">Saved to Workspace</string>

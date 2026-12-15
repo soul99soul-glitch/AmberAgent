@@ -214,24 +214,21 @@ class ChatAttachmentImporterTest : DurableRuntimeTestBase() {
         val oldPart = state.attachmentImports.single().part as UIMessagePart.Document
         val oldUri = oldPart.url.toUri()
         val oldPath = "${FileFolders.UPLOAD}/${oldUri.toFile().name}"
-        val historical = filesManager.createChatTextFile("historical attachment")
-        val historicalUri = historical.url.toUri()
-        val historicalPath = "${FileFolders.UPLOAD}/${historicalUri.toFile().name}"
-        val replacement = listOf(UIMessagePart.Text("historical message"), historical)
+        val queued = filesManager.createChatTextFile("queued attachment")
+        val queuedUri = queued.url.toUri()
+        val queuedPath = "${FileFolders.UPLOAD}/${queuedUri.toFile().name}"
+        val replacement = listOf(UIMessagePart.Text("queued message"), queued)
 
-        // Same order as the timeline edit action: edit identity, then draft replacement.
-        state.editingMessage = kotlin.uuid.Uuid.random()
         val released = state.setContents(replacement)
         assertEquals(listOf(oldUri), released)
         filesManager.deleteChatFiles(released).join()
 
         assertFalse(oldUri.toFile().exists())
         assertEquals(null, database.managedFileDao().getByPath(oldPath))
-        assertTrue(historicalUri.toFile().exists())
-        assertTrue(database.managedFileDao().getByPath(historicalPath) != null)
+        assertTrue(queuedUri.toFile().exists())
+        assertTrue(database.managedFileDao().getByPath(queuedPath) != null)
         assertEquals(replacement, state.getContents())
         assertTrue(state.attachmentImports.isEmpty())
-        assertTrue(state.drainAttachmentFilesForDiscard().isEmpty())
     }
 
     @Test
@@ -240,7 +237,6 @@ class ChatAttachmentImporterTest : DurableRuntimeTestBase() {
         val part = state.attachmentImports.single().part as UIMessagePart.Document
         val uri = part.url.toUri()
         val path = "${FileFolders.UPLOAD}/${uri.toFile().name}"
-        state.editingMessage = kotlin.uuid.Uuid.random()
         val replacement = listOf(UIMessagePart.Text("same attachment, new owner"), part)
 
         val released = state.setContents(replacement)
@@ -251,20 +247,18 @@ class ChatAttachmentImporterTest : DurableRuntimeTestBase() {
         assertTrue(database.managedFileDao().getByPath(path) != null)
         assertEquals(replacement, state.getContents())
         assertTrue(state.attachmentImports.isEmpty())
-        assertTrue(state.drainAttachmentFilesForDiscard().isEmpty())
     }
 
     @Test
     fun replacingTheDraftWhileItsRealCopyRunsRejectsAndReclaimsTheLateResult() = runBlocking {
-        val historical = filesManager.createChatTextFile("saved historical bytes")
-        val historicalUri = historical.url.toUri()
-        val historicalPath = "${FileFolders.UPLOAD}/${historicalUri.toFile().name}"
-        val replacement = listOf(UIMessagePart.Text("editing saved message"), historical)
+        val queued = filesManager.createChatTextFile("saved queued bytes")
+        val queuedUri = queued.url.toUri()
+        val queuedPath = "${FileFolders.UPLOAD}/${queuedUri.toFile().name}"
+        val replacement = listOf(UIMessagePart.Text("queued message"), queued)
         val replacementUploads = uploadNames()
         pauseSourceCopy()
         val job = importDocument()
         awaitCopyStarted()
-        state.editingMessage = kotlin.uuid.Uuid.random()
         state.setContents(replacement)
         provider.resumeRead.countDown()
         job.join()
@@ -274,10 +268,10 @@ class ChatAttachmentImporterTest : DurableRuntimeTestBase() {
         assertTrue(state.attachmentImports.isEmpty())
         assertEquals(0, completedImports)
         assertTrue(source.exists())
-        assertTrue(historicalUri.toFile().exists())
+        assertTrue(queuedUri.toFile().exists())
         assertEquals(replacementUploads, uploadNames())
         val rows = database.managedFileDao().listByFolder(FileFolders.UPLOAD).first()
-        assertEquals(listOf(historicalPath), rows.map { it.relativePath })
+        assertEquals(listOf(queuedPath), rows.map { it.relativePath })
         assertTrue(errors.isEmpty())
     }
 

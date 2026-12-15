@@ -69,7 +69,6 @@ import app.amber.core.ai.vision.ImageAttachmentValidator
 import app.amber.core.context.CompactLifecycleState
 import app.amber.core.context.ConversationCompact
 import app.amber.feature.macgateway.GatewayEndpointRole
-import app.amber.core.files.FilesManager
 import app.amber.core.model.Conversation
 import app.amber.core.repository.ConversationRepository
 import app.amber.core.settings.Settings
@@ -89,7 +88,6 @@ import app.amber.feature.ui.context.LocalToaster
 import app.amber.feature.ui.hooks.ChatInputState
 import app.amber.feature.webmount.primitives.WebMountSessionOwner
 import com.dokar.sonner.ToastType
-import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.Flow
@@ -125,9 +123,6 @@ internal data class ChatComposerCloudStateSlice(
         lastError = null,
     )
 }
-
-internal fun usesRemoteAttachmentValidation(activeDialogueRole: GatewayEndpointRole?, inputState: ChatInputState) =
-    activeDialogueRole != null && !inputState.isEditing()
 
 internal fun resolveComposerPlaceholder(
     dialogueRole: GatewayEndpointRole?,
@@ -230,9 +225,7 @@ internal fun ChatPageComposerHost(
     onUpdateSettings: (Settings) -> Unit,
     onCompactContext: () -> Unit,
 ) {
-    val scope = rememberCoroutineScope()
     val context = LocalContext.current
-    val filesManager: FilesManager = koinInject()
     val macGatewayRepository: MacGatewayRepository = koinInject()
     val localAsyncTaskCoordinator: app.amber.core.service.LocalAsyncTaskCoordinator = koinInject()
     val webMountSessionOwner: WebMountSessionOwner = koinInject()
@@ -269,7 +262,7 @@ internal fun ChatPageComposerHost(
     val stage = checkNotNull(LocalPersonalAgentStage.current)
     val localComposerPlaceholder = stringResource(R.string.personal_agent_composer_placeholder)
     val activeDialogueRole = stage.dialogueRole
-    val isCloudOrMacTarget = usesRemoteAttachmentValidation(activeDialogueRole, inputState)
+    val isCloudOrMacTarget = activeDialogueRole != null
     val providerCatalog = koinInject<ProviderCatalog>()
     val attachmentStrings = remember(context) { ImageAttachmentStrings.from(context) }
     val toaster = LocalToaster.current
@@ -281,11 +274,6 @@ internal fun ChatPageComposerHost(
         }
         if (issue != null) toaster.show(issue.message, type = ToastType.Error)
         return issue == null
-    }
-    fun confirmEdit(regenerate: Boolean) {
-        scope.launch(start = CoroutineStart.UNDISPATCHED) {
-            inputActions.confirmEdit(regenerate, ::validateAttachments)
-        }
     }
     val recordAudioPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission(),
@@ -352,7 +340,7 @@ internal fun ChatPageComposerHost(
     val defaultReplySuggestion = stringResource(R.string.amber_redesign_suggestion_reply)
     val defaultConceptSuggestion = stringResource(R.string.amber_redesign_suggestion_concept)
     val visibleConfigurationIssue = configurationIssue?.takeIf {
-        !loading && (inputState.isEditing() || !inputActions.canSendWithoutChatModel())
+        !loading && !inputActions.canSendWithoutChatModel()
     }
     val visibleSandboxActivity = sandboxActivity?.takeUnless {
         isVoiceCallActive ||
@@ -362,7 +350,7 @@ internal fun ChatPageComposerHost(
     val suggestionsEligible = visibleConfigurationIssue == null &&
         visibleSandboxActivity == null &&
         !loading && !suggestionsPaused && !modelPickerOpen &&
-        !inputHasContent && !inputState.isEditing()
+        !inputHasContent
 
     Column(
         Modifier
@@ -378,24 +366,6 @@ internal fun ChatPageComposerHost(
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(horizontal = 12.dp, vertical = 4.dp),
-            )
-        }
-        // P8-01: 编辑确认栏 ——「仅保存」与「保存并重新生成」（默认主按钮）。
-        // 生成中两个动作禁用并提示，保存不打断当前生成。
-        if (inputState.isEditing()) {
-            UserMessageEditConfirmBar(
-                generating = loading,
-                cancelEnabled = !inputSubmissionOwner.isSubmittingEdit,
-                onSaveOnly = { confirmEdit(regenerate = false) },
-                onSaveAndRegenerate = { confirmEdit(regenerate = true) },
-                onCancelEdit = {
-                    if (inputSubmissionOwner.isSubmittingEdit) return@UserMessageEditConfirmBar
-                    val discardedFiles = inputState.drainAttachmentFilesForDiscard()
-                    inputState.clearInput()
-                    if (discardedFiles.isNotEmpty()) {
-                        scope.launch { filesManager.deleteChatFiles(discardedFiles) }
-                    }
-                },
             )
         }
         ChatComposerSuggestionSlot(

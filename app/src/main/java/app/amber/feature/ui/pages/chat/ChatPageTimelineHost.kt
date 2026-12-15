@@ -259,6 +259,7 @@ internal fun ChatPageTimelineHost(
     onExitPreview: () -> Unit,
     jumpTarget: TimelineJumpTarget?,
     onJumpTargetConsumed: () -> Unit,
+    onEditMessage: (UIMessage) -> Unit,
     timelineHighlight: TimelineHighlightState,
 ) {
     val scope = rememberCoroutineScope()
@@ -404,12 +405,9 @@ internal fun ChatPageTimelineHost(
                         }
                     }
                 }
-                val onEditStable: (UIMessage) -> Unit = remember(inputState, vm) {
-                    { msg ->
-                        inputState.replyDraft = null
-                        inputState.editingMessage = msg.id
-                        vm.replaceInputContents(msg.parts)
-                    }
+                val latestOnEditMessage by rememberUpdatedState(onEditMessage)
+                val onEditStable: (UIMessage) -> Unit = remember {
+                    { msg -> latestOnEditMessage(msg) }
                 }
                 val onQuoteStable: (String) -> Unit = remember(inputState) {
                     { quote ->

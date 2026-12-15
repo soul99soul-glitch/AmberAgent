@@ -1306,6 +1306,11 @@
   <string name="chat_page_queue_resume">대기열 계속</string>
   <string name="chat_page_queue_title">대기 중인 메시지</string>
   <string name="chat_page_queued_message_count">%1$d개 대기 중</string>
+  <string name="chat_message_edit_empty_error">메시지 내용을 입력하세요</string>
+  <string name="chat_message_edit_failed">저장에 실패했습니다. 다시 시도해 주세요.</string>
+  <string name="chat_message_edit_placeholder">메시지 입력…</string>
+  <string name="chat_message_edit_preserved_attachments">기존 첨부파일 %1$d개 유지</string>
+  <string name="chat_message_edit_title">메시지 편집</string>
   <string name="chat_page_save_and_regenerate">저장 후 다시 생성</string>
   <string name="chat_page_save_only">저장만</string>
   <string name="chat_page_saved_to_workspace">Workspace에 저장됨</string>

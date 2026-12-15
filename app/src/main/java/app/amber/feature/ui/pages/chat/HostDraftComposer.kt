@@ -18,11 +18,11 @@ internal class HostDraftComposer(
     suspend fun refresh() {
         val requestRevision = ++revision
         val before = input.getContents()
-        if (input.isEditing() || input.hasUnresolvedAttachmentImports()) return
+        if (input.hasUnresolvedAttachmentImports()) return
         if (!input.isEmpty() && before != restoredParts) return
         val draft = store.load(conversationId) ?: return
         // A send / a newer refresh / hand typing during Room's suspended read owns the composer.
-        if (revision != requestRevision || input.getContents() != before || input.isEditing() ||
+        if (revision != requestRevision || input.getContents() != before ||
             input.hasUnresolvedAttachmentImports() || draft.draftId == consumedId || draft.draftId == restoredId
         ) return
         input.setContents(draft.toParts())

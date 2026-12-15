@@ -9,20 +9,19 @@ import app.amber.ai.ui.UIMessagePart
 import app.amber.ai.ui.isEmptyInputMessage
 import app.amber.core.service.PendingUserMessageMode
 import app.amber.feature.ui.components.ai.ChatInputSubmissionOwner
-import app.amber.feature.ui.hooks.ChatInputAttachmentImportStatus
 import app.amber.feature.ui.hooks.ChatInputState
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlin.uuid.Uuid
 
 /** Pure admission rule for whether a submitted message may arm a send stage. */
 internal fun shouldTriggerSendStage(
-    editingMessage: Uuid?,
     queueMode: PendingUserMessageMode,
     generating: Boolean,
     followupTargetActive: Boolean,
-): Boolean = editingMessage == null &&
-    queueMode != PendingUserMessageMode.STEER &&
+): Boolean = queueMode != PendingUserMessageMode.STEER &&
     !generating &&
     !followupTargetActive
 
@@ -44,6 +43,8 @@ internal class ChatPageInputActions(
     private var editMessage: suspend (parts: List<UIMessagePart>, messageId: Uuid, regenerate: Boolean) -> Boolean,
 ) {
     private var cloudDialogueModeState by mutableStateOf(cloudDialogueMode)
+    var isSubmittingMessageEdit by mutableStateOf(false)
+        private set
 
     fun update(
         configurationIssue: ChatConfigurationIssue?,
@@ -75,40 +76,71 @@ internal class ChatPageInputActions(
 
     fun canSendWithoutChatModel(): Boolean = cloudDialogueModeState
 
-    suspend fun confirmEdit(regenerate: Boolean, validate: suspend (List<UIMessagePart>) -> Boolean) {
-        val unresolved = input.attachmentImports.firstOrNull {
-            it.status != ChatInputAttachmentImportStatus.READY
+    /**
+     * Single-flight edit submission owned by [ChatMessageEditSheet].
+     * Always enforces local conversation ownership, generation guard, and (when regenerating)
+     * local chat model & local media capability checks regardless of active Cloud/Mac routing.
+     */
+    suspend fun submitMessageEdit(
+        draft: ChatMessageEditDraft,
+        editedText: String,
+        regenerate: Boolean,
+        validateLocalAttachments: suspend (List<UIMessagePart>) -> String?,
+        resolveMessage: (Int) -> String,
+    ): ChatMessageEditSubmitResult {
+        if (isSubmittingMessageEdit) return ChatMessageEditSubmitResult.Busy
+        if (draft.conversationId != conversationId) {
+            return ChatMessageEditSubmitResult.Rejected(resolveMessage(R.string.error_title_operation))
         }
-        if (unresolved != null) {
-            showError(if (unresolved.status == ChatInputAttachmentImportStatus.FAILED) {
-                R.string.parity_attachment_import_failed_short
-            } else {
-                R.string.parity_attachment_importing
-            })
-            return
+        if (generating) {
+            return ChatMessageEditSubmitResult.Rejected(resolveMessage(R.string.chat_page_edit_generating))
         }
-        val parts = input.getContents()
-        if (parts.isEmptyInputMessage()) return
+        val parts = draft.buildEditedParts(editedText)
+        if (parts.isEmptyInputMessage()) {
+            return ChatMessageEditSubmitResult.Rejected(resolveMessage(R.string.chat_message_edit_empty_error))
+        }
         val issue = configurationIssue
         if (regenerate && issue != null) {
-            showError(issue.messageRes)
-            return
+            return ChatMessageEditSubmitResult.Rejected(resolveMessage(issue.messageRes))
         }
-        submission.confirmEdit(conversationId, regenerate, validate, editMessage)
+        isSubmittingMessageEdit = true
+        return try {
+            if (regenerate) {
+                val mediaIssue = validateLocalAttachments(parts)
+                if (mediaIssue != null) {
+                    return ChatMessageEditSubmitResult.Rejected(mediaIssue)
+                }
+            }
+            currentCoroutineContext().ensureActive()
+            if (draft.conversationId != conversationId) {
+                return ChatMessageEditSubmitResult.Rejected(resolveMessage(R.string.error_title_operation))
+            }
+            if (generating) {
+                return ChatMessageEditSubmitResult.Rejected(resolveMessage(R.string.chat_page_edit_generating))
+            }
+            val accepted = editMessage(parts, draft.messageId, regenerate)
+            if (accepted) {
+                ChatMessageEditSubmitResult.Saved
+            } else {
+                val reasonRes = if (generating) {
+                    R.string.chat_page_edit_generating
+                } else {
+                    R.string.chat_message_edit_failed
+                }
+                ChatMessageEditSubmitResult.Rejected(resolveMessage(reasonRes))
+            }
+        } finally {
+            isSubmittingMessageEdit = false
+        }
     }
 
     suspend fun send(
         queueMode: PendingUserMessageMode,
         parts: List<UIMessagePart>,
-        editingMessage: Uuid?,
         replyDraft: ChatReplyDraft? = null,
     ): Boolean {
-        if (!checkConfiguration(editingMessage)) return false
-        if (editingMessage != null) {
-            return editMessage(parts, editingMessage, true)
-        }
+        if (!checkConfiguration()) return false
         val armStage = shouldTriggerSendStage(
-            editingMessage = null,
             queueMode = queueMode,
             generating = generating,
             followupTargetActive = isFollowupTargetActive(),
@@ -142,15 +174,10 @@ internal class ChatPageInputActions(
     suspend fun longSend(
         queueMode: PendingUserMessageMode,
         parts: List<UIMessagePart>,
-        editingMessage: Uuid?,
         replyDraft: ChatReplyDraft? = null,
     ): Boolean {
-        if (!checkConfiguration(editingMessage)) return false
-        return if (editingMessage != null) {
-            editMessage(parts, editingMessage, true)
-        } else {
-            sendMessage(parts, generating && queueMode == PendingUserMessageMode.STEER, queueMode, Uuid.random(), replyDraft)?.await() == true
-        }
+        if (!checkConfiguration()) return false
+        return sendMessage(parts, generating && queueMode == PendingUserMessageMode.STEER, queueMode, Uuid.random(), replyDraft)?.await() == true
     }
 
     @OptIn(ExperimentalCoroutinesApi::class)
@@ -158,9 +185,8 @@ internal class ChatPageInputActions(
         val text = suggestion.trim()
         if (text.isEmpty()) return false
         val parts = listOf(UIMessagePart.Text(text))
-        if (!checkConfiguration(null)) return false
+        if (!checkConfiguration()) return false
         val armStage = shouldTriggerSendStage(
-            editingMessage = null,
             queueMode = PendingUserMessageMode.FOLLOWUP,
             generating = generating,
             followupTargetActive = isFollowupTargetActive(),
@@ -205,7 +231,7 @@ internal class ChatPageInputActions(
         val text = instruction.trim()
         if (text.isEmpty()) return false
         val parts = listOf(UIMessagePart.Text(text))
-        if (!checkConfiguration(null)) return false
+        if (!checkConfiguration()) return false
         return submission.sendWidgetAction(parts) { actionParts ->
             sendMessage(actionParts, true, PendingUserMessageMode.FOLLOWUP, Uuid.random(), null) != null
         }
@@ -223,16 +249,15 @@ internal class ChatPageInputActions(
             )
         }
         val parts = listOf(UIMessagePart.Text(text = text, metadata = metadata))
-        if (!checkConfiguration(null)) return false
+        if (!checkConfiguration()) return false
         return submission.sendWidgetAction(parts) { actionParts ->
             sendMessage(actionParts, true, PendingUserMessageMode.FOLLOWUP, Uuid.random(), null) != null
         }
     }
 
-    private fun checkConfiguration(editingMessage: Uuid?): Boolean {
-        val canRouteWithoutChatModel = editingMessage == null && canSendWithoutChatModel()
+    private fun checkConfiguration(): Boolean {
         val issue = configurationIssue
-        if (issue != null && !canRouteWithoutChatModel) {
+        if (issue != null && !canSendWithoutChatModel()) {
             showError(issue.messageRes)
             return false
         }

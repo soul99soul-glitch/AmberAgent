@@ -12,7 +12,6 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
-import kotlin.uuid.Uuid
 
 /**
  * Regression for issue #1: 附件-only 草稿曾被 [ChatInputState.isEmpty] 误判为空，
@@ -46,33 +45,6 @@ class ChatInputStateTest {
         state.addImages(listOf(Uri.parse("file:///tmp/a.png")))
         state.clearInput()
         assertTrue(state.isEmpty())
-    }
-
-    @Test
-    fun editingAttachmentOnlyMessage_keepsNewlyTypedTextAndOriginalAttachment() {
-        val state = ChatInputState()
-        val image = UIMessagePart.Image("file:///tmp/original.png")
-        state.editingMessage = Uuid.random()
-        state.setContents(listOf(image))
-
-        state.setMessageText("Please explain this image")
-
-        val parts = state.getContents()
-        assertEquals(listOf(UIMessagePart.Text("Please explain this image")), parts.filterIsInstance<UIMessagePart.Text>())
-        assertEquals(listOf(image), parts.filterIsInstance<UIMessagePart.Image>())
-    }
-
-    @Test
-    fun editingMessageWithSeveralTextParts_updatesTheLastTextAndPreservesReadingOrder() {
-        val state = ChatInputState()
-        val firstText = UIMessagePart.Text("earlier text")
-        val image = UIMessagePart.Image("file:///tmp/original.png")
-        state.editingMessage = Uuid.random()
-        state.setContents(listOf(firstText, image, UIMessagePart.Text("last text")))
-
-        state.setMessageText("edited last text")
-
-        assertEquals(listOf(firstText, image, UIMessagePart.Text("edited last text")), state.getContents())
     }
 
     @Test
@@ -174,21 +146,6 @@ class ChatInputStateTest {
     }
 
     @Test
-    fun drainAttachmentFilesForDiscard_keepsOriginalEditAttachment() {
-        val state = ChatInputState()
-        val original = UIMessagePart.Document("file:///tmp/original.pdf", "original.pdf", "application/pdf")
-        val added = UIMessagePart.Document("file:///tmp/added.pdf", "added.pdf", "application/pdf")
-        state.editingMessage = Uuid.random()
-        state.setContents(listOf(UIMessagePart.Text("draft"), original))
-        state.messageContent = state.messageContent + added
-
-        val files = state.drainAttachmentFilesForDiscard()
-
-        assertEquals(listOf(Uri.parse(added.url)), files)
-        assertEquals(listOf(original), state.messageContent)
-    }
-
-    @Test
     fun drainAttachmentFilesForDiscard_removesReadyImportedCopy() {
         val state = ChatInputState()
         state.bindToConversation("conversation-a")
@@ -219,11 +176,10 @@ class ChatInputStateTest {
         val previous = UIMessagePart.Document("file:///tmp/previous.pdf", "previous.pdf")
         assertTrue(state.completeAttachmentImport("conversation-a", import.id, previous, 12L))
 
-        state.editingMessage = Uuid.random()
-        state.setContents(listOf(UIMessagePart.Text("historical message")))
+        state.setContents(listOf(UIMessagePart.Text("queued draft")))
 
         assertTrue("Only attachments in the replacement draft may retain visible import chips", state.attachmentImports.isEmpty())
-        assertEquals(listOf(UIMessagePart.Text("historical message")), state.getContents())
+        assertEquals(listOf(UIMessagePart.Text("queued draft")), state.getContents())
     }
 
     @Test
@@ -234,14 +190,13 @@ class ChatInputStateTest {
             "application/pdf", ChatInputAttachmentKind.DOCUMENT,
         )!!
 
-        state.editingMessage = Uuid.random()
-        state.setContents(listOf(UIMessagePart.Text("historical message")))
+        state.setContents(listOf(UIMessagePart.Text("queued draft")))
 
         assertFalse(state.completeAttachmentImport(
             "conversation-a", import.id,
             UIMessagePart.Document("file:///tmp/late.pdf", "late.pdf"), 12L,
         ))
-        assertEquals(listOf(UIMessagePart.Text("historical message")), state.getContents())
+        assertEquals(listOf(UIMessagePart.Text("queued draft")), state.getContents())
     }
 
     @Test
