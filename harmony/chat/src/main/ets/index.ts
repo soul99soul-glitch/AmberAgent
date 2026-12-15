@@ -2294,3 +2294,73 @@ export type {
   GenUiFenceTag, GenUiFenceMarker, StreamingFrontendArtifact,
   GenUiOpeningFence, ActiveGenUiFence, ScannedTopLevelFence,
 } from './chat/genui_fence.ts';
+
+// ===== GenUI 2.0 Wave 2: Native contract, validator, reducer, planner & turn arbiter =====
+export {
+  GENUI_PROTOCOL_VERSION, GENUI_MODE_NATIVE, GENUI_MODE_LIVE, GENUI_ROOT_NODE_ID,
+  GENUI_SURFACE_METADATA_KEY, GENUI_EVENT_METADATA_KEY,
+  RENDER_NATIVE_UI_TOOL_NAME, RENDER_LIVE_WIDGET_TOOL_NAME,
+  GENUI_MAX_NODES, GENUI_MAX_DEPTH, GENUI_MAX_NATIVE_BYTES, GENUI_MAX_LIVE_BYTES,
+  GENUI_DEFAULT_MAX_LIVE_CHARS, GENUI_MAX_LINE_BYTES, GENUI_MAX_PATCH_OPS,
+  GENUI_MAX_FORMULA_DEPTH, GENUI_MAX_FORMULA_OPS, GENUI_MAX_ID_LENGTH,
+  GENUI_FORMULA_ERROR_DISPLAY_TEXT, GENUI_FORBIDDEN_KEYS,
+  GENUI_ALLOWED_FORMULA_FUNCTIONS, GENUI_ALLOWED_ACTIONS,
+  GENUI_ALLOWED_CHART_KINDS, GENUI_ALLOWED_LIVE_RUNTIMES,
+  GENUI_PRIMITIVES, RENDER_NATIVE_UI_TOP_LEVEL_KEYS, RENDER_LIVE_WIDGET_TOP_LEVEL_KEYS,
+  isValidGenUiIdentifier, isGenUiRenderToolName, genUiPrimitiveFromWireName,
+  supportedGenUiRenderKeys, renderNativeUiInputSchema, renderNativeUiToolSchemaJson,
+  renderLiveWidgetInputSchema, renderLiveWidgetToolSchemaJson,
+  createRenderNativeUiToolDeclaration, createRenderLiveWidgetToolDeclaration,
+  buildGenUiPromptGuidance, serializeGenUiSurfaceSnapshot,
+  parseGenUiSurfaceSnapshotObject, parseGenUiSurfaceSnapshot,
+  serializeGenUiEventReceipt, parseGenUiEventReceiptObject, parseGenUiEventReceipt,
+  readGenUiSurfaceRawFromMetadata, readGenUiEventFromMetadata,
+  mergeGenUiSurfaceMetadata, removeGenUiSurfaceMetadata,
+  validateGenUiFormula, hasGenUiFormulaCycle, getGenUiFormulaDataDependencies,
+  evaluateGenUiFormulas, collectVisibleGenUiBindings, buildGenUiEventSubmission,
+} from './chat/genui_contract.ts';
+export type {
+  GenUiBindDirection, GenUiPrimitiveCategory, GenUiPrimitiveWireName, GenUiPrimitiveSpec,
+  GenUiPromptGuidanceOptions, GenUiSurfaceSnapshot, GenUiEventReceipt,
+  GenUiValidationDiagnostics, GenUiEvaluationResult, GenUiSubmissionPayload,
+} from './chat/genui_contract.ts';
+
+export {
+  GENUI_MAX_JSON_NESTING, checkGenUiJsonSafety, validateAndAutoFixGenUi,
+} from './chat/genui_validator.ts';
+export type { GenUiValidationOutcome } from './chat/genui_validator.ts';
+
+export {
+  GenUiStreamReducer, fromRenderNativeToolInput, fromRenderLiveToolInput,
+  validatePersistedGenUiSurface, splitTopLevelGenUiFences,
+} from './chat/genui_reducer.ts';
+export type {
+  GenUiSurfaceLifecycle, GenUiReducerState, GenUiStreamReducerOptions, GenUiSplitTextSegment,
+} from './chat/genui_reducer.ts';
+
+export {
+  GENUI_FULL_HTML_RENDERER, GENUI_LOCAL_RUNTIME_BASE,
+  GENUI_LOCAL_MOTION_URL, GENUI_LOCAL_LUCIDE_URL, GENUI_LOCAL_THREE_URL,
+  NO_WIDGET_REQUIREMENT, makeGenerativeUiSetting,
+  stripVisualRouteTagsForDisplay, isGenUiToolMediatedRequest,
+  classifyGenUiVisualRoute, isGenUiCasualOrSimpleFact,
+  shouldOfferAutonomousNativeUi, shouldOfferAutonomousLiveWidget,
+  genUiWidgetRequirement, buildGenUiPlannerPrompt,
+} from './chat/genui_planner.ts';
+export type {
+  GenerativeUiSetting, VisualRoute, GenerativeUiWidgetRequirement, GenUiPlannerPromptOptions,
+} from './chat/genui_planner.ts';
+
+export {
+  GENUI_ALREADY_HANDLED_TOOL_OUTPUT_JSON, GENUI_ALREADY_HANDLED_REASON,
+  genUiSourcePriority, GenUiTurnArbiter, isDirectBindableTool,
+  projectHarmonySearchOutput, bindDirectGenUiToolResult,
+  formatGenUiToolFailureReason, executeRenderNativeUiToolCall,
+  executeRenderLiveWidgetToolCall, attachDirectBoundSurfaceIfEligible,
+  toolOutputSurfaceJson, finalizeAssistantGenUiFences, findMatchingGenUiReceipts,
+} from './chat/genui_turn.ts';
+export type {
+  GenUiTurnOwnerKey, GenUiSurfaceSourceKind, GenUiTurnLockPhase,
+  GenUiTurnCheckpoint, GenUiArbitrationDecision, GenUiToolExecutionResult,
+} from './chat/genui_turn.ts';
+export type { GenUiToolLoopConfig } from './chat/tool_loop.ts';

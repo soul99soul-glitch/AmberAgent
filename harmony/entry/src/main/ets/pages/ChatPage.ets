@@ -34,6 +34,7 @@ import type {
   InteractiveTurnRunResult, ChatTimelineRow, SmartUiDocument, SmartUiDraftSource, SmartUiScalar,
   SmartUiStateValue, ChatEpisodeLedger, ChatEpisodeRecord, MessageReplyTo, ComposerReplyDraft, SpecialistBot,
   VoiceCallCardModel, VoiceCallRecapResult, VoiceHostAvailability, ReturnResultDeliveryStatus,
+  GenUiEventReceipt, GenUiSubmissionPayload, JsonObject,
 } from '@amber/chat-domain';
 import {
   currentMessages, makeConversation, newId, seedConversationWithPresets, nodeCurrentMessage,
@@ -51,6 +52,7 @@ import {
   appendSmartUiDraft, appendSmartUiContinuation, isExplicitSmartUiContinuation,
   buildCloudSuggestionContext, runContextAwareSuggestions,
   buildComposerReplyDraft, findLoadedMessageIndexByReplyTo,
+  GENUI_EVENT_METADATA_KEY, findMatchingGenUiReceipts,
 } from '@amber/chat-domain';
 import type { MiniAppSetting } from '@amber/chat-domain';
 import type { ConversationRecap, ConversationRecapNode, RecapState } from '@amber/chat-domain';
@@ -3574,6 +3576,41 @@ struct ChatPage {
     promptAction.showToast({ message: '已填入输入框，确认后发送', duration: 1800 });
   }
 
+  private findGenUiReceiptFor(sourceMessageId: string, surfaceId: string, revision: number): GenUiEventReceipt | null {
+    const conv: Conversation | null = this.presentation.conversation;
+    if (conv === null) return null;
+    const matched: GenUiEventReceipt[] = findMatchingGenUiReceipts(
+      currentMessages(conv), sourceMessageId, surfaceId, revision,
+    );
+    return matched.length > 0 ? matched[matched.length - 1] : null;
+  }
+
+  private async handleSubmitGenUiEvent(payload: GenUiSubmissionPayload): Promise<boolean> {
+    const conv: Conversation | null = this.presentation.conversation;
+    if (conv === null) return false;
+    const convId: string = conv.id;
+    const branchMessages: UIMessage[] = currentMessages(conv);
+    // Re-validate source message still lives on the current branch before writing.
+    const onBranch: boolean = payload.receipt.sourceMessageId.length === 0 ||
+      branchMessages.some((m: UIMessage): boolean => m.id === payload.receipt.sourceMessageId);
+    if (!onBranch) return false;
+    const meta: JsonObject = {};
+    meta[GENUI_EVENT_METADATA_KEY] = payload.receiptJson;
+    const parts: UIMessagePart[] = [{ type: 'text', text: payload.summaryText, metadata: meta }];
+    const service = getConversationRunService();
+    try {
+      const snap = service.snapshot(convId);
+      if (snap !== null && snap.active) {
+        await service.enqueue(convId, parts, true, 'FOLLOWUP');
+      } else {
+        service.send(convId, parts);
+      }
+      return true;
+    } catch (_err) {
+      return false;
+    }
+  }
+
   private specialistBotsSnapshot(): SpecialistBot[] {
     if (this.specialistBotsEpoch < 0) return [];
     return getSpecialistBotStore().list();
@@ -3966,6 +4003,10 @@ struct ChatPage {
                 onDraft: (text: string): void => { this.composer.setInputText(text); },
                 onModifyImage: (url: string): void => { this.composer.modifyGeneratedImage(url); },
                 onSmartUiDraft: (nodeId: string, key: string): void => { this.onSmartUiDraft(nodeId, key); },
+                onSubmitGenUiEvent: (payload: GenUiSubmissionPayload): Promise<boolean> =>
+                  this.handleSubmitGenUiEvent(payload),
+                genUiReceiptFor: (sourceMessageId: string, surfaceId: string, revision: number): GenUiEventReceipt | null =>
+                  this.findGenUiReceiptFor(sourceMessageId, surfaceId, revision),
                 onShowCompact: (messageId: string): void => { this.modelContext.showCompactSummary(messageId); },
                 onSendSuggestion: (text: string): void => { this.composer.sendSuggestion(text); },
                 onNavigate: (kind: string, id: string): void => { router.pushUrl({ url: kind === 'miniApp' ? 'pages/MiniAppRunnerPage' : 'pages/MiniAppListPage', params: { appId: id } }); },

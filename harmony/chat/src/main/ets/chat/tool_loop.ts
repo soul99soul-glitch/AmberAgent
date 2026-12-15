@@ -57,6 +57,20 @@ import { captureSecretToolInput, clearSecretToolInput, clearSecretToolPart } fro
 
 import { recoverInterruptedSideEffectTools, withSideEffectStarted } from './tool_safety_net.ts';
 import { tryBuildDeterministicScreenShortCircuit } from './screen_fast_path.ts';
+import {
+  RENDER_LIVE_WIDGET_TOOL_NAME,
+  RENDER_NATIVE_UI_TOOL_NAME,
+  isGenUiRenderToolName,
+} from './genui_contract.ts';
+import type { GenerativeUiSetting } from './genui_planner.ts';
+import {
+  GenUiTurnArbiter,
+  attachDirectBoundSurfaceIfEligible,
+  executeRenderLiveWidgetToolCall,
+  executeRenderNativeUiToolCall,
+  finalizeAssistantGenUiFences,
+} from './genui_turn.ts';
+import type { GenUiTurnOwnerKey } from './genui_turn.ts';
 
 // ===== 环路守护(Android DefaultRunKernel duplicate_tool_call 对齐) =====
 // 签名 = toolName+args JSON;出现次数:1 执行,2 跳过(structured reminder,
@@ -251,6 +265,18 @@ export interface ToolLoopOptions {
   // D-077a:tool system prompt 块(buildSystemPromptParts:739-741)所需模型;
   //   未提供 → 不产出 tool prompt 块(等价 Android tools 空列表)
   toolPromptModel?: ChatModel;
+  // GenUI 2.0 single-turn arbitration, direct-binding & fence finalization
+  genUiTurn?: GenUiToolLoopConfig;
+}
+
+export interface GenUiToolLoopConfig {
+  setting: GenerativeUiSetting;
+  platform: string;
+  owner: GenUiTurnOwnerKey;
+  arbiter?: GenUiTurnArbiter;
+  allowsNativeFence?: boolean;
+  allowLiveTool?: boolean;
+  allowLiveFence?: boolean;
 }
 
 const appendNode = (conv: Conversation, msg: UIMessage): Conversation => ({
@@ -395,6 +421,13 @@ const runToolLoopCore = async (
   const toolExposure: ToolExposureState = createToolExposureState(loop.tools);
   let currentTools: AgentTool[] = loop.tools;
   let preemptCount: number = 0;
+  const genUiCfg: GenUiToolLoopConfig | undefined = loop.genUiTurn;
+  const genUiArbiter: GenUiTurnArbiter | null = genUiCfg !== undefined
+    ? (genUiCfg.arbiter ?? new GenUiTurnArbiter(genUiCfg.owner))
+    : null;
+  const genUiBaselineIds: Set<string> = new Set<string>(
+    currentMessages(conv).map((m: UIMessage): string => m.id),
+  );
 
   for (let stepIndex = 0; stepIndex < maxSteps; stepIndex++) {
     if (deps.abortSignal !== undefined && deps.abortSignal.aborted) break;
@@ -813,18 +846,120 @@ const runToolLoopCore = async (
       ? await speculativeRunner.reusableResults(toolsToProcess)
       : new Map<string, UIMessagePartTool>();
     if (deps.abortSignal !== undefined && deps.abortSignal.aborted) break;
-    executedPairs = await dispatcher.executeBatchPairs(
-      toolsToProcess, stepDefsMap,
-      autoApproveTools, autoApproveHighRiskTools, autoApprovedToolNames,
-      invocationContext, prefetchedTools, toolRetry, deps.abortSignal,
-      async (original: UIMessagePartTool, checked: UIMessagePartTool): Promise<void> => {
-        const started: UIMessagePartTool = withSideEffectStarted(checked);
-        startedTools.set(original, started);
-        conv = rewriteLastMessageTools(conv, [{ input: original, result: started }]);
-        await deps.store.save(conv);
-        emitSnapshot(conv, deps, ctx);
-      },
-      loop.hasPendingSteer);
+    const activeLastMsg: UIMessage | undefined = conv.messageNodes.length > 0
+      ? nodeCurrentMessage(conv.messageNodes[conv.messageNodes.length - 1])
+      : undefined;
+    const sourceMessageId: string = activeLastMsg?.id ?? '';
+    const latestUserPrompt: string = ((): string => {
+      const msgs: UIMessage[] = currentMessages(conv);
+      for (let i: number = msgs.length - 1; i >= 0; i--) {
+        if (msgs[i].role === 'user') {
+          return msgs[i].parts
+            .filter((p: UIMessagePart): boolean => p.type === 'text')
+            .map((p: UIMessagePart): string => (p as { text: string }).text)
+            .join('\n')
+            .trim();
+        }
+      }
+      return '';
+    })();
+
+    if (genUiCfg !== undefined && genUiArbiter !== null) {
+      const businessTools: UIMessagePartTool[] = [];
+      const renderTools: UIMessagePartTool[] = [];
+      for (const tool of toolsToProcess) {
+        if (isGenUiRenderToolName(tool.toolName)) renderTools.push(tool);
+        else businessTools.push(tool);
+      }
+      genUiArbiter.beginToolBatch(businessTools.length);
+      const resultByInput: Map<UIMessagePartTool, ToolBatchResultPair> =
+        new Map<UIMessagePartTool, ToolBatchResultPair>();
+
+      if (businessTools.length > 0) {
+        const businessPairs: ToolBatchResultPair[] = await dispatcher.executeBatchPairs(
+          businessTools, stepDefsMap,
+          autoApproveTools, autoApproveHighRiskTools, autoApprovedToolNames,
+          invocationContext, prefetchedTools, toolRetry, deps.abortSignal,
+          async (original: UIMessagePartTool, checked: UIMessagePartTool): Promise<void> => {
+            const started: UIMessagePartTool = withSideEffectStarted(checked);
+            startedTools.set(original, started);
+            conv = rewriteLastMessageTools(conv, [{ input: original, result: started }]);
+            await deps.store.save(conv);
+            emitSnapshot(conv, deps, ctx);
+          },
+          loop.hasPendingSteer);
+        for (const pair of businessPairs) {
+          let settledResult: UIMessagePartTool = pair.result;
+          if (isToolExecuted(settledResult)) {
+            const firstText: UIMessagePart | undefined = settledResult.output.find(
+              (p: UIMessagePart): boolean => p.type === 'text',
+            );
+            const rawJson: string = firstText !== undefined && firstText.type === 'text' ? firstText.text : '';
+            if (rawJson.length > 0) {
+              const attached: UIMessagePart[] = attachDirectBoundSurfaceIfEligible(
+                settledResult.toolName,
+                genUiCfg.platform,
+                rawJson,
+                latestUserPrompt,
+                settledResult.output,
+                settledResult.toolCallId,
+                sourceMessageId,
+                genUiCfg.setting,
+                genUiArbiter,
+              );
+              if (attached !== settledResult.output) {
+                settledResult = { ...settledResult, output: attached };
+              }
+            }
+          }
+          genUiArbiter.markBusinessToolSettled();
+          resultByInput.set(pair.input, { input: pair.input, result: settledResult });
+        }
+      }
+
+      for (const renderTool of renderTools) {
+        const execOutcome = renderTool.toolName === RENDER_LIVE_WIDGET_TOOL_NAME
+          ? executeRenderLiveWidgetToolCall(
+            renderTool.input,
+            renderTool.toolCallId,
+            sourceMessageId,
+            genUiCfg.setting,
+            genUiArbiter,
+            genUiCfg.allowLiveTool ?? false,
+          )
+          : executeRenderNativeUiToolCall(
+            renderTool.input,
+            renderTool.toolCallId,
+            sourceMessageId,
+            genUiCfg.setting,
+            genUiArbiter,
+          );
+        const resultTool: UIMessagePartTool = {
+          ...renderTool,
+          output: execOutcome.outputParts,
+        };
+        resultByInput.set(renderTool, { input: renderTool, result: resultTool });
+      }
+
+      executedPairs = [];
+      for (const tool of toolsToProcess) {
+        const pair: ToolBatchResultPair | undefined = resultByInput.get(tool);
+        if (pair !== undefined) executedPairs.push(pair);
+      }
+    } else {
+      executedPairs = await dispatcher.executeBatchPairs(
+        toolsToProcess, stepDefsMap,
+        autoApproveTools, autoApproveHighRiskTools, autoApprovedToolNames,
+        invocationContext, prefetchedTools, toolRetry, deps.abortSignal,
+        async (original: UIMessagePartTool, checked: UIMessagePartTool): Promise<void> => {
+          const started: UIMessagePartTool = withSideEffectStarted(checked);
+          startedTools.set(original, started);
+          conv = rewriteLastMessageTools(conv, [{ input: original, result: started }]);
+          await deps.store.save(conv);
+          emitSnapshot(conv, deps, ctx);
+        },
+        loop.hasPendingSteer);
+    }
     }
     if (executedPairs.length === 0) {
       // 全部 pending 无结果(:360-363)
@@ -884,6 +1019,36 @@ const runToolLoopCore = async (
         }
       }
     }
+  }
+  if (genUiCfg !== undefined && genUiArbiter !== null) {
+    const succeeded: boolean = deps.abortSignal?.aborted !== true;
+    const allowsFence: boolean = genUiCfg.allowsNativeFence ?? (currentTools.length === 0);
+    const curMessages: UIMessage[] = currentMessages(conv);
+    const finalized: UIMessage[] = finalizeAssistantGenUiFences(
+      curMessages,
+      genUiBaselineIds,
+      succeeded,
+      genUiCfg.setting,
+      allowsFence,
+      genUiCfg.allowLiveFence ?? false,
+    );
+    let anyChanged: boolean = false;
+    const nextNodes: MessageNode[] = conv.messageNodes.map((node: MessageNode, idx: number): MessageNode => {
+      const updatedMsg: UIMessage | undefined = finalized[idx];
+      if (updatedMsg === undefined || updatedMsg === nodeCurrentMessage(node)) return node;
+      anyChanged = true;
+      return {
+        ...node,
+        messages: node.messages.map((m: UIMessage, mi: number): UIMessage =>
+          mi === node.selectIndex ? updatedMsg : m),
+      };
+    });
+    if (anyChanged) {
+      conv = { ...conv, messageNodes: nextNodes, updateAt: nowIso() };
+      await deps.store.save(conv);
+      emitSnapshot(conv, deps, ctx);
+    }
+    genUiArbiter.seal();
   }
   return conv;
 };

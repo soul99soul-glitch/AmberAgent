@@ -17,6 +17,7 @@ import {
   AGENT_SOUL_STORAGE_KEY, defaultAgentSoulState, parseAgentSoulState,
   DEFAULT_PROMPT_RENDERER_VERSION,
   asChatStreamProvider, buildAgentSoulPrompt, buildMemoryContext, resolveGenerativeWidgetInstruction,
+  buildGenUiPlannerPrompt, makeGenerativeUiSetting,
   buildRecentChatsPrompt, conversationWithMessagesAsNodes, createDocumentTransformer,
   createMiniAppOutputTransformer, createMiniAppPromptTransformer,
   createPlaceholderTransformer, createTemplateTransformer, createReasoningLevelMetadataTransformer,
@@ -163,6 +164,14 @@ export const prepareConversationSeed = async (
     miniAppSetting: await loadMiniAppSetting(kv),
     userNickname: display.userNickname,
     generativeWidgetsEnabled: display.enableGenerativeWidgets,
+    genUiSetting: makeGenerativeUiSetting({
+      enabled: display.enableGenerativeWidgets,
+      enableSemanticGeneration: display.enableGenUiSemanticGeneration,
+      enableToolDirectBinding: display.enableGenUiToolDirectBinding,
+      enableLiveWidgets: display.enableGenUiLiveWidgets,
+      maxWidgetCodeChars: display.genUiMaxWidgetCodeChars,
+      maxWidgetHeightDp: display.genUiMaxWidgetHeightVp,
+    }),
     webmountGlobalEnabled: (await kv.get('webmount_global_enabled')) === 'true',
     webmountEvalEnabled: (await kv.get('webmount_eval_enabled')) === 'true',
     imageGenConfigured: await ports.imageGenAvailable().catch((): boolean => false),
@@ -517,7 +526,28 @@ export const buildConversationTurnDeps = (ctx: DetachedConversationContext, port
     contextMessageSize: rt.contextMessageSize,
     prepareContextMessages: prepareMessages(ctx, ports, episodes),
     memorySystemBlocks: (): Promise<string[]> => memorySystemBlocks(ctx, ports),
-    extraSystemBlocks: (): Promise<string[]> => extraSystemBlocks(ctx, ports, episodes),
+    extraSystemBlocks: async (): Promise<string[]> => {
+      const blocks: string[] = await extraSystemBlocks(ctx, ports, episodes);
+      if (seed.generativeWidgetsEnabled && seed.genUiSetting !== undefined) {
+        const legacyDeclared: string = resolveGenerativeWidgetInstruction('declared-content-v1');
+        const filtered: string[] = blocks.filter((b: string): boolean => b !== legacyDeclared);
+        const plannerPrompt: string = buildGenUiPlannerPrompt({
+          setting: seed.genUiSetting,
+          messages: currentMessages(ctx.activeConversation()),
+          hasImageGenTool: seed.imageGenConfigured,
+          hasNativeUiTool: seed.genUiSetting.enableSemanticGeneration,
+          allowGenUiFence: false,
+          hasCompetingPrimarySurface: false,
+          hasLiveWidgetTool: false,
+          allowLiveFence: false,
+        });
+        if (plannerPrompt.trim().length > 0) {
+          filtered.unshift(plannerPrompt);
+        }
+        return filtered;
+      }
+      return blocks;
+    },
     abortSignal: ctx.signal,
     retrySetting: makeGenerationRetrySetting({
       enabled: seed.agentRuntime.generationRetry.enabled,

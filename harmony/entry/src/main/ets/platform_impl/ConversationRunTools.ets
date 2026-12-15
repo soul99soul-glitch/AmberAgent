@@ -2,12 +2,14 @@
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import type {
   AgentTool, ChatStreamProvider, ChatToolDefinition, DeviceCapabilitiesSnapshot, DualSlotGatewayConfig,
-  PairedCrossDeviceTargets, TextGenerationParams,
+  GenerativeUiSetting, PairedCrossDeviceTargets, TextGenerationParams,
   ToolLoopExecutionStage, ToolLoopOptions, UIMessage,
 } from '@amber/chat-domain';
 import {
-  AgentToolDispatcher, PermissionDecisionResolver, asChatStreamProvider, defaultToolInvocationHooks,
-  extractHandoffOriginFromConversation, findOnlineCloudMacDevice, makeTextGenerationParams,
+  AgentToolDispatcher, GenUiTurnArbiter, PermissionDecisionResolver, asChatStreamProvider,
+  createRenderNativeUiToolDeclaration, currentMessages, defaultToolInvocationHooks,
+  extractHandoffOriginFromConversation, findOnlineCloudMacDevice, makeGenerativeUiSetting,
+  makeTextGenerationParams,
 } from '@amber/chat-domain';
 import type { DetachedConversationContext } from './ConversationRunService.ets';
 import type { ConversationRunToolPorts, PreparedConversationTools } from './ConversationRunPorts.ets';
@@ -46,17 +48,40 @@ export const buildConversationToolLoop = async (
     }
   }
   ports.warnIfToolAbilityMissing(ctx);
+  const genUiSetting: GenerativeUiSetting = seed.genUiSetting ?? makeGenerativeUiSetting({
+    enabled: seed.generativeWidgetsEnabled,
+  });
+  const withGenUiTools = (list: AgentTool[]): AgentTool[] => {
+    if (!genUiSetting.enabled || !genUiSetting.enableSemanticGeneration) return list;
+    const result: AgentTool[] = list.slice();
+    if (!result.some((t: AgentTool): boolean => t.name === 'render_native_ui')) {
+      result.push(createRenderNativeUiToolDeclaration());
+    }
+    return result;
+  };
   const catalog = async (): Promise<RunToolCatalogSnapshot> => {
     // Only enabled skills refresh; provider/model and other run settings stay captured.
     const skillTools: AgentTool[] = await ports.createSkillTools(ctx);
-    return ports.createCatalog(ctx, filterRoundtripTools([...prepared.profiledTools, ...skillTools], ctx.roundtripId));
+    return ports.createCatalog(ctx, filterRoundtripTools(withGenUiTools([...prepared.profiledTools, ...skillTools]), ctx.roundtripId));
   };
   let snapshot: RunToolCatalogSnapshot = await catalog();
   ctx.baseTools = snapshot.baseTools;
   const tools: AgentTool[] = filterRoundtripTools(
-    scopeRunTools([...snapshot.tools, ...ctx.subAgentTools], ctx.conversationId, ctx.activityStore),
+    scopeRunTools(withGenUiTools([...snapshot.tools, ...ctx.subAgentTools]), ctx.conversationId, ctx.activityStore),
     ctx.roundtripId,
   );
+  const convMsgs: UIMessage[] = currentMessages(conversation);
+  let lastUserId: string = '';
+  for (let i: number = convMsgs.length - 1; i >= 0; i--) {
+    if (convMsgs[i].role === 'user') { lastUserId = convMsgs[i].id; break; }
+  }
+  const lastBranchNodeId: string = conversation.messageNodes.length > 0
+    ? conversation.messageNodes[conversation.messageNodes.length - 1].id : '';
+  const genUiArbiter: GenUiTurnArbiter = new GenUiTurnArbiter({
+    conversationId: ctx.conversationId,
+    branchNodeId: lastBranchNodeId,
+    triggeringUserMessageId: lastUserId,
+  });
   const pairing: DualSlotGatewayConfig | null = runtime.autoApproveHighRiskToolCalls
     ? await loadDualSlotGateways(resolveChatKvStore()).catch((): null => null) : null;
   const cloud = pairing?.cloud ?? null;
@@ -86,7 +111,7 @@ export const buildConversationToolLoop = async (
       options.recipeAdapter = snapshot.recipeAdapter;
       options.pluginAdapter = snapshot.pluginAdapter;
       return filterRoundtripTools(
-        scopeRunTools([...snapshot.tools, ...ctx.subAgentTools], ctx.conversationId, ctx.activityStore),
+        scopeRunTools(withGenUiTools([...snapshot.tools, ...ctx.subAgentTools]), ctx.conversationId, ctx.activityStore),
         ctx.roundtripId,
       );
     },
@@ -107,6 +132,14 @@ export const buildConversationToolLoop = async (
     speculativeEnabled: runtime.speculativeToolExecution.enabled,
     speculativeMaxConcurrentTools: runtime.speculativeToolExecution.maxConcurrentTools,
     maxSteps: runtime.maxToolLoopSteps,
+    genUiTurn: {
+      setting: genUiSetting,
+      platform: 'harmony',
+      owner: genUiArbiter.owner,
+      arbiter: genUiArbiter,
+      allowLiveTool: false,
+      allowLiveFence: false,
+    },
   };
   return options;
 };

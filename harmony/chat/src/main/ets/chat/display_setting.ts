@@ -33,6 +33,11 @@ export interface DisplaySetting {
   showBottomFollowAnimation: boolean;
   enableLatexRendering: boolean;
   enableGenerativeWidgets: boolean;
+  enableGenUiSemanticGeneration: boolean;
+  enableGenUiToolDirectBinding: boolean;
+  enableGenUiLiveWidgets: boolean;
+  genUiMaxWidgetCodeChars: number;
+  genUiMaxWidgetHeightVp: number;
   enableBlurEffect: boolean;
   chatFontFamily: string;   // 'DEFAULT' | 'SERIF' | 'MONO'
   enableVolumeKeyScroll: boolean;
@@ -74,6 +79,11 @@ export const makeDisplaySetting = (opts: Partial<DisplaySetting> = {}): DisplayS
   showBottomFollowAnimation: opts.showBottomFollowAnimation ?? true,
   enableLatexRendering: opts.enableLatexRendering ?? true,
   enableGenerativeWidgets: opts.enableGenerativeWidgets ?? true,
+  enableGenUiSemanticGeneration: opts.enableGenUiSemanticGeneration ?? true,
+  enableGenUiToolDirectBinding: opts.enableGenUiToolDirectBinding ?? true,
+  enableGenUiLiveWidgets: opts.enableGenUiLiveWidgets ?? true,
+  genUiMaxWidgetCodeChars: opts.genUiMaxWidgetCodeChars ?? 12000,
+  genUiMaxWidgetHeightVp: opts.genUiMaxWidgetHeightVp ?? 440,
   enableBlurEffect: opts.enableBlurEffect ?? false,
   chatFontFamily: opts.chatFontFamily ?? 'DEFAULT',
   enableVolumeKeyScroll: opts.enableVolumeKeyScroll ?? false,

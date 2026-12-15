@@ -38,8 +38,13 @@ import { parseResponseContent, applySvgValidation, declaredResponseContentIds } 
 import type {
   SmartUiDocument, SmartUiDraftSource, SmartUiScalar, SmartUiStateAccessor, SmartUiStateValue,
   SmartUiWeatherProjection, VisualArtifact, CloudDialogueCardModel,
+  GenUiEventReceipt, GenUiSubmissionPayload, GenUiSurfaceSnapshot, JsonObject,
 } from '@amber/chat-domain';
-import { readCloudDialogueCardFromMetadata } from '@amber/chat-domain';
+import {
+  GENUI_MODE_NATIVE, readCloudDialogueCardFromMetadata,
+  readGenUiSurfaceRawFromMetadata, validatePersistedGenUiSurface,
+} from '@amber/chat-domain';
+import { GenUiNativeSurface } from './GenUiNativeSurface.ets';
 import { ChatMessageActionFooter, resolveActionFooterMode } from './ChatMessageActionFooter.ets';
 import { ContentAttachmentChip, urlBasename } from './ContentAttachmentChip.ets';
 import { MiniAppChatCard } from './MiniAppChatCard.ets';
@@ -313,6 +318,10 @@ export struct AgentMessageRow {
   // generate_image 修改回调(edit 流程,宿主 ChatPage 注入)
   onModifyGeneratedImage: (url: string) => void = (_url: string): void => {};
   onWidgetAction: (prompt: string) => void = (_prompt: string): void => {};
+  onSubmitGenUiEvent: (payload: GenUiSubmissionPayload) => Promise<boolean> =
+    (_payload: GenUiSubmissionPayload): Promise<boolean> => Promise.resolve(false);
+  genUiReceiptFor: (sourceMessageId: string, surfaceId: string, revision: number) => GenUiEventReceipt | null =
+    (_src: string, _sid: string, _rev: number): GenUiEventReceipt | null => null;
   onSmartUiStateChange: (sourceKey: string, stateId: string, value: SmartUiScalar) => void =
     (_sourceKey: string, _stateId: string, _value: SmartUiScalar): void => {};
   onSmartUiDraft: (nodeId: string, sourceKey: string) => void = (_nodeId: string, _sourceKey: string): void => {};
@@ -986,6 +995,24 @@ export struct AgentMessageRow {
     return hasTopLevelGenUiOrWidgetFence(raw);
   }
 
+  private genUiSurfaceRawOf(metadata: JsonObject | null | undefined): string | null {
+    return readGenUiSurfaceRawFromMetadata(metadata);
+  }
+
+  private genUiValidatedSurfaceOf(metadata: JsonObject | null | undefined): GenUiSurfaceSnapshot | null {
+    const raw: string | null = readGenUiSurfaceRawFromMetadata(metadata);
+    if (raw === null) return null;
+    const outcome = validatePersistedGenUiSurface(raw);
+    return outcome.valid ? outcome.snapshot : null;
+  }
+
+  private genUiFallbackTextOf(metadata: JsonObject | null | undefined, fallbackText: string): string {
+    const raw: string | null = readGenUiSurfaceRawFromMetadata(metadata);
+    if (raw === null) return fallbackText;
+    const outcome = validatePersistedGenUiSurface(raw);
+    return outcome.fallbackText.length > 0 ? outcome.fallbackText : fallbackText;
+  }
+
   private cloudDialogueCardAt(partIndex: number): CloudDialogueCardModel | null {
     const part: UIMessagePart | undefined = this.message.parts[partIndex];
     if (part === undefined || part.type !== 'text') return null;
@@ -1194,6 +1221,27 @@ export struct AgentMessageRow {
             .width('100%')
             .alignItems(HorizontalAlign.End)
             .margin({ bottom: 4 })
+          } else if (this.genUiSurfaceRawOf(block.part.metadata) !== null) {
+            if (this.genUiValidatedSurfaceOf(block.part.metadata) !== null &&
+              this.genUiValidatedSurfaceOf(block.part.metadata)!.mode === GENUI_MODE_NATIVE) {
+              GenUiNativeSurface({
+                snapshot: this.genUiValidatedSurfaceOf(block.part.metadata)!,
+                submittedReceipt: this.genUiReceiptFor(
+                  this.genUiValidatedSurfaceOf(block.part.metadata)!.sourceMessageId || this.message.id,
+                  this.genUiValidatedSurfaceOf(block.part.metadata)!.surfaceId,
+                  this.genUiValidatedSurfaceOf(block.part.metadata)!.revision,
+                ),
+                fontSize: this.bodyFontSize(),
+                onSubmitEvent: (payload: GenUiSubmissionPayload): Promise<boolean> => this.onSubmitGenUiEvent(payload),
+                onContentGrow: (): void => { this.onTextGrow(); },
+              })
+            } else {
+              Text(this.genUiFallbackTextOf(block.part.metadata, block.part.text))
+                .fontSize(this.bodyFontSize())
+                .fontColor(INK)
+                .width('100%')
+                .padding({ top: 6, bottom: 6 })
+            }
           } else if (this.isLiveMiniAppStream(this.getBlocks(), bi, block.index) ||
             this.miniAppStatusPartAt(this.getBlocks(), bi) !== null) {
             this.MiniAppCard(bi)

@@ -9,6 +9,7 @@ import type {
   ToolLoopExecutionStage, ToolLoopOptions, ChatTurnDeps, ChatKernelHost, DeepReadOpenEvent,
   SearchSettings, MiniAppSetting, Assistant, JevCompletionNotice, JevCompletionFacts,
   PendingConversationContinuity, PendingRoundtripReply, PendingVoiceInteraction,
+  GenerativeUiSetting,
 } from '@amber/chat-domain';
 import {
   newId, nowIso, currentMessages, nodeRole, makeUIMessage, makeUserMessage, toText,
@@ -104,6 +105,7 @@ export interface PreparedConversationSeed {
   searchSettings: SearchSettings; ocrSeed: OcrSeed | null; miniAppSetting: MiniAppSetting;
   userNickname: string;
   generativeWidgetsEnabled: boolean;
+  genUiSetting?: GenerativeUiSetting;
   webmountGlobalEnabled: boolean; webmountEvalEnabled: boolean; imageGenConfigured: boolean;
   subAgentEnabled: boolean; subAgentMode: string;
   agentTaskTools: AgentTool[]; agentCronTools: AgentTool[];

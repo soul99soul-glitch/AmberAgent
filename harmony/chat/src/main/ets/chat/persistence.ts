@@ -17,6 +17,7 @@ import { serializeMessageList, parseMessageList } from './serialize.ts';
 import { toText } from './message.ts';
 import { nowIso } from './ids.ts';
 import { stripAssistantBubbleSplitMarkers } from './assistant_bubble_split.ts';
+import { isGenUiRenderToolName } from './genui_contract.ts';
 
 // ===== RDB schema(SQLite 子集,Harmony RDB 兼容) =====
 
@@ -192,7 +193,7 @@ export interface MessageSearchHit {
   updateAt: string;
 }
 
-// node 行 messages JSON → 纯文本(UIMessage text part 拼接;解析失败返回空串)
+// node 行 messages JSON → 纯文本(UIMessage text part + 渲染工具可读 fallback 拼接，跳过 render 工具 input)
 export const messageNodeRowPlainText = (messagesJson: string): string => {
   try {
     const msgs = parseMessageList(messagesJson);
@@ -201,6 +202,16 @@ export const messageNodeRowPlainText = (messagesJson: string): string => {
       const raw: string = toText(m);
       const text: string = m.role === 'assistant' ? stripAssistantBubbleSplitMarkers(raw) : raw;
       if (text.length > 0) out += text + '\n';
+      for (const part of m.parts) {
+        if (part.type === 'tool' && isGenUiRenderToolName(part.toolName)) {
+          // Never index render tool JSON inputs; index only readable output fallback text.
+          for (const outPart of part.output) {
+            if (outPart.type === 'text' && outPart.text.trim().length > 0) {
+              out += outPart.text + '\n';
+            }
+          }
+        }
+      }
     }
     return out;
   } catch {

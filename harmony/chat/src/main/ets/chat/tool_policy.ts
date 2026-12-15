@@ -248,7 +248,8 @@ export const toolCategory = (name: string): string => {
   if (name.startsWith('deep_read_')) return 'deep_read';
   if (name.startsWith('cron_task_')) return 'cron';
   if (name.startsWith('agent_task_') || name === 'agent_runtime_status') return 'task';
-  if (['tool_policy_explain', 'tool_search', 'tools_list', 'permissions_status', 'jev_status'].includes(name)) return 'utility';
+  if (['tool_policy_explain', 'tool_search', 'tools_list', 'permissions_status', 'jev_status',
+    'render_native_ui', 'render_live_widget'].includes(name)) return 'utility';
   if (name.startsWith('subagent_')) return 'subagent';
   if (name.startsWith('model_council_')) return 'model_council';
   if (name.startsWith('skill') || name === 'use_skill') return 'skill';

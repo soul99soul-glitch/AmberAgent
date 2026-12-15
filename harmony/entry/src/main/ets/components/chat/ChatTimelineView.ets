@@ -10,7 +10,10 @@ import { ChatTimelineItem } from '../../platform_impl/chat/ChatTimelineDataSourc
 import { InteractiveMessageTimeline } from '../InteractiveMessageTimeline.ets';
 import { Icon } from '../ui/Icon.ets';
 import { ACCENT, INK, INK2, INK3, SURFACE2, LINE, MOTION_OVERLAY } from '../../design/tokens.ets';
-import type { ToolOutcomeResolution, CloudDialogueCardModel, VoiceCallCardModel } from '@amber/chat-domain';
+import type {
+  ToolOutcomeResolution, CloudDialogueCardModel, VoiceCallCardModel,
+  GenUiEventReceipt, GenUiSubmissionPayload,
+} from '@amber/chat-domain';
 type MsgRow = ChatTimelineRow;
 const accentAlpha = (hex: string, alpha: number): string => {
   const value: string = hex.replace('#', '');
@@ -62,6 +65,10 @@ export struct ChatTimelineView {
   onDraft: (text: string) => void = (): void => {};
   onModifyImage: (url: string) => void = (): void => {};
   onSmartUiDraft: (nodeId: string, key: string) => void = (): void => {};
+  onSubmitGenUiEvent: (payload: GenUiSubmissionPayload) => Promise<boolean> =
+    (_payload: GenUiSubmissionPayload): Promise<boolean> => Promise.resolve(false);
+  genUiReceiptFor: (sourceMessageId: string, surfaceId: string, revision: number) => GenUiEventReceipt | null =
+    (_src: string, _sid: string, _rev: number): GenUiEventReceipt | null => null;
   onShowCompact: (messageId: string) => void = (): void => {};
   onSendSuggestion: (text: string) => void = (): void => {};
   onNavigate: (kind: string, id: string) => void = (): void => {};
@@ -114,6 +121,7 @@ export struct ChatTimelineView {
           onAnswer: this.onAnswer, onToolPreview: this.onToolPreview, subjectHash: this.subjectHash,
           onRunDetails: this.onRunDetails, onDocument: this.onDocument, onDraft: this.onDraft,
           onModifyImage: this.onModifyImage, onSmartUiDraft: this.onSmartUiDraft,
+          onSubmitGenUiEvent: this.onSubmitGenUiEvent, genUiReceiptFor: this.genUiReceiptFor,
           onShowCompact: this.onShowCompact, onNavigate: this.onNavigate,
           onOpenTurnDetails: this.onOpenTurnDetails,
           busyCloudCardKey: this.busyCloudCardKey,

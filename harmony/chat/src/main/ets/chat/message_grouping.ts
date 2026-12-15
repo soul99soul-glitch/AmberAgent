@@ -19,6 +19,7 @@ import type {
 } from './message.ts';
 import { toolInputAsJson } from './message.ts';
 import { toolOutputJson } from './tool_activity.ts';
+import { parseGenUiSurfaceSnapshot, readGenUiSurfaceRawFromMetadata } from './genui_contract.ts';
 
 // ===== 常量(ChatMessageCot.kt:10-26) =====
 
@@ -185,6 +186,14 @@ export const groupMessageParts = (parts: UIMessagePart[]): MessagePartBlock[] =>
   let pendingText: UIMessagePartText | null = null;
   let pendingTextBuilder: string[] | null = null;
   let pendingTextIndex: number = -1;
+  const seenGenUiSurfaceIds: Set<string> = new Set<string>();
+
+  const surfaceDedupKey = (metadata: JsonObject | null | undefined): string | null => {
+    const raw: string | null = readGenUiSurfaceRawFromMetadata(metadata);
+    if (raw === null) return null;
+    const parsed = parseGenUiSurfaceSnapshot(raw);
+    return parsed !== null ? parsed.surfaceId : raw;
+  };
 
   const flushThinkingSteps = (): void => {
     if (currentThinkingSteps.length === 0) return;
@@ -242,17 +251,31 @@ export const groupMessageParts = (parts: UIMessagePart[]): MessagePartBlock[] =>
     } else if (part.type === 'tool') {
       flushText();
       currentThinkingSteps.push({ kind: 'tool', tool: part });
-      // 工具输出里携带的 crossDeviceCard 直接提升为独立 ContentBlock，确保在主对话流直接呈现
+      // 工具输出里携带的 crossDeviceCard 或 amber.genui.surface 直接提升为独立 ContentBlock，确保折叠不吞卡
       for (let oi: number = 0; oi < part.output.length; oi++) {
         const outPart: UIMessagePart = part.output[oi];
         if (outPart.type === 'crossDeviceCard') {
           flushThinkingSteps();
           result.push({ kind: 'content', part: outPart, index: index * 1000 + oi + 1 });
+        } else if (outPart.type === 'text') {
+          const surfaceKey: string | null = surfaceDedupKey(outPart.metadata);
+          if (surfaceKey !== null && !seenGenUiSurfaceIds.has(surfaceKey)) {
+            seenGenUiSurfaceIds.add(surfaceKey);
+            flushThinkingSteps();
+            result.push({ kind: 'content', part: outPart, index: index * 1000 + oi + 1 });
+          }
         }
       }
     } else if (part.type === 'text') {
       flushThinkingSteps();
-      if (pendingText === null) {
+      const incomingSurfaceKey: string | null = surfaceDedupKey(part.metadata);
+      if (incomingSurfaceKey !== null) {
+        flushText();
+        if (!seenGenUiSurfaceIds.has(incomingSurfaceKey)) {
+          seenGenUiSurfaceIds.add(incomingSurfaceKey);
+          result.push({ kind: 'content', part, index });
+        }
+      } else if (pendingText === null) {
         pendingTextIndex = index;
         pendingTextBuilder = [part.text];
         // copy as-is;metadata 将由后续 text 覆盖(:249-251)
