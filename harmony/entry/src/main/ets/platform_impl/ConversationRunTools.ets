@@ -7,7 +7,7 @@ import type {
 } from '@amber/chat-domain';
 import {
   AgentToolDispatcher, GenUiTurnArbiter, PermissionDecisionResolver, asChatStreamProvider,
-  createRenderNativeUiToolDeclaration, currentMessages, defaultToolInvocationHooks,
+  createRenderLiveWidgetToolDeclaration, createRenderNativeUiToolDeclaration, currentMessages, defaultToolInvocationHooks,
   extractHandoffOriginFromConversation, findOnlineCloudMacDevice, makeGenerativeUiSetting,
   makeTextGenerationParams,
 } from '@amber/chat-domain';
@@ -56,6 +56,9 @@ export const buildConversationToolLoop = async (
     const result: AgentTool[] = list.slice();
     if (!result.some((t: AgentTool): boolean => t.name === 'render_native_ui')) {
       result.push(createRenderNativeUiToolDeclaration());
+    }
+    if (genUiSetting.enableLiveWidgets && !result.some((t: AgentTool): boolean => t.name === 'render_live_widget')) {
+      result.push(createRenderLiveWidgetToolDeclaration());
     }
     return result;
   };
@@ -137,7 +140,7 @@ export const buildConversationToolLoop = async (
       platform: 'harmony',
       owner: genUiArbiter.owner,
       arbiter: genUiArbiter,
-      allowLiveTool: false,
+      allowLiveTool: genUiSetting.enableLiveWidgets,
       allowLiveFence: false,
     },
   };

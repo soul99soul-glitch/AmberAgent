@@ -4,6 +4,7 @@
 
 import type { JsonObject, JsonValue } from './json.ts';
 import type { UIMessage, UIMessagePart, UIMessagePartText, UIMessagePartTool } from './message.ts';
+import { makeUserMessage } from './message.ts';
 import {
   GENUI_MODE_NATIVE,
   GENUI_PROTOCOL_VERSION,
@@ -861,16 +862,7 @@ export const attachDirectBoundSurfaceIfEligible = (
   const intentSetting: GenerativeUiSetting = setting.enableSemanticGeneration
     ? setting
     : { ...setting, enableSemanticGeneration: true };
-  const fakeUserMsg: UIMessage = {
-    id: 'intent-check',
-    role: 'user',
-    parts: [{ type: 'text', text: userPrompt, metadata: null }],
-    annotations: [],
-    createdAt: '',
-    modelId: null,
-    usage: null,
-    translation: null,
-  };
+  const fakeUserMsg: UIMessage = makeUserMessage(userPrompt);
   if (!shouldOfferAutonomousNativeUi(intentSetting, [fakeUserMsg], false)) {
     return existingParts;
   }

@@ -34,7 +34,7 @@ import type {
   InteractiveTurnRunResult, ChatTimelineRow, SmartUiDocument, SmartUiDraftSource, SmartUiScalar,
   SmartUiStateValue, ChatEpisodeLedger, ChatEpisodeRecord, MessageReplyTo, ComposerReplyDraft, SpecialistBot,
   VoiceCallCardModel, VoiceCallRecapResult, VoiceHostAvailability, ReturnResultDeliveryStatus,
-  GenUiEventReceipt, GenUiSubmissionPayload, JsonObject,
+  GenUiEventReceipt, GenUiSubmissionPayload,
 } from '@amber/chat-domain';
 import {
   currentMessages, makeConversation, newId, seedConversationWithPresets, nodeCurrentMessage,
@@ -3600,10 +3600,29 @@ struct ChatPage {
     const service = getConversationRunService();
     try {
       const snap = service.snapshot(convId);
-      if (snap !== null && snap.active) {
+      if (snap !== null && snap.sending) {
         await service.enqueue(convId, parts, true, 'FOLLOWUP');
       } else {
         service.send(convId, parts);
+      }
+      return true;
+    } catch (_err) {
+      return false;
+    }
+  }
+
+  private async handleSubmitGenUiLiveMessage(text: string): Promise<boolean> {
+    const trimmed: string = text.trim();
+    const conv: Conversation | null = this.presentation.conversation;
+    if (conv === null || trimmed.length === 0) return false;
+    const parts: UIMessagePart[] = [{ type: 'text', text: trimmed, metadata: null }];
+    const service = getConversationRunService();
+    try {
+      const snap = service.snapshot(conv.id);
+      if (snap !== null && snap.sending) {
+        await service.enqueue(conv.id, parts, true, 'FOLLOWUP');
+      } else {
+        service.send(conv.id, parts);
       }
       return true;
     } catch (_err) {
@@ -4005,6 +4024,8 @@ struct ChatPage {
                 onSmartUiDraft: (nodeId: string, key: string): void => { this.onSmartUiDraft(nodeId, key); },
                 onSubmitGenUiEvent: (payload: GenUiSubmissionPayload): Promise<boolean> =>
                   this.handleSubmitGenUiEvent(payload),
+                onSubmitGenUiLiveMessage: (text: string): Promise<boolean> =>
+                  this.handleSubmitGenUiLiveMessage(text),
                 genUiReceiptFor: (sourceMessageId: string, surfaceId: string, revision: number): GenUiEventReceipt | null =>
                   this.findGenUiReceiptFor(sourceMessageId, surfaceId, revision),
                 onShowCompact: (messageId: string): void => { this.modelContext.showCompactSummary(messageId); },

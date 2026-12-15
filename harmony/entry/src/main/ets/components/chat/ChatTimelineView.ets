@@ -67,6 +67,8 @@ export struct ChatTimelineView {
   onSmartUiDraft: (nodeId: string, key: string) => void = (): void => {};
   onSubmitGenUiEvent: (payload: GenUiSubmissionPayload) => Promise<boolean> =
     (_payload: GenUiSubmissionPayload): Promise<boolean> => Promise.resolve(false);
+  onSubmitGenUiLiveMessage: (text: string) => Promise<boolean> =
+    (_text: string): Promise<boolean> => Promise.resolve(false);
   genUiReceiptFor: (sourceMessageId: string, surfaceId: string, revision: number) => GenUiEventReceipt | null =
     (_src: string, _sid: string, _rev: number): GenUiEventReceipt | null => null;
   onShowCompact: (messageId: string) => void = (): void => {};
@@ -121,7 +123,9 @@ export struct ChatTimelineView {
           onAnswer: this.onAnswer, onToolPreview: this.onToolPreview, subjectHash: this.subjectHash,
           onRunDetails: this.onRunDetails, onDocument: this.onDocument, onDraft: this.onDraft,
           onModifyImage: this.onModifyImage, onSmartUiDraft: this.onSmartUiDraft,
-          onSubmitGenUiEvent: this.onSubmitGenUiEvent, genUiReceiptFor: this.genUiReceiptFor,
+          onSubmitGenUiEvent: this.onSubmitGenUiEvent,
+          onSubmitGenUiLiveMessage: this.onSubmitGenUiLiveMessage,
+          genUiReceiptFor: this.genUiReceiptFor,
           onShowCompact: this.onShowCompact, onNavigate: this.onNavigate,
           onOpenTurnDetails: this.onOpenTurnDetails,
           busyCloudCardKey: this.busyCloudCardKey,

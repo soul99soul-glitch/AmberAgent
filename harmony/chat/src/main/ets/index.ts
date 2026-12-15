@@ -2364,3 +2364,34 @@ export type {
   GenUiTurnCheckpoint, GenUiArbitrationDecision, GenUiToolExecutionResult,
 } from './chat/genui_turn.ts';
 export type { GenUiToolLoopConfig } from './chat/tool_loop.ts';
+
+// ===== GenUI 2.0 Wave 3: Offline Live sandbox, height/pool policy & MCP Apps Bridge =====
+export {
+  GENUI_LIVE_DOC_BASE_URL, GENUI_LIVE_RUNTIME_BASE_URL, GENUI_LIVE_SCRIPT_SOURCE_POLICY,
+  GENUI_LIVE_INLINE_MAX_HEIGHT_VP, GENUI_LIVE_INLINE_MIN_HEIGHT_VP,
+  GENUI_LIVE_DEFAULT_HEIGHT_VP, GENUI_LIVE_HEIGHT_DELTA_THRESHOLD_VP,
+  GENUI_POOL_MAX_INLINE_WEB, GENUI_POOL_MAX_INTERACTIVE_LIVE,
+  GENUI_POOL_OFFSCREEN_RECLAIM_MS, GENUI_POOL_MAX_STATE_CACHE,
+  GENUI_POOL_MAX_STATE_BYTES, GENUI_POOL_MAX_CRASH_REBUILDS,
+  defaultGenUiLiveThemeTokens, genUiLiveThemeTokenMap, buildGenUiLiveThemeStyleBlock,
+  resolveGenUiLiveRuntimeAsset, canonicalGenUiLiveRuntimeUrl, rewriteGenUiLiveRuntimeUrls,
+  buildGenUiLiveMetaCsp, buildGenUiLiveHeaderCsp, buildGenUiLiveResponseHeaders,
+  prepareGenUiLiveInlineDocument, GenUiLiveHeightPolicy, GenUiLivePoolPolicy,
+} from './chat/genui_live.ts';
+export type {
+  GenUiLiveRuntimeName, GenUiLiveThemeTokens, GenUiLiveResponseHeader,
+  GenUiLivePreparedDocument, GenUiLivePreparationOutcome, PrepareGenUiLiveOptions,
+  GenUiPoolSlotKind, GenUiPoolSlotRecord, GenUiPoolAcquireResult,
+} from './chat/genui_live.ts';
+
+export {
+  GENUI_MCP_HANDLER_NAME, GENUI_MCP_PROTOCOL_VERSION,
+  GENUI_MCP_MAX_INBOUND_BYTES, GENUI_MCP_MAX_EXPORTED_STATE_BYTES,
+  GENUI_MCP_MAX_MODEL_CONTEXT_BYTES, GENUI_MCP_MAX_MESSAGE_CHARS,
+  hostContextToJsonObject, filterGenUiMcpModelContext, extractGenUiMcpUserMessageText,
+  GenUiMcpAppsBridge, buildGenUiMcpPageBootstrapHtml,
+} from './chat/genui_mcp_apps.ts';
+export type {
+  GenUiMcpDisplayMode, GenUiMcpHostContext, GenUiMcpPendingMessageConfirmation,
+  GenUiMcpOutboundNotification, GenUiMcpBridgeCallbacks,
+} from './chat/genui_mcp_apps.ts';

@@ -114,6 +114,12 @@ export const RENDER_LIVE_WIDGET_TOP_LEVEL_KEYS: ReadonlySet<string> = new Set<st
   'fallback', 'initialHeight', 'aspectRatio', 'html', 'runtime',
 ]);
 
+const NATIVE_UI_SCHEMA_DESCRIPTION: string =
+  'Render one native interactive decision/comparison/form card in the chat timeline.';
+
+const LIVE_WIDGET_SCHEMA_DESCRIPTION: string =
+  'Render one strictly offline interactive inline live widget (continuous simulation, canvas drag, or 3D) when native controls cannot express it.';
+
 export const renderNativeUiInputSchema = (): InputSchemaObj => {
   const typeEnum: string[] = supportedGenUiRenderKeys();
   const nodeProperties: JsonObject = {
@@ -209,22 +215,28 @@ export const renderNativeUiInputSchema = (): InputSchemaObj => {
       description: 'Optional read-only formulas using {fn,args}, {ref:"/data/..."}, and finite constants. Allowed fn: add,sub,mul,div,min,max,round,count,if,eq.',
     },
   };
-  return makeInputSchemaObj(
+  const required: string[] = ['fallback', 'nodes', 'data'];
+  const schema: InputSchemaObj = makeInputSchemaObj(properties, required);
+  schema.jsonSchema = {
+    type: 'object',
     properties,
-    ['fallback', 'nodes', 'data'],
-    'Render one native interactive decision/comparison/form card in the chat timeline.',
-    false,
-  );
+    required,
+    description: NATIVE_UI_SCHEMA_DESCRIPTION,
+    additionalProperties: false,
+  };
+  return schema;
 };
 
-export const renderNativeUiToolSchemaJson = (): string =>
-  JSON.stringify({
+export const renderNativeUiToolSchemaJson = (): string => {
+  const schema: InputSchemaObj = renderNativeUiInputSchema();
+  return JSON.stringify(schema.jsonSchema ?? {
     type: 'object',
-    properties: renderNativeUiInputSchema().properties,
-    required: renderNativeUiInputSchema().required,
-    description: renderNativeUiInputSchema().description,
+    properties: schema.properties,
+    required: schema.required,
+    description: NATIVE_UI_SCHEMA_DESCRIPTION,
     additionalProperties: false,
   });
+};
 
 export const renderLiveWidgetInputSchema = (): InputSchemaObj => {
   const properties: JsonObject = {
@@ -259,22 +271,28 @@ export const renderLiveWidgetInputSchema = (): InputSchemaObj => {
       },
     },
   };
-  return makeInputSchemaObj(
+  const required: string[] = ['fallback', 'html'];
+  const schema: InputSchemaObj = makeInputSchemaObj(properties, required);
+  schema.jsonSchema = {
+    type: 'object',
     properties,
-    ['fallback', 'html'],
-    'Render one strictly offline interactive inline live widget (continuous simulation, canvas drag, or 3D) when native controls cannot express it.',
-    false,
-  );
+    required,
+    description: LIVE_WIDGET_SCHEMA_DESCRIPTION,
+    additionalProperties: false,
+  };
+  return schema;
 };
 
-export const renderLiveWidgetToolSchemaJson = (): string =>
-  JSON.stringify({
+export const renderLiveWidgetToolSchemaJson = (): string => {
+  const schema: InputSchemaObj = renderLiveWidgetInputSchema();
+  return JSON.stringify(schema.jsonSchema ?? {
     type: 'object',
-    properties: renderLiveWidgetInputSchema().properties,
-    required: renderLiveWidgetInputSchema().required,
-    description: renderLiveWidgetInputSchema().description,
+    properties: schema.properties,
+    required: schema.required,
+    description: LIVE_WIDGET_SCHEMA_DESCRIPTION,
     additionalProperties: false,
   });
+};
 
 export const createRenderNativeUiToolDeclaration = (
   execute?: (input: JsonValue) => Promise<UIMessagePart[]>,

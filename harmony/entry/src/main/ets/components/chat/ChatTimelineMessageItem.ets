@@ -60,6 +60,8 @@ export struct ChatTimelineMessageItem {
   onSmartUiDraft: (nodeId: string, key: string) => void = (): void => {};
   onSubmitGenUiEvent: (payload: GenUiSubmissionPayload) => Promise<boolean> =
     (_payload: GenUiSubmissionPayload): Promise<boolean> => Promise.resolve(false);
+  onSubmitGenUiLiveMessage: (text: string) => Promise<boolean> =
+    (_text: string): Promise<boolean> => Promise.resolve(false);
   genUiReceiptFor: (sourceMessageId: string, surfaceId: string, revision: number) => GenUiEventReceipt | null =
     (_src: string, _sid: string, _rev: number): GenUiEventReceipt | null => null;
   onShowCompact: (messageId: string) => void = (): void => {};
@@ -205,6 +207,7 @@ export struct ChatTimelineMessageItem {
         onModifyGeneratedImage: (url: string): void => { this.onModifyImage(url); },
         onWidgetAction: (prompt: string): void => { this.onDraft(prompt); },
         onSubmitGenUiEvent: (payload: GenUiSubmissionPayload): Promise<boolean> => this.onSubmitGenUiEvent(payload),
+        onSubmitGenUiLiveMessage: (text: string): Promise<boolean> => this.onSubmitGenUiLiveMessage(text),
         genUiReceiptFor: (sourceMessageId: string, surfaceId: string, revision: number): GenUiEventReceipt | null =>
           this.genUiReceiptFor(sourceMessageId, surfaceId, revision),
         onSmartUiStateChange: (sourceKey: string, stateId: string, value: SmartUiScalar): void => {

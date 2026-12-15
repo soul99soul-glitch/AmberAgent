@@ -64,8 +64,13 @@ interface GenUiTimelineItem {
   source: string;
 }
 
-const isObj = (v: JsonValue | undefined): v is JsonObject =>
-  v !== null && v !== undefined && typeof v === 'object' && !Array.isArray(v);
+interface GenUiDisplayValue {
+  text: string;
+  isError: boolean;
+}
+
+const asObj = (v: JsonValue | undefined): JsonObject | null =>
+  v !== null && v !== undefined && typeof v === 'object' && !Array.isArray(v) ? v as JsonObject : null;
 
 const strOf = (v: JsonValue | undefined, fallback: string = ''): string =>
   typeof v === 'string' ? v : fallback;
@@ -125,7 +130,7 @@ export struct GenUiNativeSurface {
     // Draft overrides defaults; late updates never overwrite user-edited keys.
     const nextDraft: Record<string, JsonValue> = {};
     for (const dk of Object.keys(this.snapshot.data)) {
-      if (!isNewSurface && this.editedKeys.has(dk) && dk in this.draftData) {
+      if (!isNewSurface && this.editedKeys.has(dk) && this.draftData[dk] !== undefined) {
         nextDraft[dk] = this.draftData[dk];
       } else {
         nextDraft[dk] = this.snapshot.data[dk];
@@ -191,7 +196,7 @@ export struct GenUiNativeSurface {
     const bindings = collectVisibleGenUiBindings(this.snapshot);
     let hasErr: boolean = false;
     bindings.visibleComputedKeys.forEach((ck: string): void => {
-      if (ck in this.computedErrors) hasErr = true;
+      if (this.computedErrors[ck] !== undefined) hasErr = true;
     });
     return hasErr;
   }
@@ -281,11 +286,11 @@ export struct GenUiNativeSurface {
     return '';
   }
 
-  private readBoundDisplayValue(node: JsonObject): { text: string; isError: boolean } {
+  private readBoundDisplayValue(node: JsonObject): GenUiDisplayValue {
     const bind: string = strOf(node['bind']);
     if (bind.startsWith('/computed/')) {
       const ck: string = bind.slice('/computed/'.length);
-      if (ck in this.computedErrors) {
+      if (this.computedErrors[ck] !== undefined) {
         return { text: this.computedErrors[ck], isError: true };
       }
       const val: JsonValue | undefined = this.computedValues[ck];
@@ -317,11 +322,12 @@ export struct GenUiNativeSurface {
     if (!Array.isArray(raw)) return [];
     const out: GenUiOptionItem[] = [];
     for (const item of raw) {
-      if (!isObj(item)) continue;
-      const id: string = strOf(item['id']).trim();
-      const label: string = strOf(item['label']).trim();
+      const obj: JsonObject | null = asObj(item);
+      if (obj === null) continue;
+      const id: string = strOf(obj['id']).trim();
+      const label: string = strOf(obj['label']).trim();
       if (id.length > 0 && label.length > 0) {
-        out.push({ id, label, detail: strOf(item['detail']).trim() });
+        out.push({ id, label, detail: strOf(obj['detail']).trim() });
       }
     }
     return out;
@@ -332,10 +338,11 @@ export struct GenUiNativeSurface {
     if (!Array.isArray(raw)) return [];
     const out: GenUiTabItem[] = [];
     for (const item of raw) {
-      if (!isObj(item)) continue;
-      const id: string = strOf(item['id']).trim();
-      const label: string = strOf(item['label']).trim();
-      const child: string = strOf(item['child']).trim();
+      const obj: JsonObject | null = asObj(item);
+      if (obj === null) continue;
+      const id: string = strOf(obj['id']).trim();
+      const label: string = strOf(obj['label']).trim();
+      const child: string = strOf(obj['child']).trim();
       if (id.length > 0 && label.length > 0 && this.snapshot.nodes[child] !== undefined) {
         out.push({ id, label, child });
       }
@@ -374,9 +381,10 @@ export struct GenUiNativeSurface {
     if (!Array.isArray(raw)) return [];
     const out: GenUiChartPoint[] = [];
     for (const item of raw) {
-      if (!isObj(item)) continue;
-      const xRaw: JsonValue | undefined = item['x'] !== undefined ? item['x'] : item['label'];
-      const yRaw: JsonValue | undefined = item['y'] !== undefined ? item['y'] : item['value'];
+      const obj: JsonObject | null = asObj(item);
+      if (obj === null) continue;
+      const xRaw: JsonValue | undefined = obj['x'] !== undefined ? obj['x'] : obj['label'];
+      const yRaw: JsonValue | undefined = obj['y'] !== undefined ? obj['y'] : obj['value'];
       if (typeof yRaw === 'number' && Number.isFinite(yRaw)) {
         out.push({ label: xRaw !== undefined && xRaw !== null ? String(xRaw) : '', value: yRaw });
       }
@@ -387,8 +395,8 @@ export struct GenUiNativeSurface {
   private compareTableOf(node: JsonObject): GenUiCompareTableData {
     const bind: string = strOf(node['bind']);
     if (!bind.startsWith('/data/')) return { columns: [], rows: [] };
-    const raw: JsonValue | undefined = this.draftData[bind.slice('/data/'.length)];
-    if (!isObj(raw)) return { columns: [], rows: [] };
+    const raw: JsonObject | null = asObj(this.draftData[bind.slice('/data/'.length)]);
+    if (raw === null) return { columns: [], rows: [] };
     const colsRaw: JsonValue | undefined = raw['columns'];
     const rowsRaw: JsonValue | undefined = raw['rows'];
     const columns: string[] = Array.isArray(colsRaw)
@@ -397,7 +405,8 @@ export struct GenUiNativeSurface {
     const rows: JsonObject[] = [];
     if (Array.isArray(rowsRaw)) {
       for (const r of rowsRaw) {
-        if (isObj(r)) rows.push(r);
+        const rowObj: JsonObject | null = asObj(r);
+        if (rowObj !== null) rows.push(rowObj);
       }
     }
     return { columns, rows };
@@ -410,16 +419,17 @@ export struct GenUiNativeSurface {
     if (!Array.isArray(raw)) return [];
     const out: GenUiTimelineItem[] = [];
     for (const el of raw) {
-      if (!isObj(el)) continue;
-      const title: string = strOf(el['title']).trim();
-      const startAt: string = strOf(el['start_at']).trim();
+      const obj: JsonObject | null = asObj(el);
+      if (obj === null) continue;
+      const title: string = strOf(obj['title']).trim();
+      const startAt: string = strOf(obj['start_at']).trim();
       if (title.length === 0) continue;
       out.push({
         title,
         startAt,
-        endAt: strOf(el['end_at']).trim(),
-        allDay: boolOf(el['all_day'], false),
-        source: strOf(el['source']).trim(),
+        endAt: strOf(obj['end_at']).trim(),
+        allDay: boolOf(obj['all_day'], false),
+        source: strOf(obj['source']).trim(),
       });
     }
     return out;
@@ -447,7 +457,7 @@ export struct GenUiNativeSurface {
   }
 
   private parseIsoDate(raw: string): Date {
-    const match: RegExpMatchArray | null = /^(\d{4})-(\d{2})-(\d{2})/.exec(raw.trim());
+    const match: RegExpExecArray | null = /^(\d{4})-(\d{2})-(\d{2})/.exec(raw.trim());
     if (match !== null) {
       const y: number = parseInt(match[1], 10);
       const m: number = parseInt(match[2], 10) - 1;
@@ -481,7 +491,7 @@ export struct GenUiNativeSurface {
       }
       Row({ space: 4 }) {
         Text(this.readBoundDisplayValue(node).text)
-          .fontSize(22).fontWeight(FontWeight.SemiBold).fontFamily(FONT_SANS)
+          .fontSize(22).fontWeight(FontWeight.Bold).fontFamily(FONT_SANS)
           .fontColor(this.readBoundDisplayValue(node).isError ? ERROR : INK)
         if (!this.readBoundDisplayValue(node).isError && strOf(node['unit']).length > 0) {
           Text(strOf(node['unit'])).fontSize(META).fontColor(INK2).fontFamily(FONT_SANS)
@@ -672,7 +682,7 @@ export struct GenUiNativeSurface {
       Row() {
         Text(strOf(node['label'])).fontSize(META).fontWeight(FontWeight.Medium).fontColor(INK).layoutWeight(1)
         Text(`${String(numOf(this.draftData[this.bindKeyOf(node)], numOf(node['min'], 0)))}${strOf(node['unit'])}`)
-          .fontSize(META).fontWeight(FontWeight.SemiBold).fontColor(this.accent)
+          .fontSize(META).fontWeight(FontWeight.Bold).fontColor(this.accent)
       }.width('100%')
       Slider({
         value: numOf(this.draftData[this.bindKeyOf(node)], numOf(node['min'], 0)),
@@ -708,7 +718,7 @@ export struct GenUiNativeSurface {
         Column({ space: 10 }) {
           if (strOf(this.nodeAt(nodeId)!['title']).length > 0) {
             Text(strOf(this.nodeAt(nodeId)!['title']))
-              .fontSize(BODY).fontWeight(FontWeight.SemiBold).fontFamily(FONT_SANS).fontColor(INK)
+              .fontSize(BODY).fontWeight(FontWeight.Bold).fontFamily(FONT_SANS).fontColor(INK)
           }
           if (strOf(this.nodeAt(nodeId)!['subtitle']).length > 0) {
             Text(strOf(this.nodeAt(nodeId)!['subtitle']))

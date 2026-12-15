@@ -538,7 +538,7 @@ export const buildConversationTurnDeps = (ctx: DetachedConversationContext, port
           hasNativeUiTool: seed.genUiSetting.enableSemanticGeneration,
           allowGenUiFence: false,
           hasCompetingPrimarySurface: false,
-          hasLiveWidgetTool: false,
+          hasLiveWidgetTool: seed.genUiSetting.enableSemanticGeneration && seed.genUiSetting.enableLiveWidgets,
           allowLiveFence: false,
         });
         if (plannerPrompt.trim().length > 0) {

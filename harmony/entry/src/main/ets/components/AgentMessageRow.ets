@@ -41,10 +41,11 @@ import type {
   GenUiEventReceipt, GenUiSubmissionPayload, GenUiSurfaceSnapshot, JsonObject,
 } from '@amber/chat-domain';
 import {
-  GENUI_MODE_NATIVE, readCloudDialogueCardFromMetadata,
+  GENUI_MODE_LIVE, GENUI_MODE_NATIVE, readCloudDialogueCardFromMetadata,
   readGenUiSurfaceRawFromMetadata, validatePersistedGenUiSurface,
 } from '@amber/chat-domain';
 import { GenUiNativeSurface } from './GenUiNativeSurface.ets';
+import { GenUiLiveSurface } from './GenUiLiveSurface.ets';
 import { ChatMessageActionFooter, resolveActionFooterMode } from './ChatMessageActionFooter.ets';
 import { ContentAttachmentChip, urlBasename } from './ContentAttachmentChip.ets';
 import { MiniAppChatCard } from './MiniAppChatCard.ets';
@@ -320,6 +321,8 @@ export struct AgentMessageRow {
   onWidgetAction: (prompt: string) => void = (_prompt: string): void => {};
   onSubmitGenUiEvent: (payload: GenUiSubmissionPayload) => Promise<boolean> =
     (_payload: GenUiSubmissionPayload): Promise<boolean> => Promise.resolve(false);
+  onSubmitGenUiLiveMessage: (text: string) => Promise<boolean> =
+    (_text: string): Promise<boolean> => Promise.resolve(false);
   genUiReceiptFor: (sourceMessageId: string, surfaceId: string, revision: number) => GenUiEventReceipt | null =
     (_src: string, _sid: string, _rev: number): GenUiEventReceipt | null => null;
   onSmartUiStateChange: (sourceKey: string, stateId: string, value: SmartUiScalar) => void =
@@ -1233,6 +1236,13 @@ export struct AgentMessageRow {
                 ),
                 fontSize: this.bodyFontSize(),
                 onSubmitEvent: (payload: GenUiSubmissionPayload): Promise<boolean> => this.onSubmitGenUiEvent(payload),
+                onContentGrow: (): void => { this.onTextGrow(); },
+              })
+            } else if (this.genUiValidatedSurfaceOf(block.part.metadata) !== null &&
+              this.genUiValidatedSurfaceOf(block.part.metadata)!.mode === GENUI_MODE_LIVE) {
+              GenUiLiveSurface({
+                snapshot: this.genUiValidatedSurfaceOf(block.part.metadata)!,
+                onSubmitLiveMessage: (text: string): Promise<boolean> => this.onSubmitGenUiLiveMessage(text),
                 onContentGrow: (): void => { this.onTextGrow(); },
               })
             } else {
