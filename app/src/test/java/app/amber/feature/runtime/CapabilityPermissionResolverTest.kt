@@ -335,6 +335,8 @@ class CapabilityPermissionResolverTest {
             "calendar_create" to Capability.CALENDAR_ACCESS,
             "notification_list" to Capability.NOTIFICATION_ACCESS,
             "health_summary" to Capability.HEALTH_READ,
+            "health_summary_read" to Capability.HEALTH_READ,
+            "health_detail_read" to Capability.HEALTH_READ,
             "voice_call" to Capability.VOICE_CALL,
             "usage_stats_list" to Capability.DEVICE_SYSTEM,
             "relay_send_to_device" to Capability.NETWORK_CONNECT,

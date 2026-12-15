@@ -461,7 +461,7 @@ fun Tool.invocationPolicy(input: JsonElement?): ToolInvocationPolicy {
             }
         }
 
-        "cron_task_list", "proactive_checkin_status", "agent_task_list", "agent_task_read", "agent_runtime_status", "tool_policy_explain", "tool_search", "tools_list", "provider_config_status", "jev_status", "agent_soul_get", "bot_list", "todo_list" -> {
+        "cron_task_list", "proactive_checkin_status", "agent_task_list", "agent_task_read", "agent_runtime_status", "tool_policy_explain", "tool_search", "tools_list", "provider_config_status", "jev_status", "agent_soul_get", "bot_list", "todo_list", "health_summary_read", "health_detail_read" -> {
             mutates = false
             risk = ToolRisk.Normal
             riskExplicit = true

@@ -50,6 +50,9 @@ class ConversationSession(
     internal val livingStatus = LivingStatusSlot()
     val livingStatusText: StateFlow<String?> = livingStatus.textFlow
 
+    // R3 并行即时应承旁路（仅当前轮瞬态；已展示应承随本轮助手消息合并落库，不改历史前缀）
+    internal val immediateAck = ImmediateAckSlot()
+
     // 生成任务（内聚在 session 中）
     private val _generationJob = MutableStateFlow<Job?>(null)
     val generationJob: StateFlow<Job?> = _generationJob.asStateFlow()
@@ -139,6 +142,7 @@ class ConversationSession(
         _timelineLoadState.value = ConversationTimelineLoadState()
         processingStatus.value = null
         livingStatus.clear()
+        immediateAck.clear()
     }
 
     private fun scheduleIdleCheck() {
@@ -162,5 +166,6 @@ class ConversationSession(
         idleCheckJob?.cancel()
         idleCheckJob = null
         livingStatus.clear()
+        immediateAck.clear()
     }
 }

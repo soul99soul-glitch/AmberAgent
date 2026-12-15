@@ -52,6 +52,7 @@ class LocalTools(
     private val mediaBridgeTools: MediaBridgeTools,
     private val amberDropTools: AmberDropTools? = null,
     private val crossDeviceTools: CrossDeviceTools? = null,
+    private val cloudHealthSyncReader: CloudHealthSyncReader? = null,
 ) {
     val javascriptTool by lazy { createJavascriptTool() }
 
@@ -100,6 +101,15 @@ class LocalTools(
     }
 
     private val healthSummaryTool by lazy { createHealthSummaryTool(healthSummaryReader) }
+    private val healthSummaryReadTool by lazy {
+        createHealthSummaryReadTool(
+            cloudReader = cloudHealthSyncReader,
+            localSource = AndroidLocalHealthSummarySource(healthSummaryReader),
+        )
+    }
+    private val healthDetailReadTool by lazy {
+        createHealthDetailReadTool(cloudReader = cloudHealthSyncReader)
+    }
 
     private val runPlanUpdateTool by lazy { createRunPlanUpdateTool() }
 
@@ -157,6 +167,8 @@ class LocalTools(
         tools.add(permissionsStatusTool)
         tools.add(jevStatusTool)
         tools.add(healthSummaryTool)
+        tools.add(healthSummaryReadTool)
+        tools.add(healthDetailReadTool)
         tools.addAll(reminderTools.getTools())
         tools.addAll(agentCronTools.getTools())
         tools.addAll(localHeartbeatTools.getTools())

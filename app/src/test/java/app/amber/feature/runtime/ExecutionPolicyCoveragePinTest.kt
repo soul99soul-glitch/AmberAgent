@@ -179,7 +179,7 @@ class ExecutionPolicyCoveragePinTest {
             Capability.CONTACTS_WRITE to setOf("contacts_write"),
             Capability.CALENDAR_ACCESS to setOf("calendar_list", "calendar_create", "calendar_update", "calendar_delete"),
             Capability.NOTIFICATION_ACCESS to setOf("notification_list", "notification_post"),
-            Capability.HEALTH_READ to setOf("health_summary"),
+            Capability.HEALTH_READ to setOf("health_summary", "health_summary_read", "health_detail_read"),
             Capability.LOCATION_CURRENT to setOf("location_current"),
             Capability.AUDIO_RECORD to setOf("audio_record_once"),
             Capability.VOICE_CALL to setOf("voice_call"),

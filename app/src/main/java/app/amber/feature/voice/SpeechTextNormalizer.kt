@@ -24,9 +24,15 @@ object SpeechTextNormalizer {
     private val italicStarRegex = Regex("""(?<!\w)\*([^*\n]+)\*(?!\w)""")
     private val italicUnderscoreRegex = Regex("""(?<!\w)_([^_\n]+)_(?!\w)""")
     private val multiSpaceRegex = Regex("""[ \t]{2,}""")
+    private val thinkBlockRegex = Regex("""<think\b[^>]*>[\s\S]*?</think>""", RegexOption.IGNORE_CASE)
+    private val internalStatusLineRegex = Regex(
+        """^\s*(?:[•·…]+\s*)?(?:正在思考(?:\s*[·•:：…].*|[….]+)?|思考了\s*\d+\s*秒(?:\s*[·•].*)?|正在整理回复[….…]*|正在调用\s+\S+.*|调用工具\s*[:：].*|执行工具\s*[:：].*|等待工具审批.*|正在由\s*Amber\s*主脑处理.*)\s*$""",
+        RegexOption.IGNORE_CASE,
+    )
 
     fun normalizeForSpeech(raw: String): String {
         var text = stripAssistantBubbleSplitMarkers(raw, stripIncompleteStreamingTail = true)
+        text = thinkBlockRegex.replace(text, " ")
         if (text.isBlank()) return ""
 
         // 1. Replace fenced code blocks (closed and unclosed trailing fences).
@@ -63,10 +69,11 @@ object SpeechTextNormalizer {
         // 7. Strip simple HTML tags.
         text = htmlTagRegex.replace(text, " ")
 
-        // 8. Strip line-level Markdown syntax (headings, blockquotes, list markers, HRs).
+        // 8. Strip line-level Markdown syntax (headings, blockquotes, list markers, HRs)
+        // and drop standalone internal thinking/tool-call status lines so TTS never reads them aloud.
         val lines = text.split("\r\n", "\n", "\r").map { line ->
             val trimmed = line.trim()
-            if (isHorizontalRule(trimmed)) {
+            if (isHorizontalRule(trimmed) || internalStatusLineRegex.matches(trimmed)) {
                 ""
             } else {
                 var current = line

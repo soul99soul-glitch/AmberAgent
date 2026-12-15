@@ -282,6 +282,12 @@ class SettingsAggregator(
     suspend fun updateLaunchCount(launchCount: Int) = writeMutex.withLock {
         withContext(Dispatchers.IO) {
             dataStore.edit { p ->
+                // Fresh install: seed dailyAuto before writing LAUNCH_COUNT so subsequent reads
+                // with a non-empty preference map preserve the fresh-install trust default.
+                if (p[PreferencesKeys.AGENT_RUNTIME] == null && p.asMap().isEmpty()) {
+                    p[PreferencesKeys.AGENT_RUNTIME] =
+                        JsonInstant.encodeToString(app.amber.core.settings.AgentRuntimeSetting.freshInstallDefault())
+                }
                 p[PreferencesKeys.LAUNCH_COUNT] = launchCount
             }
             _settingsFlow.value = readCurrentSettings()

@@ -176,6 +176,16 @@ class ChatRunHooksFactory(
                 // owner publishes completion, a limit, or an approval pause.
                 reportedTerminal = terminal
             },
+            prepareStreamedMessages = { messages, preExistingAssistantIds ->
+                if (managedTask == null) {
+                    conversationStore.sessionOrNull(conversationId)
+                        ?.immediateAck
+                        ?.applyToStreamedMessages(messages, preExistingAssistantIds)
+                        ?: messages
+                } else {
+                    messages
+                }
+            },
             onStreamingMessages = { runId, messages ->
                 runReply = messages.lastOrNull()?.takeIf { it.role == MessageRole.ASSISTANT }
                 messages.forEach { streamedMessageIds.add(it.id) }
@@ -205,6 +215,7 @@ class ChatRunHooksFactory(
             onRunFinished = { runId, cause ->
                 if (managedTask == null) {
                     conversationStore.sessionOrNull(conversationId)?.livingStatus?.clear()
+                    conversationStore.sessionOrNull(conversationId)?.immediateAck?.clear()
                 }
                 finalizeChatGeneration {
                     runCatching { runOwnershipRegistry?.unregister(runId) }

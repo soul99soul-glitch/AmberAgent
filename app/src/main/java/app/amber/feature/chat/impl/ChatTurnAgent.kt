@@ -127,15 +127,20 @@ class ChatTurnAgent(
             ).collect { chunk ->
                 when (chunk) {
                     is GenerationChunk.Messages -> {
+                        val effectiveMessages = hooks?.prepareStreamedMessages?.invoke(
+                            chunk.messages,
+                            preExistingAssistantIds,
+                        ) ?: chunk.messages
                         val screenRunId = hooks?.backgroundScreenId?.invoke()
-                        val streamingTailId = chunk.update.streamingTailMessageId?.takeIf { tailId ->
-                            screenRunId == null && chunk.retractedMessageIds.isEmpty() &&
-                                chunk.messages.lastOrNull()?.id == tailId &&
-                                lastMessages.size == chunk.messages.size &&
-                                (0 until chunk.messages.lastIndex).all { lastMessages[it] === chunk.messages[it] }
+                        val streamingTailId = effectiveMessages.lastOrNull()?.id?.takeIf { tailId ->
+                            chunk.update.streamingTailMessageId != null &&
+                                screenRunId == null && chunk.retractedMessageIds.isEmpty() &&
+                                lastMessages.size == effectiveMessages.size &&
+                                lastMessages.lastOrNull()?.id == tailId &&
+                                (0 until effectiveMessages.lastIndex).all { lastMessages[it] === effectiveMessages[it] }
                         }
-                        lastMessages = chunk.messages
-                        val arrivals = if (streamingTailId == null) chunk.messages else chunk.messages.takeLast(1)
+                        lastMessages = effectiveMessages
+                        val arrivals = if (streamingTailId == null) effectiveMessages else effectiveMessages.takeLast(1)
                         arrivals.forEach { msg ->
                             if (msg.role == app.amber.ai.core.MessageRole.ASSISTANT &&
                                 msg.id !in preExistingAssistantIds &&
@@ -148,7 +153,7 @@ class ChatTurnAgent(
                         conversationAccess.updateConversationState(conversationUuid) { current ->
                             mergeMessages(
                                 conversation = current,
-                                generatedMessages = chunk.messages,
+                                generatedMessages = effectiveMessages,
                                 sourceStartIndex = input.messageRangeStart,
                                 anchorNodeId = anchorNodeUuid,
                                 retractedMessageIds = chunk.retractedMessageIds,
@@ -156,7 +161,7 @@ class ChatTurnAgent(
                                 streamingTailMessageId = streamingTailId,
                             )
                         }
-                        hooks?.onStreamingMessages?.invoke(runId, chunk.messages)
+                        hooks?.onStreamingMessages?.invoke(runId, effectiveMessages)
 
                         val lastMsg = lastMessages.lastOrNull()
                         if (lastMsg != null) {
@@ -554,6 +559,9 @@ class ChatRunHooks(
     val backgroundScreenId: () -> String? = { null },
     /** In-loop terminal signal (approval pause / step limit) to persist. */
     val onTerminal: suspend (runId: String, terminal: GenerationTerminal) -> Unit = { _, _ -> },
+    /** Optional per-chunk transform (e.g. R3 immediate-ack merge and first-to-arrive cancellation). */
+    val prepareStreamedMessages: (messages: List<UIMessage>, preExistingAssistantIds: Set<Uuid>) -> List<UIMessage> =
+        { messages, _ -> messages },
     /** Streaming message updates, forwarded to the live-status notification. */
     val onStreamingMessages: suspend (runId: String, messages: List<UIMessage>) -> Unit = { _, _ -> },
     /**

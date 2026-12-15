@@ -238,6 +238,7 @@ class PermissionDecisionResolver(
         permissionContext: CapabilityPermissionContext? = null,
         strings: PermissionDecisionStrings? = null,
         accessibilityDelegationGranted: Boolean = false,
+        turnTainted: Boolean = false,
     ): PermissionDecision {
         val localized = strings
             ?: appContext?.let(PermissionDecisionStrings::from)
@@ -334,6 +335,17 @@ class PermissionDecisionResolver(
                 )
             }
             policy = adjustment.adjusted
+        }
+        // Q2 deterministic anti-exfiltration taint hard gate: once untrusted external content
+        // enters the active turn, unapproved outbound or high-risk write sinks always require
+        // explicit human confirmation regardless of trust tier or in-run auto-approval.
+        if (turnTainted && TurnTaintPolicy.isTaintGatedSink(toolDef, tool, policy)) {
+            return decision(
+                PermissionDecisionAction.ASK,
+                TurnTaintPolicy.REASON_TAINT_OUTBOUND_GATE,
+                TurnTaintPolicy.SOURCE_TAINT_OUTBOUND_GATE,
+                policy,
+            )
         }
         val crossDeviceApproval = when (tool.toolName) {
             app.amber.feature.tools.TOOL_SEND_TO_DEVICE,

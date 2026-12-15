@@ -63,6 +63,41 @@ val toolExecutionModule = module {
         )
     }
 
+    single<app.amber.core.ai.tools.CloudHealthSyncReader> {
+        val repo: app.amber.feature.macgateway.MacGatewayRepository = get()
+        object : app.amber.core.ai.tools.CloudHealthSyncReader {
+            override suspend fun getHealthSummary(
+                days: Int?,
+                startDate: String?,
+                endDate: String?,
+                deviceId: String?,
+                includeWorkouts: Boolean,
+            ) = repo.getCloudHealthSummary(
+                days = days,
+                startDate = startDate,
+                endDate = endDate,
+                deviceId = deviceId,
+                includeWorkouts = includeWorkouts,
+            )
+
+            override suspend fun getHealthDetail(
+                domain: String,
+                date: String?,
+                startDate: String?,
+                endDate: String?,
+                workoutId: String?,
+                deviceId: String?,
+            ) = repo.getCloudHealthDetail(
+                domain = domain,
+                date = date,
+                startDate = startDate,
+                endDate = endDate,
+                workoutId = workoutId,
+                deviceId = deviceId,
+            )
+        }
+    }
+
     single {
         LocalTools(
             context = get(),
@@ -89,6 +124,7 @@ val toolExecutionModule = module {
             mediaBridgeTools = get(),
             amberDropTools = get(),
             crossDeviceTools = get(),
+            cloudHealthSyncReader = get(),
         )
     }
 

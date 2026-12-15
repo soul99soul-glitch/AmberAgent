@@ -254,7 +254,7 @@ fun capabilityForTool(name: String): Capability? = when (name) {
     "contacts_write" -> Capability.CONTACTS_WRITE
     "calendar_list", "calendar_create", "calendar_update", "calendar_delete" -> Capability.CALENDAR_ACCESS
     "notification_list", "notification_post" -> Capability.NOTIFICATION_ACCESS
-    "health_summary" -> Capability.HEALTH_READ
+    "health_summary", "health_summary_read", "health_detail_read" -> Capability.HEALTH_READ
     "location_current" -> Capability.LOCATION_CURRENT
     "audio_record_once" -> Capability.AUDIO_RECORD
     "voice_call" -> Capability.VOICE_CALL

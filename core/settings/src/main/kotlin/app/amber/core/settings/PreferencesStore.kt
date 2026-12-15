@@ -236,6 +236,18 @@ data class AgentRuntimeSetting(
             autoApproveHighRiskToolCalls = true,
         )
     }
+
+    companion object {
+        /**
+         * Fresh-install default trust tier (`dailyAuto` / [AgentApprovalMode.STANDARD_AUTO]).
+         * Kept distinct from the dataclass/serialization default (`false`) so existing persisted
+         * installs are never silently migrated.
+         */
+        fun freshInstallDefault(): AgentRuntimeSetting = AgentRuntimeSetting(
+            autoApproveAllToolCalls = true,
+            autoApproveHighRiskToolCalls = false,
+        )
+    }
 }
 
 /**

@@ -209,6 +209,15 @@ val chatModule = module {
     }
 
     single {
+        app.amber.core.service.ImmediateAckGenerator(
+            client = app.amber.core.service.ProviderImmediateAckClient(
+                settingsStore = get(),
+                providerCatalog = get(),
+            ),
+        )
+    }
+
+    single {
         ChatRunCoordinator(
             context = get(),
             appScope = get(),
@@ -237,6 +246,7 @@ val chatModule = module {
             storedResponseStopCancel = get(),
             restoreWriteGate = get(),
             personaLivingStatusGenerator = get(),
+            immediateAckGenerator = get(),
             agentSoulStore = get(),
         )
     }

@@ -344,33 +344,51 @@ class MacGatewayClient(
         val localApprovalOnly = highRisk ||
             requiresLocalApproval ||
             riskLevel.equals("L3", ignoreCase = true)
-        if (localApprovalOnly && allow) {
-            throw MacGatewayException.Forbidden(
-                code = "high-risk actions must be approved on Mac",
-                requiresLocalApproval = true,
-                riskLevel = riskLevel ?: if (highRisk) "L3" else null,
-                targetDevice = targetDevice,
-                targetSummary = targetSummary,
-                diffPreview = diffPreview,
-            )
-        }
-        suspend fun submit(headers: Map<String, String> = emptyMap()) {
+        suspend fun submit(verified: Boolean = false) {
+            val payload = buildMap<String, Any> {
+                put("sessionKey", sessionKey)
+                put("toolCallId", toolCallId)
+                put("allow", allow)
+                if (verified) {
+                    put("trustedForeground", true)
+                    put("biometricVerified", true)
+                }
+            }
+            val headers = if (verified) {
+                mapOf(
+                    "X-Amber-Trusted-Foreground" to "true",
+                    "X-Amber-Biometric-Verified" to "true",
+                    "X-Amber-Surface" to "app",
+                )
+            } else {
+                emptyMap()
+            }
             send(
                 "POST", listOf("v1", "amber", "decision"),
-                mapOf("sessionKey" to sessionKey, "toolCallId" to toolCallId, "allow" to allow),
+                payload,
                 headers = headers,
             )
         }
+        if (localApprovalOnly && allow) {
+            if (verifyForeground == null || !verifyForeground()) {
+                throw MacGatewayException.Forbidden(
+                    code = "high-risk actions must be approved on Mac",
+                    requiresLocalApproval = true,
+                    riskLevel = riskLevel ?: if (highRisk) "L3" else null,
+                    targetDevice = targetDevice,
+                    targetSummary = targetSummary,
+                    diffPreview = diffPreview,
+                )
+            }
+            submit(verified = true)
+            return
+        }
         try {
-            submit()
+            submit(verified = false)
         } catch (denial: MacGatewayException.Forbidden) {
             if (!allow || denial.requiresLocalApproval || denial.riskLevel !in setOf("L1", "L2") ||
                 verifyForeground == null || !verifyForeground()) throw denial
-            submit(mapOf(
-                "X-Amber-Trusted-Foreground" to "true",
-                "X-Amber-Biometric-Verified" to "true",
-                "X-Amber-Surface" to "app",
-            ))
+            submit(verified = true)
         }
     }
 
@@ -1070,6 +1088,8 @@ class MacGatewayClient(
             answer = request.answer?.trim()?.takeIf { it.isNotEmpty() },
             reason = request.reason?.trim()?.takeIf { it.isNotEmpty() },
             actorPlatform = request.actorPlatform ?: CrossDeviceWave2Contract.PLATFORM_ANDROID,
+            trustedForeground = if (trustedForeground) true else request.trustedForeground,
+            biometricVerified = if (trustedForeground) true else request.biometricVerified,
         )
         val response = sendAndDecode<ApprovalResolveResponse>(
             method = "POST",
@@ -1502,6 +1522,58 @@ class MacGatewayClient(
                 continuation.resume(response) { _, undelivered, _ -> undelivered.close() }
             }
         })
+    }
+
+    /** `GET /v2/health/summary` — fetch cross-device synced daily health summaries (Track H-2). */
+    suspend fun getHealthSummary(
+        days: Int? = null,
+        startDate: String? = null,
+        endDate: String? = null,
+        deviceId: String? = null,
+        includeWorkouts: Boolean = true,
+    ): JsonObject {
+        val raw = send(
+            method = "GET",
+            segments = listOf("v2", "health", "summary"),
+            queryParameters = buildMap {
+                days?.let { put("days", it.toString()) }
+                startDate?.trim()?.takeIf { it.isNotEmpty() }?.let { put("startDate", it) }
+                endDate?.trim()?.takeIf { it.isNotEmpty() }?.let { put("endDate", it) }
+                deviceId?.trim()?.takeIf { it.isNotEmpty() }?.let { put("deviceId", it) }
+                put("includeWorkouts", includeWorkouts.toString())
+            },
+            requireFixedPeer = true,
+        )
+        return runCatching { MacGatewayJson.parseToJsonElement(raw).jsonObject }
+            .getOrElse { throw MacGatewayException.InvalidResponse() }
+    }
+
+    /** `GET /v2/health/detail` — fetch cross-device synced domain-specific health details (Track H-2). */
+    suspend fun getHealthDetail(
+        domain: String,
+        date: String? = null,
+        startDate: String? = null,
+        endDate: String? = null,
+        workoutId: String? = null,
+        deviceId: String? = null,
+    ): JsonObject {
+        val normalizedDomain = domain.trim()
+        require(normalizedDomain.isNotEmpty()) { "domain must not be blank" }
+        val raw = send(
+            method = "GET",
+            segments = listOf("v2", "health", "detail"),
+            queryParameters = buildMap {
+                put("domain", normalizedDomain)
+                date?.trim()?.takeIf { it.isNotEmpty() }?.let { put("date", it) }
+                startDate?.trim()?.takeIf { it.isNotEmpty() }?.let { put("startDate", it) }
+                endDate?.trim()?.takeIf { it.isNotEmpty() }?.let { put("endDate", it) }
+                workoutId?.trim()?.takeIf { it.isNotEmpty() }?.let { put("workoutId", it) }
+                deviceId?.trim()?.takeIf { it.isNotEmpty() }?.let { put("deviceId", it) }
+            },
+            requireFixedPeer = true,
+        )
+        return runCatching { MacGatewayJson.parseToJsonElement(raw).jsonObject }
+            .getOrElse { throw MacGatewayException.InvalidResponse() }
     }
 
     /** `GET /v2/cross-device/inbox?since=<epochMs>` — single-call cross-device inbox poll (contract §2.4). */

@@ -1769,6 +1769,72 @@ class MacGatewayRepository(
         return cloud.deviceContextReporter?.refreshSnapshot()
     }
 
+    /** Fetches synced cross-device daily health summaries from the paired Cloud Gateway (Track H-2). */
+    suspend fun getCloudHealthSummary(
+        days: Int? = null,
+        startDate: String? = null,
+        endDate: String? = null,
+        deviceId: String? = null,
+        includeWorkouts: Boolean = true,
+    ): Result<kotlinx.serialization.json.JsonObject> {
+        val cloud = slot(GatewayEndpointRole.CLOUD)
+        cloud.ready.await()
+        val source = pairingMutex.withLock { cloud.client }
+            ?: return Result.failure(app.amber.core.ai.tools.CloudHealthNotPairedException())
+        return try {
+            Result.success(
+                source.getHealthSummary(
+                    days = days,
+                    startDate = startDate,
+                    endDate = endDate,
+                    deviceId = deviceId,
+                    includeWorkouts = includeWorkouts,
+                ),
+            )
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (auth: MacGatewayException.Unauthorized) {
+            cloud.forget(source, auth)
+            Result.failure(auth)
+        } catch (error: Throwable) {
+            Result.failure(error)
+        }
+    }
+
+    /** Fetches synced cross-device domain health details from the paired Cloud Gateway (Track H-2). */
+    suspend fun getCloudHealthDetail(
+        domain: String,
+        date: String? = null,
+        startDate: String? = null,
+        endDate: String? = null,
+        workoutId: String? = null,
+        deviceId: String? = null,
+    ): Result<kotlinx.serialization.json.JsonObject> {
+        val cloud = slot(GatewayEndpointRole.CLOUD)
+        cloud.ready.await()
+        val source = pairingMutex.withLock { cloud.client }
+            ?: return Result.failure(app.amber.core.ai.tools.CloudHealthNotPairedException())
+        return try {
+            Result.success(
+                source.getHealthDetail(
+                    domain = domain,
+                    date = date,
+                    startDate = startDate,
+                    endDate = endDate,
+                    workoutId = workoutId,
+                    deviceId = deviceId,
+                ),
+            )
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (auth: MacGatewayException.Unauthorized) {
+            cloud.forget(source, auth)
+            Result.failure(auth)
+        } catch (error: Throwable) {
+            Result.failure(error)
+        }
+    }
+
     /** Triggers an incremental PersonalTodo sync against the paired cloud gateway. */
     fun syncTodosWithCloud() {
         val cloud = slot(GatewayEndpointRole.CLOUD)

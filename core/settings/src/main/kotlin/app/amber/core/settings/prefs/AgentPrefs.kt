@@ -51,7 +51,11 @@ class AgentPrefs(
     internal fun readFrom(p: Preferences): AgentPrefsData = AgentPrefsData(
         agentRuntime = p[PreferencesKeys.AGENT_RUNTIME]?.let {
             it.decodeJsonOrNull<AgentRuntimeSetting>()
-        } ?: AgentRuntimeSetting(),
+        } ?: if (p.asMap().isEmpty()) {
+            AgentRuntimeSetting.freshInstallDefault()
+        } else {
+            AgentRuntimeSetting()
+        },
         jev = p[PreferencesKeys.JEV]?.let {
             it.decodeJsonOrNull<JevSetting>()
         } ?: JevSetting(),

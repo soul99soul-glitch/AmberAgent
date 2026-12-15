@@ -114,16 +114,26 @@ class VoiceMilestoneThrottler(
         return lowered in IGNORED_STATUSES ||
             lowered.startsWith("正在由 amber 主脑处理") ||
             lowered.startsWith("正在思考") ||
+            lowered.startsWith("思考了") ||
+            lowered.startsWith("正在整理回复") ||
+            lowered.startsWith("正在调用") ||
+            lowered.startsWith("调用工具") ||
+            lowered.startsWith("执行工具") ||
+            lowered.startsWith("等待工具审批") ||
             lowered.startsWith("准备回复") ||
-            lowered.startsWith("思考中")
+            lowered.startsWith("思考中") ||
+            RAW_TOOL_IDENTIFIER_REGEX.containsMatchIn(lowered)
     }
 
     companion object {
         const val DEFAULT_MIN_INTERVAL_MS: Long = 6_000L
 
+        private val RAW_TOOL_IDENTIFIER_REGEX = Regex("\\b(?:mcp__[a-z0-9_]+|[a-z]+_[a-z0-9_]+)\\b")
+
         private val IGNORED_STATUSES = setOf(
             "处理中", "处理中…", "处理中...", "执行中", "执行中…", "执行中...",
             "加载中", "加载中…", "等待中", "思考中", "正在处理", "正在处理…",
+            "正在整理回复", "正在整理回复…",
             "thinking", "processing", "working",
         )
     }

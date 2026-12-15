@@ -281,6 +281,8 @@ internal fun describeToolActivityNaturally(
         // Utilities
         "clipboard_tool" -> "正在查看剪贴板"
         "get_time_info" -> "正在核对时间"
+        "health_summary", "health_summary_read" -> "正在查看健康概览"
+        "health_detail_read" -> "正在查看健康详情"
         "react_to_message" -> "正在回应消息"
         "voice_call" -> when (arguments.stringField("action")) {
             "start" -> "正在发起语音通话"

@@ -153,6 +153,8 @@ data class ApprovalResolveRequest(
     val reason: String? = null,
     val actorDeviceId: String? = null,
     val actorPlatform: String? = CrossDeviceWave2Contract.PLATFORM_ANDROID,
+    val trustedForeground: Boolean? = null,
+    val biometricVerified: Boolean? = null,
 )
 
 @Serializable

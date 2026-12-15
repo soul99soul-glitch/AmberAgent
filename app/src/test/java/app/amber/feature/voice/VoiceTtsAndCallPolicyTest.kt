@@ -386,4 +386,25 @@ class VoiceTtsAndCallPolicyTest {
         assertFalse(CloudTtsClient.isValidBaseUrl(TtsProviderKind.COSYVOICE, "http://dashscope.aliyuncs.com/compatible-mode/v1"))
         assertTrue(CloudTtsClient.isValidBaseUrl(TtsProviderKind.COSYVOICE, "https://dashscope.aliyuncs.com/compatible-mode/v1"))
     }
+
+    @Test
+    fun `TTS normalizer and delegation milestone throttler filter internal thinking and tool-call status lines`() {
+        assertEquals("", SpeechTextNormalizer.normalizeForSpeech("正在思考 · 分析日程"))
+        assertEquals("", SpeechTextNormalizer.normalizeForSpeech("正在调用 health_summary_read"))
+        assertEquals("", SpeechTextNormalizer.normalizeForSpeech("思考了4秒 · 高"))
+        assertEquals("", SpeechTextNormalizer.normalizeForSpeech("正在整理回复…"))
+        assertEquals(
+            "今天步数是九千多步。",
+            SpeechTextNormalizer.normalizeForSpeech("<think>先读一下健康摘要</think>\n正在思考 · 核对数据\n正在调用 health_summary_read\n今天步数是九千多步。"),
+        )
+
+        var now = 0L
+        val throttler = VoiceMilestoneThrottler(minIntervalMs = 6_000L, clock = { now })
+        assertEquals(null, throttler.offer("正在思考 · 分析问题"))
+        assertEquals(null, throttler.offer("正在调用 health_summary_read"))
+        assertEquals(null, throttler.offer("正在整理回复…"))
+        assertEquals(null, throttler.offer("思考了 3 秒"))
+        assertEquals(null, throttler.offer("调用 health_detail_read 查询中"))
+        assertEquals("已经找到昨天的睡眠记录", throttler.offer("已经找到昨天的睡眠记录"))
+    }
 }

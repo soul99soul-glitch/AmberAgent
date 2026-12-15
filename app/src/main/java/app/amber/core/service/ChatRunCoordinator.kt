@@ -208,6 +208,7 @@ class ChatRunCoordinator(
     private val storedResponseStopCancel: StoredResponseStopCancel? = null,
     private val restoreWriteGate: SyncRestoreWriteGate? = null,
     private val personaLivingStatusGenerator: PersonaLivingStatusGenerator = PersonaLivingStatusGenerator(),
+    private val immediateAckGenerator: ImmediateAckGenerator = ImmediateAckGenerator(),
     private val agentSoulStore: app.amber.feature.prompts.AgentSoulStore? = null,
 ) {
     internal var localScreenTasks: LocalAsyncTaskCoordinator? = null
@@ -500,16 +501,24 @@ class ChatRunCoordinator(
             if (!session.isGenerating && !waitingForRoundtripApproval) {
                 launchViaKernel(conversationId)
             } else if (session.isGenerating) {
+                val appendedText = pendingMessage.parts
+                    .filterIsInstance<UIMessagePart.Text>()
+                    .joinToString("\n") { it.text }
+                    .trim()
+                    .ifEmpty {
+                        if (pendingMessage.parts.any { it !is UIMessagePart.Text }) "发送了新附件" else ""
+                    }
                 triggerSessionLivingStatus(
                     conversationId = conversationId,
                     session = session,
-                    latestUserMessage = pendingMessage.parts
-                        .filterIsInstance<UIMessagePart.Text>()
-                        .joinToString("\n") { it.text }
-                        .trim()
-                        .ifEmpty {
-                            if (pendingMessage.parts.any { it !is UIMessagePart.Text }) "发送了新附件" else ""
-                        },
+                    latestUserMessage = appendedText,
+                    isAppendedMidRun = true,
+                )
+                triggerSessionImmediateAck(
+                    conversationId = conversationId,
+                    session = session,
+                    anchorMessageNodeId = session.state.value.messageNodes.lastOrNull()?.id,
+                    latestUserMessage = appendedText,
                     isAppendedMidRun = true,
                 )
             }
@@ -1076,6 +1085,19 @@ class ChatRunCoordinator(
         val model = settings.getCurrentChatModel()
             ?: return KernelTurnOutcome(noModelConfigured = true)
 
+        val immediateAckActiveForTurn = immediateAckGenerator.isEnabled &&
+            !disableTools &&
+            expectedPausedRunId == null &&
+            userMessageText.isNotBlank() &&
+            roundtrip == null
+        val effectiveExtraSystemPrompt = listOfNotNull(
+            roundtrip?.let {
+                listOfNotNull(buildCrossDeviceRoundtripSystemPrompt(it.sourceDeviceName), it.continuityPrompt)
+                    .joinToString("\n\n")
+            },
+            app.amber.core.ai.prompts.SoulPromptV2Catalog.IMMEDIATE_ACK_HOST_NOTICE.takeIf { immediateAckActiveForTurn },
+        ).joinToString("\n\n").takeIf { it.isNotBlank() }
+
         val input = app.amber.feature.chat.api.ChatTurnInput(
             conversationId = app.amber.core.agent.runtime.ConversationId(conversationId.toString()),
             messageNodeId = app.amber.core.agent.runtime.MessageNodeId(messageNodeId.toString()),
@@ -1088,10 +1110,7 @@ class ChatRunCoordinator(
             transientInternalUserPrompt = transientInternalUserPrompt,
             disableTools = disableTools,
             excludedToolNames = if (roundtrip != null) ROUNDTRIP_EXCLUDED_TOOL_NAMES else emptySet(),
-            extraSystemPrompt = roundtrip?.let {
-                listOfNotNull(buildCrossDeviceRoundtripSystemPrompt(it.sourceDeviceName), it.continuityPrompt)
-                    .joinToString("\n\n")
-            },
+            extraSystemPrompt = effectiveExtraSystemPrompt,
             crossDeviceRoundtripId = roundtrip?.roundtripId,
         )
         // P1-03 parity with the legacy loop: a paused run (approval /
@@ -1184,6 +1203,15 @@ class ChatRunCoordinator(
                     latestUserMessage = userMessageText,
                     isAppendedMidRun = false,
                 )
+                if (immediateAckActiveForTurn) {
+                    triggerSessionImmediateAck(
+                        conversationId = conversationId,
+                        session = session,
+                        anchorMessageNodeId = messageNodeId,
+                        latestUserMessage = userMessageText,
+                        isAppendedMidRun = false,
+                    )
+                }
             }
             val handle = withConversationWrite {
                 runner.launch(
@@ -1232,6 +1260,7 @@ class ChatRunCoordinator(
             throw cancelled
         } finally {
             session.livingStatus.clear()
+            session.immediateAck.clear()
             // Terminal snapshots precede the independent handler's durable cleanup.
             // Keep dispatch ownership through that cleanup before draining the next input.
             launchedRunId?.let { runId ->
@@ -1930,6 +1959,7 @@ class ChatRunCoordinator(
         val cancelled = parkedUnconfirmedPause || cancelledByOwner || cancelledBySession ||
             cancelledPersistedWaitingRun || cancelledKernelRun || pausedRoundtrip != null
         conversationStore.sessionOrNull(conversationId)?.livingStatus?.clear()
+        conversationStore.sessionOrNull(conversationId)?.immediateAck?.clear()
         if (cancelledBySession) {
             withContext(NonCancellable) { sessionJob!!.join() }
         }
@@ -2057,6 +2087,76 @@ class ChatRunCoordinator(
                 generator = personaLivingStatusGenerator,
                 request = request,
                 canApply = canApply,
+            )
+        }
+    }
+
+    private fun triggerSessionImmediateAck(
+        conversationId: Uuid,
+        session: ConversationSession,
+        anchorMessageNodeId: Uuid?,
+        latestUserMessage: String,
+        isAppendedMidRun: Boolean,
+    ) {
+        if (!immediateAckGenerator.isEnabled || latestUserMessage.isBlank()) return
+        val base = buildPersonaLivingStatusRequest(
+            conversationId = conversationId,
+            soulState = agentSoulStore?.state?.value,
+            settings = settingsStore.settingsFlow.value,
+            conversation = conversationStore.getConversationFlowOrNull(conversationId)?.value,
+            latestUserMessage = latestUserMessage,
+            isAppendedMidRun = isAppendedMidRun,
+        )
+        val request = ImmediateAckRequest(
+            conversationId = conversationId,
+            assistantName = base.assistantName,
+            personaPrompt = base.personaPrompt,
+            recentMessages = base.recentMessages,
+            latestUserMessage = base.latestUserMessage,
+            isAppendedMidRun = isAppendedMidRun,
+        )
+        val canApply: () -> Boolean = {
+            session.isGenerating && session.processingStatus.value.isNullOrBlank()
+        }
+        val onPublished: (EmittedImmediateAck) -> Unit = { emitted ->
+            session.livingStatus.clear()
+            val provisional = UIMessage(
+                id = emitted.messageId,
+                role = MessageRole.ASSISTANT,
+                parts = listOf(UIMessagePart.Text(emitted.text)),
+            )
+            conversationStore.updateConversationState(conversationId) { current ->
+                if (current.messageNodes.any { node -> node.messages.any { it.id == emitted.messageId } }) {
+                    current
+                } else {
+                    val nodes = current.messageNodes.toMutableList()
+                    val anchorIdx = anchorMessageNodeId?.let { anchor ->
+                        nodes.indexOfLast { it.id == anchor || it.currentMessage.id == anchor }
+                    } ?: -1
+                    if (anchorIdx >= 0 && anchorIdx < nodes.lastIndex) {
+                        nodes.add(anchorIdx + 1, provisional.toMessageNode())
+                    } else {
+                        nodes.add(provisional.toMessageNode())
+                    }
+                    current.copy(messageNodes = nodes)
+                }
+            }
+        }
+        if (isAppendedMidRun) {
+            session.immediateAck.triggerAppended(
+                scope = appScope,
+                generator = immediateAckGenerator,
+                request = request,
+                canApply = canApply,
+                onPublished = onPublished,
+            )
+        } else {
+            session.immediateAck.beginInitial(
+                scope = appScope,
+                generator = immediateAckGenerator,
+                request = request,
+                canApply = canApply,
+                onPublished = onPublished,
             )
         }
     }

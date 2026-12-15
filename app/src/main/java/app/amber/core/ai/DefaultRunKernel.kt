@@ -220,6 +220,7 @@ class DefaultRunKernel(
         fun currentPermissions() = permissionContext.copy(
             approvedScreenPackages = approvedScreenPackagesForTurn(runId, messages),
         )
+        fun isCurrentTurnTainted() = app.amber.feature.runtime.TurnTaintPolicy.isTurnTainted(messages)
         val approvalPlanner = ApprovalBatchPlanner(
             autoApproveHighRiskTools = autoApproveHighRiskTools,
             invocationContext = invocationContext,
@@ -238,6 +239,7 @@ class DefaultRunKernel(
                     invocationContext = invocationContext,
                     capabilityPermissions = capabilityState,
                     permissionContext = currentPermissions(),
+                    turnTainted = isCurrentTurnTainted(),
                 )
             },
         )
@@ -892,6 +894,7 @@ class DefaultRunKernel(
                             completedToolCount = completedToolsCount,
                         )
                     },
+                    turnTainted = isCurrentTurnTainted(),
                 )
             }
             val currentAssistantId = messages.lastOrNull()?.id?.toString().orEmpty()
