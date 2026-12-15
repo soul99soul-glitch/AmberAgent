@@ -2,7 +2,7 @@ import type { Context } from '@kit.AbilityKit';
 import type { AbortSignalLike } from '@amber/deepread-domain';
 import BuildProfile from 'BuildProfile';
 import type {
-  ActiveTaskPhaseKind, ActiveTaskStatusSummary, AgentSoulState, PersonaStatusRequest, SpecialistBot,
+  ActiveTaskPhaseKind, ActiveTaskStatusSummary, AgentSoulState, PersonaStatusRequest, ImmediateAckRequest, SpecialistBot,
   Conversation, MessageNode, UIMessage, UIMessagePart, UIMessagePartText, UIMessagePartTool, MessageReplyTo,
   PendingUserMessage, PendingUserMessageMode, ConversationCompact, KernelPhase,
   SandboxActivityUiState, ToolApprovalVerdict, ToolApprovalPartLocator, AgentTool,
@@ -26,14 +26,14 @@ import {
   invalidateCompacts, AgentToolActivityStore, applyUserInputRegexes, jevUnverifiedChanges, jevCompletionBindingMatches,
   collectPendingVoiceInteractions, buildHandoffAutoGreetPrompt, humanToolTitle, getReturnResultTimingGate,
   formatFriendlyProviderError, providerErrorHttpStatus, firstMediaBlockingIssue,
-  canSubmitGenUiReceipt, readGenUiEventFromMetadata,
+  canSubmitGenUiReceipt, readGenUiEventFromMetadata, mergeImmediateAckIntoAssistantMessage,
 } from '@amber/chat-domain';
 import type { ChatRuntime, ChatProviderChoice, TaskPrompts } from '../di/ChatRuntimeContracts.ets';
 import type { ConversationRunStorage, ConversationRunExecution } from './ConversationRunPorts.ets';
 import type { AgentRuntimeSnapshot } from './AgentRuntimePrefs.ets';
 import type { OcrSeed } from './OcrSupport.ets';
 import { assertSSHForegroundApproval } from './SSHForegroundApproval.ets';
-import { refreshPersonaStatus } from './ConversationRunAuxiliary.ets';
+import { refreshPersonaStatus, refreshImmediateAck } from './ConversationRunAuxiliary.ets';
 import { EntryAbortController } from './EntryAbortController.ets';
 import { beginConversationRun, beginConversationCompaction, isConversationCompacting } from './ConversationRunGuard.ets';
 import { reportGenerationProgress } from './BackgroundGenerationKeepAlive.ets';
@@ -162,6 +162,7 @@ export class DetachedConversationContext {
   roundtripId: string | null = null;
   roundtripSourceDeviceName: string = '';
   roundtripContextPrompt: string = '';
+  hostImmediateAckEnabled: boolean = false;
   sealSubAgentBatch: (() => void) | null = null;
   onSubAgentReportsSaved: ((conversation: Conversation) => void) | null = null;
   readonly allowAsyncDispatch: boolean;
@@ -227,6 +228,14 @@ export class DetachedConversationContext {
     }
     this.service.handleStepPreemptedForContext(this);
   }
+  onMainVisibleBodyArrived(): void {
+    if (this.hooks !== null) return;
+    this.service.markMainVisibleBodyArrivedForContext(this);
+  }
+  consumeImmediateAck(): string | null {
+    if (this.hooks !== null) return null;
+    return this.service.consumeImmediateAckForContext(this);
+  }
   cancelPending(messageId: string): Promise<void> { return this.service.cancelPending(this.conversationId, messageId); }
   clearPending(): Promise<void> { return this.service.clearPending(this.conversationId); }
   hasNavigationCollector(): boolean { return this.service.hasNavigationCollector(this.conversationId); }
@@ -241,6 +250,8 @@ interface ActiveRun {
   context: DetachedConversationContext | null;
   tracker: GenerationProgressTracker;
   personaStatus: PersonaStatusRequest | null;
+  immediateAck: ImmediateAckRequest | null;
+  immediateAckMessageId: string;
   raw: UIMessage[];
   checkpointAt: number;
   checkpointLen: number;
@@ -420,6 +431,25 @@ export class ConversationRunService {
       ? (record.personaStatus.headline || '正在思考') : '';
     session.state.pendingQueue = session.queue.slice();
     const value: ConversationRunSnapshot = copySnapshot(session.state);
+    if (record !== null && record.immediateAck !== null && record.inputCommitted
+      && !record.controller.signal.aborted && !record.resumeMode) {
+      const ackText: string = record.immediateAck.text;
+      if (ackText.length > 0) {
+        if (value.streamingTail.length === 0) {
+          value.streamingTail = [makeUIMessage('assistant', [{ type: 'text', text: ackText, metadata: null }], {
+            id: record.immediateAckMessageId,
+          })];
+        } else {
+          const lastIdx: number = value.streamingTail.length - 1;
+          const tailMsg: UIMessage = value.streamingTail[lastIdx];
+          if (tailMsg.role === 'assistant') {
+            const merged: UIMessage = mergeImmediateAckIntoAssistantMessage(ackText, tailMsg);
+            value.streamingTail = value.streamingTail.slice(0, lastIdx)
+              .concat([{ ...merged, id: record.immediateAckMessageId }]);
+          }
+        }
+      }
+    }
     for (const listener of session.listeners.slice()) {
       try { listener(value); } catch (_error) { /* Observers cannot interrupt durable execution. */ }
     }
@@ -886,7 +916,7 @@ export class ConversationRunService {
     const id: string = newId();
     const record: ActiveRun = {
       id: id, done: Promise.resolve(), controller: new EntryAbortController(), kernel: null, context: null,
-      tracker: new GenerationProgressTracker(), personaStatus: null, raw: [],
+      tracker: new GenerationProgressTracker(), personaStatus: null, immediateAck: null, immediateAckMessageId: newId(), raw: [],
       checkpointAt: 0, checkpointLen: 0, historyCount: 0, regenerateNodeId: '', roundtripAnchorNodeId: '',
       roundtripId: command.kind === 'cross_device_roundtrip' ? command.roundtripId : '',
       visualNodeId: '', branchBase: null,
@@ -1413,6 +1443,14 @@ export class ConversationRunService {
           const recent: UIMessage[] = currentMessages(context.conversation);
           if (pending !== undefined) recent.push(makeUIMessage('user', triggerParts));
           refreshPersonaStatus(record.personaStatus, seed, recent, pending?.parts ?? triggerParts, pending !== undefined);
+          const enableImmediateAck: boolean = command.kind === 'send'
+            && (command.cascadedVoiceCallId === undefined || command.cascadedVoiceCallId.trim().length === 0)
+            && this.execution.createImmediateAck !== undefined;
+          context.hostImmediateAckEnabled = enableImmediateAck;
+          if (enableImmediateAck) {
+            record.immediateAck = this.execution.createImmediateAck?.(seed, (): void => { this.emit(session); }) ?? null;
+            refreshImmediateAck(record.immediateAck, seed, recent, pending?.parts ?? triggerParts, pending !== undefined);
+          }
           this.emit(session);
         }
         const deps: ChatTurnDeps = this.execution.buildTurnDeps(context);
@@ -1498,6 +1536,9 @@ export class ConversationRunService {
       const personaStatus: PersonaStatusRequest | null = record.personaStatus;
       record.personaStatus = null;
       personaStatus?.dispose();
+      const immediateAck: ImmediateAckRequest | null = record.immediateAck;
+      record.immediateAck = null;
+      immediateAck?.dispose();
       await session.writeTail;
       if (record.cancelQueue !== null) {
         try { await record.cancelQueue; }
@@ -1635,6 +1676,7 @@ export class ConversationRunService {
     if (session === undefined || record === null || record.id !== runId || record.controller.signal.aborted) return;
     record.kernel?.cancel('user'); record.controller.abort();
     record.personaStatus?.dispose();
+    record.immediateAck?.dispose();
     this.emit(session);
     if (DEBUG_VISUAL_CONVERSATION_PATTERN.test(conversationId)) return;
     record.cancelQueue = this.queueOperation(session, async (): Promise<void> => {
@@ -1721,6 +1763,18 @@ export class ConversationRunService {
     session.state.streamingTail = [];
     this.emit(session);
   }
+  markMainVisibleBodyArrivedForContext(context: DetachedConversationContext): void {
+    const session: ConversationSession | undefined = this.sessions.get(context.conversationId);
+    const record: ActiveRun | null = session?.record ?? null;
+    if (session === undefined || record === null || record.id !== context.runId) return;
+    record.immediateAck?.markMainBodyArrived();
+  }
+  consumeImmediateAckForContext(context: DetachedConversationContext): string | null {
+    const session: ConversationSession | undefined = this.sessions.get(context.conversationId);
+    const record: ActiveRun | null = session?.record ?? null;
+    if (session === undefined || record === null || record.id !== context.runId) return null;
+    return record.immediateAck?.consume() ?? null;
+  }
   activeRunStatusSummary(conversationId: string): ActiveTaskStatusSummary | null {
     const session: ConversationSession | undefined = this.sessions.get(conversationId);
     const record: ActiveRun | null = session?.record ?? null;
@@ -1796,6 +1850,7 @@ export class ConversationRunService {
         !record.controller.signal.aborted && record.context !== null) {
         const context: DetachedConversationContext = record.context;
         refreshPersonaStatus(record.personaStatus, context.seed, currentMessages(context.conversation), parts, true);
+        refreshImmediateAck(record.immediateAck, context.seed, currentMessages(context.conversation), parts, true);
       }
       this.emit(session);
     }).then((): void => this.drain(session));

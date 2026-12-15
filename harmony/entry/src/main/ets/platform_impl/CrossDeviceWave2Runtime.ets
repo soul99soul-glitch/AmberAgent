@@ -392,8 +392,9 @@ export const resolveCrossDeviceApproval = async (
   if (conn === null || item.gatewayId !== conn.gatewayId || item.pairedDeviceId !== conn.deviceId) {
     throw new Error('未配对目标终端，无法提交审批结果');
   }
-  const req = buildApprovalResolveRequest(decision, conn.deviceId, answer, reason);
-  const trustContext: MacDecisionTrustContext | undefined = !byVoice && decision === 'approve' && biometricVerified
+  const trustedBiometricApprove: boolean = !byVoice && decision === 'approve' && biometricVerified;
+  const req = buildApprovalResolveRequest(decision, conn.deviceId, answer, reason, trustedBiometricApprove);
+  const trustContext: MacDecisionTrustContext | undefined = trustedBiometricApprove
     ? {
       surface: 'app',
       trustedForeground: true,

@@ -199,16 +199,27 @@ export const normalizePendingApproval = (raw: Partial<MacGatewayPendingApproval>
 };
 
 /**
- * 严格按 iOS / Daemon 合同构造 `/v1/amber/decision` 信任来源头：
+ * 判定审批上下文是否同时满足「原生 App + 前台解锁 + 生物识别 + 配对网关一致」四个可信条件。
+ */
+export const isVerifiedForegroundBiometricTrust = (
+  ctx: MacDecisionTrustContext | undefined,
+): boolean => ctx !== undefined
+  && ctx.surface === 'app'
+  && ctx.trustedForeground === true
+  && ctx.biometricVerified === true
+  && ctx.gatewayIdMatches === true;
+
+/**
+ * 严格按 iOS / Cloud Track F-1 合同构造跨端审批信任来源头：
  * 非 `.app` 前台生物认证 + Gateway 匹配场景，绝不发送 `X-Amber-Trusted-Foreground` 或 `X-Amber-Biometric-Verified`。
  */
 export const buildMacDecisionTrustHeaders = (ctx: MacDecisionTrustContext): Record<string, string> => {
   const headers: Record<string, string> = {
-    'x-amber-surface': ctx.surface,
+    'X-Amber-Surface': ctx.surface,
   };
-  if (ctx.surface === 'app' && ctx.trustedForeground && ctx.biometricVerified && ctx.gatewayIdMatches) {
-    headers['x-amber-trusted-foreground'] = 'true';
-    headers['x-amber-biometric-verified'] = 'true';
+  if (isVerifiedForegroundBiometricTrust(ctx)) {
+    headers['X-Amber-Trusted-Foreground'] = 'true';
+    headers['X-Amber-Biometric-Verified'] = 'true';
   }
   return headers;
 };

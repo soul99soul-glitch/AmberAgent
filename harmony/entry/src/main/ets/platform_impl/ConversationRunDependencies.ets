@@ -453,6 +453,7 @@ export const buildConversationTurnDeps = (ctx: DetachedConversationContext, port
       true,
       seed.specialistBot ?? null,
       DEFAULT_PROMPT_RENDERER_VERSION,
+      ctx.hostImmediateAckEnabled,
     ),
     inputTransformers: inputTransformers(ctx, ports),
     modelSupportsImageInput: rt.modelSupportsImageInput,

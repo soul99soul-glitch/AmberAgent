@@ -47,6 +47,12 @@ import { makeGenerationRetrySetting } from './generation_retry.ts';
 import type { ToolInvocationContext } from './tool_permission.ts';
 import { permissionDecisionTraceToJson } from './tool_permission.ts';
 import type { PermissionDecision } from './tool_permission.ts';
+import { mergeImmediateAckIntoAssistantMessage } from './persona_status.ts';
+import {
+  collectTurnTaintSourcesFromMessages,
+  isUntrustedTaintSourceTool,
+  UNTRUSTED_INPUT_TAG_RE,
+} from './taint_gate.ts';
 import type { AgentToolDispatcher, ToolBatchResultPair } from './tool_dispatcher.ts';
 import {
   AgentToolDispatcher as DefaultDispatcher, buildSkippedReplanToolPart, defaultToolInvocationHooks,
@@ -324,6 +330,9 @@ export interface ToolLoopOptions {
   subscribeSteerSignal?: (onSteer: () => void) => () => void;
   onExecutionStageChange?: (stage: ToolLoopExecutionStage) => void;
   onStepPreempted?: () => void;
+  // R3 并行即时应承旁路：首段主正文到达即取消在途旁路；Step 0 落库前合并已发出应承（仅作用于 Step 0，不改历史前缀）
+  onMainVisibleBodyArrived?: () => void;
+  consumeImmediateAck?: () => string | null;
   // D-063:推测执行(settings.agentRuntime.speculativeToolExecution,
   //   PreferencesStore.kt:226-229 默认 enabled=false/maxConcurrentTools=4);
   //   另需 assistant.streamOutput != false(GenerationHandler:187)
@@ -511,6 +520,18 @@ const runToolLoopCore = async (
     }
   }
   let completedFenceStep: boolean = false;
+  dispatcher.setTurnTaintSources(collectTurnTaintSourcesFromMessages(initialMessages));
+  const observeSteerTaint = (steers: ReadonlyArray<UIMessage>): void => {
+    for (let i: number = 0; i < steers.length; i++) {
+      for (let j: number = 0; j < steers[i].parts.length; j++) {
+        const part: UIMessagePart = steers[i].parts[j];
+        if (part.type === 'text' && UNTRUSTED_INPUT_TAG_RE.test(part.text)) {
+          dispatcher.addTurnTaintSource('untrusted_input');
+          return;
+        }
+      }
+    }
+  };
 
   for (let stepIndex = 0; stepIndex < maxSteps; stepIndex++) {
     if (deps.abortSignal !== undefined && deps.abortSignal.aborted) break;
@@ -519,6 +540,7 @@ const runToolLoopCore = async (
       && loop.hasPendingSteer?.() === true && loop.consumeSteerMessages !== undefined) {
       const earlySteers: UIMessage[] = await loop.consumeSteerMessages();
       if (earlySteers.length > 0) {
+        observeSteerTaint(earlySteers);
         conv = mergeSteerMessages(conv, earlySteers);
         await deps.store.save(conv);
         emitSnapshot(conv, deps, ctx);
@@ -696,6 +718,7 @@ const runToolLoopCore = async (
             if (tail.role === 'assistant' && tail.parts.some((p: UIMessagePart): boolean =>
               p.type === 'text' && p.text.trim().length > 0)) {
               streamedTextSeen = true;
+              loop.onMainVisibleBodyArrived?.();
               loop.onExecutionStageChange?.({ kind: 'streaming' });
             }
           }
@@ -775,14 +798,28 @@ const runToolLoopCore = async (
         return redactedChanged ? { ...msg, parts } : msg;
       };
       const replacedLast: boolean = lastBase !== undefined && mergedLast !== undefined && mergedLast !== lastBase;
+      const emittedAck: string | null = stepIndex === 0 && loop.consumeImmediateAck !== undefined
+        ? loop.consumeImmediateAck()
+        : null;
+      let ackMerged: boolean = false;
       if (replacedLast && mergedLast !== undefined) {
-        conv = rewriteLastMessage(conv, redactGeneratedMessage(mergedLast));
+        let nextMerged: UIMessage = redactGeneratedMessage(mergedLast);
+        if (emittedAck !== null && emittedAck.trim().length > 0 && nextMerged.role === 'assistant') {
+          nextMerged = mergeImmediateAckIntoAssistantMessage(emittedAck, nextMerged);
+          ackMerged = true;
+        }
+        conv = rewriteLastMessage(conv, nextMerged);
       }
       const generated: UIMessage[] = finalMessages.slice(baseMessages.length);
       let appendedAny: boolean = false;
       for (const msg of generated) {
         if (internalRequest.length > 0 && msg.parts.length === 0) continue;
-        conv = appendNode(conv, redactGeneratedMessage(msg));
+        let nextMsg: UIMessage = redactGeneratedMessage(msg);
+        if (!ackMerged && emittedAck !== null && emittedAck.trim().length > 0 && nextMsg.role === 'assistant') {
+          nextMsg = mergeImmediateAckIntoAssistantMessage(emittedAck, nextMsg);
+          ackMerged = true;
+        }
+        conv = appendNode(conv, nextMsg);
         appendedAny = true;
       }
       if (replacedLast || appendedAny) {
@@ -1086,6 +1123,14 @@ const runToolLoopCore = async (
     // D-062(:364):tool_search expanded_tools 步间暴露(先于写回)
     toolExposure.observeExecutedTools(
       executedPairs.map((pair: ToolBatchResultPair): UIMessagePartTool => pair.result));
+    // Q2 确定性 taint 追踪：本轮任意外部不可信来源工具产出结果后，标记本轮为 tainted。
+    for (let i: number = 0; i < executedPairs.length; i++) {
+      const executedTool: UIMessagePartTool = executedPairs[i].result;
+      if (isToolExecuted(executedTool) && executedTool.approvalState.type !== 'denied'
+        && isUntrustedTaintSourceTool(executedTool.toolName, executedTool.input)) {
+        dispatcher.addTurnTaintSource(executedTool.toolName);
+      }
+    }
 
     // 写回同一 assistant 消息(:366-373;按输入 part 身份定位)
     if (!recipeBatch) {
@@ -1113,6 +1158,7 @@ const runToolLoopCore = async (
       ? await loop.consumeSteerMessages()
       : [];
     if (steerMessages.length > 0) {
+      observeSteerTaint(steerMessages);
       conv = mergeSteerMessages(conv, steerMessages);
       await deps.store.save(conv);
       emitSnapshot(conv, deps, ctx);

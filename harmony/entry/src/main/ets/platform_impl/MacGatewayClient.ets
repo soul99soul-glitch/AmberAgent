@@ -103,10 +103,14 @@ import type {
   DeviceSessionCheckpointUpsertRequest,
   DeviceCheckpointsResponse,
   RawDeviceCheckpointsResponse,
+  CloudHealthSummaryQuery,
+  CloudHealthDetailQuery,
+  JsonObject,
 } from '@amber/chat-domain';
 import {
   normalizePendingApproval,
   buildMacDecisionTrustHeaders,
+  isVerifiedForegroundBiometricTrust,
   verifyCloudImportKey,
   buildCompactJwe,
   describeCloudConfigErrorCode,
@@ -172,6 +176,8 @@ import {
   normalizeLanTicketResponse,
   buildLanTicketHeaderValue,
   LAN_CONNECT_TIMEOUT_MS,
+  buildCloudHealthSummaryPath,
+  buildCloudHealthDetailPath,
 } from '@amber/chat-domain';
 
 export {
@@ -1025,13 +1031,18 @@ export class MacGatewayClient implements CloudDialogueClientLike {
     trustContext: MacDecisionTrustContext,
     canSendTrusted?: () => Promise<boolean>,
   ): Promise<void> {
+    const trustedBiometric: boolean = isVerifiedForegroundBiometricTrust(trustContext);
     const body: Record<string, string | boolean> = {
       'sessionKey': sessionKey,
       'toolCallId': toolCallId,
       'allow': allow,
     };
+    if (allow && trustedBiometric) {
+      body['trustedForeground'] = true;
+      body['biometricVerified'] = true;
+    }
     const trustHeaders: Record<string, string> = buildMacDecisionTrustHeaders(trustContext);
-    if (trustHeaders['x-amber-biometric-verified'] === 'true' && canSendTrusted === undefined) {
+    if (trustHeaders['X-Amber-Biometric-Verified'] === 'true' && canSendTrusted === undefined) {
       throw new MacGatewayError('invalid', '可信审批需要当前配对和前台认证');
     }
     await this.send('POST', '/v1/amber/decision', JSON.stringify(body), trustHeaders, canSendTrusted);
@@ -1375,13 +1386,24 @@ export class MacGatewayClient implements CloudDialogueClientLike {
     if (cleanId.length === 0) {
       throw new MacGatewayError('server', 'invalid_approval_id', 400, 'invalid_request');
     }
+    const trustedBiometric: boolean = !byVoice && req.decision === 'approve'
+      && isVerifiedForegroundBiometricTrust(trustContext);
     const headers: Record<string, string> = !byVoice && trustContext !== undefined
       ? buildMacDecisionTrustHeaders(trustContext)
       : { 'X-Amber-Surface': byVoice ? 'voice' : 'app' };
+    const wireReq: ApprovalResolveRequest = trustedBiometric
+      ? { ...req, trustedForeground: true, biometricVerified: true }
+      : {
+        decision: req.decision,
+        answer: req.answer,
+        reason: req.reason,
+        actorDeviceId: req.actorDeviceId,
+        actorPlatform: req.actorPlatform,
+      };
     const response: SendResponse = await this.sendWithResponse(
       'POST',
       `/v2/approvals/${encodeURIComponent(cleanId)}/resolve`,
-      JSON.stringify(req),
+      JSON.stringify(wireReq),
       headers,
       canSend,
     );
@@ -1417,6 +1439,22 @@ export class MacGatewayClient implements CloudDialogueClientLike {
     const text: string = await this.send('GET', '/v2/device-context/snapshot', undefined);
     const parsed: RawDeviceContextSnapshotStatus = this.parseJson<RawDeviceContextSnapshotStatus>(text);
     return normalizeDeviceContextStatusResponse(parsed);
+  }
+
+  // ── Track H-2 Cross-Device Health Sync (/v2/health/summary, /v2/health/detail) ──
+
+  async getHealthSummary(query: CloudHealthSummaryQuery = {}): Promise<JsonObject> {
+    const path: string = buildCloudHealthSummaryPath(query);
+    const text: string = await this.send('GET', path, undefined);
+    if (text.trim().length === 0) return {};
+    return this.parseJson<JsonObject>(text);
+  }
+
+  async getHealthDetail(query: CloudHealthDetailQuery): Promise<JsonObject> {
+    const path: string = buildCloudHealthDetailPath(query);
+    const text: string = await this.send('GET', path, undefined);
+    if (text.trim().length === 0) return {};
+    return this.parseJson<JsonObject>(text);
   }
 
   // ── #5 PersonalTodo & Rules Sync (/v2/todos, /v2/rules) ──

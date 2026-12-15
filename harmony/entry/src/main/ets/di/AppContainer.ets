@@ -7,7 +7,7 @@ import { createConversationToolComposition } from './ConversationToolComposition
 import type { ChatExecutionResources, ConversationPreparationPorts, ConversationTurnPorts } from '../platform_impl/ConversationRunDependencies.ets';
 import { prepareChatRuntime, prepareConversationSeed, buildConversationTurnDeps, buildConversationCompressProvider } from '../platform_impl/ConversationRunDependencies.ets';
 import type { ConversationAuxiliaryPorts } from '../platform_impl/ConversationRunAuxiliary.ets';
-import { completeConversationAuxiliary, classifyLiveInterjectionText, createPersonaStatusRequest } from '../platform_impl/ConversationRunAuxiliary.ets';
+import { completeConversationAuxiliary, classifyLiveInterjectionText, createPersonaStatusRequest, createImmediateAckRequest } from '../platform_impl/ConversationRunAuxiliary.ets';
 import type { ConversationRunExecution, ConversationRunToolPorts } from '../platform_impl/ConversationRunPorts.ets';
 import type { PreparedConversationSeed, DetachedConversationContext } from '../platform_impl/ConversationRunService.ets';
 import { ConversationRunService } from '../platform_impl/ConversationRunService.ets';
@@ -395,6 +395,8 @@ const createConversationExecution = (): ConversationRunExecution => {
         materializeDocumentParts, materializeConversationDocuments,
         createPersonaStatus: (seed: PreparedConversationSeed, onChange: () => void) =>
             createPersonaStatusRequest(seed, auxiliary, onChange),
+        createImmediateAck: (seed: PreparedConversationSeed, onChange: () => void) =>
+            createImmediateAckRequest(seed, auxiliary, onChange),
         classifyLiveInterjection: async (
             conversationId: string, prompt: string, timeoutMs: number, signal?: AbortSignalLike,
         ): Promise<string> => {

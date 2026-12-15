@@ -109,9 +109,9 @@ test('P1-2: buildMacDecisionTrustHeaders emits trusted headers ONLY on verified 
       gatewayIdMatches: true,
     }),
     {
-      'x-amber-surface': 'app',
-      'x-amber-trusted-foreground': 'true',
-      'x-amber-biometric-verified': 'true',
+      'X-Amber-Surface': 'app',
+      'X-Amber-Trusted-Foreground': 'true',
+      'X-Amber-Biometric-Verified': 'true',
     },
   );
 
@@ -123,7 +123,7 @@ test('P1-2: buildMacDecisionTrustHeaders emits trusted headers ONLY on verified 
       biometricVerified: true,
       gatewayIdMatches: true,
     }),
-    { 'x-amber-surface': 'notification' },
+    { 'X-Amber-Surface': 'notification' },
   );
 
   // Unverified / background / mismatched gateway fail closed
@@ -134,7 +134,7 @@ test('P1-2: buildMacDecisionTrustHeaders emits trusted headers ONLY on verified 
       biometricVerified: false,
       gatewayIdMatches: true,
     }),
-    { 'x-amber-surface': 'app' },
+    { 'X-Amber-Surface': 'app' },
   );
   assert.deepEqual(
     buildMacDecisionTrustHeaders({
@@ -143,7 +143,7 @@ test('P1-2: buildMacDecisionTrustHeaders emits trusted headers ONLY on verified 
       biometricVerified: true,
       gatewayIdMatches: false,
     }),
-    { 'x-amber-surface': 'app' },
+    { 'X-Amber-Surface': 'app' },
   );
 });
 

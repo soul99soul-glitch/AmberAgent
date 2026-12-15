@@ -19,6 +19,7 @@ import { webMountActHasTapText } from './webmount/parity.ts';
 import { requiresSSHHostTrustConfirmation } from './terminal/host_trust_approval.ts';
 import { describeCrossDeviceOutboundConfirmation } from './cross_device_tools.ts';
 import type { DeviceCapabilitiesSnapshot } from './device_tool_mailbox.ts';
+import { formatTaintGateReason, isTaintProtectedSinkTool } from './taint_gate.ts';
 
 // ===== ToolInvocationContext(ToolInvocationContext.kt 全文 9 行) =====
 
@@ -271,6 +272,8 @@ export class PermissionDecisionResolver {
     autoApprovedToolNames: string[] = [],
     invocationContext: ToolInvocationContext = 'normal',
     toolPolicyOverrides?: Record<string, PerToolPolicyOverride>,
+    turnTainted: boolean = false,
+    taintSources: ReadonlyArray<string> = [],
   ): PermissionDecision {
     const executionMode: ToolExecutionMode = resolveExecutionMode(autoApproveTools, autoApproveHighRiskTools);
     const fullAuto: boolean = executionMode === 'full_auto';
@@ -323,6 +326,15 @@ export class PermissionDecisionResolver {
     if (requiresSSHHostTrustConfirmation(tool)) {
       return decision('ask', 'Initial SSH host trust requires an unlocked foreground confirmation.',
         'ssh_host_trust_confirmation', policy);
+    }
+    // Q2 确定性 taint 外发/高危写硬门：本轮已摄入外部不可信内容时，未经本次显式人工批准的外发或高危写入恒强制触发人工审批。
+    if (turnTainted && isTaintProtectedSinkTool(tool.toolName, tool.input, policy)) {
+      return decision(
+        'ask',
+        formatTaintGateReason(taintSources),
+        'taint_exfiltration_gate',
+        policy,
+      );
     }
     const crossDeviceApproval: boolean = CROSS_DEVICE_MANDATORY_APPROVAL_TOOLS.includes(tool.toolName)
       && (policy.mandatoryApproval || (tool.toolName === 'device_call' && policy.mutates));

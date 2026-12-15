@@ -144,6 +144,8 @@ const TOOL_STATIC_LABELS: Record<string, string> = {
   'episode_recall': '回忆归档话题',
   'device_list': '查看在线设备',
   'cross_device_list': '查看在线设备',
+  'health_summary_read': '查看健康汇总',
+  'health_detail_read': '查看健康详情',
   'send_to_device': '发消息给另一台设备',
   'device_call': '在另一台设备上执行操作',
   'device_screen_snapshot': '查看设备屏幕',

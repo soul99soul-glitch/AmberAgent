@@ -174,6 +174,19 @@ const collapseWhitespace = (text: string): string => {
   return merged.join('\n');
 };
 
+const INTERNAL_STATUS_LINE_RE: RegExp =
+  /^(?:[•·.\s]*)(?:正在思考(?:\s*[·•:\-—]\s*.*|分析)?|思考中|正在调用(?:\s+[\w.-]+|工具处理)?|正在执行工具|正在整理回复|正在生成回复|正在由\s*amber\s*主脑处理任务)(?:[.…!！。]*)$/i;
+
+/**
+ * 判断单行文本是否属于内部状态提示（如「正在思考 · xxx」「正在调用 <tool>」），
+ * 防止状态占位文案误入 TTS 被朗读。
+ */
+export const isInternalVoiceStatusLine = (line: string): boolean => {
+  const trimmed: string = line.trim();
+  if (trimmed.length === 0 || trimmed.length > 64) return false;
+  return INTERNAL_STATUS_LINE_RE.test(trimmed);
+};
+
 export const normalizeForSpeech = (raw: string): string => {
   let text: string = stripAssistantBubbleSplitMarkers(raw, true);
   if (text.trim().length === 0) return '';
@@ -212,7 +225,7 @@ export const normalizeForSpeech = (raw: string): string => {
   for (let i: number = 0; i < lines.length; i++) {
     const line: string = lines[i];
     const trimmed: string = line.trim();
-    if (isHorizontalRule(trimmed)) {
+    if (isHorizontalRule(trimmed) || isInternalVoiceStatusLine(trimmed)) {
       cleanedLines.push('');
       continue;
     }

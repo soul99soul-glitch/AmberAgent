@@ -94,3 +94,41 @@ test('permission mode round-trips with older versions that change only the legac
   await kv.put(key, JSON.stringify({ executionMode: 'full_auto' }));
   assert.equal((await prefs.updateAgentRuntimePermissions(kv, { autoApproveHighRiskToolCalls: false })).executionMode, 'standard');
 });
+
+test('Q1: fresh install defaults to dailyAuto (standard) while existing persisted users are never silently migrated', async () => {
+  const loadPrefs = () => load('AgentRuntimePrefs.ets', {
+    '@amber/chat-domain': chat,
+    '@kit.LocalizationKit': { i18n: {} },
+    './AtomicJsonFile.ets': { sharedKvMutex: { withLock: (_key, run) => run() } },
+  });
+  const prefs = loadPrefs();
+  const key = prefs.AGENT_RUNTIME_KEY;
+
+  // 1. Fresh install (no KV entry) -> standard (dailyAuto)
+  const freshKv = chat.createMemoryKeyValueStore();
+  const freshSnap = await prefs.loadAgentRuntimeSnapshot(freshKv);
+  assert.equal(freshSnap.executionMode, 'standard');
+  assert.equal(freshSnap.autoApproveAllToolCalls, true);
+  assert.equal(freshSnap.autoApproveHighRiskToolCalls, false);
+
+  // Toggling an unrelated setting on a fresh install preserves dailyAuto (standard)
+  const afterToggle = await prefs.updateAgentRuntimePermissions(freshKv, { smartRiskReviewEnabled: true });
+  assert.equal(afterToggle.executionMode, 'standard');
+  assert.equal(afterToggle.autoApproveAllToolCalls, true);
+  assert.equal(afterToggle.autoApproveHighRiskToolCalls, false);
+
+  // 2. Existing user with legacy JSON lacking executionMode -> stays cautious (zero silent migration)
+  const existingLegacyKv = chat.createMemoryKeyValueStore();
+  await existingLegacyKv.put(key, JSON.stringify({ enableTimeReminder: true }));
+  const legacySnap = await prefs.loadAgentRuntimeSnapshot(existingLegacyKv);
+  assert.equal(legacySnap.executionMode, 'cautious');
+  assert.equal(legacySnap.autoApproveAllToolCalls, false);
+  assert.equal(legacySnap.autoApproveHighRiskToolCalls, false);
+
+  // 3. Existing user with explicit cautious -> stays cautious even after unrelated toggle
+  const existingCautiousKv = chat.createMemoryKeyValueStore();
+  await existingCautiousKv.put(key, JSON.stringify({ executionMode: 'cautious', autoApproveAllToolCalls: false }));
+  const cautiousAfterToggle = await prefs.updateAgentRuntimePermissions(existingCautiousKv, { smartRiskReviewEnabled: true });
+  assert.equal(cautiousAfterToggle.executionMode, 'cautious');
+  assert.equal(cautiousAfterToggle.autoApproveAllToolCalls, false);
+});

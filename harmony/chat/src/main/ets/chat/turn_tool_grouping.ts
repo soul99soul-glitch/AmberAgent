@@ -200,6 +200,7 @@ const humanToolNameFallback = (toolName: string, inputObj: JsonObject | null): s
   if (lower === 'leave_note') return '正在写一条动态便签';
   // §5.1 跨端工具进行中单行文案（严禁暴露英文工具名）
   if (lower === 'device_list' || lower === 'cross_device_list') return '正在查看在线设备…';
+  if (lower === 'health_summary_read' || lower === 'health_detail_read') return '正在查看健康数据…';
   if (lower === 'send_to_device') {
     const devId: string = extractShortStringArg(inputObj, ['deviceId'], 64);
     return `正在发给 ${resolveCrossDeviceDisplayName(devId)}…`;

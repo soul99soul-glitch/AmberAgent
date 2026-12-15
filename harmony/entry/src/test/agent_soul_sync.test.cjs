@@ -646,12 +646,20 @@ test('trusted decision revalidates before each address and never leaks headers o
   await assert.rejects(client.decide('session', 'call', true, trusted, async () => ++checks === 1), /前台或配对状态已变更/);
   assert.equal(checks, 2);
   assert.equal(rcpCalls.length, 1);
-  assert.equal(rcpCalls[0].headers['x-amber-biometric-verified'], 'true');
+  assert.equal(rcpCalls[0].headers['X-Amber-Surface'], 'app');
+  assert.equal(rcpCalls[0].headers['X-Amber-Trusted-Foreground'], 'true');
+  assert.equal(rcpCalls[0].headers['X-Amber-Biometric-Verified'], 'true');
+  const trustedBody = JSON.parse(rcpCalls[0].body);
+  assert.equal(trustedBody.trustedForeground, true);
+  assert.equal(trustedBody.biometricVerified, true);
   failTransport = false;
   await client.decide('session', 'call', false, { ...trusted, surface: 'notification' });
-  assert.equal(rcpCalls[1].headers['x-amber-surface'], 'notification');
-  assert.equal(rcpCalls[1].headers['x-amber-trusted-foreground'], undefined);
-  assert.equal(rcpCalls[1].headers['x-amber-biometric-verified'], undefined);
+  assert.equal(rcpCalls[1].headers['X-Amber-Surface'], 'notification');
+  assert.equal(rcpCalls[1].headers['X-Amber-Trusted-Foreground'], undefined);
+  assert.equal(rcpCalls[1].headers['X-Amber-Biometric-Verified'], undefined);
+  const notifBody = JSON.parse(rcpCalls[1].body);
+  assert.equal(notifBody.trustedForeground, undefined);
+  assert.equal(notifBody.biometricVerified, undefined);
 });
 
 test('JWE 410 re-seals once with the same request ID and unpair clears the stored kid', async () => {

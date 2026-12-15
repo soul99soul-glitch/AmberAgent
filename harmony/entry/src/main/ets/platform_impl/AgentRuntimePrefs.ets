@@ -218,9 +218,9 @@ export const defaultAgentRuntimeSnapshot = (): AgentRuntimeSnapshot => ({
     daydreamModelId: DEFAULT_AUTO_MODEL_ID, daydreamProviderId: null, daydreamFollowCompressModel: true,
     daydreamReasoningLevel: 'high',
   },
-  // :164-165/:226-229 + Wave 3 默认
-  executionMode: 'cautious',
-  autoApproveAllToolCalls: false,
+  // Q1: 全新安装默认日常自动（dailyAuto = 'standard'）；已持久化旧配置走 storedExecutionFlags 保持原值，严禁静默迁移老用户。
+  executionMode: 'standard',
+  autoApproveAllToolCalls: true,
   autoApproveHighRiskToolCalls: false,
   smartRiskReviewEnabled: false,
   toolPolicyOverrides: {},
@@ -299,8 +299,11 @@ const parseContextCompaction = (
 });
 
 const storedExecutionFlags = (raw: AgentRuntimeJson): ExecutionModeFlags => {
-  const mode: ToolExecutionMode = raw.executionMode === 'standard' || raw.executionMode === 'full_auto'
-    ? raw.executionMode : 'cautious';
+  // 对已存在的历史配置严格保持原有回退（cautious），绝不静默升级老用户权限；同时兼容 dailyAuto / daily_auto 别名。
+  const rawMode: string | undefined = raw.executionMode;
+  const mode: ToolExecutionMode = rawMode === 'full_auto'
+    ? 'full_auto'
+    : (rawMode === 'standard' || rawMode === 'dailyAuto' || rawMode === 'daily_auto' ? 'standard' : 'cautious');
   const fallback: ExecutionModeFlags = executionModeToFlags(mode);
   // 旧版本会更新双开关但原样保留 executionMode。已写入的开关优先，避免升级回来恢复已关闭的权限。
   return {
@@ -309,6 +312,24 @@ const storedExecutionFlags = (raw: AgentRuntimeJson): ExecutionModeFlags => {
     autoApproveHighRiskTools: typeof raw.autoApproveHighRiskToolCalls === 'boolean'
       ? raw.autoApproveHighRiskToolCalls : fallback.autoApproveHighRiskTools,
   };
+};
+
+// 全新安装（KV 尚无记录）首次写回任一设置项时，锚定全新安装默认信任档 dailyAuto ('standard')，
+// 避免改一个无关开关后把新装用户静默降回 cautious；老用户已有 KV 记录时原样解析，绝不静默迁移。
+const readAgentRuntimeRootForUpdate = async (kv: KeyValueStore): Promise<AgentRuntimeJson> => {
+  const raw: string | null = await kv.get(AGENT_RUNTIME_KEY);
+  if (raw === null) {
+    return {
+      executionMode: 'standard',
+      autoApproveAllToolCalls: true,
+      autoApproveHighRiskToolCalls: false,
+    };
+  }
+  try {
+    return JSON.parse(raw) as AgentRuntimeJson;
+  } catch {
+    return {};
+  }
 };
 
 const parseToolPolicyOverrides = (
@@ -417,15 +438,7 @@ export const updateMemoryWorkerToggles = (
   kv: KeyValueStore, patch: MemoryWorkerTogglePatch,
 ): Promise<AgentRuntimeSnapshot> =>
   sharedKvMutex.withLock(AGENT_RUNTIME_KEY, async (): Promise<AgentRuntimeSnapshot> => {
-  const raw: string | null = await kv.get(AGENT_RUNTIME_KEY);
-  let root: AgentRuntimeJson = {};
-  if (raw !== null) {
-    try {
-      root = JSON.parse(raw) as AgentRuntimeJson;
-    } catch {
-      root = {};
-    }
-  }
+  const root: AgentRuntimeJson = await readAgentRuntimeRootForUpdate(kv);
   const worker: MemoryWorkerJson = root.memoryWorker ?? {};
   if (patch.dreamMaintenanceEnabled !== undefined) {
     worker.dreamMaintenanceEnabled = patch.dreamMaintenanceEnabled;
@@ -463,15 +476,7 @@ export const updateMemoryWorkerModels = (
   kv: KeyValueStore, patch: MemoryWorkerModelPatch,
 ): Promise<AgentRuntimeSnapshot> =>
   sharedKvMutex.withLock(AGENT_RUNTIME_KEY, async (): Promise<AgentRuntimeSnapshot> => {
-  const raw: string | null = await kv.get(AGENT_RUNTIME_KEY);
-  let root: AgentRuntimeJson = {};
-  if (raw !== null) {
-    try {
-      root = JSON.parse(raw) as AgentRuntimeJson;
-    } catch {
-      root = {};
-    }
-  }
+  const root: AgentRuntimeJson = await readAgentRuntimeRootForUpdate(kv);
   const worker: MemoryWorkerJson = root.memoryWorker ?? {};
   if (patch.modelId !== undefined) {
     worker.modelId = patch.modelId;
@@ -499,15 +504,7 @@ export const updateAgentSoulMarkdown = (
   kv: KeyValueStore, value: string,
 ): Promise<AgentRuntimeSnapshot> =>
   sharedKvMutex.withLock(AGENT_RUNTIME_KEY, async (): Promise<AgentRuntimeSnapshot> => {
-  const raw: string | null = await kv.get(AGENT_RUNTIME_KEY);
-  let root: AgentRuntimeJson = {};
-  if (raw !== null) {
-    try {
-      root = JSON.parse(raw) as AgentRuntimeJson;
-    } catch {
-      root = {};
-    }
-  }
+  const root: AgentRuntimeJson = await readAgentRuntimeRootForUpdate(kv);
   root.agentSoulMarkdown = value;
   await kv.put(AGENT_RUNTIME_KEY, JSON.stringify(root));
   return loadAgentRuntimeSnapshot(kv);
@@ -525,15 +522,7 @@ export const updateContextCompactionToggles = (
   kv: KeyValueStore, patch: ContextCompactionTogglePatch,
 ): Promise<AgentRuntimeSnapshot> =>
   sharedKvMutex.withLock(AGENT_RUNTIME_KEY, async (): Promise<AgentRuntimeSnapshot> => {
-  const raw: string | null = await kv.get(AGENT_RUNTIME_KEY);
-  let root: AgentRuntimeJson = {};
-  if (raw !== null) {
-    try {
-      root = JSON.parse(raw) as AgentRuntimeJson;
-    } catch {
-      root = {};
-    }
-  }
+  const root: AgentRuntimeJson = await readAgentRuntimeRootForUpdate(kv);
   const compaction: ContextCompactionJson = root.contextCompaction ?? {};
   if (patch.enabled !== undefined) compaction.enabled = patch.enabled;
   if (patch.notifyOnly !== undefined) compaction.notifyOnly = patch.notifyOnly;
@@ -558,15 +547,7 @@ export const updateRecallToggles = (
   kv: KeyValueStore, patch: RecallTogglePatch,
 ): Promise<AgentRuntimeSnapshot> =>
   sharedKvMutex.withLock(AGENT_RUNTIME_KEY, async (): Promise<AgentRuntimeSnapshot> => {
-  const raw: string | null = await kv.get(AGENT_RUNTIME_KEY);
-  let root: AgentRuntimeJson = {};
-  if (raw !== null) {
-    try {
-      root = JSON.parse(raw) as AgentRuntimeJson;
-    } catch {
-      root = {};
-    }
-  }
+  const root: AgentRuntimeJson = await readAgentRuntimeRootForUpdate(kv);
   if (patch.enableCoreMemory !== undefined) {
     root.enableCoreMemory = patch.enableCoreMemory;
   }
@@ -609,15 +590,7 @@ export const updateAgentRuntimePermissions = (
   kv: KeyValueStore, patch: AgentRuntimePermissionsPatch,
 ): Promise<AgentRuntimeSnapshot> =>
   sharedKvMutex.withLock(AGENT_RUNTIME_KEY, async (): Promise<AgentRuntimeSnapshot> => {
-  const raw: string | null = await kv.get(AGENT_RUNTIME_KEY);
-  let root: AgentRuntimeJson = {};
-  if (raw !== null) {
-    try {
-      root = JSON.parse(raw) as AgentRuntimeJson;
-    } catch {
-      root = {};
-    }
-  }
+  const root: AgentRuntimeJson = await readAgentRuntimeRootForUpdate(kv);
   if (patch.executionMode !== undefined) {
     const flags: ExecutionModeFlags = executionModeToFlags(patch.executionMode);
     root.executionMode = patch.executionMode;
@@ -672,15 +645,7 @@ export const updateAgentRuntimeExecution = (
   kv: KeyValueStore, patch: AgentRuntimeExecutionPatch,
 ): Promise<AgentRuntimeSnapshot> =>
   sharedKvMutex.withLock(AGENT_RUNTIME_KEY, async (): Promise<AgentRuntimeSnapshot> => {
-  const raw: string | null = await kv.get(AGENT_RUNTIME_KEY);
-  let root: AgentRuntimeJson = {};
-  if (raw !== null) {
-    try {
-      root = JSON.parse(raw) as AgentRuntimeJson;
-    } catch {
-      root = {};
-    }
-  }
+  const root: AgentRuntimeJson = await readAgentRuntimeRootForUpdate(kv);
   if (patch.maxToolLoopSteps !== undefined) {
     root.maxToolLoopSteps = normalizeAgentToolLoopSteps(patch.maxToolLoopSteps);
   }
@@ -712,15 +677,7 @@ export const updateSpeculativeToolExecution = (
   kv: KeyValueStore, patch: SpeculativeToolExecutionPatch,
 ): Promise<AgentRuntimeSnapshot> =>
   sharedKvMutex.withLock(AGENT_RUNTIME_KEY, async (): Promise<AgentRuntimeSnapshot> => {
-  const raw: string | null = await kv.get(AGENT_RUNTIME_KEY);
-  let root: AgentRuntimeJson = {};
-  if (raw !== null) {
-    try {
-      root = JSON.parse(raw) as AgentRuntimeJson;
-    } catch {
-      root = {};
-    }
-  }
+  const root: AgentRuntimeJson = await readAgentRuntimeRootForUpdate(kv);
   const cur: SpeculativeToolExecutionJson = root.speculativeToolExecution ?? {};
   if (patch.enabled !== undefined) cur.enabled = patch.enabled;
   if (patch.maxConcurrentTools !== undefined) cur.maxConcurrentTools = patch.maxConcurrentTools;

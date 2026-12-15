@@ -459,11 +459,11 @@ export const AGENT_PERMISSION_CAPABILITIES: AgentPermissionCapability[] = [
   }),
   makeAgentPermissionCapability({
     id: 'health_summary',
-    title: '健康摘要',
-    description: '当前鸿蒙版本暂未接入健康数据读取。',
-    risk: 'Sensitive',
-    supported: false,
-    toolNames: ['health_summary'],
+    title: '健康数据读取',
+    description: '通过已配对云端只读查询 iPhone 同步的每日健康汇总与明细。',
+    risk: 'Normal',
+    supported: true,
+    toolNames: ['health_summary', 'health_summary_read', 'health_detail_read'],
   }),
   makeAgentPermissionCapability({
     id: 'clipboard',

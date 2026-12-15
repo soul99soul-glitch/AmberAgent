@@ -37,9 +37,15 @@ const PROGRESS_OR_CHITCHAT_PATTERNS: string[] = [
 ];
 
 const GENERIC_NOISE_HEADLINES: string[] = [
-  '正在思考', '思考中', '正在由 amber 主脑处理任务', '正在由 amber 主脑处理任务…',
-  '正在处理', '处理中', '正在准备', '准备中', 'thinking', 'processing',
+  '正在思考', '思考中', '正在思考分析', '正在由 amber 主脑处理任务', '正在由 amber 主脑处理任务…',
+  '正在处理', '处理中', '正在准备', '准备中', '正在整理回复', '正在生成回复',
+  '正在执行工具', '正在调用工具处理', 'thinking', 'processing',
 ];
+
+const INTERNAL_STATUS_PREFIX_RE: RegExp =
+  /^(?:正在思考|思考中|正在调用|正在执行工具|正在整理回复|正在生成回复|正在思考分析|排队等待|thinking\b|processing\b|calling\s)/i;
+
+const RAW_TOOL_IDENTIFIER_RE: RegExp = /\b[a-z]+_[a-z0-9_]+\b/;
 
 const HANGUP_UTTERANCES: string[] = [
   '挂了吧', '挂断', '挂断通话', '结束通话', '挂断电话', '先挂了', '拜拜', '再见', '先这样', 'bye', 'goodbye',
@@ -164,6 +170,9 @@ export class VoiceMilestoneAnnouncer {
       if (norm === normalizeCompact(GENERIC_NOISE_HEADLINES[i])) {
         return null;
       }
+    }
+    if (INTERNAL_STATUS_PREFIX_RE.test(cleaned) || RAW_TOOL_IDENTIFIER_RE.test(cleaned)) {
+      return null;
     }
 
     if (this.announcedHeadlines.has(norm)) {

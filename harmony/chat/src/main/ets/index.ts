@@ -568,6 +568,15 @@ export {
 export type { ContinueCandidate, ContinueRoute, ContinueSourceKind, ContinueStatus } from './chat/continue_candidate.ts';
 export { buildHealthSummary, healthSummaryToolJson } from './chat/health_summary.ts';
 export type { HealthMetricRecord, HealthDailySummary, HealthWeeklySummary, HealthSummary, HealthRecordType } from './chat/health_summary.ts';
+export {
+  CLOUD_HEALTH_DETAIL_DOMAINS, CLOUD_HEALTH_SUMMARY_MAX_DAYS, CLOUD_HEALTH_SUMMARY_DEFAULT_DAYS,
+  CLOUD_HEALTH_DETAIL_MAX_SPAN_DAYS, CLOUD_HEALTH_DETAIL_DEFAULT_LIMIT, CLOUD_HEALTH_DETAIL_MAX_LIMIT,
+  isValidHealthDetailDomain, isValidHealthDateString, clampHealthDetailDateRange,
+  buildCloudHealthSummaryPath, buildCloudHealthDetailPath, createCloudHealthTools,
+} from './chat/cloud_health_sync.ts';
+export type {
+  CloudHealthDetailDomain, CloudHealthSummaryQuery, CloudHealthDetailQuery, CloudHealthReadPort,
+} from './chat/cloud_health_sync.ts';
 
 // Claude(D-044):请求构建 + 解析 + API 组装
 // (SYSTEM_PROMPT_CACHE_* 常量由 context_assembly 导出,claude_request 复用)
@@ -1047,9 +1056,17 @@ export {
   DEFAULT_AGENT_SOUL_MARKDOWN, AGENT_SOUL_SELF_SHAPING_RULE,
 } from './chat/agent_soul_prompt.ts';
 export {
+  UNTRUSTED_INPUT_TAG_RE,
+  isUntrustedTaintSourceTool,
+  isTaintProtectedSinkTool,
+  collectTurnTaintSourcesFromMessages,
+  formatTaintGateReason,
+} from './chat/taint_gate.ts';
+export {
   DEFAULT_PROMPT_RENDERER_VERSION, normalizePromptRendererVersion, MANIFEST_REVISION,
+  IMMEDIATE_ACK_CONTRACT_VERSION, IMMEDIATE_ACK_HOST_NOTICE, IMMEDIATE_ACK_CONTRACT,
   HOST_CORE_DISCIPLINE, DEFAULT_PERSONA_SOUL, OPERATING_GUIDE,
-  DELEGATION_MODULE, VOICE_BOUNDARY_MODULE, SOUL_PROMPT_V2_CATALOG,
+  DELEGATION_MODULE, VOICE_BOUNDARY_MODULE, SOUL_PROMPT_V2_CATALOG, renderOperatingGuideV2,
 } from './chat/soul_prompt_v2.ts';
 export type {
   PromptRendererVersion, SoulPromptV2CatalogEntry,
@@ -1620,7 +1637,7 @@ export type {
   DetectedImageFileType, AspectPreservingSize,
 } from './chat/persona_medallion.ts';
 export {
-  normalizePendingApproval, buildMacDecisionTrustHeaders,
+  normalizePendingApproval, buildMacDecisionTrustHeaders, isVerifiedForegroundBiometricTrust,
   base64EncodeBytes, base64DecodeBytes, base64UrlEncodeBytes, base64UrlDecodeBytes,
   utf8EncodeAsciiOrText, extractRsaPublicNumbersFromSpki, computeRsaJwkThumbprint,
   verifyCloudImportKey, buildCompactJwe, normalizedCloudModelBaseUrl,
@@ -1733,10 +1750,16 @@ export type {
   ProactiveEventMetaLike, ProactiveDedupCandidate,
 } from './chat/proactive_contract.ts';
 
-export { buildPersonaStatusPrompt, cleanPersonaStatus, PersonaStatusRequest,
+export {
+  buildPersonaStatusPrompt, cleanPersonaStatus, PersonaStatusRequest,
   PERSONA_STATUS_MAX_TOKENS, PERSONA_STATUS_TEMPERATURE,
   PERSONA_STATUS_TIMEOUT_MS, PERSONA_STATUS_APPEND_DEBOUNCE_MS,
-  PERSONA_STATUS_STREAM_MAX_CHARS } from './chat/persona_status.ts';
+  PERSONA_STATUS_STREAM_MAX_CHARS,
+  ImmediateAckRequest, buildImmediateAckPrompt, cleanImmediateAck,
+  mergeImmediateAckIntoAssistantMessage,
+  IMMEDIATE_ACK_MAX_TOKENS, IMMEDIATE_ACK_TIMEOUT_MS, IMMEDIATE_ACK_TEMPERATURE,
+  IMMEDIATE_ACK_STREAM_MAX_CHARS,
+} from './chat/persona_status.ts';
 
 export {
   DEFAULT_SPECIALIST_BOT_EMOJI, SPECIALIST_BOT_MAX_NAME_LENGTH,
@@ -1848,7 +1871,7 @@ export {
   CODE_BLOCK_SPOKEN_CUE, TABLE_SPOKEN_CUE, LINK_SPOKEN_CUE,
   STREAMING_TTS_FIRST_CHUNK_MIN_CHARS, STREAMING_TTS_FIRST_CHUNK_CLAUSE_THRESHOLD,
   STREAMING_TTS_SUBSEQUENT_MIN_CHARS, STREAMING_TTS_SUBSEQUENT_MAX_CHARS,
-  normalizeForSpeech, StreamingSentenceChunker,
+  normalizeForSpeech, isInternalVoiceStatusLine, StreamingSentenceChunker,
 } from './voice/speech_text_normalizer.ts';
 
 export {

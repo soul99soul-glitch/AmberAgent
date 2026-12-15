@@ -81,6 +81,8 @@ export interface ApprovalResolveRequest {
   reason?: string;
   actorDeviceId?: string;
   actorPlatform?: string;
+  trustedForeground?: boolean;
+  biometricVerified?: boolean;
 }
 
 export interface ApprovalResolveResponse {
@@ -292,6 +294,7 @@ export const buildApprovalResolveRequest = (
   actorDeviceId?: string,
   answer?: string,
   reason?: string,
+  trustedBiometric: boolean = false,
 ): ApprovalResolveRequest => {
   const req: ApprovalResolveRequest = {
     decision,
@@ -305,6 +308,10 @@ export const buildApprovalResolveRequest = (
   }
   const cleanReason: string | undefined = trimOptionalString(reason);
   if (cleanReason !== undefined) req.reason = cleanReason;
+  if (decision === 'approve' && trustedBiometric) {
+    req.trustedForeground = true;
+    req.biometricVerified = true;
+  }
   return req;
 };
 

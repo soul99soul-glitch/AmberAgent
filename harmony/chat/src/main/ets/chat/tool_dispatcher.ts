@@ -240,6 +240,7 @@ export class AgentToolDispatcher {
   private readonly nowMs: () => number;
   private readonly sleep: (ms: number) => Promise<void>;
   private toolPolicyOverrides: Record<string, PerToolPolicyOverride> | undefined;
+  private turnTaintSources: string[] = [];
 
   constructor(deps: AgentToolDispatcherDeps = {}) {
     this.conversationId = deps.conversationId;
@@ -259,6 +260,28 @@ export class AgentToolDispatcher {
     this.toolPolicyOverrides = overrides;
   }
 
+  public setTurnTaintSources(sources: ReadonlyArray<string>): void {
+    this.turnTaintSources = [];
+    for (let i: number = 0; i < sources.length; i++) {
+      this.addTurnTaintSource(sources[i]);
+    }
+  }
+
+  public addTurnTaintSource(source: string): void {
+    const clean: string = source.trim();
+    if (clean.length > 0 && this.turnTaintSources.indexOf(clean) < 0) {
+      this.turnTaintSources.push(clean);
+    }
+  }
+
+  public isTurnTainted(): boolean {
+    return this.turnTaintSources.length > 0;
+  }
+
+  public getTurnTaintSources(): ReadonlyArray<string> {
+    return this.turnTaintSources.slice();
+  }
+
   public shouldPauseForApproval(
     toolDef: AgentTool | null,
     tool: UIMessagePartTool,
@@ -266,9 +289,10 @@ export class AgentToolDispatcher {
     autoApproveHighRiskTools: boolean = false,
     autoApprovedToolNames: string[] = [],
   ): boolean {
-    return this.resolver.shouldPauseForApproval(
-      toolDef, tool, autoApproveTools, autoApproveHighRiskTools, autoApprovedToolNames, this.toolPolicyOverrides,
-    );
+    return this.resolver.resolve(
+      toolDef, tool, autoApproveTools, autoApproveHighRiskTools, autoApprovedToolNames,
+      'normal', this.toolPolicyOverrides, this.turnTaintSources.length > 0, this.turnTaintSources,
+    ).action === 'ask';
   }
 
   public resolveDecision(
@@ -282,6 +306,7 @@ export class AgentToolDispatcher {
     return this.resolver.resolve(
       toolDef, tool, autoApproveTools, autoApproveHighRiskTools,
       autoApprovedToolNames, invocationContext, this.toolPolicyOverrides,
+      this.turnTaintSources.length > 0, this.turnTaintSources,
     );
   }
 

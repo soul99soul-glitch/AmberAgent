@@ -31,6 +31,9 @@ import type {
   CrossDeviceSendToDeviceInput,
   CrossDeviceSendToDeviceOutcome,
   CrossDeviceToolPort,
+  CloudHealthDetailQuery,
+  CloudHealthReadPort,
+  CloudHealthSummaryQuery,
   DeviceCallScreenshot,
   OrchestrationFinalResult,
   OrchestrationStep,
@@ -61,6 +64,7 @@ import {
   checkpointToConversationHandoffItem,
   buildReturnResultHandoffRequest,
   conversationHasPendingTools,
+  createCloudHealthTools,
   createCrossDeviceTools,
   extractHandoffOriginFromConversation,
   extractMessagesAfterHandoffOrigin,
@@ -2152,6 +2156,44 @@ export const createEntryCrossDeviceTools = (ctx: CrossDeviceToolsContext): Agent
   };
 
   return createCrossDeviceTools(port, getCachedOnlineDevices(), ctx.conversationId);
+};
+
+export const createEntryCloudHealthTools = (kv?: KeyValueStore): AgentTool[] => {
+  const store: KeyValueStore = kv ?? resolveChatKvStore();
+  const resolveCloud = async (): Promise<MacGatewayConnection | null> =>
+    (await loadDualSlotGateways(store)).cloud;
+  const port: CloudHealthReadPort = {
+    isCloudPaired: async (): Promise<boolean> => (await resolveCloud()) !== null,
+    getHealthSummary: async (query: CloudHealthSummaryQuery): Promise<JsonObject> => {
+      const conn: MacGatewayConnection | null = await resolveCloud();
+      if (conn === null) {
+        throw new Error('未连接云端，无法读取跨端健康数据。');
+      }
+      try {
+        return await MacGatewayClient.of(conn).getHealthSummary(query);
+      } catch (e) {
+        if (e instanceof MacGatewayError && e.kind === 'unauthorized') {
+          await clearRevokedGatewayPairing(store, conn);
+        }
+        throw e instanceof Error ? e : new Error(String(e));
+      }
+    },
+    getHealthDetail: async (query: CloudHealthDetailQuery): Promise<JsonObject> => {
+      const conn: MacGatewayConnection | null = await resolveCloud();
+      if (conn === null) {
+        throw new Error('未连接云端，无法读取跨端健康明细。');
+      }
+      try {
+        return await MacGatewayClient.of(conn).getHealthDetail(query);
+      } catch (e) {
+        if (e instanceof MacGatewayError && e.kind === 'unauthorized') {
+          await clearRevokedGatewayPairing(store, conn);
+        }
+        throw e instanceof Error ? e : new Error(String(e));
+      }
+    },
+  };
+  return createCloudHealthTools(port);
 };
 
 // 注册全局显式接力自动进入与结果回传处理器，确保在其他页面或后台回前台时也能无需刷新自动落入当前对话

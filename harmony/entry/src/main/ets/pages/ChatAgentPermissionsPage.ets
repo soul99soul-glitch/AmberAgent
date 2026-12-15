@@ -86,7 +86,7 @@ struct ChatAgentPermissionsPage {
   @StorageProp('accentColor') accentColorStore: string = ACCENT;
   @State loaded: boolean = false;
   @State loadError: boolean = false;
-  @State executionMode: ToolExecutionMode = 'cautious';
+  @State executionMode: ToolExecutionMode = 'standard';
   @State smartRiskReviewEnabled: boolean = false;
   @State riskModelReady: boolean = false;
   @State activeTab: number = 0; // 0 = 本机能力, 1 = 连接器

@@ -323,9 +323,12 @@ test('Entry Phase 2 C & D6: L3 biometric approval trust headers + LAN accel fall
   const { gatewayExports, wave2Exports, rcpCalls, appStorageMap } = loadPhase2EntryHarness(async (req) => {
     const url = new URL(req.url);
     if (req.method === 'POST' && url.pathname === '/v2/approvals/apr-l3/resolve') {
-      assert.equal(req.headers['x-amber-surface'], 'app');
-      assert.equal(req.headers['x-amber-trusted-foreground'], 'true');
-      assert.equal(req.headers['x-amber-biometric-verified'], 'true');
+      assert.equal(req.headers['X-Amber-Surface'], 'app');
+      assert.equal(req.headers['X-Amber-Trusted-Foreground'], 'true');
+      assert.equal(req.headers['X-Amber-Biometric-Verified'], 'true');
+      const resolveBody = JSON.parse(req.body);
+      assert.equal(resolveBody.trustedForeground, true);
+      assert.equal(resolveBody.biometricVerified, true);
       return createJsonResponse(200, { resolved: true, id: 'apr-l3', status: 'approved' });
     }
     if (req.method === 'POST' && url.pathname === '/v2/devices/dev-mac-1/lan-ticket') {

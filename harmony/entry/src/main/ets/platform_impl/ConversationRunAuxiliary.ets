@@ -5,6 +5,8 @@ import { conversationHasPendingOrUnexecutedTools, currentMessages, makeChatModel
   buildLocalSuggestionContext, runContextAwareSuggestions, toChatModel, toText, readMemoryCitationIds,
   FAST_INTERJECTION_MAX_TOKENS, PERSONA_STATUS_MAX_TOKENS, PERSONA_STATUS_TEMPERATURE,
   PERSONA_STATUS_STREAM_MAX_CHARS, buildPersonaStatusPrompt, PersonaStatusRequest, makeUIMessage,
+  IMMEDIATE_ACK_MAX_TOKENS, IMMEDIATE_ACK_TEMPERATURE, IMMEDIATE_ACK_TIMEOUT_MS,
+  IMMEDIATE_ACK_STREAM_MAX_CHARS, IMMEDIATE_ACK_CONTRACT, buildImmediateAckPrompt, ImmediateAckRequest,
   stripAssistantBubbleSplitMarkers } from '@amber/chat-domain';
 import type { AutoTitleDeps, BuiltSuggestionContext, ChatModel, ContextAwareSuggestionDeps, Conversation, ConversationStore, MemoryExtractionDeps,
   MemoryWorkerModelResolution, MessageChunk, OpenAIChatApi, ReasoningLevel, TextGenerationParams, UIMessage, UIMessagePart } from '@amber/chat-domain';
@@ -152,6 +154,102 @@ export const refreshPersonaStatus = (
   const persona: string = soul !== undefined && !soul.isDefault
     ? `${soul.soulMarkdown}\n${assistant.systemPrompt}` : assistant.systemPrompt;
   status.refresh(buildPersonaStatusPrompt(name, persona, recent, latest, interjection), interjection);
+};
+
+export const createImmediateAckRequest = (
+  seed: PreparedConversationSeed, ports: ConversationAuxiliaryPorts, onChange: () => void,
+): ImmediateAckRequest => new ImmediateAckRequest(
+  (): EntryAbortController => new EntryAbortController(),
+  async (prompt: string, signal: AbortSignalLike): Promise<string> => {
+    const references: TaskModelReference[] = [await ports.readTitleReference(), await ports.readSuggestionReference()];
+    if (signal.aborted) return '';
+    const choice: ChatProviderChoice | null = await ports.resolveTaskChoiceChain(references, seed.runtime.resolvedChoice);
+    if (choice === null || signal.aborted) return '';
+    const headers: Record<string, string> = {};
+    for (const header of choice.model.customHeaders) {
+      const name: string = header.name.trim();
+      if (name.length > 0) headers[name] = header.value.trim();
+    }
+    const api: OpenAIChatApi = await ports.prepareProviderApi(choice.provider, headers);
+    if (signal.aborted) return '';
+    const baseModel: ChatModel = toChatModel(choice.model);
+    const toolFreeModel: ChatModel = makeChatModel({
+      modelId: baseModel.modelId,
+      displayName: baseModel.displayName,
+      abilities: baseModel.abilities,
+      inputModalities: baseModel.inputModalities,
+      outputModalities: baseModel.outputModalities,
+      tools: [],
+    });
+    const params: TextGenerationParams = makeTextGenerationParams({
+      model: toolFreeModel,
+      temperature: IMMEDIATE_ACK_TEMPERATURE,
+      maxTokens: IMMEDIATE_ACK_MAX_TOKENS,
+      tools: [],
+      reasoningLevel: 'off',
+    });
+    const streamController: EntryAbortController = new EntryAbortController();
+    const onOuterAbort = (): void => { streamController.abort(); };
+    signal.addEventListener?.('abort', onOuterAbort);
+    let collected: string = '';
+    let firstSegment: string = '';
+    let earlyStopped: boolean = false;
+    try {
+      await api.streamText([makeUserMessage(prompt)], params, (chunk: MessageChunk): void => {
+        if (earlyStopped || streamController.signal.aborted) return;
+        const piece: string = streamChunkText(chunk);
+        if (piece.length === 0) return;
+        collected += piece;
+        const trimmedStart: string = collected.replace(/^[\r\n]+/, '');
+        if (trimmedStart.length === 0) return;
+        const nlIndex: number = trimmedStart.search(/[\r\n]/);
+        if (nlIndex >= 0) {
+          firstSegment = trimmedStart.slice(0, nlIndex);
+          earlyStopped = true;
+          streamController.abort();
+          return;
+        }
+        if (trimmedStart.length > IMMEDIATE_ACK_STREAM_MAX_CHARS) {
+          firstSegment = trimmedStart;
+          earlyStopped = true;
+          streamController.abort();
+        }
+      }, { signal: streamController.signal });
+    } catch (error) {
+      if (!earlyStopped) throw error as Error;
+    } finally {
+      signal.removeEventListener?.('abort', onOuterAbort);
+    }
+    if (signal.aborted) return '';
+    return earlyStopped ? firstSegment : collected;
+  },
+  onChange,
+  IMMEDIATE_ACK_TIMEOUT_MS,
+);
+
+export const refreshImmediateAck = (
+  ack: ImmediateAckRequest | null, seed: PreparedConversationSeed,
+  recent: UIMessage[], parts: UIMessagePart[], interjection: boolean,
+  enabledCapabilityDomains: ReadonlyArray<string> = [],
+): void => {
+  if (ack === null) return;
+  const latest: string = toText(makeUIMessage('user', parts)).trim();
+  const soul = seed.agentSoulPersona;
+  const bot = seed.specialistBot;
+  const assistant = seed.runtime.assistant;
+  const name: string = bot !== undefined && bot !== null && bot.name.trim().length > 0
+    ? bot.name.trim()
+    : (soul !== undefined && !soul.isDefault ? soul.displayName : assistant.name);
+  const persona: string = bot !== undefined && bot !== null && bot.instructions.trim().length > 0
+    ? bot.instructions.trim()
+    : (soul !== undefined && !soul.isDefault
+      ? `${soul.soulMarkdown}\n${assistant.systemPrompt}` : assistant.systemPrompt);
+  ack.refresh(
+    buildImmediateAckPrompt(
+      IMMEDIATE_ACK_CONTRACT, name, persona, recent, latest, enabledCapabilityDomains, interjection,
+    ),
+    interjection,
+  );
 };
 
 export const classifyLiveInterjectionText = async (

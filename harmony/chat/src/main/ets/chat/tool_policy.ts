@@ -223,7 +223,8 @@ export const toolCategory = (name: string): string => {
     'device_media_search', 'device_media_latest', 'device_media_read'].includes(name)) return 'cross_device';
   if (name.startsWith('sms_') || name.startsWith('contacts_') || name.startsWith('calendar_')
     || name.startsWith('reminder_') || name.startsWith('alarm_') || name.startsWith('photos_')
-    || name === 'weather_read' || name === 'health_summary' || name === 'voice_call' || name === 'clipboard_tool'
+    || name === 'weather_read' || name === 'health_summary' || name === 'health_summary_read'
+    || name === 'health_detail_read' || name === 'voice_call' || name === 'clipboard_tool'
     || ['reminders_list', 'alarms_list', 'notification_schedule', 'notification_cancel'].includes(name)
     || name.startsWith('call_') || name.startsWith('apps_') || name.startsWith('app_')
     || ['device_phone_state', 'media_search', 'location_current', 'audio_record_once',
@@ -287,7 +288,8 @@ export const toolMutatesState = (name: string): boolean => {
   if (['reminder_complete', 'notification_schedule', 'notification_cancel', 'alarm_schedule', 'alarm_cancel'].includes(name)) return true;
   if (name === 'memory_tool') return true;
   if (name === 'deep_read_open') return true;
-  if (name === 'run_plan_update' || name === 'health_summary' || name === 'cross_device_list'
+  if (name === 'run_plan_update' || name === 'health_summary' || name === 'health_summary_read'
+    || name === 'health_detail_read' || name === 'cross_device_list'
     || name === 'device_list' || name === 'relay_receive_item'
     || name === 'soul_preview' || name === 'device_status' || name === 'device_clipboard_read'
     || name === 'device_media_search' || name === 'device_media_latest' || name === 'device_media_read') return false;
@@ -353,7 +355,8 @@ const L2_WEBMOUNT_EXTERNAL_TOOLS: string[] = [
 export const toolRiskProfile = (name: string): RiskProfile => {
   if (name === 'theme_pack_import') return { risk: 'high', explicit: true };
   if (name === 'voice_call') return { risk: 'normal', explicit: true };
-  if (name === 'health_summary' || name === 'weather_read' || name === 'cross_device_list'
+  if (name === 'health_summary' || name === 'health_summary_read' || name === 'health_detail_read'
+    || name === 'weather_read' || name === 'cross_device_list'
     || name === 'device_list' || name === 'relay_receive_item'
     || name === 'device_status' || name === 'device_media_search' || name === 'device_media_latest'
     || name === 'device_media_read' || name === 'soul_preview') {
@@ -819,13 +822,14 @@ export const toolInvocationPolicy = (tool: AgentTool, input: JsonValue | null): 
     autoApprovable = false;
     mandatoryApprovalEffective = true;
     concurrencySafe = false;
-  } else if (name === 'device_list' || name === 'relay_receive_item') {
+  } else if (name === 'device_list' || name === 'relay_receive_item'
+    || name === 'health_summary_read' || name === 'health_detail_read') {
     mutates = false;
     risk = 'normal';
     riskExplicit = true;
     needsApproval = false;
     autoApprovable = true;
-    concurrencySafe = name === 'device_list';
+    concurrencySafe = name !== 'relay_receive_item';
   } else if (name === 'device_call') {
     const remoteTool: string = (inputStringValue(input, 'tool') ?? '').trim();
     const knownReadOnlyRemote: boolean = ['device_status', 'device_media_search', 'device_media_latest', 'device_media_read']

@@ -28,7 +28,7 @@ import type { RunToolCatalogSnapshot } from '../platform_impl/RunToolCatalog.ets
 import { createRunToolCatalog } from '../platform_impl/RunToolCatalog.ets';
 import { createEntryHealthReadPort } from '../platform_impl/HealthReadPort.ets';
 import { createEntryVoiceCallTool } from '../platform_impl/voice/VoiceCallTools.ets';
-import type { CrossDeviceToolsContext } from '../platform_impl/CrossDeviceToolsRuntime.ets';
+import { createEntryCloudHealthTools, type CrossDeviceToolsContext } from '../platform_impl/CrossDeviceToolsRuntime.ets';
 import { getMemoryToolDeps } from '../platform_impl/MemoryStore.ets';
 import type { WebMountSession } from '../platform_impl/WebMountSession.ets';
 import { getWebMountSession } from '../platform_impl/WebMountSession.ets';
@@ -338,6 +338,7 @@ export const createConversationToolComposition = (ports: ConversationToolComposi
             ...seed.agentTaskTools,
             ports.getPermissionsStatusTool(), ports.createJevStatusTool(), ...seed.agentCronTools,
             createRunPlanUpdateTool(), createHealthSummaryTool(createEntryHealthReadPort()),
+            ...createEntryCloudHealthTools(ports.getChatKvStore()),
             ...(seed.specialistBot == null ? [createEntryVoiceCallTool(ctx.conversationId, ports.getChatKvStore())] : []),
             ...ports.createEntryCrossDeviceTools({
                 conversationId: ctx.conversationId,

@@ -131,6 +131,8 @@ export const buildConversationToolLoop = async (
     subscribeSteerSignal: (onSteer: () => void): (() => void) => ctx.subscribeSteerSignal(onSteer),
     onExecutionStageChange: (stage: ToolLoopExecutionStage): void => { ctx.onExecutionStageChange(stage); },
     onStepPreempted: (): void => { ctx.onStepPreempted(); },
+    onMainVisibleBodyArrived: (): void => { ctx.onMainVisibleBodyArrived(); },
+    consumeImmediateAck: (): string | null => ctx.consumeImmediateAck(),
     toolPromptModel: rt.params.model,
     autoApproveTools: runtime.autoApproveAllToolCalls || runtime.autoApproveHighRiskToolCalls || conversation.autoApproveToolCalls,
     autoApproveHighRiskTools: runtime.autoApproveHighRiskToolCalls,

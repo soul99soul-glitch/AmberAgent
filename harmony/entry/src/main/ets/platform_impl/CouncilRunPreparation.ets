@@ -20,6 +20,7 @@ import { inflateRawEntry } from './EntryDocumentParser.ets';
 import { createEntryClipboardPort, sha256HexUtf8 } from './EntryLocalToolPorts.ets';
 import { createFeishuDocsTools } from './FeishuDocsTools.ets';
 import { createEntryHealthReadPort } from './HealthReadPort.ets';
+import { createEntryCloudHealthTools } from './CrossDeviceToolsRuntime.ets';
 import { createImageGenTool, imageGenToolAvailable } from './ImageGenTool.ets';
 import type { EditSourceImage } from './ImageGenTool.ets';
 import { createJevStatusTool, jevToolSearchReranker } from './JevSupport.ets';
@@ -121,7 +122,7 @@ export const prepareCouncilToolRunner = async (deps: CouncilRunPreparationDeps):
   const cronTools: AgentTool[] = await deps.getAgentCronTools();
   const commonTools: AgentTool[] = taskTools.concat(cronTools, [deps.getPermissionsStatusTool(),
     createJevStatusTool(), createRunPlanUpdateTool(), createHealthSummaryTool(createEntryHealthReadPort()),
-    deps.getAgentPromptConfigTool()], createSoulTools());
+    deps.getAgentPromptConfigTool()], createEntryCloudHealthTools(deps.kv), createSoulTools());
   const readLiveScope = async (assistantId: string): Promise<CouncilLiveScope> => {
     const current: Assistant | null = (await deps.getAssistants()).find(
       (item: Assistant): boolean => item.id === assistantId) ?? null;
