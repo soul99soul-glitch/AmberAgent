@@ -37,7 +37,7 @@ fun createJevStatusTool(
 ): Tool = Tool(
     name = "jev_status",
     description = "Report AmberAgent's Jev quick-judgment service status: master switch, API mode " +
-        "(typesafe/vercel/perplexity/liquid) and resolved endpoint, per-purpose off/shadow/active modes, " +
+        "(typesafe/vercel/perplexity/liquid/gemini_decisions) and resolved endpoint, per-purpose off/shadow/active modes, " +
         "allowed data scopes, API key presence, daily budget, cooldown/auth-pause state, and recent " +
         "decision metrics. Use to answer 'what is jev', explain which internal pipelines it affects, " +
         "or diagnose why it is not acting. Read-only; never returns the API key or judged content.",
@@ -56,7 +56,8 @@ fun createJevStatusTool(
                     "among finite candidates for internal pipelines; filtering, budgets, execution " +
                     "and permissions stay in app code. It can call the TypeSafe systemone " +
                     "endpoint natively (api_mode=typesafe), the Vercel AI Gateway " +
-                    "decision-model endpoint (api_mode=vercel, model via ai-model-id header), or " +
+                    "decision-model endpoint (api_mode=vercel, model via ai-model-id header), " +
+                    "Google Gemini Decisions API (api_mode=gemini_decisions, x-goog-api-key header), or " +
                     "the Perplexity / Liquid decision endpoints, which share the native systemone " +
                     "request shape and differ only in endpoint and model id. " +
                     "shadow = evaluates and " +

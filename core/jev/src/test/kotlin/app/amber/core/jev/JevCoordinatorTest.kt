@@ -1181,3 +1181,286 @@ class JevMultimodalTest {
         assertTrue(tooSmall.exceptionOrNull() is IllegalArgumentException)
     }
 }
+
+/** Google 原生 Gemini Decisions 协议方言：编码、多图切分、鉴权头、响应解析与放宽预算。 */
+class JevGeminiDecisionsTest {
+
+    private val client = JevClient(transport = { throw IllegalStateException("not under test") })
+
+    private fun imageAsset(reference: String, format: String = "jpeg", payload: ByteArray = byteArrayOf(1, 2, 3)) =
+        JevImageAsset(
+            reference = reference,
+            format = format,
+            data = payload,
+            widthPx = 900,
+            heightPx = 1200,
+        )
+
+    @Test
+    fun endpointDefaultModelAndSettingSlot() {
+        assertEquals(
+            "https://generativelanguage.googleapis.com/v1beta/decisions",
+            jevEndpointFor(JevApiMode.GEMINI_DECISIONS, "https://ignored.example"),
+        )
+        assertEquals("gemini-decision-1", jevDefaultModelFor(JevApiMode.GEMINI_DECISIONS))
+        assertEquals("gemini-decision-1", jevConnectionTestModelFor(JevApiMode.GEMINI_DECISIONS))
+        assertTrue(jevSupportsImages(JevApiMode.GEMINI_DECISIONS))
+        assertFalse(jevSupportsBox(JevApiMode.GEMINI_DECISIONS))
+
+        val setting = JevSetting().withModel(JevApiMode.GEMINI_DECISIONS, "gemini-decision-1-exp")
+        assertEquals("gemini-decision-1-exp", setting.modelFor(JevApiMode.GEMINI_DECISIONS))
+        assertNull(setting.modelFor(JevApiMode.TYPESAFE))
+    }
+
+    @Test
+    fun plainTextEncodeUsesStringInputAndNativeQuestionTypes() {
+        val body = client.encodeRequestBody(
+            model = "gemini-decision-1",
+            state = buildJsonObject { put("task", "check status") },
+            questions = mapOf(
+                "q1" to JevQuestion.Noul("Is it relevant?"),
+                "q2" to JevQuestion.Choice("Pick one", mapOf("a" to "alpha", "b" to null)),
+                "q3" to JevQuestion.Score("Rate", listOf("low", "mid", "high")),
+            ),
+            apiMode = JevApiMode.GEMINI_DECISIONS,
+        )
+        val root = Json.parseToJsonElement(body).jsonObject
+        assertEquals(setOf("model", "input", "questions"), root.keys)
+        assertEquals("gemini-decision-1", root.getValue("model").jsonPrimitive.content)
+        val inputText = root.getValue("input").jsonPrimitive.content
+        assertEquals("check status", Json.parseToJsonElement(inputText).jsonObject.getValue("task").jsonPrimitive.content)
+
+        val qs = root.getValue("questions").jsonObject
+        assertEquals("noul", qs.getValue("q1").jsonObject.getValue("type").jsonPrimitive.content)
+        assertEquals("choice", qs.getValue("q2").jsonObject.getValue("type").jsonPrimitive.content)
+        assertEquals("score", qs.getValue("q3").jsonObject.getValue("type").jsonPrimitive.content)
+    }
+
+    @Test
+    fun multiImageEncodeSplitsInputIntoOrderedContentsWithMimeType() {
+        val img1 = imageAsset("<<IMAGE:1>>", format = "png", payload = byteArrayOf(10, 20))
+        val img2 = imageAsset("<<IMAGE:2>>", format = "jpeg", payload = byteArrayOf(30, 40))
+        val body = client.encodeRequestBody(
+            model = "gemini-decision-1",
+            state = kotlinx.serialization.json.JsonPrimitive("before <<IMAGE:1>> middle <<IMAGE:2>> after"),
+            questions = mapOf("q1" to JevQuestion.Noul("Same screen?")),
+            apiMode = JevApiMode.GEMINI_DECISIONS,
+            assets = mapOf(
+                "<<IMAGE:2>>" to img2,
+                "<<IMAGE:1>>" to img1,
+            ),
+        )
+        val contents = Json.parseToJsonElement(body).jsonObject.getValue("input").jsonArray
+        assertEquals(5, contents.size)
+        assertEquals("text", contents[0].jsonObject.getValue("type").jsonPrimitive.content)
+        assertEquals("before ", contents[0].jsonObject.getValue("text").jsonPrimitive.content)
+
+        assertEquals("image", contents[1].jsonObject.getValue("type").jsonPrimitive.content)
+        assertEquals("image/png", contents[1].jsonObject.getValue("mime_type").jsonPrimitive.content)
+        assertEquals(img1.base64(), contents[1].jsonObject.getValue("data").jsonPrimitive.content)
+
+        assertEquals("text", contents[2].jsonObject.getValue("type").jsonPrimitive.content)
+        assertEquals(" middle ", contents[2].jsonObject.getValue("text").jsonPrimitive.content)
+
+        assertEquals("image", contents[3].jsonObject.getValue("type").jsonPrimitive.content)
+        assertEquals("image/jpeg", contents[3].jsonObject.getValue("mime_type").jsonPrimitive.content)
+        assertEquals(img2.base64(), contents[3].jsonObject.getValue("data").jsonPrimitive.content)
+
+        assertEquals("text", contents[4].jsonObject.getValue("type").jsonPrimitive.content)
+        assertEquals(" after", contents[4].jsonObject.getValue("text").jsonPrimitive.content)
+    }
+
+    @Test
+    fun rejectsBoxDuplicateMarkerAndQuestionImageReference() {
+        assertTrue(
+            runCatching {
+                client.encodeRequestBody(
+                    model = "gemini-decision-1",
+                    state = buildJsonObject { put("s", "x") },
+                    questions = mapOf("b" to JevQuestion.Box("locate")),
+                    apiMode = JevApiMode.GEMINI_DECISIONS,
+                )
+            }.exceptionOrNull() is IllegalArgumentException,
+        )
+        assertTrue(
+            runCatching {
+                client.encodeRequestBody(
+                    model = "gemini-decision-1",
+                    state = kotlinx.serialization.json.JsonPrimitive("<<IMAGE:1>> and <<IMAGE:1>>"),
+                    questions = mapOf("q1" to JevQuestion.Noul("q")),
+                    apiMode = JevApiMode.GEMINI_DECISIONS,
+                    assets = mapOf("<<IMAGE:1>>" to imageAsset("<<IMAGE:1>>")),
+                )
+            }.exceptionOrNull() is IllegalArgumentException,
+        )
+        assertTrue(
+            runCatching {
+                client.encodeRequestBody(
+                    model = "gemini-decision-1",
+                    state = kotlinx.serialization.json.JsonPrimitive("see <<IMAGE:1>>"),
+                    questions = mapOf("q1" to JevQuestion.Noul("Look at <<IMAGE:1>>")),
+                    apiMode = JevApiMode.GEMINI_DECISIONS,
+                    assets = mapOf("<<IMAGE:1>>" to imageAsset("<<IMAGE:1>>")),
+                )
+            }.exceptionOrNull() is IllegalArgumentException,
+        )
+    }
+
+    @Test
+    fun decodeParsesNoulChoiceScoreUsageAndRejectsBlockedFeedback() {
+        val questions = mapOf(
+            "q1" to JevQuestion.Noul("relevant?"),
+            "q2" to JevQuestion.Choice("pick", mapOf("a" to "alpha", "b" to "beta")),
+            "q3" to JevQuestion.Score("grade", listOf("low", "mid", "high")),
+        )
+        val decoded = client.decodeResponse(
+            bodyText = """
+                {
+                  "model": "gemini-decision-1",
+                  "usage": {"total_input_tokens": 345, "total_output_tokens": 12},
+                  "answers": {
+                    "q1": {"type": "noul", "noul": 0.92},
+                    "q2": {"type": "choice", "choice": "b", "confidence": 0.88},
+                    "q3": {"type": "score", "score": 1.75, "confidence": 0.81}
+                  }
+                }
+            """.trimIndent(),
+            questions = questions,
+            apiMode = JevApiMode.GEMINI_DECISIONS,
+        )
+        assertEquals("gemini-decision-1", decoded.model)
+        assertEquals(345, decoded.usage?.inputTokens)
+        assertEquals(12, decoded.usage?.outputTokens)
+        assertEquals(0.92, (decoded.answers["q1"] as JevAnswer.Noul).probability, 1e-9)
+        assertEquals("b", (decoded.answers["q2"] as JevAnswer.Choice).selected)
+        assertEquals(0.88, (decoded.answers["q2"] as JevAnswer.Choice).confidence!!, 1e-9)
+        assertEquals(1.75, (decoded.answers["q3"] as JevAnswer.Score).score, 1e-9)
+
+        // total_input_tokens alone (without total_output_tokens) still parses cleanly.
+        val inputOnlyUsage = client.decodeResponse(
+            bodyText = """{"usage":{"total_input_tokens":200},"answers":{"q1":{"type":"noul","noul":0.5}}}""",
+            questions = mapOf("q1" to JevQuestion.Noul("q")),
+            apiMode = JevApiMode.GEMINI_DECISIONS,
+        )
+        assertEquals(JevUsage(200, 0), inputOnlyUsage.usage)
+
+        // prompt_feedback.block_reason fails decoding deterministically.
+        val blocked = runCatching {
+            client.decodeResponse(
+                bodyText = """{"prompt_feedback":{"block_reason":"SAFETY"},"answers":{"q1":{"type":"noul","noul":0.5}}}""",
+                questions = mapOf("q1" to JevQuestion.Noul("q")),
+                apiMode = JevApiMode.GEMINI_DECISIONS,
+            )
+        }.exceptionOrNull()
+        assertTrue(blocked is JevDecodeException)
+        assertTrue(blocked!!.message!!.contains("SAFETY"))
+    }
+
+    @Test
+    fun okHttpTransportUsesGoogleApiKeyHeaderWithoutBearerForGeminiDecisions() = runTest {
+        val captured = mutableListOf<Request>()
+        val transport = OkHttpJevTransport(callFactory = { request ->
+            captured += request
+            object : Call {
+                override fun request(): Request = request
+                override fun enqueue(responseCallback: Callback) {
+                    val bytes = """{"model":"gemini-decision-1","usage":{"total_input_tokens":42},"answers":{"q1":{"type":"noul","noul":0.85}}}"""
+                        .toByteArray(Charsets.UTF_8)
+                    responseCallback.onResponse(
+                        this,
+                        Response.Builder()
+                            .request(request)
+                            .protocol(Protocol.HTTP_1_1)
+                            .code(200)
+                            .message("OK")
+                            .body(object : ResponseBody() {
+                                override fun contentType(): MediaType? = null
+                                override fun contentLength(): Long = bytes.size.toLong()
+                                override fun source(): BufferedSource = Buffer().write(bytes)
+                            })
+                            .build(),
+                    )
+                }
+                override fun execute(): Response = error("enqueue only")
+                override fun cancel() = Unit
+                override fun isExecuted(): Boolean = true
+                override fun isCanceled(): Boolean = false
+                override fun timeout(): Timeout = Timeout.NONE
+                override fun clone(): Call = error("unused")
+                override fun <T : Any> tag(type: KClass<T>): T? = null
+                override fun <T> tag(type: Class<out T>): T? = null
+                override fun <T : Any> tag(type: KClass<T>, computeIfAbsent: () -> T): T = computeIfAbsent()
+                override fun <T : Any> tag(type: Class<T>, computeIfAbsent: () -> T): T = computeIfAbsent()
+            }
+        })
+        val result = JevClient(transport = transport).call(
+            apiMode = JevApiMode.GEMINI_DECISIONS,
+            endpoint = jevEndpointFor(JevApiMode.GEMINI_DECISIONS, null),
+            model = "gemini-decision-1",
+            apiKey = "AIza-test-key",
+            state = buildJsonObject { put("task", "t") },
+            questions = mapOf("q1" to JevQuestion.Noul("q")),
+        )
+        assertTrue(result is JevCallResult.Success)
+        val okReq = captured.single()
+        assertEquals("https://generativelanguage.googleapis.com/v1beta/decisions", okReq.url.toString())
+        assertEquals("AIza-test-key", okReq.header("x-goog-api-key"))
+        assertNull("Gemini Decisions must not send Authorization Bearer header", okReq.header("Authorization"))
+    }
+
+    @Test
+    fun coordinatorRelaxesQuestionAndStateLimitsForGeminiDecisionsWithoutAffectingTypesafe() = runTest {
+        val manyQuestions = (1..40).associate { "q$it" to JevQuestion.Noul("relevant $it?") }
+        val bigState = buildJsonObject { put("blob", "a".repeat(JevLimits.MAX_STATE_BYTES + 4_096)) }
+        val transport = FakeTransport { request ->
+            val ids = Json.parseToJsonElement(request.body).jsonObject.getValue("questions").jsonObject.keys
+            val answersJson = ids.joinToString(",") { id -> """"$id":{"type":"noul","noul":0.75}""" }
+            httpOk("""{"model":"gemini-decision-1","usage":{"total_input_tokens":1000},"answers":{$answersJson}}""")
+        }
+        val coordinator = JevDecisionCoordinator(
+            client = JevClient(transport = transport),
+            apiKeyProvider = { "AIza-key" },
+            usageStore = JevUsageStore.IN_MEMORY,
+            clock = { 1_000_000L },
+        )
+        val geminiConfig = activeConfig.copy(
+            apiMode = JevApiMode.GEMINI_DECISIONS,
+            model = "gemini-decision-1",
+            endpoint = JevLimits.GEMINI_DECISIONS_ENDPOINT,
+        )
+
+        // 40 questions and >48 KiB state succeed on GEMINI_DECISIONS.
+        val geminiDecision = coordinator.decide(
+            purpose = JevPurpose.MEMORY_RECALL,
+            config = geminiConfig,
+            runKey = "run-gem",
+            state = bigState,
+            questions = manyQuestions,
+            requiredScopes = setOf(JevDataScope.PERSONAL_MEMORY),
+        )
+        assertTrue(geminiDecision is JevDecision.Evaluated)
+        assertEquals(40, (geminiDecision as JevDecision.Evaluated).answers.size)
+        assertEquals("AIza-key", transport.requests.single().headers["x-goog-api-key"])
+
+        // Existing TYPESAFE dialect keeps the original narrow limits intact.
+        val typesafeTooMany = coordinator.decide(
+            purpose = JevPurpose.MEMORY_RECALL,
+            config = activeConfig,
+            runKey = "run-ts-1",
+            state = taskState,
+            questions = manyQuestions,
+            requiredScopes = setOf(JevDataScope.PERSONAL_MEMORY),
+        )
+        assertTrue(typesafeTooMany is JevDecision.Skipped && typesafeTooMany.reason == JevSkipReason.TOO_MANY_QUESTIONS)
+
+        val typesafeTooBig = coordinator.decide(
+            purpose = JevPurpose.MEMORY_RECALL,
+            config = activeConfig,
+            runKey = "run-ts-2",
+            state = bigState,
+            questions = noulQuestions("q1"),
+            requiredScopes = setOf(JevDataScope.PERSONAL_MEMORY),
+        )
+        assertTrue(typesafeTooBig is JevDecision.Skipped && typesafeTooBig.reason == JevSkipReason.STATE_TOO_LARGE)
+    }
+}

@@ -52,7 +52,7 @@ class JevMemoryReranker(private val runtime: JevRuntime) : MemorySemanticReranke
         var model: String? = null
         var latencyMs = 0L
         val ranked = ArrayList<Pair<Int, Double>>(candidates.size)
-        candidates.chunked(JevLimits.MAX_QUESTIONS_PER_REQUEST).forEachIndexed { chunkIndex, chunk ->
+        candidates.chunked(runtime.maxQuestionsPerRequest()).forEachIndexed { chunkIndex, chunk ->
             val state = buildJsonObject {
                 put("task", "The user's current task, in their own words.")
                 put("task_text", taskText.take(2_000))

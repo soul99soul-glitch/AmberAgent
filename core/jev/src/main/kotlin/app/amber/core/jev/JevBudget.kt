@@ -44,6 +44,7 @@ class JevBudget(
          */
         const val PHONE_MAX_REQUESTS = 150
         const val PHONE_MAX_STATE_BYTES = 512 * 1024
+        const val GEMINI_PHONE_MAX_STATE_BYTES = 8 * 1024 * 1024
         const val SCREEN_AUTOMATION_MAX_REQUESTS = PHONE_MAX_REQUESTS
         const val SCREEN_AUTOMATION_MAX_STATE_BYTES = PHONE_MAX_STATE_BYTES
     }
@@ -63,7 +64,12 @@ class JevBudget(
             else -> null
         }
 
-        fun canConsume(purpose: JevPurpose?, requestCount: Int, bodyBytes: Long): Boolean {
+        fun canConsume(
+            purpose: JevPurpose?,
+            requestCount: Int,
+            bodyBytes: Long,
+            apiMode: JevApiMode = JevApiMode.TYPESAFE,
+        ): Boolean {
             val usage = purposeUsages[bucket(purpose)] ?: PurposeUsage()
             val requestLimit = if (bucket(purpose) == JevPurpose.PHONE_ACTIONS) {
                 PHONE_MAX_REQUESTS
@@ -71,7 +77,11 @@ class JevBudget(
                 JevLimits.PER_RUN_MAX_REQUESTS
             }
             val stateLimit = if (bucket(purpose) == JevPurpose.PHONE_ACTIONS) {
-                PHONE_MAX_STATE_BYTES.toLong()
+                if (apiMode == JevApiMode.GEMINI_DECISIONS) {
+                    GEMINI_PHONE_MAX_STATE_BYTES.toLong()
+                } else {
+                    PHONE_MAX_STATE_BYTES.toLong()
+                }
             } else {
                 JevLimits.PER_RUN_MAX_STATE_BYTES
             }
@@ -99,6 +109,7 @@ class JevBudget(
         requestCount: Int = 1,
         bodyBytes: Long,
         purpose: JevPurpose? = null,
+        apiMode: JevApiMode = JevApiMode.TYPESAFE,
     ): Boolean {
         val dayKey = dayKey(clock())
         val daily = usageStore.load(dayKey)
@@ -106,7 +117,7 @@ class JevBudget(
         if (daily.bodyBytes + bodyBytes > JevLimits.DAILY_MAX_BODY_BYTES) return false
         if (runKey != null) {
             val run = runUsages[runKey] ?: RunUsage().also { runUsages[runKey] = it }
-            if (!run.canConsume(purpose, requestCount, bodyBytes)) return false
+            if (!run.canConsume(purpose, requestCount, bodyBytes, apiMode)) return false
             run.record(purpose, requestCount, bodyBytes)
         }
         usageStore.store(dayKey, daily.copy(requests = daily.requests + requestCount, bodyBytes = daily.bodyBytes + bodyBytes))

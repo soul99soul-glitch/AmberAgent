@@ -2158,4 +2158,192 @@ class DefaultRunKernelTest : DurableRuntimeTestBase() {
         assertEquals("需要先搜索工具", (lastMessages(freshChunks).last().parts.last() as UIMessagePart.Text).text)
     }
 
+    @Test
+    fun `second-to-last step keeps tools visible for final verification and only last step hides tools`() = runTest {
+        val executions = AtomicInteger(0)
+        val readTool = Tool(
+            name = "file_read",
+            description = "read file",
+            execute = {
+                val n = executions.incrementAndGet()
+                listOf(UIMessagePart.Text("content-v$n"))
+            },
+        )
+        val engine = FakeRoundEngine(
+            listOf(
+                { toolCallAssistant("c1", "file_read", """{"path":"/a"}""") },
+                { toolCallAssistant("c2", "file_read", """{"path":"/a"}""") },
+                { toolCallAssistant("c3", "file_read", """{"path":"/a"}""") },
+                { textAssistant("最终总结") },
+            ),
+        )
+        val terminals = mutableListOf<GenerationTerminal>()
+
+        val chunks = kernel(engine).run(
+            session(
+                messages = listOf(UIMessage.user("查证到倒数第二步")),
+                tools = listOf(readTool),
+                maxSteps = 4,
+                terminals = terminals,
+            ),
+        ).toList()
+
+        assertEquals(3, executions.get())
+        assertEquals(4, engine.requests.size)
+        // Steps 0, 1, and 2 (second-to-last step) keep tools visible and have empty budget prompts.
+        assertTrue(engine.requests[0].tools.any { it.name == "file_read" })
+        assertTrue(engine.requests[1].tools.any { it.name == "file_read" })
+        assertTrue("second-to-last step must not hide tools", engine.requests[2].tools.any { it.name == "file_read" })
+        assertEquals("", engine.requests[0].loopBudgetPrompt)
+        assertEquals("", engine.requests[1].loopBudgetPrompt)
+        assertEquals("", engine.requests[2].loopBudgetPrompt)
+        // Only the final step hides tools and emits neutral wrap-up guidance.
+        assertTrue(engine.requests[3].tools.isEmpty())
+        assertTrue(engine.requests[3].loopBudgetPrompt.contains("final answer"))
+        assertTrue(terminals.isEmpty())
+        assertEquals("最终总结", (lastMessages(chunks).last().parts.last() as UIMessagePart.Text).text)
+    }
+
+    @Test
+    fun `dynamic read-only observation with changing output never trips duplicate loop guard`() = runTest {
+        val executions = AtomicInteger(0)
+        val readTool = Tool(
+            name = "file_read",
+            description = "read file",
+            execute = {
+                val n = executions.incrementAndGet()
+                listOf(UIMessagePart.Text("""{"status":"ok","content":"progress-$n"}"""))
+            },
+        )
+        val engine = FakeRoundEngine(
+            listOf(
+                { toolCallAssistant("c1", "file_read", """{"path":"/log"}""") },
+                { toolCallAssistant("c2", "file_read", """{"path":"/log"}""") },
+                { toolCallAssistant("c3", "file_read", """{"path":"/log"}""") },
+                { toolCallAssistant("c4", "file_read", """{"path":"/log"}""") },
+                { toolCallAssistant("c5", "file_read", """{"path":"/log"}""") },
+                { toolCallAssistant("c6", "file_read", """{"path":"/log"}""") },
+                { textAssistant("持续观察完成") },
+            ),
+        )
+        val terminals = mutableListOf<GenerationTerminal>()
+
+        val chunks = kernel(engine).run(
+            session(
+                messages = listOf(UIMessage.user("追踪日志进展")),
+                tools = listOf(readTool),
+                maxSteps = 10,
+                terminals = terminals,
+            ),
+        ).toList()
+
+        assertEquals("all 6 changing observations must execute", 6, executions.get())
+        assertTrue("changing observations must not trip guard", terminals.isEmpty())
+        assertEquals("持续观察完成", (lastMessages(chunks).last().parts.last() as UIMessagePart.Text).text)
+    }
+
+    @Test
+    fun `stagnant dynamic observation skips single call at 3 and 4 without killing batch siblings then stops at 5`() = runTest {
+        val readExecutions = AtomicInteger(0)
+        val siblingExecutions = AtomicInteger(0)
+        val readTool = Tool(
+            name = "file_read",
+            description = "read file",
+            execute = {
+                val n = readExecutions.incrementAndGet()
+                // Volatile timestamp changes, effective content stays identical.
+                listOf(UIMessagePart.Text("""{"status":"ok","content":"unchanged","timestamp_ms":${1000 + n}}"""))
+            },
+        )
+        val siblingTool = Tool(
+            name = "file_list",
+            description = "list files",
+            execute = {
+                siblingExecutions.incrementAndGet()
+                listOf(UIMessagePart.Text("""{"entries":["a.txt"]}"""))
+            },
+        )
+        val engine = FakeRoundEngine(
+            listOf(
+                { toolCallAssistant("c1", "file_read", """{"path":"/same"}""") },
+                { toolCallAssistant("c2", "file_read", """{"path":"/same"}""") },
+                // Attempt 3: stagnant file_read skipped ONLY for itself; sibling file_list still executes.
+                { _: List<UIMessage> ->
+                    UIMessage(
+                        role = MessageRole.ASSISTANT,
+                        parts = listOf(
+                            UIMessagePart.Tool(toolCallId = "c3", toolName = "file_read", input = """{"path":"/same"}"""),
+                            UIMessagePart.Tool(toolCallId = "sib1", toolName = "file_list", input = """{"path":"/"}"""),
+                        ),
+                    )
+                },
+                { toolCallAssistant("c4", "file_read", """{"path":"/same"}""") },
+                { toolCallAssistant("c5", "file_read", """{"path":"/same"}""") },
+            ),
+        )
+        val terminals = mutableListOf<GenerationTerminal>()
+
+        val chunks = kernel(engine).run(
+            session(
+                messages = listOf(UIMessage.user("一直读同一个不变的文件")),
+                tools = listOf(readTool, siblingTool),
+                maxSteps = 10,
+                terminals = terminals,
+            ),
+        ).toList()
+
+        // Attempts 1 & 2 executed; 3 & 4 skipped with reminder; 5 hard-stopped.
+        assertEquals(2, readExecutions.get())
+        assertEquals("sibling in attempt-3 batch must still execute", 1, siblingExecutions.get())
+        assertEquals(5, engine.requests.size)
+        assertEquals(listOf(GenerationTerminal.GuardStopped("duplicate_tool_call")), terminals)
+
+        val round3Tools = engine.requests[3].messages.last().getTools()
+        val skippedC3 = round3Tools.single { it.toolCallId == "c3" }
+            .output.filterIsInstance<UIMessagePart.Text>().single().text
+        assertTrue(skippedC3.contains("\"status\":\"skipped\""))
+        assertTrue(skippedC3.contains("\"occurrence\":3"))
+        val ranSibling = round3Tools.single { it.toolCallId == "sib1" }
+            .output.filterIsInstance<UIMessagePart.Text>().single().text
+        assertTrue(ranSibling.contains("a.txt"))
+
+        val stoppedC5 = lastMessages(chunks).last().getTools().single { it.toolCallId == "c5" }
+            .output.filterIsInstance<UIMessagePart.Text>().single().text
+        assertTrue(stoppedC5.contains("\"occurrence\":5"))
+    }
+
+    @Test
+    fun `outcome unknown result maintains strict hard stop even for observation tool`() = runTest {
+        val executions = AtomicInteger(0)
+        val tool = Tool(
+            name = "file_read",
+            description = "read file",
+            execute = {
+                executions.incrementAndGet()
+                listOf(UIMessagePart.Text("""{"status":"outcome_unknown","detail":"connection dropped"}"""))
+            },
+        )
+        val engine = FakeRoundEngine(
+            listOf(
+                { toolCallAssistant("u1", "file_read", """{"path":"/x"}""") },
+                { toolCallAssistant("u2", "file_read", """{"path":"/x"}""") },
+                { toolCallAssistant("u3", "file_read", """{"path":"/x"}""") },
+            ),
+        )
+        val terminals = mutableListOf<GenerationTerminal>()
+
+        kernel(engine).run(
+            session(
+                messages = listOf(UIMessage.user("未知结果重试")),
+                tools = listOf(tool),
+                maxSteps = 8,
+                terminals = terminals,
+            ),
+        ).toList()
+
+        assertEquals(1, executions.get())
+        assertEquals(3, engine.requests.size)
+        assertEquals(listOf(GenerationTerminal.GuardStopped("duplicate_tool_call")), terminals)
+    }
+
 }

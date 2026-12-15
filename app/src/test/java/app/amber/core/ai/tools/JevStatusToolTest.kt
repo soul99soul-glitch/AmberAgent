@@ -170,4 +170,23 @@ class JevStatusToolTest {
             configured["endpoint"]!!.jsonPrimitive.content,
         )
     }
+
+    @Test
+    fun `gemini decisions mode reports api mode endpoint and default model`() {
+        val out = payload(
+            Settings(
+                jev = JevSetting(
+                    enabled = true,
+                    apiMode = JevApiMode.GEMINI_DECISIONS,
+                ),
+            ),
+        )
+
+        assertEquals("gemini_decisions", out["api_mode"]!!.jsonPrimitive.content)
+        assertEquals(
+            "https://generativelanguage.googleapis.com/v1beta/decisions",
+            out["endpoint"]!!.jsonPrimitive.content,
+        )
+        assertEquals("gemini-decision-1", out["model"]!!.jsonPrimitive.content)
+    }
 }

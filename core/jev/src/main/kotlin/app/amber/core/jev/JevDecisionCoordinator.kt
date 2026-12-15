@@ -97,10 +97,10 @@ class JevDecisionCoordinator(
             return skipped(purpose, config, JevSkipReason.SCOPE_NOT_ALLOWED)
         }
         if (questions.isEmpty()) return skipped(purpose, config, JevSkipReason.EMPTY_QUESTIONS)
-        if (questions.size > JevLimits.MAX_QUESTIONS_PER_REQUEST) {
+        if (questions.size > jevMaxQuestionsPerRequest(config.apiMode)) {
             return skipped(purpose, config, JevSkipReason.TOO_MANY_QUESTIONS)
         }
-        if (state.toString().toByteArray(Charsets.UTF_8).size > JevLimits.MAX_STATE_BYTES) {
+        if (state.toString().toByteArray(Charsets.UTF_8).size > jevMaxStateBytes(config.apiMode)) {
             return skipped(purpose, config, JevSkipReason.STATE_TOO_LARGE)
         }
         val apiKey = sanitizeJevApiKey(apiKeyProvider())
@@ -117,11 +117,7 @@ class JevDecisionCoordinator(
             return failed(purpose, config, JevDecision.Failed(JevFailureReason.CLIENT_ERROR, e.message), clock(), 0)
         }
         val bodyBytes = body.toByteArray(Charsets.UTF_8).size.toLong()
-        val bodyLimit = if (assets.isEmpty()) {
-            JevLimits.MAX_REQUEST_BODY_BYTES
-        } else {
-            JevLimits.MAX_IMAGE_REQUEST_BODY_BYTES
-        }
+        val bodyLimit = jevMaxRequestBodyBytes(config.apiMode, assets.isNotEmpty())
         if (bodyBytes > bodyLimit) {
             return skipped(purpose, config, JevSkipReason.REQUEST_TOO_LARGE)
         }
@@ -194,7 +190,7 @@ class JevDecisionCoordinator(
                     lastFailure = JevDecision.Failed(JevFailureReason.TIMEOUT)
                     break
                 }
-                if (!budget.consume(runKey, 1, stateChargeBytes, purpose)) {
+                if (!budget.consume(runKey, 1, stateChargeBytes, purpose, config.apiMode)) {
                     metrics.record(metric(purpose, config, "fallback:budget_exhausted", clock() - startedAt, bodyBytes, null, null))
                     return JevDecision.Skipped(JevSkipReason.BUDGET_EXHAUSTED)
                 }

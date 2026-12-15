@@ -895,5 +895,6 @@ private fun JevApiMode.label(): String = stringResource(
         JevApiMode.VERCEL -> R.string.setting_jev_api_mode_vercel
         JevApiMode.PERPLEXITY -> R.string.setting_jev_api_mode_perplexity
         JevApiMode.LIQUID -> R.string.setting_jev_api_mode_liquid
+        JevApiMode.GEMINI_DECISIONS -> R.string.setting_jev_api_mode_gemini_decisions
     },
 )

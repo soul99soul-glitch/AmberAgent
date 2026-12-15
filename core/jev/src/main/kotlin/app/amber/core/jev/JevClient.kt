@@ -54,8 +54,9 @@ data class JevHttpRequest(
     val apiKey: String,
     val body: String,
     val timeoutMs: Long,
-    /** 协议附加头（VERCEL decision 模型走 ai-model-id 等；其余方言为空）。 */
+    /** 协议附加头（VERCEL 走 ai-model-id 等；GEMINI_DECISIONS 走 x-goog-api-key；其余方言为空）。 */
     val headers: Map<String, String> = emptyMap(),
+    val apiMode: JevApiMode = JevApiMode.TYPESAFE,
 )
 
 sealed interface JevTransportResponse {
@@ -80,6 +81,7 @@ class JevClient(
         requireJevCapabilities(apiMode, questions, assets)
         return when (apiMode) {
             JevApiMode.VERCEL -> encodeVercelRequestBody(model, state, questions, assets)
+            JevApiMode.GEMINI_DECISIONS -> encodeGeminiDecisionsRequestBody(model, state, questions, assets)
             // TypeSafe 原生、Perplexity Decisions、Liquid systemone 三种方言的 body 同构。
             JevApiMode.TYPESAFE, JevApiMode.PERPLEXITY, JevApiMode.LIQUID ->
                 encodeTypesafeRequestBody(model, state, questions, assets)
@@ -201,6 +203,106 @@ class JevClient(
     }
 
     /**
+     * Google 原生 Gemini Decisions API 契约（对齐 iOS IOSJevClient `.geminiDecisions`）：
+     * - 无图时 `input` 编为纯字符串；
+     * - 带图时按图片占位符在 state 中的位置切分为有序多模态 content 数组
+     *   （`{type:"text", text:...}` 与 `{type:"image", data:"<base64>", mime_type:"image/png"|"image/jpeg"}`）；
+     * - 题型名沿用原生 `noul` / `choice` / `score`。
+     */
+    private fun encodeGeminiDecisionsRequestBody(
+        model: String,
+        state: JsonElement,
+        questions: Map<String, JevQuestion>,
+        assets: Map<String, JevImageAsset>,
+    ): String {
+        val stateText = if (state is JsonPrimitive && state.isString) {
+            state.content
+        } else {
+            json.encodeToString(JsonElement.serializer(), state)
+        }
+        val body = buildJsonObject {
+            put("model", model)
+            if (assets.isEmpty()) {
+                put("input", stateText)
+            } else {
+                validateInlineQuestionReferences(questions, assets)
+                put("input", buildJsonArray {
+                    geminiInputContents(stateText, assets).forEach { add(it) }
+                })
+            }
+            put("questions", buildJsonObject {
+                questions.forEach { (id, question) ->
+                    put(id, question.toJson(apiMode = JevApiMode.GEMINI_DECISIONS))
+                }
+            })
+        }
+        return json.encodeToString(JsonObject.serializer(), body)
+    }
+
+    private fun validateInlineQuestionReferences(
+        questions: Map<String, JevQuestion>,
+        assets: Map<String, JevImageAsset>,
+    ) {
+        val questionTexts = buildList {
+            questions.values.forEach { question ->
+                add(question.instructions)
+                when (question) {
+                    is JevQuestion.Noul -> {
+                        question.trueCriteria?.let(::add)
+                        question.falseCriteria?.let(::add)
+                    }
+                    is JevQuestion.Choice -> question.options.values.filterNotNull().forEach(::add)
+                    is JevQuestion.Score -> question.levels.forEach(::add)
+                    is JevQuestion.Box -> question.targetDescription?.let(::add)
+                }
+            }
+        }
+        assets.keys.forEach { reference ->
+            require(questionTexts.none { it.contains(reference) }) {
+                "inline image references are only supported in state: $reference"
+            }
+        }
+    }
+
+    private fun geminiInputContents(
+        stateText: String,
+        assets: Map<String, JevImageAsset>,
+    ): List<JsonObject> {
+        val placements = assets.map { (reference, asset) ->
+            val index = stateText.indexOf(reference)
+            require(index >= 0) { "image reference not present in state: $reference" }
+            require(stateText.indexOf(reference, index + reference.length) < 0) {
+                "inline image reference must occur once in state: $reference"
+            }
+            Triple(index, reference, asset)
+        }.sortedBy { it.first }
+        val contents = mutableListOf<JsonObject>()
+        var cursor = 0
+        placements.forEach { (index, reference, asset) ->
+            require(index >= cursor) { "overlapping image references: $reference" }
+            if (index > cursor) {
+                contents += buildJsonObject {
+                    put("type", "text")
+                    put("text", stateText.substring(cursor, index))
+                }
+            }
+            contents += buildJsonObject {
+                put("type", "image")
+                put("data", asset.base64())
+                put("mime_type", if (asset.format == "png") "image/png" else "image/jpeg")
+            }
+            cursor = index + reference.length
+        }
+        if (cursor < stateText.length) {
+            contents += buildJsonObject {
+                put("type", "text")
+                put("text", stateText.substring(cursor))
+            }
+        }
+        return contents
+    }
+
+    /**
      * 解码并逐题校验：缺题、类型不符、未知候选、非有限数值、超出值域均抛
      * [JevDecodeException]——结构正确不等于事实正确，业务侧仍需自证。
      */
@@ -210,9 +312,47 @@ class JevClient(
         apiMode: JevApiMode = JevApiMode.TYPESAFE,
     ): JevDecodedResponse = when (apiMode) {
         JevApiMode.VERCEL -> decodeVercelResponse(bodyText, questions)
+        JevApiMode.GEMINI_DECISIONS -> decodeGeminiDecisionsResponse(bodyText, questions)
         // 三种 systemone 同构方言共用一套解析（含内嵌 confidence）。
         JevApiMode.TYPESAFE, JevApiMode.PERPLEXITY, JevApiMode.LIQUID ->
             decodeTypesafeResponse(bodyText, questions)
+    }
+
+    private fun decodeGeminiDecisionsResponse(
+        bodyText: String,
+        questions: Map<String, JevQuestion>,
+    ): JevDecodedResponse {
+        val root = parseObject(bodyText, "response")
+        val blockReason = (root["prompt_feedback"] as? JsonObject)
+            ?.get("block_reason")
+            ?.let { (it as? JsonPrimitive)?.contentOrNull }
+            ?.trim()
+            ?.takeIf { it.isNotEmpty() }
+        if (blockReason != null) {
+            throw JevDecodeException("blocked: $blockReason")
+        }
+        val answersObject = root["answers"] as? JsonObject
+            ?: throw JevDecodeException("missing answers")
+        val usage = (root["usage"] as? JsonObject)?.let { usageObject ->
+            val input = (usageObject["total_input_tokens"] as? JsonPrimitive)?.intOrNull
+            val outputElement = usageObject["total_output_tokens"]
+            val output = if (outputElement == null || outputElement is JsonNull) {
+                0
+            } else {
+                (outputElement as? JsonPrimitive)?.intOrNull
+            }
+            if (input != null && output != null && input >= 0 && output >= 0) {
+                JevUsage(input, output)
+            } else {
+                null
+            }
+        }
+        val model = (root["model"] as? JsonPrimitive)?.contentOrNull
+        return JevDecodedResponse(
+            answers = decodeAnswers(answersObject, questions, JevApiMode.GEMINI_DECISIONS),
+            usage = usage,
+            model = model,
+        )
     }
 
     private fun decodeTypesafeResponse(bodyText: String, questions: Map<String, JevQuestion>): JevDecodedResponse {
@@ -340,8 +480,11 @@ class JevClient(
                 val score = obj["score"].finiteDouble("answer $id score")
                     ?: throw JevDecodeException("answer $id missing score")
                 if (score < 0.0) throw JevDecodeException("answer $id score negative: $score")
-                // 评估协议约定 score ∈ [0, levels.size-1]（评分档内插值）。
-                if (vercel && score > question.levels.size - 1) {
+                // 评估协议与 Gemini Decisions 约定 score ∈ [0, levels.size-1]（评分档内插值）。
+                if ((vercel || apiMode == JevApiMode.GEMINI_DECISIONS) &&
+                    question.levels.size >= 2 &&
+                    score > question.levels.size - 1
+                ) {
                     throw JevDecodeException("answer $id score out of range: $score")
                 }
                 val confidence = if (vercel) {
@@ -414,11 +557,7 @@ class JevClient(
             // 能力不匹配 / 参考标记缺失都是确定性错误，不重试。
             return JevCallResult.Decode(e.message ?: "invalid request")
         }
-        val bodyLimit = if (assets.isEmpty()) {
-            JevLimits.MAX_REQUEST_BODY_BYTES
-        } else {
-            JevLimits.MAX_IMAGE_REQUEST_BODY_BYTES
-        }
+        val bodyLimit = jevMaxRequestBodyBytes(apiMode, assets.isNotEmpty())
         if (body.toByteArray(Charsets.UTF_8).size > bodyLimit) {
             return JevCallResult.Transport("request body too large")
         }
@@ -439,6 +578,8 @@ class JevClient(
                             mapOf("TypeSafe-Danger-Zone-Images" to "true")
                         }
                         JevApiMode.PERPLEXITY, JevApiMode.LIQUID -> emptyMap()
+                        // Google 原生 Gemini Decisions 使用 x-goog-api-key 鉴权（不发 Authorization Bearer）。
+                        JevApiMode.GEMINI_DECISIONS -> mapOf("x-goog-api-key" to cleanApiKey)
                         // Vercel AI Gateway decision-model 协议头（与 @ai-sdk/gateway 一致）：
                         // 模型 id 与 spec 版本走 header，body 不再携带 model。
                         JevApiMode.VERCEL -> mapOf(
@@ -448,6 +589,7 @@ class JevClient(
                             "ai-decision-model-specification-version" to "4",
                         )
                     },
+                    apiMode = apiMode,
                 ),
             )
         } catch (e: CancellationException) {
@@ -467,7 +609,7 @@ class JevClient(
                     )
                 }
                 if (bytes == null) return JevCallResult.Transport("empty body")
-                if (bytes.size > JevLimits.MAX_RESPONSE_BODY_BYTES) {
+                if (bytes.size > jevMaxResponseBodyBytes(apiMode)) {
                     return JevCallResult.Transport("response body too large")
                 }
                 try {
@@ -505,8 +647,12 @@ class OkHttpJevTransport(
             val cleanApiKey = sanitizeJevApiKey(request.apiKey)
             val httpRequest = Request.Builder()
                 .url(request.url)
-                .header("Authorization", "Bearer $cleanApiKey")
                 .apply {
+                    if (request.apiMode == JevApiMode.GEMINI_DECISIONS) {
+                        header("x-goog-api-key", cleanApiKey)
+                    } else {
+                        header("Authorization", "Bearer $cleanApiKey")
+                    }
                     request.headers.forEach { (name, value) ->
                         val cleanName = sanitizeJevHeaderValue(name)
                         if (cleanName.isNotEmpty()) {
@@ -519,12 +665,12 @@ class OkHttpJevTransport(
                 .tag(JevHttpRequest::class.java, request)
                 .post(request.body.toRequestBody("application/json".toMediaType()))
                 .build()
-            callFactory(httpRequest).awaitTransportResponse()
+            callFactory(httpRequest).awaitTransportResponse(jevMaxResponseBodyBytes(request.apiMode).toLong())
         }
 }
 
 /** Keep cancellation attached through bounded body IO, not just until the headers arrive. */
-private suspend fun Call.awaitTransportResponse(): JevTransportResponse = suspendCancellableCoroutine { continuation ->
+private suspend fun Call.awaitTransportResponse(maxResponseBytes: Long): JevTransportResponse = suspendCancellableCoroutine { continuation ->
     // Install first: a test/local Call may invoke onResponse synchronously from enqueue.
     continuation.invokeOnCancellation { cancel() }
     enqueue(object : Callback {
@@ -536,7 +682,7 @@ private suspend fun Call.awaitTransportResponse(): JevTransportResponse = suspen
             val result = try {
                 response.use {
                     val body = it.body
-                    val limit = JevLimits.MAX_RESPONSE_BODY_BYTES.toLong()
+                    val limit = maxResponseBytes
                     val source = body.source()
                     if (body.contentLength() > limit || source.request(limit + 1)) {
                         JevTransportResponse.Failure("response body too large")
