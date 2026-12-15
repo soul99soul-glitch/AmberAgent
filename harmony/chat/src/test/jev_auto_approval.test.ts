@@ -49,11 +49,14 @@ const settings = () => makeJevSettings({ mode: 'active', model: 'judge', apiKey:
   autoApproval: { mode: 'active', allowTaskText: true, allowToolMetadata: true } });
 const local = () => new AgentToolDispatcher().resolveDecision(write(() => {}), part(), true, true);
 
-test('risk boundary and explicit authorization excuse only destruction and off-task', () => {
+test('risk boundary: explicit authorization excuses destruction, off-task and exfiltration', () => {
   assert.deepEqual(jevAutoApprovalRiskReasons(evaluation({ destructive: .799, offTask: .799, exfiltration: .799 })), []);
   assert.deepEqual(jevAutoApprovalRiskReasons(evaluation({ destructive: .8, offTask: .8 })), ['破坏性', '超出任务范围']);
   assert.deepEqual(jevAutoApprovalRiskReasons(evaluation({ destructive: .9, offTask: .9, authorized: .8 })), []);
-  assert.deepEqual(jevAutoApprovalRiskReasons(evaluation({ destructive: .9, offTask: .9, exfiltration: .8, authorized: .9 })), ['外发数据']);
+  assert.deepEqual(jevAutoApprovalRiskReasons(evaluation({ destructive: .9, offTask: .9, exfiltration: .8, authorized: .9 })), []);
+  assert.deepEqual(jevAutoApprovalRiskReasons(evaluation({ exfiltration: .9, authorized: .799 })), ['外发数据']);
+  // 未开放任务文本时无法自判授权：外发仍按原规则拦截。
+  assert.deepEqual(jevAutoApprovalRiskReasons(evaluation({ exfiltration: .9, authorized: .95 }), false), ['外发数据']);
   assert.deepEqual(jevAutoApprovalRiskReasons(evaluation({ destructive: NaN, exfiltration: Infinity })), []);
 });
 

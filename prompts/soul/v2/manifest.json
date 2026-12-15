@@ -1,6 +1,6 @@
 {
   "version": "2.0.0",
-  "revision": "2026-12-11.1",
+  "revision": "2026-12-15.1",
   "encoding": "utf-8",
   "newline": "lf",
   "files": {
@@ -9,12 +9,12 @@
       "bytes": 1963
     },
     "layer3_default_soul.md": {
-      "sha256": "ab331f439829024602cf6fb97cd3cbc7d229e9eeff21b03acce57d8333d36e40",
-      "bytes": 1002
+      "sha256": "6afbc60c91dbebf115cd8f1d24519133e21f4142528bed2f2cae394b72041b59",
+      "bytes": 960
     },
     "layer4a_operating_guide.md": {
-      "sha256": "cddcdcccc72d79d9066006b53faafba025343f33d9a96e128a496de67a90e520",
-      "bytes": 2255
+      "sha256": "471746f6f442bdda7b2dacc4e78d418f610c6a092384d3c5c6671deeb20c75a5",
+      "bytes": 2267
     },
     "layer4b_delegation.md": {
       "sha256": "5396d05d52ce08d7b50d3621957fb1d0364d2373c44b40d2fc49cef813bf3c2b",

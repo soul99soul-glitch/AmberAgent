@@ -24,6 +24,7 @@ import type { Conversation, MessageNode } from './conversation.ts';
 import { currentMessages, makeMessageNode, nodeCurrentMessage, toMessageNode } from './conversation.ts';
 import type { MessageReplyTo, UIMessage, UIMessagePart, UIMessagePartTool } from './message.ts';
 import { canToolResumeExecution, isToolExecuted, makeUIMessage, makeUserMessage } from './message.ts';
+import { toolMutatesState } from './tool_policy.ts';
 import { toolOutputJson } from './tool_activity.ts';
 import { nowIso } from './ids.ts';
 import { conversationHasPendingTools } from './tool_approval.ts';
@@ -75,6 +76,48 @@ const GUARD_REPEATABLE_TOOLS: Set<string> = new Set([
   'wm_screenshot', 'wm_visual_snapshot', 'wm_zcode_read',
 ]);
 
+// 只读同参进展感知(去护栏共识 Q4):写操作/未知/第三方 MCP/包工具仍走上方 2 跳过、≥3 停止;
+//   只读工具同参重复时看上次结果是否变化——变化即有进展照常执行;结果未变后的再次同参调用
+//   只拒执该次并返回纠错(不杀同批与整轮),累计 READ_ONLY_NO_PROGRESS_STOP 次无进展才硬停。
+const READ_ONLY_NO_PROGRESS_STOP: number = 5;
+interface ReadOnlyProgress { lastOutput: string; noProgress: number }
+const toolSignature = (tool: UIMessagePartTool): string => `${tool.toolName}::${JSON.stringify(tool.input)}`;
+
+const withNoProgressOutput = (tool: UIMessagePartTool, noProgress: number): UIMessagePartTool => ({
+  ...tool,
+  output: [{
+    type: 'text',
+    text: JSON.stringify({
+      status: 'skipped',
+      reason: 'read_only_no_progress',
+      no_progress: noProgress,
+      message: 'This read-only call already ran with identical arguments and returned the same result; it was not run again. '
+        + 'Use the earlier result, change the arguments, or try another approach.',
+    }),
+    metadata: null,
+  }],
+});
+
+// 执行后记录只读调用的结果:与上次同参结果一致计一次无进展,否则清零。
+const recordReadOnlyProgress = (
+  results: UIMessagePartTool[], progress: Map<string, ReadOnlyProgress>,
+  isReadOnly: (name: string) => boolean,
+): void => {
+  // 有写操作执行过,外部状态可能已变:只读进展记录作废,重新观察。
+  if (results.some((result: UIMessagePartTool): boolean => !isReadOnly(result.toolName) && isToolExecuted(result))) {
+    progress.clear();
+  }
+  for (const result of results) {
+    if (!isReadOnly(result.toolName) || GUARD_REPEATABLE_TOOLS.has(result.toolName) || !isToolExecuted(result)) continue;
+    const sig: string = toolSignature(result);
+    const output: string = JSON.stringify(result.output);
+    const prior: ReadOnlyProgress | undefined = progress.get(sig);
+    progress.set(sig, prior !== undefined && prior.lastOutput === output
+      ? { lastOutput: output, noProgress: prior.noProgress + 1 }
+      : { lastOutput: output, noProgress: 0 });
+  }
+};
+
 interface ToolLoopGuardOutcome {
   toExecute: UIMessagePartTool[];
   skipped: UIMessagePartTool[];
@@ -101,15 +144,36 @@ const withGuardOutput = (
 
 const classifyToolCallDuplicates = (
   tools: UIMessagePartTool[], executedSignatures: Map<string, number>,
+  readOnlyProgress: Map<string, ReadOnlyProgress> = new Map(),
+  isReadOnly: (name: string) => boolean = (): boolean => false,
 ): ToolLoopGuardOutcome => {
   const toExecute: UIMessagePartTool[] = [];
   const skipped: UIMessagePartTool[] = [];
   let stopping: UIMessagePartTool | null = null;
   const batchSeen: Map<string, number> = new Map();
+  const readBatchSeen: Set<string> = new Set();
   for (const tool of tools) {
-    const sig: string = `${tool.toolName}::${JSON.stringify(tool.input)}`;
-    const batchCount: number = batchSeen.get(sig) ?? 0;
+    const sig: string = toolSignature(tool);
     const repeatable: boolean = GUARD_REPEATABLE_TOOLS.has(tool.toolName);
+    if (!repeatable && isReadOnly(tool.toolName)) {
+      if (readBatchSeen.has(sig)) {
+        skipped.push(withGuardOutput(tool, 2, true));
+        continue;
+      }
+      readBatchSeen.add(sig);
+      const state: ReadOnlyProgress | undefined = readOnlyProgress.get(sig);
+      if (state === undefined || state.noProgress === 0) {
+        toExecute.push(tool);
+      } else if (state.noProgress + 1 >= READ_ONLY_NO_PROGRESS_STOP) {
+        stopping = withNoProgressOutput(tool, state.noProgress + 1);
+        break;
+      } else {
+        state.noProgress += 1;
+        skipped.push(withNoProgressOutput(tool, state.noProgress));
+      }
+      continue;
+    }
+    const batchCount: number = batchSeen.get(sig) ?? 0;
     const prior: number = repeatable ? 0 : (executedSignatures.get(sig) ?? 0);
     const occurrence: number = prior + batchCount + 1;
     if (occurrence === 1) {
@@ -377,6 +441,7 @@ const runToolLoopCore = async (
   const rawSteps: number = loop.maxSteps ?? DEFAULT_AGENT_MAX_TOOL_LOOP_STEPS;
   // 环路守护状态(本轮 run 级;签名表跨步累积)
   const executedSignatures: Map<string, number> = new Map();
+  const readOnlyProgress: Map<string, ReadOnlyProgress> = new Map();
   let guardStopped: boolean = false;
   let acknowledgeAsyncDispatch: boolean = false;
   const maxSteps: number = mainClamp
@@ -419,6 +484,9 @@ const runToolLoopCore = async (
     const goalAdapter: RecipeLoopAdapter | undefined = loop.goalAdapter;
     const supportsPackage = (name: string): boolean => recipeAdapter?.supports(name) === true
       || pluginAdapter?.supports(name) === true || goalAdapter?.supports(name) === true;
+    // 第三方 MCP 自称只读不作降级依据;包工具(Recipe/Plugin/Goal)按原规则守护。
+    const isReadOnlyTool = (name: string): boolean =>
+      !toolMutatesState(name) && !name.startsWith('mcp') && !supportsPackage(name);
     const baseMessages: UIMessage[] = currentMessages(conv);
     const lastMsg: UIMessage | undefined = baseMessages.length > 0
       ? baseMessages[baseMessages.length - 1]
@@ -474,6 +542,7 @@ const runToolLoopCore = async (
         : null;
 
     let toolsToProcess: UIMessagePartTool[];
+    let guardSkippedAll: boolean = false;
 
     // 有 approved/denied 工具待处理时跳过生成(:200-201)
     if (acknowledgeAsyncDispatch || !hasResumableTools) {
@@ -738,7 +807,7 @@ const runToolLoopCore = async (
       // 环路守护:分类本步工具调用(1 执行 / 2 跳过 / ≥3 停止);
       //   跳过与停止项的结果已内嵌 skipped 输出,直接写回不执行
       const guardOutcome: ToolLoopGuardOutcome =
-        classifyToolCallDuplicates(toolsToProcess, executedSignatures);
+        classifyToolCallDuplicates(toolsToProcess, executedSignatures, readOnlyProgress, isReadOnlyTool);
       toolsToProcess = guardOutcome.toExecute;
       if (guardOutcome.skipped.length > 0 || guardOutcome.stopping !== null) {
         for (const skippedTool of guardOutcome.skipped) {
@@ -755,6 +824,7 @@ const runToolLoopCore = async (
         await deps.store.save(conv);
         emitSnapshot(conv, deps, ctx);
         if (guardOutcome.stopping !== null) guardStopped = true;
+        guardSkippedAll = toolsToProcess.length === 0 && !guardStopped;
       }
     } else {
       // resume 路径(:342-346):用户交互后用 resumable 工具直接执行
@@ -827,9 +897,13 @@ const runToolLoopCore = async (
       loop.hasPendingSteer);
     }
     if (executedPairs.length === 0) {
+      // 本步调用全被守卫拒执(未硬停):继续下一步,让模型读到纠错结果再决定
+      if (guardSkippedAll) continue;
       // 全部 pending 无结果(:360-363)
       break;
     }
+    recordReadOnlyProgress(executedPairs.map((pair: ToolBatchResultPair): UIMessagePartTool => pair.result),
+      readOnlyProgress, isReadOnlyTool);
     // D-062(:364):tool_search expanded_tools 步间暴露(先于写回)
     toolExposure.observeExecutedTools(
       executedPairs.map((pair: ToolBatchResultPair): UIMessagePartTool => pair.result));

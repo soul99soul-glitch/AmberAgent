@@ -64,7 +64,7 @@ test('Phase 0 SOT: prompts/soul/v2/manifest.json SHA-256 and bytes match disk fi
   const manifest: PromptManifest = JSON.parse(readFileSync(manifestPath, 'utf8')) as PromptManifest;
 
   assert.equal(manifest.version, '2.0.0');
-  assert.equal(manifest.revision, '2026-12-11.1');
+  assert.equal(manifest.revision, '2026-12-15.1');
   assert.equal(manifest.revision, MANIFEST_REVISION);
   assert.equal(manifest.encoding, 'utf-8');
   assert.equal(manifest.newline, 'lf');

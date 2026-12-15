@@ -451,10 +451,10 @@ describe('预算与步数', () => {
   });
   it('工具循环不止:每步都调工具,直至 FINAL 步隐藏工具后模型纯文本收尾', async () => {
     const conv: Conversation = makeConversation('c1', []);
-    // 16 步(maxSteps 下限):前 14 步返回工具调用,FINAL 步(stepIndex=14,remaining=2)
-    //   hideTools → provider 无工具可用 → 脚本给文本
+    // 16 步(maxSteps 下限):前 15 步返回工具调用(倒数第 2 步仍开放工具),
+    //   仅最后 1 步(stepIndex=15,remaining=1)hideTools → 脚本给文本
     const script: MessageChunk[][] = [];
-    for (let i = 0; i < 14; i++) {
+    for (let i = 0; i < 15; i++) {
       script.push([toolDelta(`call-${i}`, 'conversation_search', `{"q":"step-${i}"}`)]);
     }
     script.push([textDelta('收敛答复')]);
@@ -474,24 +474,24 @@ describe('预算与步数', () => {
     const lastPart = lastMsg.parts[lastMsg.parts.length - 1];
     assert.equal(lastPart.type, 'text');
     assert.equal((lastPart as { text: string }).text, '收敛答复');
-    // 14 个工具调用全部执行写回同一消息,没有隐藏工具后的伪造调用。
+    // 15 个工具调用全部执行写回同一消息,没有隐藏工具后的伪造调用。
     const toolParts: UIMessagePartTool[] = lastMsg.parts.filter(
       (p: UIMessagePart): boolean => p.type === 'tool') as UIMessagePartTool[];
-    assert.equal(toolParts.length, 14);
+    assert.equal(toolParts.length, 15);
     toolParts.forEach((part: UIMessagePartTool, i: number): void => {
       assert.equal((part.output[0] as { text: string }).text, `ran:conversation_search:step-${i}`);
     });
-    assert.equal(provider.callCount, 15);
-    // FINAL 步(stepIndex=14)隐藏工具(agentLoopShouldHideTools)
+    assert.equal(provider.callCount, 16);
+    // 倒数第 2 步(stepIndex=14)仍有工具;FINAL 步(stepIndex=15)隐藏工具
+    assert.equal(seenTools[14], 1);
     assert.equal(seenTools[seenTools.length - 1], 0);
     assert.equal(seenTools[0], 1);
   });
-  it('budget prompt 注入 dynamic system 块(WARN 阶段起)', async () => {
+  it('budget prompt 仅在最后 1 步注入 dynamic system 块,之前不催促', async () => {
     const conv: Conversation = makeConversation('c1', []);
-    // maxSteps=16,第一步 stepIndex=0 → remaining=16 → WARN(<=12? 16>12 → null)
-    //   第二步 stepIndex=1 → remaining 15 → null;到 stepIndex=4 → remaining 12 → WARN
+    // maxSteps=16:stepIndex 0..14 无 budget 块;stepIndex=15(remaining=1)→ FINAL
     const script: MessageChunk[][] = [];
-    for (let i = 0; i < 4; i++) {
+    for (let i = 0; i < 15; i++) {
       script.push([toolDelta(`call-${i}`, 'conversation_search', `{"q":"step-${i}"}`)]);
     }
     script.push([textDelta('end')]);
@@ -501,14 +501,83 @@ describe('预算与步数', () => {
       maxSteps: 16,
       makeProviderForStep: (): ChatStreamProvider => provider,
     });
-    // 第 5 次调用(stepIndex=4,remaining=12 → WARN)的 system 消息应含 budget 块
-    const warnCall = provider.calls[4];
-    const sysMsg = warnCall[0];
+    const budgetText = (callIndex: number): boolean => provider.calls[callIndex][0].parts.some(
+      (p: UIMessagePart): boolean => p.type === 'text' && (p as { text: string }).text.includes('Agent loop budget'));
+    assert.equal(budgetText(4), false);   // 旧 WARN(remaining 12)不再注入
+    assert.equal(budgetText(14), false);  // 倒数第 2 步不再注入
+    const sysMsg = provider.calls[15][0];
     assert.equal(sysMsg.role, 'system');
     const dynamicPart = sysMsg.parts.find((p: UIMessagePart): boolean =>
       p.type === 'text' && (p.metadata?.['system_prompt_block'] === 'dynamic'));
     assert.ok(dynamicPart !== undefined);
-    assert.ok((dynamicPart as { text: string }).text.startsWith('Agent loop budget: 12 steps remain.'));
+    assert.ok((dynamicPart as { text: string }).text.startsWith('Agent loop budget: this is the last step'));
+  });
+});
+
+describe('只读同参进展感知守卫(Q4)', () => {
+  const outputText = (part: UIMessagePartTool): string => (part.output[0] as { text: string }).text;
+  const toolParts = (out: Conversation): UIMessagePartTool[] => {
+    const msgs = currentMessages(out);
+    return msgs[msgs.length - 1].parts.filter((p: UIMessagePart): boolean => p.type === 'tool') as UIMessagePartTool[];
+  };
+  it('只读同参但结果在变 → 视为有进展,全部执行不杀整轮', async () => {
+    let n = 0;
+    const tool: AgentTool = makeAgentTool({
+      name: 'conversation_search', description: 'search',
+      parameters: () => makeInputSchemaObj({ q: { type: 'string' } }),
+      execute: (): Promise<UIMessagePart[]> => Promise.resolve([{ type: 'text', text: `r${n++}`, metadata: null }]),
+    });
+    const script: MessageChunk[][] = [];
+    for (let i = 0; i < 6; i++) script.push([toolDelta(`c${i}`, 'conversation_search', '{"q":"same"}')]);
+    script.push([textDelta('done')]);
+    const provider = scriptedProvider(script);
+    const out = await runChatTurnWithTools(makeConversation('c1', []), 'go', baseDeps(provider), loopOf(provider, [tool]));
+    assert.equal(n, 6);
+    assert.deepEqual(toolParts(out).map(outputText), ['r0', 'r1', 'r2', 'r3', 'r4', 'r5']);
+    assert.equal(provider.callCount, 7);
+  });
+  it('只读同参且结果不变 → 第 3 次起只拒执该次,5 次无进展才硬停', async () => {
+    let n = 0;
+    const tool: AgentTool = makeAgentTool({
+      name: 'conversation_search', description: 'search',
+      parameters: () => makeInputSchemaObj({ q: { type: 'string' } }),
+      execute: (): Promise<UIMessagePart[]> => { n++; return Promise.resolve([{ type: 'text', text: 'same', metadata: null }]); },
+    });
+    const script: MessageChunk[][] = [];
+    for (let i = 0; i < 8; i++) {
+      script.push([toolDelta(`c${i}`, 'conversation_search', '{"q":"same"}'), toolDelta(`o${i}`, 'other_lookup', `{"q":"${i}"}`)]);
+    }
+    script.push([textDelta('done')]);
+    const provider = scriptedProvider(script);
+    const out = await runChatTurnWithTools(makeConversation('c1', []), 'go', baseDeps(provider),
+      loopOf(provider, [tool, echoTool('other_lookup')]));
+    assert.equal(n, 2);
+    const parts = toolParts(out);
+    const same = parts.filter((p: UIMessagePartTool): boolean => p.toolName === 'conversation_search');
+    assert.match(outputText(same[2]), /read_only_no_progress/);
+    // 同批其他工具不受连累
+    assert.equal(outputText(parts.find((p: UIMessagePartTool): boolean => p.toolCallId === 'o2')!), 'ran:other_lookup:2');
+    // 第 6 次同参(无进展累计 5)硬停整轮
+    assert.equal(provider.callCount, 6);
+  });
+  it('写操作同参维持硬规则:第 2 次跳过,第 3 次停止整轮', async () => {
+    let n = 0;
+    const tool: AgentTool = makeAgentTool({
+      name: 'step_one_write', description: 'write',
+      parameters: () => makeInputSchemaObj({ q: { type: 'string' } }),
+      execute: (): Promise<UIMessagePart[]> => { n++; return Promise.resolve([{ type: 'text', text: `w${n}`, metadata: null }]); },
+    });
+    const script: MessageChunk[][] = [];
+    for (let i = 0; i < 4; i++) script.push([toolDelta(`c${i}`, 'step_one_write', '{"q":"same"}')]);
+    script.push([textDelta('done')]);
+    const provider = scriptedProvider(script);
+    const out = await runChatTurnWithTools(makeConversation('c1', []), 'go', baseDeps(provider),
+      loopOf(provider, [tool], { autoApproveTools: true, autoApproveHighRiskTools: true }));
+    assert.equal(n, 1);
+    const parts = toolParts(out);
+    assert.match(outputText(parts[1]), /duplicate_tool_call/);
+    assert.match(outputText(parts[2]), /duplicate_tool_call/);
+    assert.equal(provider.callCount, 3);
   });
 });
 
