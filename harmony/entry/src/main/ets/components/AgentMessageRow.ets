@@ -10,7 +10,7 @@ import {
   ASK_USER_TOOL_NAME, buildAskUserAnswerPayload, groupMessageParts, mightContainMiniApp,
   miniAppStatusProjection, parseAskUserQuestions, parseIncomingDeviceSourceName, streamToolIndex, stripInternalCloudMessageSuffix,
   isProcessScreenshot, isProcessScreenCard, isToolScreenFileCard, readHandoffCardPayload, getReturnResultTimingGate,
-  subAgentStatusFromTools,
+  subAgentStatusFromTools, hasTopLevelGenUiOrWidgetFence,
 } from '@amber/chat-domain';
 import type { UIMessagePartCrossDeviceCard } from '@amber/chat-domain';
 import { CrossDeviceCardView, type CrossDeviceCardAction } from './CrossDeviceCardView.ets';
@@ -983,8 +983,7 @@ export struct AgentMessageRow {
   private hasEmbeddedWidgetSyntax(partIndex: number): boolean {
     if (!this.enableGenerativeWidgets) return false;
     const raw: string = this.contentTextAt(partIndex);
-    return raw.includes('```widget') || raw.includes('```svg') || raw.includes('```html') ||
-      raw.includes('<amber-widget') || raw.includes('```amber-');
+    return hasTopLevelGenUiOrWidgetFence(raw);
   }
 
   private cloudDialogueCardAt(partIndex: number): CloudDialogueCardModel | null {
@@ -1001,66 +1000,64 @@ export struct AgentMessageRow {
   @Builder
   private ParagraphBubbleTextBlock(bi: number, partIndex: number): void {
     if (this.hasEmbeddedWidgetSyntax(partIndex)) {
-      if (!this.isActiveTailTextBlock(bi)) {
-        Column() {
-          WidgetMessageContent({
-            viewState: this.viewState,
-            content: stripAssistantBubbleSplitMarkers(this.contentTextAt(partIndex), false),
-            assets: this.responseAssets(), messageStreaming: false,
-            declaredContentIds: this.responseDeclaredIds(),
-            smartUiSourcePrefix: JSON.stringify([this.smartUiConversationId, this.message.id, partIndex]),
-            smartUiNodeId: this.smartUiNodeId,
-            smartUiStateAccessor: this.smartUiStateAccessor,
-            smartUiStateRevision: this.smartUiStateRevision,
-            smartUiProjections: this.smartUiProjections,
-            smartUiValuesFor: (sourceKey: string): SmartUiStateValue[] => this.smartUiValuesFor(sourceKey),
-            onArtifactValidation: (start: number, id: string, snapshot: string, ok: boolean, error: string): void => {
-              this.validatedArtifact(partIndex, start, id, snapshot, ok, error);
-            },
-            fontSize: this.bodyFontSize(),
-            fontColor: INK,
-            streaming: false,
-            chatFontFamily: this.chatFontFamily,
-            enableLatexRendering: this.enableLatexRendering,
-            codeBlockAutoCollapse: this.codeBlockAutoCollapse,
-            showLineNumbers: this.showLineNumbers,
-            streamKey: `${this.streamKeyTag}${this.message.id}#${partIndex}`,
-            onVisibleGrow: (): void => { this.onTextGrow(); },
-            onAction: (prompt: string): void => { this.onWidgetAction(prompt); },
-            onSmartUiStateChange: (sourceKey: string, stateId: string, value: SmartUiScalar): void => {
-              this.onSmartUiStateChange(sourceKey, stateId, value);
-            },
-            onSmartUiDraft: (nodeId: string, sourceKey: string): void => { this.onSmartUiDraft(nodeId, sourceKey); },
-            onSmartUiAssetView: (ref: string, sourceStart: number): void => {
-              this.onSmartUiAssetView(this.message.id, partIndex, ref, sourceStart);
-            },
-            onSmartUiSourceReplaced: (sourcePrefix: string): void => {
-              this.onSmartUiSourceReplaced(sourcePrefix);
-            },
-            onSmartUiDocument: (sourceKey: string, document: SmartUiDocument, streaming: boolean,
-              sourceStart: number, blockId: string, complete: boolean): void => {
-              this.onSmartUiDocument(sourceKey, document, streaming, {
-                conversationId: this.smartUiConversationId,
-                nodeId: this.smartUiNodeId,
-                messageId: this.message.id,
-                blockId,
-                blockIndex: partIndex,
-                sourceStart,
-              }, complete);
-            },
-            onSmartUiAssetArea: (ref: string, sourceStart: number, area: Area): void => {
-              this.onSmartUiAssetArea(partIndex, ref, sourceStart, area);
-            },
-          })
-        }
-        .alignItems(HorizontalAlign.Start)
-        .constraintSize({ maxWidth: '94%' })
-        .padding({ left: 14, right: 14, top: 10, bottom: 10 })
-        .backgroundColor(SURFACE)
-        .border({ width: 0.75, color: LINE })
-        .borderRadius(18)
-        .margin({ bottom: 8 })
+      Column() {
+        WidgetMessageContent({
+          viewState: this.viewState,
+          content: this.cleanAssistantTextAt(bi, partIndex),
+          assets: this.responseAssets(), messageStreaming: this.streaming,
+          declaredContentIds: this.responseDeclaredIds(),
+          smartUiSourcePrefix: JSON.stringify([this.smartUiConversationId, this.message.id, partIndex]),
+          smartUiNodeId: this.smartUiNodeId,
+          smartUiStateAccessor: this.smartUiStateAccessor,
+          smartUiStateRevision: this.smartUiStateRevision,
+          smartUiProjections: this.smartUiProjections,
+          smartUiValuesFor: (sourceKey: string): SmartUiStateValue[] => this.smartUiValuesFor(sourceKey),
+          onArtifactValidation: (start: number, id: string, snapshot: string, ok: boolean, error: string): void => {
+            this.validatedArtifact(partIndex, start, id, snapshot, ok, error);
+          },
+          fontSize: this.bodyFontSize(),
+          fontColor: INK,
+          streaming: this.isActiveTailTextBlock(bi) && this.textDeltasLive,
+          chatFontFamily: this.chatFontFamily,
+          enableLatexRendering: this.enableLatexRendering,
+          codeBlockAutoCollapse: this.codeBlockAutoCollapse,
+          showLineNumbers: this.showLineNumbers,
+          streamKey: `${this.streamKeyTag}${this.message.id}#${partIndex}`,
+          onVisibleGrow: (): void => { this.onTextGrow(); },
+          onAction: (prompt: string): void => { this.onWidgetAction(prompt); },
+          onSmartUiStateChange: (sourceKey: string, stateId: string, value: SmartUiScalar): void => {
+            this.onSmartUiStateChange(sourceKey, stateId, value);
+          },
+          onSmartUiDraft: (nodeId: string, sourceKey: string): void => { this.onSmartUiDraft(nodeId, sourceKey); },
+          onSmartUiAssetView: (ref: string, sourceStart: number): void => {
+            this.onSmartUiAssetView(this.message.id, partIndex, ref, sourceStart);
+          },
+          onSmartUiSourceReplaced: (sourcePrefix: string): void => {
+            this.onSmartUiSourceReplaced(sourcePrefix);
+          },
+          onSmartUiDocument: (sourceKey: string, document: SmartUiDocument, streaming: boolean,
+            sourceStart: number, blockId: string, complete: boolean): void => {
+            this.onSmartUiDocument(sourceKey, document, streaming, {
+              conversationId: this.smartUiConversationId,
+              nodeId: this.smartUiNodeId,
+              messageId: this.message.id,
+              blockId,
+              blockIndex: partIndex,
+              sourceStart,
+            }, complete);
+          },
+          onSmartUiAssetArea: (ref: string, sourceStart: number, area: Area): void => {
+            this.onSmartUiAssetArea(partIndex, ref, sourceStart, area);
+          },
+        })
       }
+      .alignItems(HorizontalAlign.Start)
+      .constraintSize({ maxWidth: '94%' })
+      .padding({ left: 14, right: 14, top: 10, bottom: 10 })
+      .backgroundColor(SURFACE)
+      .border({ width: 0.75, color: LINE })
+      .borderRadius(18)
+      .margin({ bottom: 8 })
     } else if (this.visibleParagraphsForBlock(bi, partIndex).length > 0) {
       Column({ space: 8 }) {
         ForEach(this.visibleParagraphsForBlock(bi, partIndex), (para: string, pi: number): void => {

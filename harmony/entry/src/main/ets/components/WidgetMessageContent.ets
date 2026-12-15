@@ -360,11 +360,24 @@ export struct WidgetMessageContent {
   }
 
   @Builder
+  private GenUiFallbackSegment(index: number): void {
+    if (this.segmentAt(index)?.status === 'partial' && this.messageStreaming) {
+      Text('正在整理交互界面…')
+        .fontSize(LABEL).fontColor(INK3).width('100%').padding({ top: 8, bottom: 8 });
+    } else {
+      Text(this.segmentContentAt(index).length > 0 ? this.segmentContentAt(index) : '界面暂不可用。')
+        .fontSize(LABEL).fontColor(INK3).width('100%').padding({ top: 8, bottom: 8 });
+    }
+  }
+
+  @Builder
   private ResponseSegment(index: number): void {
     if (this.segmentTypeAt(index) === 'text') {
       this.TextSegment(index);
     } else if (this.segmentTypeAt(index) === 'widget' && this.segmentWidgetAt(index) !== null) {
       this.LegacyWidgetSegment(index);
+    } else if (this.segmentTypeAt(index) === 'genui') {
+      this.GenUiFallbackSegment(index);
     } else if (this.segmentDocumentAt(index) !== null) {
       this.SmartUiSegment(index);
       if (this.segmentAt(index)?.status === 'error') this.FallbackSegment(index);

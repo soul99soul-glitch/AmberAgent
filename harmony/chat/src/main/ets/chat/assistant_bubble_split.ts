@@ -1,5 +1,13 @@
 // assistant_bubble_split — 方案 A：模型显式 <amber-split/> 助手气泡分条、护栏与全路径剥离（纯 ArkTS，零 SDK 依赖）
-// 100% 对齐 Android AssistantBubbleSplit.kt（commit a227227f8）。
+// 100% 对齐 Android AssistantBubbleSplit.kt（commit a227227f8）及 GenUI 2.0 顶层围栏分流。
+import {
+  GenUiBlockContext,
+  isGenUiClosingFence,
+  parseGenUiOpeningFence,
+  supportsInlineStreamingPreview,
+  trailingLineMayBecomeClosingFence,
+} from './genui_fence.ts';
+import type { GenUiFenceMarker, GenUiFenceTag, GenUiOpeningFence } from './genui_fence.ts';
 
 export const ASSISTANT_BUBBLE_SPLIT_TAG: string = '<amber-split/>';
 
@@ -342,9 +350,11 @@ export const committedSegmentedReplyPrefix = (
   const scannedLimit: number = text.endsWith('\r') ? text.length - 1 : text.length;
   const safePrevious: number = Math.min(Math.max(0, Math.floor(previouslyCommittedLength)), scannedLimit);
 
-  let fenceChar: string = '';
+  let fenceMarker: GenUiFenceMarker | null = null;
   let fenceLen: number = 0;
+  let activeGenUiTag: GenUiFenceTag | null = null;
   let insideMath: boolean = false;
+  const blockContext = new GenUiBlockContext();
   let lastNonBlankContentEnd: number = 0;
   let uncommittedVisibleLength: number = 0;
   let commitsInCurrentBubble: number = 0;
@@ -376,6 +386,7 @@ export const committedSegmentedReplyPrefix = (
   };
 
   let lineStart: number = 0;
+  let processedEnd: number = 0;
   while (lineStart < text.length) {
     let lineContentEnd: number = lineStart;
     while (lineContentEnd < text.length) {
@@ -384,7 +395,9 @@ export const committedSegmentedReplyPrefix = (
       lineContentEnd++;
     }
     if (lineContentEnd >= text.length) {
-      // Incomplete trailing line: never commit mid-line.
+      // Incomplete trailing line: never commit mid-line for ordinary Markdown,
+      // but allow inline streaming preview inside whitelisted old 4 GenUI fences
+      // unless the trailing line could still become their closing fence.
       break;
     }
     const breakChar: string = text.charAt(lineContentEnd);
@@ -397,14 +410,34 @@ export const committedSegmentedReplyPrefix = (
       : lineContentEnd + 1;
     const rawLine: string = text.substring(lineStart, lineContentEnd);
     const trimmed: string = rawLine.trim();
+    processedEnd = lineEnd;
 
     // 1. Inside fenced code block
-    if (fenceChar.length > 0) {
+    if (fenceMarker !== null) {
       let closedFence: boolean = false;
-      if (trimmed.length >= fenceLen && isAllSameChar(trimmed, fenceChar)) {
-        fenceChar = '';
+      if (isGenUiClosingFence(rawLine, fenceMarker, fenceLen)) {
+        const closedGenUi: GenUiFenceTag | null = activeGenUiTag;
+        fenceMarker = null;
         fenceLen = 0;
+        activeGenUiTag = null;
         closedFence = true;
+        if (closedGenUi !== null) {
+          committedEnd = supportsInlineStreamingPreview(closedGenUi) ? lineContentEnd : lineEnd;
+          uncommittedVisibleLength = 0;
+          needsFollowingContent = false;
+          lastNonBlankContentEnd = lineContentEnd;
+          lineStart = lineEnd;
+          continue;
+        }
+      }
+      if (activeGenUiTag !== null) {
+        if (supportsInlineStreamingPreview(activeGenUiTag)) {
+          committedEnd = Math.max(committedEnd, lineEnd);
+        }
+        // Isolated `genui` fence stays uncommitted until closing fence arrives.
+        lastNonBlankContentEnd = lineContentEnd;
+        lineStart = lineEnd;
+        continue;
       }
       if (trimmed.length > 0) {
         lastNonBlankContentEnd = lineContentEnd;
@@ -434,6 +467,8 @@ export const committedSegmentedReplyPrefix = (
       lineStart = lineEnd;
       continue;
     }
+
+    const isTopLevel: boolean = blockContext.isTopLevel(rawLine);
 
     // 3. Blank line at top level
     if (trimmed.length === 0) {
@@ -501,19 +536,31 @@ export const committedSegmentedReplyPrefix = (
     }
 
     // 7. Opening fenced code block (``` or ~~~)
-    const firstChar: string = trimmed.charAt(0);
-    if (firstChar === '`' || firstChar === '~') {
-      const run: number = countLeadingChar(trimmed, firstChar);
-      if (run >= 3) {
-        fenceChar = firstChar;
-        fenceLen = run;
-        lastNonBlankContentEnd = lineContentEnd;
-        uncommittedVisibleLength += trimmed.length;
+    const opening: GenUiOpeningFence | null = parseGenUiOpeningFence(rawLine);
+    if (opening !== null) {
+      fenceMarker = opening.marker;
+      fenceLen = opening.runLength;
+      if (isTopLevel && opening.genUITag !== null) {
+        activeGenUiTag = opening.genUITag;
+        // Commit preceding prose independently; old 4 tags stream inline immediately,
+        // while `genui` stays isolated until its closing fence.
+        committedEnd = supportsInlineStreamingPreview(opening.genUITag)
+          ? lineEnd
+          : Math.max(committedEnd, lastNonBlankContentEnd);
+        uncommittedVisibleLength = 0;
         needsFollowingContent = false;
         inList = false;
+        lastNonBlankContentEnd = lineContentEnd;
         lineStart = lineEnd;
         continue;
       }
+      activeGenUiTag = null;
+      lastNonBlankContentEnd = lineContentEnd;
+      uncommittedVisibleLength += trimmed.length;
+      needsFollowingContent = false;
+      inList = false;
+      lineStart = lineEnd;
+      continue;
     }
 
     // 8. Opening (or single-line) display math block ($$)
@@ -540,7 +587,18 @@ export const committedSegmentedReplyPrefix = (
     lineStart = lineEnd;
   }
 
-  const finalEnd: number = Math.min(Math.max(committedEnd, safePrevious), scannedLimit);
+  let effectiveCommitted: number = committedEnd;
+  if (activeGenUiTag !== null && supportsInlineStreamingPreview(activeGenUiTag) &&
+    fenceMarker !== null && scannedLimit > processedEnd) {
+    const trailing: string = text.substring(processedEnd, scannedLimit);
+    if (trailingLineMayBecomeClosingFence(trailing, fenceMarker)) {
+      effectiveCommitted = Math.max(effectiveCommitted, processedEnd);
+    } else {
+      effectiveCommitted = Math.max(effectiveCommitted, scannedLimit);
+    }
+  }
+
+  const finalEnd: number = Math.min(Math.max(effectiveCommitted, safePrevious), scannedLimit);
   return finalEnd > 0 ? text.substring(0, finalEnd) : '';
 };
 

@@ -17,8 +17,10 @@ import type { ThreeSceneSpec } from './three_scene.ts';
 import { parseSmartUi } from './smart_ui/protocol.ts';
 import type { SmartUiDiagnostic, SmartUiDocument } from './smart_ui/protocol.ts';
 import { utf8ByteLength } from './miniapp/miniapp_models.ts';
+import { scanTopLevelFences } from './genui_fence.ts';
+import type { ScannedTopLevelFence } from './genui_fence.ts';
 
-export type ResponseContentSegmentType = 'text' | 'ui' | 'svg' | 'three' | 'widget';
+export type ResponseContentSegmentType = 'text' | 'ui' | 'svg' | 'three' | 'widget' | 'genui';
 export type ResponseContentStatus = 'partial' | 'ready' | 'error';
 export type VisualArtifactType = 'svg' | 'three';
 export type ResponseContentDiagnosticSeverity = 'warning' | 'error';
@@ -70,7 +72,7 @@ const MAX_SVG_CHARS: number = 120_000;
 const MAX_THREE_BYTES: number = 384_000;
 const LEGACY_LANGUAGES: string[] = ['show-widget', 'widget', 'generative-ui'];
 
-type DeclaredKind = 'ui' | 'svg' | 'three' | 'legacy';
+type DeclaredKind = 'ui' | 'svg' | 'three' | 'legacy' | 'genui';
 
 interface ParsedHeader {
   kind: DeclaredKind;
@@ -110,6 +112,7 @@ const languageKind = (language: string): DeclaredKind | null => {
   if (language === 'amber-ui') return 'ui';
   if (language === 'amber-svg') return 'svg';
   if (language === 'amber-three') return 'three';
+  if (language === 'genui') return 'genui';
   if (LEGACY_LANGUAGES.includes(language)) return 'legacy';
   return null;
 };
@@ -143,40 +146,86 @@ const parseNewHeader = (info: FenceHeaderInfo, kind: DeclaredKind): ParsedHeader
   return { kind, id: id !== null && ID_PATTERN.test(id) ? id : null, diagnostics };
 };
 
-const parseHeader = (header: string): ParsedHeader | null => {
-  const info: FenceHeaderInfo = parseHeaderInfo(header);
+const parseHeader = (fence: ScannedTopLevelFence): ParsedHeader | null => {
+  if (fence.genUITag === 'genui') return { kind: 'genui', id: null, diagnostics: [] };
+  if (fence.genUITag === 'show-widget' || fence.genUITag === 'widget' || fence.genUITag === 'generative-ui') {
+    return { kind: 'legacy', id: null, diagnostics: [] };
+  }
+  const info: FenceHeaderInfo = parseHeaderInfo(fence.info);
   const kind: DeclaredKind | null = languageKind(info.language);
-  if (kind === null) return null;
-  if (kind === 'legacy') return { kind, id: null, diagnostics: [] };
+  if (kind === null || kind === 'legacy' || kind === 'genui') return null;
   return parseNewHeader(info, kind);
 };
 
-const closingFence = (content: string, start: number, marker: string, length: number): RegExpExecArray | null => {
-  const escaped: string = marker === '`' ? '`' : '~';
-  const close: RegExp = new RegExp(`^[\\t ]*${escaped}{${length},}[\\t ]*(?:\\r?\\n|$)`, 'gm');
-  close.lastIndex = start;
-  return close.exec(content);
+const toFenceBlock = (fence: ScannedTopLevelFence): FenceBlock => ({
+  marker: fence.marker,
+  length: fence.runLength,
+  header: fence.info,
+  bodyStart: fence.bodyStart,
+  bodyEnd: fence.bodyEnd,
+  end: fence.fenceEnd,
+  closed: fence.closed,
+  sourceStart: fence.fenceStart,
+});
+
+const extractGenUiOpenFallback = (body: string): string => {
+  const lines: string[] = body.split(/\r?\n/);
+  for (const rawLine of lines) {
+    const trimmed: string = rawLine.trim();
+    if (trimmed.length === 0) continue;
+    try {
+      const parsed: JsonValue = JSON.parse(trimmed) as JsonValue;
+      if (parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        const op: JsonValue | undefined = parsed['op'];
+        const fallback: JsonValue | undefined = parsed['fallback'];
+        if (op === 'open' && typeof fallback === 'string' && fallback.trim().length > 0) {
+          return fallback.trim();
+        }
+      }
+    } catch (_err) {
+      // Ignore partial or malformed line
+    }
+    break;
+  }
+  return '';
 };
 
-const nextFence = (content: string, opener: RegExp, start: number): FenceBlock | null => {
-  opener.lastIndex = start;
-  const match: RegExpExecArray | null = opener.exec(content);
-  if (match === null) return null;
-  const marker: string = match[1][0];
-  const length: number = match[1].length;
-  const bodyStart: number = opener.lastIndex;
-  const close: RegExpExecArray | null = closingFence(content, bodyStart, marker, length);
-  const bodyEnd: number = close === null ? content.length : close.index;
-  const end: number = close === null ? content.length : close.index + close[0].length;
+const makeGenUiSegment = (block: FenceBlock, body: string, streaming: boolean): ResponseContentSegment => {
+  if (streaming && !block.closed) {
+    // Isolate raw JSONL lines during streaming; never push JSONL as Markdown prose.
+    return {
+      type: 'genui',
+      status: 'partial',
+      closed: false,
+      complete: false,
+      draftEnabled: false,
+      sourceStart: block.sourceStart,
+      id: null,
+      raw: body,
+      content: '',
+      ui: null,
+      artifact: null,
+      widget: null,
+      diagnostics: [],
+      assetDiagnostics: [],
+    };
+  }
+  const fallback: string = extractGenUiOpenFallback(body) || '界面暂不可用。';
   return {
-    marker,
-    length,
-    header: match[2],
-    bodyStart,
-    bodyEnd,
-    end,
-    closed: close !== null,
-    sourceStart: match.index,
+    type: 'genui',
+    status: block.closed ? 'ready' : 'error',
+    closed: block.closed,
+    complete: block.closed,
+    draftEnabled: false,
+    sourceStart: block.sourceStart,
+    id: null,
+    raw: body,
+    content: fallback,
+    ui: null,
+    artifact: null,
+    widget: null,
+    diagnostics: block.closed ? [] : [diagnostic('unclosed-genui-fence', '界面未完整闭合')],
+    assetDiagnostics: [],
   };
 };
 
@@ -475,14 +524,12 @@ export const declaredResponseContentIds = (parts: UIMessagePart[]): string[] => 
   for (const group of groupMessageParts(parts)) {
     if (group.kind !== 'content' || group.part.type !== 'text') continue;
     const content: string = group.part.text;
-    const opener: RegExp = /^[\t ]*(`{3,}|~{3,})([^\r\n]*)(?:\r?\n|$)/gm;
-    let cursor: number = 0;
-    while (true) {
-      const block: FenceBlock | null = nextFence(content, opener, cursor);
-      if (block === null) break;
-      const header: ParsedHeader | null = parseHeader(block.header);
-      if (header !== null && header.kind !== 'legacy' && header.id !== null) ids.push(header.id);
-      cursor = block.end;
+    const fences: ScannedTopLevelFence[] = scanTopLevelFences(content);
+    for (const fence of fences) {
+      const header: ParsedHeader | null = parseHeader(fence);
+      if (header !== null && header.kind !== 'legacy' && header.kind !== 'genui' && header.id !== null) {
+        ids.push(header.id);
+      }
     }
   }
   return ids;
@@ -497,17 +544,14 @@ export const parseResponseContent = (
   messageDeclaredIds?: ReadonlyArray<string>,
 ): ResponseContentSegment[] => {
   const segments: ResponseContentSegment[] = [];
-  const opener: RegExp = /^[\t ]*(`{3,}|~{3,})([^\r\n]*)(?:\r?\n|$)/gm;
-  let cursor: number = 0;
+  const fences: ScannedTopLevelFence[] = scanTopLevelFences(content);
   let textStart: number = 0;
-  while (true) {
-    const block: FenceBlock | null = nextFence(content, opener, cursor);
-    if (block === null) break;
-    const header: ParsedHeader | null = parseHeader(block.header);
+  for (const fence of fences) {
+    const header: ParsedHeader | null = parseHeader(fence);
     if (header === null) {
-      cursor = block.end;
       continue;
     }
+    const block: FenceBlock = toFenceBlock(fence);
     if (block.sourceStart > textStart) segments.push(textSegment(content.slice(textStart, block.sourceStart), textStart));
     const body: string = content.slice(block.bodyStart, block.bodyEnd);
     if (header.diagnostics.length > 0) {
@@ -523,11 +567,12 @@ export const parseResponseContent = (
       segments.push(makeSvgSegment(block, header.id, body));
     } else if (header.kind === 'three') {
       segments.push(makeThreeSegment(block, header.id, body));
+    } else if (header.kind === 'genui') {
+      segments.push(makeGenUiSegment(block, body, streaming));
     } else {
       segments.push(...makeLegacySegments(block, body, streaming));
     }
     textStart = block.end;
-    cursor = block.end;
   }
   if (textStart < content.length || segments.length === 0) segments.push(textSegment(content.slice(textStart), textStart));
   applyReferenceDiagnostics(segments, messageRegistry, messageClosed, messageDeclaredIds);
@@ -536,22 +581,17 @@ export const parseResponseContent = (
 
 /** Remove only declared new-protocol blocks for MiniApp candidate detection. */
 export const stripDeclaredResponseBlocks = (content: string): string => {
-  const opener: RegExp = /^[\t ]*(`{3,}|~{3,})([^\r\n]*)(?:\r?\n|$)/gm;
+  const fences: ScannedTopLevelFence[] = scanTopLevelFences(content);
   let cursor: number = 0;
   let output: string = '';
   let removed: boolean = false;
-  while (true) {
-    const block: FenceBlock | null = nextFence(content, opener, cursor);
-    if (block === null) break;
-    const info: FenceHeaderInfo = parseHeaderInfo(block.header);
+  for (const fence of fences) {
+    const info: FenceHeaderInfo = parseHeaderInfo(fence.info);
     const kind: DeclaredKind | null = languageKind(info.language);
-    if (kind !== null && kind !== 'legacy') {
-      output += content.slice(cursor, block.sourceStart);
-      cursor = block.end;
+    if (kind === 'ui' || kind === 'svg' || kind === 'three') {
+      output += content.slice(cursor, fence.fenceStart);
+      cursor = fence.fenceEnd;
       removed = true;
-    } else {
-      output += content.slice(cursor, block.end);
-      cursor = block.end;
     }
   }
   if (!removed) return content;

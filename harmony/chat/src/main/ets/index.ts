@@ -2278,3 +2278,19 @@ export {
 export type {
   ReturnResultDeliveryStatus, ReturnResultBusyChecker, ReturnResultApplier,
 } from './chat/return_result_timing_gate.ts';
+
+// ===== GenUI 2.0 Wave 1: Top-level fence classifier & streaming artifact triage =====
+export {
+  GENUI_FENCE_TAGS, STREAMING_FRONTEND_CLASSIFY_MAX_UTF8_BYTES,
+  supportsInlineStreamingPreview, isGenUiFenceTag, isLegacyWidgetFenceTag,
+  trimHorizontalWhitespace, parseGenUiOpeningFence, isGenUiClosingFence,
+  mayStartGenUiFence, trailingLineMayBecomeClosingFence, GenUiBlockContext,
+  scanTopLevelFences, displayGenUiFallbackText, utf8Prefix,
+  extractStreamingWidgetBody, classifyStreamingFrontendArtifact,
+  streamingFrontendArtifactTitle, hasTopLevelGenUiOrWidgetFence,
+  stripTopLevelGenUiFences, isDeckHtmlDocument, extractDeckSlideDocuments,
+} from './chat/genui_fence.ts';
+export type {
+  GenUiFenceTag, GenUiFenceMarker, StreamingFrontendArtifact,
+  GenUiOpeningFence, ActiveGenUiFence, ScannedTopLevelFence,
+} from './chat/genui_fence.ts';

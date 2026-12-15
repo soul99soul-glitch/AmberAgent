@@ -19,15 +19,18 @@ import { isExplicitMiniAppRequest, revisionAppId, revisionVersion } from './mini
 import type { MiniAppRepository } from './miniapp_repository.ts';
 import { miniAppToCardRef } from './miniapp_repository.ts';
 import { stripDeclaredResponseBlocks } from '../response_content.ts';
+import { classifyStreamingFrontendArtifact, stripTopLevelGenUiFences } from '../genui_fence.ts';
 
 export interface MiniAppOutputTransformerDeps {
   enabled: () => boolean;
   repository: MiniAppRepository;
 }
 
-// MiniAppOutputTransformer.kt:86-88
+// MiniAppOutputTransformer.kt:86-88 + GenUI W1: PPT/show-widget/genui blocks never enter MiniApp flow
 export const mightContainMiniApp = (text: string): boolean => {
-  const candidate: string = stripDeclaredResponseBlocks(text);
+  const classified = classifyStreamingFrontendArtifact(text);
+  if (classified === 'presentation' || classified === 'webpage') return false;
+  const candidate: string = stripTopLevelGenUiFences(stripDeclaredResponseBlocks(text));
   return candidate.includes('"html"') && candidate.includes('"title"') && candidate.includes('"description"');
 };
 
@@ -114,7 +117,9 @@ export const createMiniAppOutputTransformer = (deps: MiniAppOutputTransformerDep
       }
       if (textPartIndex < 0) return messages;
       const textPart: UIMessagePartText = message.parts[textPartIndex] as UIMessagePartText;
-      const candidate: string = stripDeclaredResponseBlocks(textPart.text);
+      const classified = classifyStreamingFrontendArtifact(textPart.text);
+      if (classified === 'presentation' || classified === 'webpage') return messages;
+      const candidate: string = stripTopLevelGenUiFences(stripDeclaredResponseBlocks(textPart.text));
       if (!mightContainMiniApp(candidate)) return messages;
       const output: MiniAppGeneratedOutput | null = parser.parseOrNull(candidate);
       if (output === null) return messages;

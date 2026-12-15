@@ -7,6 +7,13 @@ import {
 } from './three_scene.ts';
 import type { ThreeSceneObject, ThreeSceneSpec } from './three_scene.ts';
 import { MINI_APP_MAX_HTML_BYTES, utf8ByteLength } from './miniapp/miniapp_models.ts';
+import {
+  extractDeckSlideDocuments,
+  isDeckHtmlDocument,
+  isLegacyWidgetFenceTag,
+  scanTopLevelFences,
+} from './genui_fence.ts';
+import type { ScannedTopLevelFence } from './genui_fence.ts';
 
 export interface GenerativeWidgetAction { id: string; label: string; instruction: string; }
 export interface GenerativeWidget {
@@ -17,6 +24,10 @@ export interface GenerativeWidget {
   actions: GenerativeWidgetAction[];
   notice: string;
   scene?: ThreeSceneSpec;
+  isDeck?: boolean;
+  slideCount?: number;
+  slides?: string[];
+  coverHtml?: string;
 }
 export interface GenerativeWidgetSegment {
   kind: 'text' | 'widget' | 'loading' | 'error';
@@ -264,6 +275,9 @@ const parseWidget = (raw: string, complete: boolean): GenerativeWidget => {
   let html = code;
   let notice = '';
   let scene: ThreeSceneSpec | undefined;
+  let isDeck: boolean = false;
+  let slides: string[] | undefined;
+  let coverHtml: string | undefined;
   if (renderer === THREE_RENDERER) {
     scene = normalizeThreeScene(parsed.spec ?? parsed) ?? undefined;
     if (scene === undefined) throw new Error('3D 场景结构无效或超出限制');
@@ -271,12 +285,36 @@ const parseWidget = (raw: string, complete: boolean): GenerativeWidget => {
     notice = '拖动旋转 · 双指缩放';
   } else if (renderer === 'full_html' || renderer === 'guizang_html') {
     html = string(spec?.html);
-    notice = '静态预览，脚本和外部资源不执行';
+    const sourceTag: string = string(spec?.source).toLowerCase();
+    isDeck = isDeckHtmlDocument(html) || sourceTag === 'ppt-skill';
+    if (isDeck) {
+      const extracted: string[] = extractDeckSlideDocuments(html);
+      if (extracted.length > 0) slides = extracted;
+    }
+    if (code.trim().length > 0 && /<\s*(?:svg|div|section)\b/i.test(code)) {
+      try {
+        coverHtml = sanitizeWidgetHtml(code);
+      } catch (_err) {
+        coverHtml = undefined;
+      }
+    }
+    notice = isDeck && slides !== undefined && slides.length > 0
+      ? `演示文稿 · 共 ${slides.length} 页（离线安全翻页）`
+      : '静态预览，脚本和外部资源不执行';
   } else if (renderer !== 'html' && renderer !== 'svg') {
     const rendered = renderWidgetSpec(renderer, parsed.spec ?? parsed);
     if (rendered !== null) {
       html = rendered;
-      notice = renderer === 'vchart' ? '图表静态预览' : renderer === 'slides' ? '幻灯片静态内容预览' : '';
+      if (renderer === 'slides') {
+        isDeck = true;
+        const extracted: string[] = extractDeckSlideDocuments(html);
+        if (extracted.length > 0) slides = extracted;
+        notice = slides !== undefined && slides.length > 0
+          ? `幻灯片 · 共 ${slides.length} 页（离线安全翻页）`
+          : '幻灯片静态内容预览';
+      } else {
+        notice = renderer === 'vchart' ? '图表静态预览' : '';
+      }
     }
     else if (html.length > 0) notice = `${renderer} 静态封面预览`;
     else throw new Error(`当前无法显示 ${renderer} 的此种结构，请使用 SVG 或静态 HTML`);
@@ -285,8 +323,22 @@ const parseWidget = (raw: string, complete: boolean): GenerativeWidget => {
     throw new Error('组件没有可显示的 HTML 或 SVG 内容');
   }
   sanitizeWidgetHtml(html);
-  return { title: string(parsed.title).trim().slice(0, 100) || '可视化组件', renderer, html,
-    complete, actions: complete ? actions(parsed.actions) : [], notice, scene };
+  const result: GenerativeWidget = {
+    title: string(parsed.title).trim().slice(0, 100) || (isDeck ? '演示文稿' : '可视化组件'),
+    renderer,
+    html,
+    complete,
+    actions: complete ? actions(parsed.actions) : [],
+    notice,
+    scene,
+  };
+  if (isDeck) {
+    result.isDeck = true;
+    result.slideCount = slides !== undefined ? slides.length : 0;
+    if (slides !== undefined) result.slides = slides;
+    if (coverHtml !== undefined) result.coverHtml = coverHtml;
+  }
+  return result;
 };
 
 const recoverSvgWidget = (raw: string, complete: boolean): GenerativeWidget | null => {
@@ -303,62 +355,77 @@ const recoverSvgWidget = (raw: string, complete: boolean): GenerativeWidget | nu
 
 export const parseGenerativeWidgets = (content: string, streaming: boolean): GenerativeWidgetSegment[] => {
   const segments: GenerativeWidgetSegment[] = [];
-  const opener = /^[\t ]*(`{3,}|~{3,})([^\r\n]*)(?:\r?\n|$)/gm;
-  let textStart = 0;
-  let match: RegExpExecArray | null;
-  while ((match = opener.exec(content)) !== null) {
-    const language = match[2].trim().split(/\s/)[0].toLowerCase();
-    const bodyStart = opener.lastIndex;
-    const closer = new RegExp('^[\\t ]*' + match[1][0] + '{' + match[1].length + ',}[\\t ]*(?:\\r?\\n|$)', 'gm');
-    closer.lastIndex = bodyStart;
-    const end = closer.exec(content);
-    const blockEnd = end === null ? content.length : closer.lastIndex;
-    opener.lastIndex = blockEnd;
-    if (!['show-widget', 'widget', 'generative-ui'].includes(language)) {
-      if (end === null) break;
+  const fences: ScannedTopLevelFence[] = scanTopLevelFences(content);
+  let textStart: number = 0;
+  for (const fence of fences) {
+    if (!isLegacyWidgetFenceTag(fence.genUITag)) {
       continue;
     }
-    if (match.index > textStart) segments.push({ kind: 'text', start: textStart,
-      content: content.slice(textStart, match.index), widget: null });
-    const body = content.slice(bodyStart, end === null ? content.length : end.index).trim();
+    if (fence.fenceStart > textStart) {
+      segments.push({ kind: 'text', start: textStart,
+        content: content.slice(textStart, fence.fenceStart), widget: null });
+    }
+    const body: string = content.slice(fence.bodyStart, fence.bodyEnd).trim();
+    const closed: boolean = fence.closed;
     try {
-      segments.push({ kind: 'widget', start: match.index, content: '',
-        widget: parseWidget(body, end !== null || !streaming) });
+      segments.push({ kind: 'widget', start: fence.fenceStart, content: '',
+        widget: parseWidget(body, closed || !streaming) });
     } catch (error) {
-      const recovered: GenerativeWidget | null = error instanceof SyntaxError && (!streaming || end !== null)
-        ? recoverSvgWidget(body, end !== null || !streaming) : null;
+      const recovered: GenerativeWidget | null = error instanceof SyntaxError && (!streaming || closed)
+        ? recoverSvgWidget(body, closed || !streaming) : null;
       if (recovered !== null) {
-        segments.push({ kind: 'widget', start: match.index, content: '', widget: recovered });
-      } else if (streaming && end === null) {
-        const html = partialString(body, 'widget_code');
-        const rawRenderer = normalizeRenderer(partialString(body, 'renderer').toLowerCase());
-        const renderer = rawRenderer === '' && (namedArrayStart(body, 'objects') >= 0 || namedArrayStart(body, 'voxels') >= 0)
+        segments.push({ kind: 'widget', start: fence.fenceStart, content: '', widget: recovered });
+      } else if (streaming && !closed) {
+        const html: string = partialString(body, 'widget_code');
+        const rawRenderer: string = normalizeRenderer(partialString(body, 'renderer').toLowerCase());
+        const renderer: string = rawRenderer === '' && (namedArrayStart(body, 'objects') >= 0 || namedArrayStart(body, 'voxels') >= 0)
           ? THREE_RENDERER : rawRenderer;
         if (renderer === THREE_RENDERER) {
           const scene: ThreeSceneSpec | null = threeSceneFromPartial(body);
           if (scene !== null) {
-            segments.push({ kind: 'widget', start: match.index, content: '',
+            segments.push({ kind: 'widget', start: fence.fenceStart, content: '',
               widget: { title: partialString(body, 'title') || '3D 场景', renderer,
                 html: renderThreeSceneCover(scene), complete: false, actions: [],
                 notice: '拖动旋转 · 双指缩放', scene } });
           } else {
-            segments.push({ kind: 'loading', start: match.index, content: '',
+            segments.push({ kind: 'loading', start: fence.fenceStart, content: '',
               widget: threePlaceholder(partialString(body, 'title')) });
           }
+        } else if (renderer === 'full_html' || renderer === 'guizang_html' || renderer === 'slides') {
+          // Unfinished deck/webpage only exposes safe static SVG cover (when complete) or progress placeholder.
+          const isDeck: boolean = renderer === 'slides' || isDeckHtmlDocument(body.split('\\"').join('"')) ||
+            body.toLowerCase().includes('"ppt-skill"');
+          const safeCover: string = html.length > 0 && html.length <= MAX_HTML &&
+            /^<svg\b[^>]*>[\s\S]*<\/svg\s*>$/i.test(html.trim()) ? sanitizeWidgetHtml(html.trim()) : '';
+          segments.push({
+            kind: safeCover.length > 0 ? 'widget' : 'loading',
+            start: fence.fenceStart,
+            content: '',
+            widget: {
+              title: partialString(body, 'title') || (isDeck ? '正在生成演示文稿' : '正在生成交互网页'),
+              renderer,
+              html: safeCover,
+              complete: false,
+              actions: [],
+              notice: isDeck ? '正在生成演示文稿，完成后可展开翻页…' : '正在生成网页预览…',
+              isDeck,
+              coverHtml: safeCover.length > 0 ? safeCover : undefined,
+            },
+          });
         } else {
-          const usable = renderer !== 'full_html' && renderer !== 'guizang_html' &&
-            html.length >= 40 && html.length <= MAX_HTML && /<\s*(?:svg|div|section|p)\b/i.test(html);
-          segments.push({ kind: usable ? 'widget' : 'loading', start: match.index, content: '',
+          const usable: boolean = html.length >= 40 && html.length <= MAX_HTML && /<\s*(?:svg|div|section|p)\b/i.test(html);
+          segments.push({ kind: usable ? 'widget' : 'loading', start: fence.fenceStart, content: '',
             widget: { title: partialString(body, 'title') || '可视化组件', renderer: renderer || 'html',
               html: usable ? html : '', complete: false, actions: [], notice: '' } });
         }
       } else {
-        segments.push({ kind: 'error', start: match.index, content: (error as Error).message, widget: null });
+        segments.push({ kind: 'error', start: fence.fenceStart, content: (error as Error).message, widget: null });
       }
     }
-    textStart = blockEnd;
-    if (end === null) break;
+    textStart = fence.fenceEnd;
   }
-  if (textStart < content.length) segments.push({ kind: 'text', start: textStart, content: content.slice(textStart), widget: null });
+  if (textStart < content.length) {
+    segments.push({ kind: 'text', start: textStart, content: content.slice(textStart), widget: null });
+  }
   return segments.length === 0 ? [{ kind: 'text', start: 0, content, widget: null }] : segments;
 };
