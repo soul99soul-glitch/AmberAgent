@@ -3,7 +3,7 @@ import type {
   GenerativeWidget, ResponseContentSegment, VisualArtifact, SmartUiAssetDiagnostic,
   SmartUiDocument, SmartUiScalar, SmartUiStateAccessor, SmartUiStateValue, SmartUiWeatherProjection,
 } from '@amber/chat-domain';
-import { parseResponseContent, applySvgValidation } from '@amber/chat-domain';
+import { parseResponseContent, applySvgValidation, committedSegmentedReplyPrefix } from '@amber/chat-domain';
 import { MarkdownText } from './MarkdownText.ets';
 import type { MessageRowViewState } from './MessageRowViewState.ets';
 import { GenerativeWidgetCard } from './GenerativeWidgetCard.ets';
@@ -49,6 +49,7 @@ export struct WidgetMessageContent {
   @StorageProp('themeEpoch') themeEpoch: number = 0;
   @Prop @Watch('prepare') content: string = '';
   @Prop @Watch('prepare') streaming: boolean = false;
+  @Prop segmentedText: boolean = false;
   @Prop fontSize: number = BODY;
   @Prop fontColor: string = INK;
   @Prop chatFontFamily: string = 'DEFAULT';
@@ -262,6 +263,16 @@ export struct WidgetMessageContent {
     return this.segmentAt(index)?.content ?? '';
   }
 
+  private textSegmentContentAt(index: number): string {
+    const content: string = this.segmentContentAt(index);
+    if (!this.segmentedText || !this.streaming || index !== this.segments.length - 1) return content;
+    const key: string = `${this.streamKey}#widget-text-${this.segmentAt(index)?.sourceStart ?? 0}`;
+    const previous: number = this.viewState?.segmentedCommittedLengths.get(key) ?? 0;
+    const prefix: string = committedSegmentedReplyPrefix(content, true, previous);
+    this.viewState?.segmentedCommittedLengths.set(key, prefix.length);
+    return prefix;
+  }
+
   private segmentWidgetAt(index: number): GenerativeWidget | null {
     return this.segmentAt(index)?.widget ?? null;
   }
@@ -294,8 +305,9 @@ export struct WidgetMessageContent {
 
   @Builder
   private TextSegment(index: number): void {
-    MarkdownText({ viewState: this.viewState, content: this.segmentContentAt(index), fontSize: this.fontSize, fontColor: this.fontColor,
-      streaming: this.streaming && index === this.segments.length - 1,
+    MarkdownText({ viewState: this.viewState, content: this.textSegmentContentAt(index), fontSize: this.fontSize,
+      fontColor: this.fontColor,
+      streaming: !this.segmentedText && this.streaming && index === this.segments.length - 1,
       chatFontFamily: this.chatFontFamily, enableLatexRendering: this.enableLatexRendering,
       codeBlockAutoCollapse: this.codeBlockAutoCollapse, showLineNumbers: this.showLineNumbers,
       streamKey: `${this.streamKey}#widget-text-${this.segmentAt(index)?.sourceStart ?? 0}`,

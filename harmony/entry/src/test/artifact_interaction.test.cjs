@@ -69,12 +69,19 @@ test('a native 3D cover activates its live canvas; SVG and empty scenes remain p
 test('exiting a 3D canvas detaches its Web host instead of retaining an inactive context', () => {
   const scripts = [];
   let detached = 0;
-  const preview = actualPage('components/VisualArtifactPreview.ets', ['syncInteraction'], {});
+  const released = [];
+  const preview = actualPage('components/VisualArtifactPreview.ets', ['syncInteraction', 'syncWebSlot'], {
+    getGenUiLivePool: () => ({ release: key => released.push(key) }),
+  });
   Object.assign(preview, { alive: true, attached: true, renderer: 'threejs', interactiveReady: true,
-    isInteracting: () => false, mountsThree: () => false, syncPreview() {}, detachHost: () => { detached++; },
+    webSlotGranted: true, webSlotKey: 'three-preview',
+    isInteracting: () => false, mountsThree: () => false, syncPreview() {},
+    detachHost: () => { preview.attached = false; detached++; },
     controller: { runJavaScript: script => { scripts.push(script); return Promise.resolve(); } } });
   preview.syncInteraction();
   assert.equal(detached, 1);
+  assert.deepEqual(released, ['three-preview']);
+  assert.equal(preview.webSlotGranted, false);
   assert.equal(preview.interactiveReady, false);
   assert.equal(scripts.length, 0);
 });

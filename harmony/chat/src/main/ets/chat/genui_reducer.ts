@@ -917,9 +917,10 @@ export const splitTopLevelGenUiFences = (
     reducer.feedCumulativeText(body);
     const state: GenUiReducerState = reducer.finish(succeeded && fence.closed);
     if (succeeded && fence.closed && state.isSealed && state.snapshot !== null) {
+      const surfaceJson: string = serializeGenUiSurfaceSnapshot(state.snapshot);
       out.push({
         text: state.snapshot.fallback,
-        surfaceJson: serializeGenUiSurfaceSnapshot(state.snapshot),
+        surfaceJson: utf8ByteLength(surfaceJson) <= GENUI_MAX_NATIVE_BYTES ? surfaceJson : null,
       });
     } else {
       out.push({ text: state.fallbackText, surfaceJson: null });

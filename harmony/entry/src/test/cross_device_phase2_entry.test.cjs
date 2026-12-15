@@ -399,13 +399,18 @@ test('Entry Phase 2 C & D6: L3 biometric approval trust headers + LAN accel fall
     online: true,
     tools: ['mac_run_task'],
     lanAccel: { enabled: true, addresses: ['192.168.1.99'], port: 47823, spkiFingerprint: 'mac-lan-fp' },
-  }]);
+  }], CLOUD_CONN);
+  await wave2Exports.setLanTransferEnabled(kv, false);
+  const off = await wave2Exports.sendFileWithLanFallback(CLOUD_CONN, 'dev-mac-1', new Uint8Array(16), 'application/pdf', 'small.pdf', kv);
+  assert.equal(off.viaLan, false);
+  assert.equal(rcpCalls.some(req => req.url.includes('/lan-ticket')), false);
+  await wave2Exports.setLanTransferEnabled(kv, true);
   const smallOut = await wave2Exports.sendFileWithLanFallback(
     CLOUD_CONN,
     'dev-mac-1',
     new Uint8Array(16).fill(1),
     'application/pdf',
-    'small.pdf',
+    'small.pdf', kv,
   );
   assert.equal(smallOut.viaLan, false);
   assert.equal(smallOut.relayId, 'rly-fallback-1');
@@ -417,7 +422,7 @@ test('Entry Phase 2 C & D6: L3 biometric approval trust headers + LAN accel fall
       'dev-mac-1',
       new Uint8Array(domain.AMBER_RELAY_MAX_BYTES + 1024),
       'application/zip',
-      'big.zip',
+      'big.zip', kv,
     ),
     (err) => err.message === domain.LAN_OVER_8MB_FALLBACK_MESSAGE,
   );
@@ -429,7 +434,7 @@ test('Entry Phase 2 C & D6: L3 biometric approval trust headers + LAN accel fall
     'dev-mac-1',
     new Uint8Array(domain.AMBER_RELAY_MAX_BYTES + 1024),
     'application/zip',
-    'big.zip',
+    'big.zip', kv,
   );
   assert.equal(bigOut.viaLan, true);
   assert.equal(bigOut.ticketId, 'lan_t1');
@@ -451,6 +456,26 @@ test('Entry Phase 2: ChatCloudDialogueSession strips [received]/[consumed] and c
   session.setSseConnected(true);
   session.ingestSseProcessEvent('w-9', 'Mac 正在编译项目', Date.now());
   assert.equal(session.activeProgressText, 'Mac 正在编译项目');
+});
+
+test('proactive card preserves normalized source, topic, expiry and sequence through dismissal', async () => {
+  const { sessionExports } = loadPhase2EntryHarness(async () => createJsonResponse(200, {}));
+  const session = new sessionExports.ChatCloudDialogueSession();
+  const now = Date.now();
+  const event = domain.normalizeCloudDialogueEvent({
+    id: 'evt-note', seq: 21, text: '准备例会', role: 'assistant',
+    proactive: { signalId: 'sig-note', sourceLabel: '日程准备', category: 'schedule',
+      topicKey: 'weekly', expiresAtMs: now + 60_000 },
+  });
+  session.upsertProactiveCardFromEvent(event, 'conv-1', now);
+  await session.dismissProactiveCard('sig-note', 'conv-1');
+  const [card] = session.proactiveCards;
+  assert.equal(card.sourceLabel, '日程准备');
+  assert.equal(card.category, 'schedule');
+  assert.equal(card.topicKey, 'weekly');
+  assert.equal(card.expiresAtMs, now + 60_000);
+  assert.equal(card.seq, 21);
+  assert.equal(card.feedbackState, 'dismiss');
 });
 
 test('dual pairing composer writes Mac terminal receipt as plain attributed assistant reply without pending result card', async () => {
@@ -722,6 +747,8 @@ test('SSE waits for reset reconciliation, persists the new cursor, and stops on 
   };
   const autoAccepted = [];
   let inboxPulls = 0;
+  let finishPresence;
+  const presence = new Promise(resolve => { finishPresence = resolve; });
   new Function('exports', 'require', 'AppStorage', code)(runtimeModule, id => {
     if (id === '@amber/chat-domain') return domain;
     if (id === '@kit.PerformanceAnalysisKit') return { hilog: { warn() {} } };
@@ -745,7 +772,8 @@ test('SSE waits for reset reconciliation, persists the new cursor, and stops on 
       handleIncomingReturnResultHandoff: async () => 'applied',
       persistCloudDeviceCallReceipt: async () => {},
     };
-    if (['./CrossDeviceWave2Runtime.ets', './AgentSoulSync.ets', './MemorySync.ets'].includes(id)) return {};
+    if (id === './CrossDeviceWave2Runtime.ets') return { refreshCachedOnlineDevices: () => presence };
+    if (['./AgentSoulSync.ets', './MemorySync.ets'].includes(id)) return {};
     throw new Error(`Unexpected SSE runtime dependency ${id}`);
   }, { setOrCreate() {} });
   const runtime = runtimeModule.getCrossDeviceSseRuntime();
@@ -787,13 +815,20 @@ test('SSE waits for reset reconciliation, persists the new cursor, and stops on 
     assert.deepEqual(seen, [9, 10, 11, 12]);
     assert.deepEqual(autoAccepted, ['ho-sse-1']);
     assert.equal(inboxPulls, 1);
+    opened[0].onEvent({ type: 'device.presence', eventSeq: 13, payload: { deviceId: 'old' } });
+    opened[0].onEvent({ type: 'relay.created', eventSeq: 14, payload: {} });
+    await turn();
+    assert.deepEqual(seen, [9, 10, 11, 12, 14]);
     runtime.onBackground();
+    finishPresence([]);
+    await turn();
+    assert.ok(!seen.includes(13));
     assert.equal(closeCount, 1);
     assert.equal(runtime.isConnected(), false);
     assert.equal(mailboxManaged.includes(false), false);
     runtime.onForeground(kv);
     await turn();
-    assert.equal(opened[1].afterSeq, 12);
+    assert.equal(opened[1].afterSeq, 14);
   } finally {
     runtime.onDestroy();
   }
@@ -1104,7 +1139,8 @@ test('2026-12-06 B-side ConversationRunService + RunTools + RunDependencies: too
     isWakeupSynthesis: false,
     seed: {
       subAgentEnabled: false,
-      runtime: { api: {}, params: { model: { modelId: 'm1' } } },
+      generativeWidgetsEnabled: false,
+      runtime: { api: {}, params: { model: { modelId: 'm1' } }, modelAbilities: ['tool'] },
       agentRuntime: {
         autoApproveAllToolCalls: false,
         autoApproveHighRiskToolCalls: false,
@@ -1349,4 +1385,34 @@ test('manual sync summary reports rejected memory count without private text or 
   const result = await wave2Exports.syncAllCrossDeviceState(createMemoryKv());
   assert.match(result.summaryText, /2 条记忆未同步/);
   assert.doesNotMatch(result.summaryText, /记忆已同步|internal_reason|private text/);
+});
+
+test('Harmony device_call validates a fresh Android wake target before the only Cloud POST', async () => {
+  const kv = createMemoryKv({ [domain.CLOUD_GATEWAY_SLOT_KEY]: JSON.stringify(CLOUD_CONN) });
+  let revoke = false;
+  const { toolsExports, rcpCalls } = loadPhase2EntryHarness(async req => {
+    const url = new URL(req.url);
+    if (req.method === 'GET') {
+      assert.equal(url.search, '?peerDirect=1');
+      if (revoke) await kv.delete(domain.CLOUD_GATEWAY_SLOT_KEY);
+      return createJsonResponse(200, [
+        { deviceId: CLOUD_CONN.deviceId, platform: 'harmony', live: true, tools: [] },
+        { deviceId: 'xiaomi', platform: 'android', live: true, tools: ['device_wake'], consent: { remoteWake: true } },
+      ], { 'X-Amber-Peer-Direct': '1' });
+    }
+    assert.equal(url.pathname, '/v2/devices/xiaomi/calls');
+    assert.deepEqual(JSON.parse(req.body), {
+      tool: 'device_wake', arguments: { bringToForeground: false }, waitSeconds: 25, conversationId: 'original',
+    });
+    return createJsonResponse(200, { callId: 'wake', status: 'completed', result: {}, error: null });
+  }, undefined, { getChatKvStore: () => kv });
+  const tools = toolsExports.createEntryCrossDeviceTools({ conversationId: 'original', kv });
+  const call = tools.find(t => t.name === 'device_call');
+  const input = { deviceId: 'xiaomi', tool: 'device_wake', arguments: { bringToForeground: false } };
+  const [first] = await call.execute(input);
+  assert.equal(JSON.parse(first.text).status, 'completed');
+  revoke = true;
+  const [second] = await call.execute(input);
+  assert.equal(JSON.parse(second.text).status, 'failed');
+  assert.equal(rcpCalls.filter(req => req.method === 'POST').length, 1);
 });

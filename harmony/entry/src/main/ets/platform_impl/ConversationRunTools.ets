@@ -50,9 +50,11 @@ export const buildConversationToolLoop = async (
   ports.warnIfToolAbilityMissing(ctx);
   const genUiSetting: GenerativeUiSetting = seed.genUiSetting ?? makeGenerativeUiSetting({
     enabled: seed.generativeWidgetsEnabled,
+    enableLiveWidgets: false,
   });
+  const modelSupportsTools: boolean = rt.modelAbilities.includes('tool');
   const withGenUiTools = (list: AgentTool[]): AgentTool[] => {
-    if (!genUiSetting.enabled || !genUiSetting.enableSemanticGeneration) return list;
+    if (!modelSupportsTools || !genUiSetting.enabled || !genUiSetting.enableSemanticGeneration) return list;
     const result: AgentTool[] = list.slice();
     if (!result.some((t: AgentTool): boolean => t.name === 'render_native_ui')) {
       result.push(createRenderNativeUiToolDeclaration());
@@ -140,6 +142,8 @@ export const buildConversationToolLoop = async (
       platform: 'harmony',
       owner: genUiArbiter.owner,
       arbiter: genUiArbiter,
+      modelSupportsTools,
+      allowsNativeFence: !modelSupportsTools,
       allowLiveTool: genUiSetting.enableLiveWidgets,
       allowLiveFence: false,
     },

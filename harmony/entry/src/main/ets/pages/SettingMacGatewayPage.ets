@@ -69,13 +69,13 @@ import {
   APP_STORAGE_XDEV_API_LAN_SUPPORTED,
   APP_STORAGE_XDEV_API_SCREEN_RECORD_SUPPORTED,
   fetchCrossDeviceInbox,
-  loadDeviceContextReportEnabled,
+  loadDeviceContextReportEnabled, loadLanTransferEnabled, setLanTransferEnabled,
   setDeviceContextReportEnabled,
   reportHarmonyDeviceContext,
   syncAllCrossDeviceState,
   requestRemoteScreenPeek,
   sendFileWithLanFallback,
-  getCachedOnlineDevices,
+  getCachedPairedDevices,
   setCachedOnlineDevices,
   applyRenamedOnlineDevice,
   localHarmonyDeviceName,
@@ -181,6 +181,8 @@ struct SettingMacGatewayPage {
   @State advancedExpanded: boolean = false;
 
   // 本机能力权限（合并到「本机」Tab）
+  @State lanTransferEnabled: boolean = false;
+  private savingLanTransfer: boolean = false;
   @State mailboxConsent: DeviceToolConsentState = defaultDeviceToolConsent();
   @State deviceContextEnabled: boolean = true;
   @State deviceContextSaving: boolean = false;
@@ -231,23 +233,25 @@ struct SettingMacGatewayPage {
     }
     this.unsubscribeSse = getCrossDeviceSseRuntime().subscribe(async (envelope: CrossDeviceSseEnvelope): Promise<void> => {
       if (this.disposed || this.cloudConnection === null || envelope.type !== 'device.presence') return;
-      const latest: DeviceCapabilitiesSnapshot[] = sortOnlineDevicesByPresence(getCachedOnlineDevices());
-      if (latest.length === 0) return;
+      const latest: DeviceCapabilitiesSnapshot[] = getCachedPairedDevices(this.cloudConnection);
       this.onlineDevices = latest;
       if (this.selectedDevice !== null) {
         const matched: DeviceCapabilitiesSnapshot | undefined = latest.find(
           (d: DeviceCapabilitiesSnapshot): boolean => d.deviceId === this.selectedDevice?.deviceId,
         );
         if (matched !== undefined) this.selectedDevice = matched;
+        else this.closeDeviceSheet();
       }
     });
     const kv = getChatKvStore();
-    Promise.all([loadDualSlotGateways(kv), loadDeviceToolConsent(kv), loadDeviceContextReportEnabled(kv)])
-      .then((res: [DualSlotGatewayConfig, DeviceToolConsentState, boolean]): void => {
+    Promise.all([loadDualSlotGateways(kv), loadDeviceToolConsent(kv), loadDeviceContextReportEnabled(kv),
+      loadLanTransferEnabled(kv).catch((): boolean => false)])
+      .then((res: [DualSlotGatewayConfig, DeviceToolConsentState, boolean, boolean]): void => {
         if (this.disposed) return;
         this.applyGatewayConfig(res[0]);
         this.mailboxConsent = res[1];
         this.deviceContextEnabled = res[2];
+        this.lanTransferEnabled = res[3];
         if (this.unifiedSyncSummaryStore.trim().length > 0) {
           this.unifiedSyncText = this.unifiedSyncSummaryStore;
         }
@@ -662,6 +666,20 @@ struct SettingMacGatewayPage {
     });
   }
 
+  private async toggleLanTransfer(): Promise<void> {
+    if (!this.loaded || this.savingLanTransfer) return;
+    this.savingLanTransfer = true;
+    const next = !this.lanTransferEnabled;
+    try {
+      await setLanTransferEnabled(getChatKvStore(), next);
+      if (!this.disposed) this.lanTransferEnabled = next;
+    } catch (_e) {
+      if (!this.disposed) this.showNotice('保存设置失败，请重试。', true);
+    } finally {
+      this.savingLanTransfer = false;
+    }
+  }
+
   private toggleDeviceContextReporting(): void {
     if (this.deviceContextSaving) return;
     this.deviceContextSaving = true;
@@ -693,13 +711,14 @@ struct SettingMacGatewayPage {
         await MacGatewayClient.of(conn).getDeviceCapabilities(),
       );
       if (!this.disposed && this.cloudConnection === conn && this.onlineDevicesEpoch === epoch) {
-        this.onlineDevices = list;
         setCachedOnlineDevices(list, conn);
+        this.onlineDevices = getCachedPairedDevices(conn);
         if (this.selectedDevice !== null) {
-          const matched: DeviceCapabilitiesSnapshot | undefined = list.find(
+          const matched: DeviceCapabilitiesSnapshot | undefined = this.onlineDevices.find(
             (d: DeviceCapabilitiesSnapshot): boolean => d.deviceId === this.selectedDevice?.deviceId,
           );
           if (matched !== undefined) this.selectedDevice = matched;
+          else this.closeDeviceSheet();
         }
       }
     } catch (e) {
@@ -1406,6 +1425,8 @@ struct SettingMacGatewayPage {
   }
 
   private deviceStatusLabel(dev: DeviceCapabilitiesSnapshot | null | undefined): string {
+    if (dev?.online === true && dev.deviceId !== this.macConnection?.gatewayId) return '云端';
+    if (resolveDevicePresenceState(dev) === 'standby') return '待机推送';
     return devicePresenceLabel(dev);
   }
 
@@ -1624,6 +1645,12 @@ struct SettingMacGatewayPage {
   @Builder
   LocalPermissionsCard(): void {
     ToggleRow({
+      label: '局域网直连',
+      desc: '在同一网络下优先直传文件和单次截图',
+      checked: this.lanTransferEnabled,
+      onToggle: (): void => { this.toggleLanTransfer(); },
+    })
+    ToggleRow({
       label: '设备状态',
       desc: '允许其他设备查看本机电量与网络状态',
       checked: this.mailboxConsent.deviceStatus,
@@ -1657,10 +1684,10 @@ struct SettingMacGatewayPage {
         .justifyContent(FlexAlign.Center).alignItems(VerticalAlign.Center)
 
         Column({ space: 2 }) {
-          Text(this.onlineDevicesLoading ? '正在获取在线设备…' : '暂无在线设备')
+          Text(this.onlineDevicesLoading ? '正在获取设备…' : '暂无其他设备')
             .fontSize(14.5).fontFamily(FONT_SANS_MEDIUM).fontColor(INK)
             .lineHeight(lineHeightForSize(14.5))
-          Text(this.cloudConnection === null ? '连接 Amber 云端后可查看其他在线设备' : '其他已登录同一账号的设备在线后会显示在这里')
+          Text(this.cloudConnection === null ? '连接 Amber 云端后可查看其他设备' : '其他已配对的设备会显示在这里')
             .fontSize(12.5).fontFamily(FONT_SANS).fontColor(INK3)
             .lineHeight(18)
         }
@@ -2487,14 +2514,14 @@ struct SettingMacGatewayPage {
 
               // 「本机」Tab：合并后的跨设备权限开关卡
               if (this.activeTab === 'local') {
-                PlainSection({ label: '允许其他设备调用' })
+                PlainSection({ label: '传输与本机权限' })
                 CardGroup({ radius: 18, stroke: true, content: (): void => { this.LocalPermissionsCard(); } })
                   .margin({ left: 16, right: 16 })
                 FooterNote({ text: '开启需要系统授权的开关时会当场申请；未授权将自动保持关闭。' })
               }
 
               // 2. 在线设备列表
-              PlainSection({ label: '在线设备' })
+              PlainSection({ label: '已配对设备' })
               CardGroup({ radius: 18, stroke: true, content: (): void => { this.OnlineDevicesCard(); } })
                 .margin({ left: 16, right: 16 })
 

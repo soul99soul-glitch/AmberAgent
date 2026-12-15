@@ -2036,6 +2036,7 @@ export type {
   GatewaySlotClassificationHint, DualSlotGatewayConfig, RemoveGatewaySlotResult,
 } from './chat/gateway_slots.ts';
 
+export { attachPeerAdvertisements } from './chat/peer_direct.ts';
 export {
   DEVICE_TOOL_PROTOCOL_VERSION, DEVICE_TOOL_PLATFORM_HARMONY,
   DEVICE_TOOL_MAX_RESULT_BYTES, DEVICE_TOOL_DEFAULT_POLL_WAIT_SECONDS,
@@ -2357,7 +2358,7 @@ export {
   projectHarmonySearchOutput, bindDirectGenUiToolResult,
   formatGenUiToolFailureReason, executeRenderNativeUiToolCall,
   executeRenderLiveWidgetToolCall, attachDirectBoundSurfaceIfEligible,
-  toolOutputSurfaceJson, finalizeAssistantGenUiFences, findMatchingGenUiReceipts,
+  toolOutputSurfaceJson, finalizeAssistantGenUiFences, findMatchingGenUiReceipts, canSubmitGenUiReceipt,
 } from './chat/genui_turn.ts';
 export type {
   GenUiTurnOwnerKey, GenUiSurfaceSourceKind, GenUiTurnLockPhase,

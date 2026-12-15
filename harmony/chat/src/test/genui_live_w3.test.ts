@@ -65,6 +65,18 @@ test('bundled rawfile/genui offline runtimes exist on disk and prepareGenUiLiveI
   const dnsHeader = prep.prepared.responseHeaders.find((h) => h.headerKey === 'X-DNS-Prefetch-Control')?.headerValue;
   assert.equal(dnsHeader, 'off');
 
+  const motion = prepareGenUiLiveInlineDocument({
+    rawHtml: '<script type="module">import { animate } from "https://amberagent.local/full-html/motion.min.js";</script><!-- <head> -->',
+    runtimes: [],
+    theme: defaultGenUiLiveThemeTokens(false),
+    channelToken: 'tok-motion',
+    nonce: 'nonce-motion',
+    documentId: 'doc_motion',
+    availableRuntimes: ALL_RUNTIMES,
+  }).prepared;
+  assert.deepEqual(motion?.declaredRuntimes, ['motion']);
+  assert.ok(motion && motion.html.indexOf('RTCPeerConnection') < motion.html.indexOf('import { animate }'));
+
   // Missing runtime fails cleanly without network fallback
   const missingRt = prepareGenUiLiveInlineDocument({
     rawHtml: canvasHtml,

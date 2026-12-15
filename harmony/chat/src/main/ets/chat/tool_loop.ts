@@ -61,14 +61,17 @@ import {
   RENDER_LIVE_WIDGET_TOOL_NAME,
   RENDER_NATIVE_UI_TOOL_NAME,
   isGenUiRenderToolName,
+  readGenUiSurfaceRawFromMetadata,
 } from './genui_contract.ts';
 import type { GenerativeUiSetting } from './genui_planner.ts';
+import { buildGenUiPlannerPrompt, shouldOfferAutonomousNativeUi } from './genui_planner.ts';
 import {
   GenUiTurnArbiter,
   attachDirectBoundSurfaceIfEligible,
   executeRenderLiveWidgetToolCall,
   executeRenderNativeUiToolCall,
   finalizeAssistantGenUiFences,
+  toolOutputSurfaceJson,
 } from './genui_turn.ts';
 import type { GenUiTurnOwnerKey } from './genui_turn.ts';
 
@@ -275,6 +278,7 @@ export interface GenUiToolLoopConfig {
   owner: GenUiTurnOwnerKey;
   arbiter?: GenUiTurnArbiter;
   allowsNativeFence?: boolean;
+  modelSupportsTools?: boolean;
   allowLiveTool?: boolean;
   allowLiveFence?: boolean;
 }
@@ -428,6 +432,20 @@ const runToolLoopCore = async (
   const genUiBaselineIds: Set<string> = new Set<string>(
     currentMessages(conv).map((m: UIMessage): string => m.id),
   );
+  const initialMessages: UIMessage[] = currentMessages(conv);
+  if (genUiArbiter !== null) {
+    for (let i: number = initialMessages.length - 1; i >= 0 && initialMessages[i].role !== 'user'; i--) {
+      const message: UIMessage = initialMessages[i];
+      if (message.role === 'assistant' && message.parts.some((part: UIMessagePart): boolean =>
+        (part.type === 'text' && readGenUiSurfaceRawFromMetadata(part.metadata) !== null) ||
+        (part.type === 'tool' && toolOutputSurfaceJson(part) !== null))) {
+        genUiArbiter.markShown('NATIVE_UI', message.id, message.id);
+        genUiArbiter.seal();
+        break;
+      }
+    }
+  }
+  let completedFenceStep: boolean = false;
 
   for (let stepIndex = 0; stepIndex < maxSteps; stepIndex++) {
     if (deps.abortSignal !== undefined && deps.abortSignal.aborted) break;
@@ -492,9 +510,24 @@ const runToolLoopCore = async (
       || agentLoopShouldHideTools(stepIndex, maxSteps, hasResumableTools);
     // toolsInternal(:177-186):预算 FINAL 且无 resumable → 空;
     //   D-062 否则 toolsForStep()(懒模式 = 常驻+已暴露子集)
-    const stepTools: AgentTool[] = hideTools ? [] : toolExposure.toolsForStep();
+    const stepTools: AgentTool[] = hideTools || (genUiCfg?.modelSupportsTools === false && !hasResumableTools)
+      ? [] : toolExposure.toolsForStep();
     const stepDefsMap = new Map<string, AgentTool>(
       stepTools.map((t: AgentTool): [string, AgentTool] => [t.name, t]));
+    const stepAllowsFence: boolean = genUiCfg !== undefined && genUiCfg.allowsNativeFence === true &&
+      genUiCfg.modelSupportsTools === false && stepTools.length === 0 && !acknowledgeAsyncDispatch &&
+      shouldOfferAutonomousNativeUi(genUiCfg.setting, baseMessages, genUiArbiter?.checkpoint().phase === 'SEALED');
+    const genUiPrompt: string = genUiCfg === undefined ? '' : buildGenUiPlannerPrompt({
+      setting: genUiCfg.setting,
+      messages: baseMessages,
+      hasImageGenTool: stepDefsMap.has('generate_image'),
+      hasNativeUiTool: stepDefsMap.has(RENDER_NATIVE_UI_TOOL_NAME),
+      hasLiveWidgetTool: stepDefsMap.has(RENDER_LIVE_WIDGET_TOOL_NAME),
+      hasCompetingPrimarySurface: genUiArbiter?.checkpoint().phase === 'SEALED' ||
+        genUiArbiter?.checkpoint().phase === 'SHOWN',
+      allowGenUiFence: stepAllowsFence,
+      allowLiveFence: stepAllowsFence && genUiCfg.allowLiveFence === true,
+    });
     // D-063(:187-197):每步推测执行器 — enabled && streamOutput;
     //   maxConcurrentTools 默认 4(PreferencesStore.kt:228)
     const speculativeRunner: SpeculativeToolRunner | null =
@@ -539,6 +572,7 @@ const runToolLoopCore = async (
             'Briefly acknowledge the accepted background assignments in the user’s language and your usual voice. '
             + 'Say what you handed off and that you will return with the results. Then end the reply.',
           ] : []),
+          ...(genUiPrompt.length > 0 ? [genUiPrompt] : []),
           ...(deps.extraSystemBlocks !== undefined ? await deps.extraSystemBlocks() : []),
         ],
         toolPrompt,
@@ -707,6 +741,7 @@ const runToolLoopCore = async (
           }
         }
         // 无工具调用且无待消费追问 → 结束(:281-285)
+        completedFenceStep = stepAllowsFence;
         break;
       }
       recipeBatch = newLast.parts.some(
@@ -890,7 +925,9 @@ const runToolLoopCore = async (
           loop.hasPendingSteer);
         for (const pair of businessPairs) {
           let settledResult: UIMessagePartTool = pair.result;
-          if (isToolExecuted(settledResult)) {
+          const localTool: AgentTool | undefined = stepDefsMap.get(settledResult.toolName);
+          if (isToolExecuted(settledResult) && localTool !== undefined && localTool.mcpTarget === undefined &&
+            localTool.pluginEnvelope === undefined && localTool.recipeEnvelope === undefined) {
             const firstText: UIMessagePart | undefined = settledResult.output.find(
               (p: UIMessagePart): boolean => p.type === 'text',
             );
@@ -917,13 +954,20 @@ const runToolLoopCore = async (
         }
       }
 
+      // Native takes priority over Live within one batch. Results still use the original tool order.
+      renderTools.sort((a: UIMessagePartTool, b: UIMessagePartTool): number =>
+        Number(a.toolName === RENDER_LIVE_WIDGET_TOOL_NAME) - Number(b.toolName === RENDER_LIVE_WIDGET_TOOL_NAME));
       for (const renderTool of renderTools) {
+        const eligible: boolean = stepDefsMap.has(renderTool.toolName) &&
+          shouldOfferAutonomousNativeUi(genUiCfg.setting, currentMessages(conv));
+        const renderSetting: GenerativeUiSetting = eligible ? genUiCfg.setting :
+          { ...genUiCfg.setting, enableSemanticGeneration: false };
         const execOutcome = renderTool.toolName === RENDER_LIVE_WIDGET_TOOL_NAME
           ? executeRenderLiveWidgetToolCall(
             renderTool.input,
             renderTool.toolCallId,
             sourceMessageId,
-            genUiCfg.setting,
+            renderSetting,
             genUiArbiter,
             genUiCfg.allowLiveTool ?? false,
           )
@@ -931,7 +975,7 @@ const runToolLoopCore = async (
             renderTool.input,
             renderTool.toolCallId,
             sourceMessageId,
-            genUiCfg.setting,
+            renderSetting,
             genUiArbiter,
           );
         const resultTool: UIMessagePartTool = {
@@ -1022,14 +1066,13 @@ const runToolLoopCore = async (
   }
   if (genUiCfg !== undefined && genUiArbiter !== null) {
     const succeeded: boolean = deps.abortSignal?.aborted !== true;
-    const allowsFence: boolean = genUiCfg.allowsNativeFence ?? (currentTools.length === 0);
     const curMessages: UIMessage[] = currentMessages(conv);
     const finalized: UIMessage[] = finalizeAssistantGenUiFences(
       curMessages,
       genUiBaselineIds,
       succeeded,
       genUiCfg.setting,
-      allowsFence,
+      completedFenceStep,
       genUiCfg.allowLiveFence ?? false,
     );
     let anyChanged: boolean = false;
@@ -1086,7 +1129,7 @@ export const runChatTurnWithTools = async (
   replyTo?: MessageReplyTo,
 ): Promise<Conversation> => {
   // 空工具集且未接入 steer 消费 → 单跑(chat_turn 行为逐字节一致)
-  if (loop.tools.length === 0 && loop.consumeSteerMessages === undefined) {
+  if (loop.tools.length === 0 && loop.consumeSteerMessages === undefined && loop.genUiTurn === undefined) {
     return runChatTurn(conversation, userInput, deps, replyTo);
   }
   // user 消息入列 + 持久化(D-051 runAppendUserMessage 同语义;

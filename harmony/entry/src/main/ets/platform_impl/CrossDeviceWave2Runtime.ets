@@ -148,9 +148,12 @@ export const updateCachedOnlineDevicePresence = (
   cachedOnlineDevices = upsertOnlineDevicePresence(cachedOnlineDevices, snapshot);
 };
 
-export const refreshCachedOnlineDevices = async (kv?: KeyValueStore): Promise<DeviceCapabilitiesSnapshot[]> => {
+export const refreshCachedOnlineDevices = async (
+  kv?: KeyValueStore, current: () => boolean = (): boolean => true,
+): Promise<DeviceCapabilitiesSnapshot[]> => {
   const store: KeyValueStore = kv ?? resolveChatKvStore();
   const cfg: DualSlotGatewayConfig = await loadDualSlotGateways(store);
+  if (!current()) return [];
   if (cfg.cloud === null) {
     cachedOnlineDevices = [];
     onlineDevicesPairing = null;
@@ -158,10 +161,19 @@ export const refreshCachedOnlineDevices = async (kv?: KeyValueStore): Promise<De
   }
   try {
     const list: DeviceCapabilitiesSnapshot[] = await MacGatewayClient.of(cfg.cloud).getDeviceCapabilities();
+    if (!sameGatewaySlotPairing((await loadDualSlotGateways(store)).cloud, cfg.cloud) || !current()) return [];
     setCachedOnlineDevices(list, cfg.cloud);
     return list;
-  } catch (_e) {
-    return cachedOnlineDevices.slice();
+  } catch (e) {
+    if (e instanceof MacGatewayError && e.kind === 'unauthorized') {
+      if (sameGatewaySlotPairing(onlineDevicesPairing, cfg.cloud)) {
+        cachedOnlineDevices = [];
+        onlineDevicesPairing = null;
+      }
+      await clearRevokedGatewayPairing(store, cfg.cloud);
+      return [];
+    }
+    return sameGatewaySlotPairing(onlineDevicesPairing, cfg.cloud) ? cachedOnlineDevices.slice() : [];
   }
 };
 
@@ -181,6 +193,7 @@ const cloneDeviceSnapshotWithName = (
   if (existing.lastSeenAtMs !== undefined) copy.lastSeenAtMs = existing.lastSeenAtMs;
   if (existing.consent !== undefined) copy.consent = existing.consent;
   if (existing.toolSpecs !== undefined) copy.toolSpecs = existing.toolSpecs;
+  if (existing.peerDirect !== undefined) copy.peerDirect = existing.peerDirect;
   if (existing.lanAccel !== undefined) copy.lanAccel = existing.lanAccel;
   return copy;
 };
@@ -1188,6 +1201,21 @@ const decodeScreenPeekImage = async (base64: string, mime: string): Promise<imag
   }
 };
 
+// Existing ticket-based LAN transfers only. No discovery, listener or background service.
+const LAN_TRANSFER_ENABLED_KEY = 'cross_device_lan_transfer_enabled';
+
+export const loadLanTransferEnabled = async (store: KeyValueStore): Promise<boolean> => {
+  const value = await store.get(LAN_TRANSFER_ENABLED_KEY);
+  return value === null || value === 'true';
+};
+
+export const setLanTransferEnabled = (store: KeyValueStore, enabled: boolean): Promise<void> =>
+  store.put(LAN_TRANSFER_ENABLED_KEY, enabled ? 'true' : 'false');
+
+const canUseLanTransfer = async (store: KeyValueStore): Promise<boolean> =>
+  apiSupportState.lanTicket && AppStorage.get<boolean>('appBackgrounded') !== true &&
+    await loadLanTransferEnabled(store).catch(() => false);
+
 export const requestRemoteScreenPeek = async (
   targetDeviceId?: string,
   kv?: KeyValueStore,
@@ -1208,16 +1236,22 @@ export const requestRemoteScreenPeek = async (
   }
   const client: MacGatewayClient = MacGatewayClient.of(conn);
   // §3.3 局域网直连看屏加速：目标声明 lanAccel 时优先走 1.5s LAN 直连，任一失败自动回退云端通道
-  if (targetDeviceId !== undefined && targetDeviceId.trim().length > 0 && apiSupportState.lanTicket) {
+  if (targetDeviceId !== undefined && targetDeviceId.trim().length > 0 && await canUseLanTransfer(store)) {
     const cleanTarget: string = targetDeviceId.trim();
-    const targetSnap: DeviceCapabilitiesSnapshot | undefined = cachedOnlineDevices.find(
+    const targetSnap: DeviceCapabilitiesSnapshot | undefined = getCachedPairedDevices(conn).find(
       (d: DeviceCapabilitiesSnapshot): boolean => d.deviceId === cleanTarget,
     );
     if (targetSnap !== undefined && targetSnap.lanAccel !== undefined && targetSnap.lanAccel.enabled) {
       try {
         const ticket: LanTicketResponse = await client.issueLanTicket(cleanTarget, { scope: 'screen_peek' });
-        const jpegBytes: Uint8Array | null = await client.lanScreenPeek(ticket, 1280);
+        if (!sameGatewaySlotPairing((await loadDualSlotGateways(store)).cloud, conn)) {
+          return { status: 'unpaired', message: '云端连接已变更。' };
+        }
+        const jpegBytes = await canUseLanTransfer(store) ? await client.lanScreenPeek(ticket, 1280) : null;
         if (jpegBytes !== null && jpegBytes.byteLength > 0) {
+          if (!await canUseLanTransfer(store) || !sameGatewaySlotPairing((await loadDualSlotGateways(store)).cloud, conn)) {
+            return { status: 'error', message: '已停止查看画面。' };
+          }
           let imageUrl: string | undefined = undefined;
           if (options?.saveToFile === true) {
             imageUrl = saveBinaryMediaToLocalFile(jpegBytes, 'image/jpeg', 'image', undefined, options.conversationId);
@@ -1367,16 +1401,24 @@ export const sendFileWithLanFallback = async (
   bytes: Uint8Array,
   mimeType: string,
   filename: string,
+  store: KeyValueStore = resolveChatKvStore(),
 ): Promise<SendFileLanOrCloudOutcome> => {
   if (bytes.byteLength <= 0 || bytes.byteLength > LAN_MAX_FILE_BYTES) {
     throw new Error('文件为空或超过最大传输限制。');
   }
   const client: MacGatewayClient = MacGatewayClient.of(conn);
   const cleanTarget: string = targetDeviceId.trim();
-  const targetSnap: DeviceCapabilitiesSnapshot | undefined = cachedOnlineDevices.find(
+  const targetSnap: DeviceCapabilitiesSnapshot | undefined = getCachedPairedDevices(conn).find(
     (d: DeviceCapabilitiesSnapshot): boolean => d.deviceId === cleanTarget,
   );
-  const shouldTryLan: boolean = apiSupportState.lanTicket && (
+  const checkPairing = async (): Promise<void> => {
+    if (!cleanTarget || cleanTarget === conn.deviceId || !sameGatewaySlotPairing((await loadDualSlotGateways(store)).cloud, conn)) {
+      throw new Error('请重新确认目标设备和配对状态。');
+    }
+  };
+  await checkPairing();
+  const enabled = await canUseLanTransfer(store);
+  const shouldTryLan: boolean = enabled && (
     bytes.byteLength > AMBER_RELAY_MAX_BYTES
     || (targetSnap !== undefined && targetSnap.lanAccel !== undefined && targetSnap.lanAccel.enabled)
   );
@@ -1388,7 +1430,8 @@ export const sendFileWithLanFallback = async (
         mimeType,
         filename,
       });
-      const ok: boolean = await client.lanUploadFile(ticket, bytes, mimeType, filename);
+      await checkPairing();
+      const ok = await canUseLanTransfer(store) && await client.lanUploadFile(ticket, bytes, mimeType, filename);
       if (ok) {
         return {
           viaLan: true,
@@ -1407,9 +1450,11 @@ export const sendFileWithLanFallback = async (
     }
   }
   if (bytes.byteLength > AMBER_RELAY_MAX_BYTES) {
+    if (!enabled) throw new Error('文件超过 8 MB，请在前台开启局域网直连后重试。');
     throw new Error(LAN_OVER_8MB_FALLBACK_MESSAGE);
   }
   const dataBase64: string = await new util.Base64Helper().encodeToString(bytes);
+  await checkPairing();
   const meta: AmberRelayItemMeta = await client.createRelayItem({
     kind: mimeType.startsWith('image/') ? 'image' : 'file',
     mimeType,
@@ -1476,7 +1521,7 @@ export const requestRemoteScreenRecord = async (
       sizeBytes: 0,
     };
   }
-  const targetSnap: DeviceCapabilitiesSnapshot | undefined = cachedOnlineDevices.find(
+  const targetSnap: DeviceCapabilitiesSnapshot | undefined = getCachedPairedDevices(conn).find(
     (d: DeviceCapabilitiesSnapshot): boolean => d.deviceId === cleanTarget,
   );
   const devName: string = targetSnap?.deviceName ?? '远端设备';

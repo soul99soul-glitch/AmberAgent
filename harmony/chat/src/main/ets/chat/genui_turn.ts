@@ -5,7 +5,9 @@
 import type { JsonObject, JsonValue } from './json.ts';
 import type { UIMessage, UIMessagePart, UIMessagePartText, UIMessagePartTool } from './message.ts';
 import { makeUserMessage } from './message.ts';
+import { utf8ByteLength } from './miniapp/miniapp_models.ts';
 import {
+  GENUI_MAX_NATIVE_BYTES,
   GENUI_MODE_NATIVE,
   GENUI_PROTOCOL_VERSION,
   GENUI_ROOT_NODE_ID,
@@ -23,6 +25,7 @@ import {
   fromRenderLiveToolInput,
   fromRenderNativeToolInput,
   splitTopLevelGenUiFences,
+  validatePersistedGenUiSurface,
 } from './genui_reducer.ts';
 import type { GenUiSplitTextSegment } from './genui_reducer.ts';
 import { shouldOfferAutonomousNativeUi } from './genui_planner.ts';
@@ -595,8 +598,8 @@ const bindWeather = (
     const condition: string = strOrEmpty(el['condition']);
     const high: number | null = finiteNumOrNull(el['high_celsius']);
     const low: number | null = finiteNumOrNull(el['low_celsius']);
-    const rain: number = finiteNumOrNull(el['precipitation_chance_percent']) ?? 0;
-    if (high === null || low === null) continue;
+    const rain: number | null = finiteNumOrNull(el['precipitation_chance_percent']);
+    if (high === null || low === null || rain === null || rain < 0 || rain > 100) continue;
     const dayId: string = `day_${index + 1}`;
     if (firstDayId === null) firstDayId = dayId;
     const md: string = shortDate.length >= 5 ? shortDate.slice(shortDate.length - 5) : shortDate;
@@ -759,6 +762,16 @@ const failedToolPart = (message: string): UIMessagePartText => ({
   metadata: null,
 });
 
+const serializeRenderToolSurface = (
+  snapshot: GenUiSurfaceSnapshot, toolCallId: string, arbiter: GenUiTurnArbiter | null,
+): string | GenUiToolExecutionResult => {
+  const json: string = serializeGenUiSurfaceSnapshot(snapshot);
+  if (utf8ByteLength(json) <= GENUI_MAX_NATIVE_BYTES) return json;
+  arbiter?.releaseOrDegrade(toolCallId);
+  const reason: string = 'total_bytes_exceeded: Reduce the card data or HTML so the saved surface fits 64 KiB.';
+  return { ok: false, outputParts: [failedToolPart(reason)], failureReason: reason };
+};
+
 export const executeRenderNativeUiToolCall = (
   argumentsJson: string,
   toolCallId: string,
@@ -789,7 +802,9 @@ export const executeRenderNativeUiToolCall = (
     const reason: string = formatGenUiToolFailureReason(outcome);
     return { ok: false, outputParts: [failedToolPart(reason)], failureReason: reason };
   }
-  const surfaceJson: string = serializeGenUiSurfaceSnapshot(outcome.snapshot);
+  const surfaceJson: string | GenUiToolExecutionResult =
+    serializeRenderToolSurface(outcome.snapshot, toolCallId, arbiter);
+  if (typeof surfaceJson !== 'string') return surfaceJson;
   arbiter?.markShown('NATIVE_UI', toolCallId, outcome.snapshot.surfaceId, outcome.snapshot.revision);
   const summaryPart: UIMessagePartText = {
     type: 'text',
@@ -830,7 +845,9 @@ export const executeRenderLiveWidgetToolCall = (
     const reason: string = formatGenUiToolFailureReason(outcome);
     return { ok: false, outputParts: [failedToolPart(reason)], failureReason: reason };
   }
-  const surfaceJson: string = serializeGenUiSurfaceSnapshot(outcome.snapshot);
+  const surfaceJson: string | GenUiToolExecutionResult =
+    serializeRenderToolSurface(outcome.snapshot, toolCallId, arbiter);
+  if (typeof surfaceJson !== 'string') return surfaceJson;
   arbiter?.markShown('LIVE_WIDGET', toolCallId, outcome.snapshot.surfaceId, outcome.snapshot.revision);
   const summaryPart: UIMessagePartText = {
     type: 'text',
@@ -872,6 +889,8 @@ export const attachDirectBoundSurfaceIfEligible = (
     toolName, platform, rawStructuredJson, userPrompt, surfaceId, sourceMessageId, toolCallId, true,
   );
   if (surface === null) return existingParts;
+  const surfaceJson: string = serializeGenUiSurfaceSnapshot(surface);
+  if (utf8ByteLength(surfaceJson) > GENUI_MAX_NATIVE_BYTES) return existingParts;
 
   if (arbiter !== null) {
     const decision: GenUiArbitrationDecision = arbiter.markShown(
@@ -880,7 +899,6 @@ export const attachDirectBoundSurfaceIfEligible = (
     if (!decision.granted) return existingParts;
   }
 
-  const surfaceJson: string = serializeGenUiSurfaceSnapshot(surface);
   const textIdx: number = existingParts.findIndex((p: UIMessagePart): boolean => p.type === 'text');
   if (textIdx >= 0) {
     const original: UIMessagePartText = existingParts[textIdx] as UIMessagePartText;
@@ -1027,6 +1045,38 @@ export const findMatchingGenUiReceipts = (
     }
   }
   return receipts;
+};
+
+/** Recheck the selected branch and the persisted card's action before appending a receipt. */
+export const canSubmitGenUiReceipt = (
+  branch: ReadonlyArray<UIMessage>, receipt: GenUiEventReceipt,
+): boolean => {
+  const source: UIMessage | undefined = branch.find((msg: UIMessage): boolean =>
+    msg.role === 'assistant' && msg.id === receipt.sourceMessageId);
+  if (source === undefined) return false;
+  const receipts: GenUiEventReceipt[] = findMatchingGenUiReceipts(
+    branch, source.id, receipt.surfaceId, receipt.revision,
+  );
+  if (receipts.some((old: GenUiEventReceipt): boolean =>
+    old.eventId === receipt.eventId || (receipt.action === 'submit' && old.action === 'submit'))) return false;
+
+  for (const part of source.parts) {
+    const raw: string | null = part.type === 'text' ? readGenUiSurfaceRawFromMetadata(part.metadata)
+      : part.type === 'tool' ? toolOutputSurfaceJson(part) : null;
+    if (raw === null) continue;
+    const result: GenUiValidationOutcome = validatePersistedGenUiSurface(raw);
+    const card: GenUiSurfaceSnapshot | null = result.snapshot;
+    if (!result.valid || card === null || card.mode !== GENUI_MODE_NATIVE ||
+      card.sourceMessageId !== source.id || card.surfaceId !== receipt.surfaceId ||
+      card.revision !== receipt.revision ||
+      (part.type === 'tool' && card.sourceToolCallId !== part.toolCallId)) continue;
+    const fields: string[] = Object.keys(receipt.values);
+    return Object.values(card.nodes).some((node: JsonObject): boolean =>
+      node['type'] === 'ActionBar' && node['action'] === receipt.action &&
+      Array.isArray(node['fields']) && fields.every((key: string): boolean =>
+        (node['fields'] as JsonValue[]).includes(key)));
+  }
+  return false;
 };
 
 export const GENUI_SURFACE_KEY_EXPORT: string = GENUI_SURFACE_METADATA_KEY;

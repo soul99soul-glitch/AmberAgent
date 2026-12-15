@@ -308,13 +308,14 @@ const buildMissingRuntimeScriptTags = (
 };
 
 const assembleLiveDocument = (html: string, headInjection: string, displayMode: string): string => {
-  const headMatch: RegExpExecArray | null = /<head\b[^>]*>/i.exec(html);
+  const headMatch: RegExpExecArray | null =
+    /^(?:<!doctype\s+html\s*>\s*)?(?:<html(?:\s[^>]*)?>\s*)?<head(?:\s[^>]*)?>/i.exec(html);
   let out: string = html;
   if (headMatch !== null) {
     const pos: number = headMatch.index + headMatch[0].length;
     out = out.slice(0, pos) + '\n' + headInjection + '\n' + out.slice(pos);
   } else {
-    const htmlMatch: RegExpExecArray | null = /<html\b[^>]*>/i.exec(out);
+    const htmlMatch: RegExpExecArray | null = /^(?:<!doctype\s+html\s*>\s*)?<html(?:\s[^>]*)?>/i.exec(out);
     if (htmlMatch !== null) {
       const pos: number = htmlMatch.index + htmlMatch[0].length;
       out = out.slice(0, pos) + '\n<head>\n' + headInjection + '\n</head>\n' + out.slice(pos);
@@ -423,7 +424,7 @@ export const prepareGenUiLiveInlineDocument = (opts: PrepareGenUiLiveOptions): G
       contentSecurityPolicy: buildGenUiLiveHeaderCsp(opts.nonce),
       responseHeaders: buildGenUiLiveResponseHeaders(opts.nonce),
       documentUrl: `${GENUI_LIVE_DOC_BASE_URL}${safeDocId}`,
-      declaredRuntimes: normalizedRuntimes,
+      declaredRuntimes: Array.from(referencedRuntimes),
     },
   };
 };

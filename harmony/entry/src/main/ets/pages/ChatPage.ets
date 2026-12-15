@@ -52,7 +52,7 @@ import {
   appendSmartUiDraft, appendSmartUiContinuation, isExplicitSmartUiContinuation,
   buildCloudSuggestionContext, runContextAwareSuggestions,
   buildComposerReplyDraft, findLoadedMessageIndexByReplyTo,
-  GENUI_EVENT_METADATA_KEY, findMatchingGenUiReceipts,
+  GENUI_EVENT_METADATA_KEY, findMatchingGenUiReceipts, canSubmitGenUiReceipt,
 } from '@amber/chat-domain';
 import type { MiniAppSetting } from '@amber/chat-domain';
 import type { ConversationRecap, ConversationRecapNode, RecapState } from '@amber/chat-domain';
@@ -3590,21 +3590,13 @@ struct ChatPage {
     if (conv === null) return false;
     const convId: string = conv.id;
     const branchMessages: UIMessage[] = currentMessages(conv);
-    // Re-validate source message still lives on the current branch before writing.
-    const onBranch: boolean = payload.receipt.sourceMessageId.length === 0 ||
-      branchMessages.some((m: UIMessage): boolean => m.id === payload.receipt.sourceMessageId);
-    if (!onBranch) return false;
+    if (!canSubmitGenUiReceipt(branchMessages, payload.receipt)) return false;
     const meta: JsonObject = {};
     meta[GENUI_EVENT_METADATA_KEY] = payload.receiptJson;
     const parts: UIMessagePart[] = [{ type: 'text', text: payload.summaryText, metadata: meta }];
     const service = getConversationRunService();
     try {
-      const snap = service.snapshot(convId);
-      if (snap !== null && snap.sending) {
-        await service.enqueue(convId, parts, true, 'FOLLOWUP');
-      } else {
-        service.send(convId, parts);
-      }
+      await service.enqueue(convId, parts, true, 'FOLLOWUP');
       return true;
     } catch (_err) {
       return false;

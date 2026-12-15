@@ -194,6 +194,19 @@ test('IOSMiniAppChatMessageFactoryTests 393-427 vectors: decks, webpage, miniApp
   assert.equal(classifyStreamingFrontendArtifact(longPadded), null);
 });
 
+test('a closed PPT leaves following prose visible while the same open deck stays a preview', () => {
+  const payload = JSON.stringify({ title: '季度汇报', renderer: 'full_html',
+    spec: { html: '<div id="deck"><section class="slide">封面</section></div>' } });
+  const open = '先看结论。\r\n\r\n~~~~show-widget\r\n' + payload;
+  const during = parseResponseContent(open, true);
+  assert.equal(during[0].content.trim(), '先看结论。');
+  assert.equal(during[1].widget?.complete, false);
+  const after = parseResponseContent(open + '\r\n~~~~\r\n\r\n接下来看细节。', true);
+  assert.deepEqual(after.map((p) => p.type), ['text', 'widget', 'text']);
+  assert.equal(after[1].widget?.complete, true);
+  assert.equal(after[2].content.trim(), '接下来看细节。');
+});
+
 test('PPT full_html deck never enters MiniApp repository and extracts slides for offline paging', async () => {
   const deckHtml = '<!DOCTYPE html><html><head><style>.slide{padding:16px}</style></head><body>' +
     '<div id="deck">' +

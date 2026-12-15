@@ -1506,6 +1506,7 @@ export const createEntryCrossDeviceTools = (ctx: CrossDeviceToolsContext): Agent
   const kvStore = (): KeyValueStore => ctx.kv ?? resolveChatKvStore();
 
   let knownDevices: DeviceCapabilitiesSnapshot[] = [];
+  let knownPairing: MacGatewayConnection | null = null;
 
   const resolveCloudConn = async (): Promise<MacGatewayConnection | null> => {
     const cfg: DualSlotGatewayConfig = await loadDualSlotGateways(kvStore());
@@ -1543,7 +1544,10 @@ export const createEntryCrossDeviceTools = (ctx: CrossDeviceToolsContext): Agent
     listDevices: async (): Promise<DeviceCapabilitiesSnapshot[]> => {
       const conn: MacGatewayConnection | null = await resolveCloudConn();
       if (conn === null) return [];
-      knownDevices = await MacGatewayClient.of(conn).getDeviceCapabilities();
+      const devices = await MacGatewayClient.of(conn).getDeviceCapabilities();
+      if (!sameGatewaySlotPairing(await resolveCloudConn(), conn)) throw new Error('配对已变更');
+      knownPairing = conn;
+      knownDevices = devices;
       setCachedOnlineDevices(knownDevices, conn);
       return knownDevices;
     },
@@ -1555,6 +1559,7 @@ export const createEntryCrossDeviceTools = (ctx: CrossDeviceToolsContext): Agent
       waitSeconds: number = 25,
       orchestrationCardId?: string,
       onPending?: (response: CrossDeviceCallResponse) => Promise<void>,
+      authorizedTarget?: DeviceCapabilitiesSnapshot,
     ): Promise<CrossDeviceCallResponse> => {
       const conn: MacGatewayConnection | null = await resolveCloudConn();
       if (conn === null) {
@@ -1565,6 +1570,10 @@ export const createEntryCrossDeviceTools = (ctx: CrossDeviceToolsContext): Agent
           error: { code: 'cloud_not_paired', message: '请先连接 Amber 云端后再调用其他设备。' },
         };
       }
+      if (tool === 'device_wake' && (!sameGatewaySlotPairing(knownPairing, conn) ||
+        authorizedTarget?.deviceId !== deviceId || !knownDevices.includes(authorizedTarget))) {
+        throw new Error('目标设备的配对已变更，请重新确认。');
+      }
       const client: MacGatewayClient = MacGatewayClient.of(conn);
       try {
         const request: Promise<CrossDeviceCallResponse> = client.createDeviceCall(deviceId, {
@@ -1572,7 +1581,7 @@ export const createEntryCrossDeviceTools = (ctx: CrossDeviceToolsContext): Agent
           arguments: args,
           waitSeconds: tool === 'screen.record' ? 0 : waitSeconds,
           conversationId: ctx.conversationId,
-        });
+        }, async (): Promise<boolean> => sameGatewaySlotPairing(await resolveCloudConn(), conn));
         const screenshotRelayId = (response: CrossDeviceCallResponse): string =>
           readDeviceCallScreenshot(tool, response.result)?.relayId ?? '';
         let resp: CrossDeviceCallResponse = isScreenCaptureTool(tool)
@@ -1602,6 +1611,10 @@ export const createEntryCrossDeviceTools = (ctx: CrossDeviceToolsContext): Agent
         const err: Error = e instanceof Error ? e : new Error(String(e));
         if (err instanceof MacGatewayError && (err.statusCode === 404 || err.statusCode === 405 || err.statusCode === 501)) {
           markCrossDeviceApiFeatureUnsupported('deviceCalls');
+        }
+        if (err instanceof MacGatewayError && err.errorCode === 'invocation_unknown') {
+          return { callId: '', status: 'failed', result: null,
+            error: { code: 'invocation_unknown', message: '暂时无法确认结果，请先核对目标设备。' } };
         }
         if (err instanceof MacGatewayError && err.statusCode === 429) {
           return {
@@ -1779,6 +1792,7 @@ export const createEntryCrossDeviceTools = (ctx: CrossDeviceToolsContext): Agent
         bytes,
         mimeType,
         name,
+        kvStore(),
       );
       return {
         ok: true,

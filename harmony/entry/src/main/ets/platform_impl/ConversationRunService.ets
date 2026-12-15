@@ -9,7 +9,7 @@ import type {
   ToolLoopExecutionStage, ToolLoopOptions, ChatTurnDeps, ChatKernelHost, DeepReadOpenEvent,
   SearchSettings, MiniAppSetting, Assistant, JevCompletionNotice, JevCompletionFacts,
   PendingConversationContinuity, PendingRoundtripReply, PendingVoiceInteraction,
-  GenerativeUiSetting,
+  GenerativeUiSetting, GenUiEventReceipt,
 } from '@amber/chat-domain';
 import {
   newId, nowIso, currentMessages, nodeRole, makeUIMessage, makeUserMessage, toText,
@@ -26,6 +26,7 @@ import {
   invalidateCompacts, AgentToolActivityStore, applyUserInputRegexes, jevUnverifiedChanges, jevCompletionBindingMatches,
   collectPendingVoiceInteractions, buildHandoffAutoGreetPrompt, humanToolTitle, getReturnResultTimingGate,
   formatFriendlyProviderError, providerErrorHttpStatus, firstMediaBlockingIssue,
+  canSubmitGenUiReceipt, readGenUiEventFromMetadata,
 } from '@amber/chat-domain';
 import type { ChatRuntime, ChatProviderChoice, TaskPrompts } from '../di/ChatRuntimeContracts.ets';
 import type { ConversationRunStorage, ConversationRunExecution } from './ConversationRunPorts.ets';
@@ -1763,6 +1764,24 @@ export class ConversationRunService {
       const record: ActiveRun | null = session.record;
       if (expectedRunId !== undefined && (record === null || record.id !== expectedRunId
         || record.controller.signal.aborted)) throw new Error('正在处理的任务已结束或切换，请再说一次');
+      const firstPart: UIMessagePart | undefined = parts[0];
+      const receipt: GenUiEventReceipt | null = firstPart?.type === 'text'
+        ? readGenUiEventFromMetadata(firstPart.metadata) : null;
+      if (receipt !== null) {
+        const current: Conversation | null = session.latest ?? await this.storage.repository.getById(session.id);
+        if (current === null || !canSubmitGenUiReceipt(currentMessages(current), receipt)) {
+          throw new Error('当前对话中的卡片已变更');
+        }
+        const queued: boolean = session.queue.some((pending: PendingUserMessage): boolean =>
+          pending.parts.some((part: UIMessagePart): boolean => {
+            const old: GenUiEventReceipt | null = part.type === 'text'
+              ? readGenUiEventFromMetadata(part.metadata) : null;
+            return old !== null && old.sourceMessageId === receipt.sourceMessageId &&
+              old.surfaceId === receipt.surfaceId && old.revision === receipt.revision &&
+              (old.eventId === receipt.eventId || (old.action === 'submit' && receipt.action === 'submit'));
+          }));
+        if (queued) return;
+      }
       const message: PendingUserMessage = makePendingUserMessage({
         parts: parts, answer: answer, mode: record === null || record.roundtripId.length > 0 ? 'FOLLOWUP' : mode, replyTo,
       });

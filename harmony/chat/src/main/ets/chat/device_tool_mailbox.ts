@@ -1,6 +1,7 @@
 // device_tool_mailbox.ts — 轻量 DeviceToolMailbox 协议契约与调度器（严格对齐 device-tool/1）
 // 严格遵循 ArkTS strict mode：无 any/unknown、无未声明类型对象字面量、零 SDK 依赖。
 
+import type { PeerDirectIdentity } from './peer_direct.ts';
 import type { JsonObject, JsonValue } from './json.ts';
 import { utf8ByteLength } from './memory_sync.ts';
 
@@ -184,6 +185,8 @@ export const buildDeviceCapabilitiesRequest = (
 
 export interface DeviceCallPollItem {
   callId: string;
+  invocationId?: string;
+  requesterDeviceId?: string;
   tool: string;
   args: JsonObject;
   deadlineAt: number;
@@ -204,6 +207,7 @@ export interface DeviceCapabilitiesSnapshot {
   appVersion?: string;
   online?: boolean;
   pushReachable?: boolean;
+  peerDirect?: PeerDirectIdentity;
   lastSeenAtMs?: number;
   tools: string[];
   consent?: Record<string, boolean>;
@@ -254,7 +258,13 @@ export const normalizeDeviceCallPollItem = (
   const deadlineAt: number = typeof raw.deadlineAt === 'number' && Number.isFinite(raw.deadlineAt) && raw.deadlineAt > 0
     ? Math.floor(raw.deadlineAt)
     : 0;
-  return { callId, tool, args, deadlineAt };
+  const item: DeviceCallPollItem = { callId, tool, args, deadlineAt };
+  // Never turn an invalid redelivery into an ordinary, independently executable call.
+  if (raw.invocationId != null || raw.requesterDeviceId != null) {
+    item.invocationId = typeof raw.invocationId === 'string' ? raw.invocationId : '';
+    item.requesterDeviceId = typeof raw.requesterDeviceId === 'string' ? raw.requesterDeviceId : '';
+  }
+  return item;
 };
 
 export const normalizeDeviceCallPollItems = (
@@ -667,9 +677,24 @@ export class DeviceToolMailboxRunner {
   /**
    * 单次执行指定 call（也供单测直接调用验证鉴权、截断与耗时上报）。
    */
-  async handleCall(item: DeviceCallPollItem): Promise<DeviceCallResultPayload> {
-    const payload: DeviceCallResultPayload = await this.executeCall(item);
-    await this.options.transport.postCallResult(item.callId, payload);
+  async handleCall(item: DeviceCallPollItem): Promise<DeviceCallResultPayload | null> {
+    const payload = await this.claimCall(item);
+    if (payload !== null) await this.options.transport.postCallResult(item.callId, payload);
+    return payload;
+  }
+
+  // SSE, recovery and long polling share one runner per pairing. Until the frozen
+  // platform list admits Harmony, we cannot advertise v1 or execute a v1 redelivery.
+  private async claimCall(item: DeviceCallPollItem): Promise<DeviceCallResultPayload | null> {
+    if (!this.rememberHandledCallId(item.callId)) return null;
+    if (item.invocationId !== undefined || item.requesterDeviceId !== undefined) {
+      const error = item.requesterDeviceId?.trim() ? 'invocation_unknown' : 'requester_required';
+      return { status: 'denied', result: { error }, durationMs: 0 };
+    }
+    const payload = await this.executeCall(item);
+    if (payload.status === 'ok' && !isDeviceToolConsentGranted(item.tool, this.options.getConsent())) {
+      return { status: 'denied', result: { error: 'consent_not_granted' }, durationMs: payload.durationMs };
+    }
     return payload;
   }
 
@@ -733,8 +758,8 @@ export class DeviceToolMailboxRunner {
       if (this.pendingResult === null) {
         const item: DeviceCallPollItem | undefined = this.pendingCalls.shift();
         if (item === undefined) break;
-        if (!this.rememberHandledCallId(item.callId)) continue;
-        const payload: DeviceCallResultPayload = await this.executeCall(item);
+        const payload = await this.claimCall(item);
+        if (payload === null) continue;
         if (!current()) break;
         this.pendingResult = { callId: item.callId, payload };
       }

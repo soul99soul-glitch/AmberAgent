@@ -738,3 +738,48 @@ test('cross-device screen and file permissions ask in cautious/standard/subagent
     assert.equal(resolver.resolve(tool, part, true, true, [], 'normal').action, 'allow');
   }
 });
+
+test('device_wake uses device_call, fresh Android consent, exact pairing, boolean only and no lock retry', async () => {
+  const remote: DeviceCapabilitiesSnapshot = {
+    deviceId: 'phone', deviceName: 'Phone', platform: 'android', online: true, consent: { remoteWake: true },
+    tools: ['device_wake'], toolSpecs: [{ name: 'device_wake', description: 'wake', parameters: {} }],
+  };
+  let targets = [remote];
+  let sent = 0;
+  let paired = true;
+  const tools = createCrossDeviceTools(makeMockPort({
+    isCloudPaired: async () => paired,
+    listDevices: async () => targets,
+    async callDevice(id, tool, args, _wait, _card, _pending, target) {
+      assert.equal(id, remote.deviceId);
+      assert.equal(tool, 'device_wake');
+      assert.deepEqual(args, { bringToForeground: false });
+      assert.equal(target, targets[0]);
+      sent++;
+      return { callId: 'wake', status: 'failed', result: null, error: { code: 'device_locked', message: 'locked' } };
+    },
+  }), [remote], 'c1');
+  const call = findTool(tools, 'device_call');
+  const input = { deviceId: 'phone', tool: 'device_wake', arguments: { bringToForeground: false } };
+  assert.equal(toolInvocationPolicy(call, input).needsApproval, true);
+  for (const denied of [[], [remote, remote], [{ ...remote, platform: 'ios' }], [{ ...remote, online: false }],
+    [{ ...remote, deviceId: 'other' }], [{ ...remote, tools: [] }], [{ ...remote, consent: { remoteWake: false } }]]) {
+    targets = denied;
+    await call.execute(input);
+  }
+  const list = await findTool(tools, 'device_list').execute({});
+  assert.ok(!JSON.stringify(list).includes('device_wake'));
+  targets = [{ ...remote, deviceId: 'dev-harmony-1' }];
+  await call.execute({ ...input, deviceId: 'dev-harmony-1' });
+  targets = [remote];
+  await call.execute({ ...input, arguments: { targetDeviceId: 'other' } });
+  await call.execute({ ...input, arguments: { bringToForeground: 'false' } });
+  paired = false;
+  await call.execute(input);
+  assert.equal(sent, 0);
+  paired = true;
+  targets = [{ ...remote, online: false, pushReachable: true }];
+  const result = await call.execute(input);
+  assert.match(JSON.stringify(result), /device_locked/);
+  assert.equal(sent, 1);
+});

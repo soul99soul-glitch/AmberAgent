@@ -81,10 +81,10 @@ export struct GenUiLiveSurface {
   private bridge: GenUiMcpAppsBridge | null = null;
   private heightPolicy: GenUiLiveHeightPolicy = new GenUiLiveHeightPolicy(GENUI_LIVE_INLINE_MAX_HEIGHT_VP);
   private viewportWidthVp: number = 360;
-  private loadCount: number = 0;
+  private mountedSnapshotKey: string = '';
 
   private slotKey(): string {
-    return `${this.snapshot.sourceMessageId}:${this.snapshot.surfaceId}:${this.snapshot.revision}:${this.instanceId}`;
+    return this.instanceId;
   }
 
   private stateCacheKey(): string {
@@ -140,11 +140,26 @@ export struct GenUiLiveSurface {
 
   private onSnapshotChanged(): void {
     if (!this.alive) return;
+    if (this.mountedSnapshotKey === this.snapshotKey()) return;
     this.teardownActiveDocument();
     this.heightPolicy = new GenUiLiveHeightPolicy(this.maxInlineHeightVp, this.snapshot.initialHeight ?? null);
     this.inlineHeightVp = this.heightPolicy.currentHeight;
     this.exceedsInlineCap = false;
-    this.prepareAndAcquire();
+    if (this.visible && !this.backgrounded) {
+      this.prepareAndAcquire();
+    } else {
+      getGenUiLivePool().release(this.slotKey());
+      this.preparedDoc = null;
+      this.controllerAttached = false;
+      this.controller = new webview.WebviewController();
+      this.webInstanceRevision++;
+      this.slotGranted = false;
+      this.degradedReason = '';
+    }
+  }
+
+  private snapshotKey(): string {
+    return `${this.stateCacheKey()}:${JSON.stringify(this.snapshot.live)}`;
   }
 
   private onThemeChanged(): void {
@@ -176,6 +191,7 @@ export struct GenUiLiveSurface {
   }
 
   private prepareAndAcquire(): void {
+    this.mountedSnapshotKey = this.snapshotKey();
     const rawHtml: string = this.extractLiveHtml();
     const runtimes: string[] = this.extractLiveRuntimes();
     const nonce: string = util.generateRandomUUID(false).replace(/-/g, '');
@@ -195,6 +211,7 @@ export struct GenUiLiveSurface {
       availableRuntimes: pool.availableRuntimes(),
     });
     if (!prep.valid || prep.prepared === null) {
+      pool.release(this.slotKey());
       this.preparedDoc = null;
       this.slotGranted = false;
       this.degradedReason = prep.reason ?? '实时交互页面未通过离线安全校验';
@@ -210,6 +227,9 @@ export struct GenUiLiveSurface {
         if (!this.alive) return;
         this.exportAndCacheState();
         this.teardownActiveDocument();
+        this.controllerAttached = false;
+        this.controller = new webview.WebviewController();
+        this.webInstanceRevision++;
         this.slotGranted = false;
       },
     }, this.displayMode === 'fullscreen');
@@ -274,7 +294,7 @@ export struct GenUiLiveSurface {
 
   /**
    * 68f311d8: Switches inline <-> fullscreen IN PLACE on the exact same Web instance,
-   * slot, document, and bridge generation (loadCount stays 1, focus/input/scroll preserved).
+   * slot, document, and bridge generation. Device validation covers focus and scroll restoration.
    */
   private setDisplayModeInPlace(next: GenUiMcpDisplayMode): void {
     if (this.displayMode === next) return;
@@ -293,27 +313,25 @@ export struct GenUiLiveSurface {
   private loadPreparedDocument(): void {
     if (this.preparedDoc === null || !this.controllerAttached) return;
     try {
-      this.loadCount++;
       this.controller.loadUrl(this.preparedDoc.documentUrl);
     } catch (_err) {
-      this.degradedReason = '离线沙箱加载失败';
+      this.degrade('离线沙箱加载失败');
     }
   }
 
   private exportAndCacheState(): void {
     if (!this.controllerAttached || this.bridge === null || !this.bridge.isInitializedForActiveGeneration) return;
     const cacheKey: string = this.stateCacheKey();
-    const timer = setTimeout((): void => {}, STATE_EXPORT_TIMEOUT_MS);
+    const deadline: number = Date.now() + STATE_EXPORT_TIMEOUT_MS;
     this.controller.runJavaScript('window.__amberLiveExportState ? window.__amberLiveExportState() : ""')
       .then((raw: string): void => {
-        clearTimeout(timer);
-        if (typeof raw !== 'string' || raw.length === 0) return;
+        if (Date.now() > deadline || typeof raw !== 'string' || raw.length === 0) return;
         const decoded: string = raw.startsWith('"') ? JSON.parse(raw) as string : raw;
         if (decoded.length > 0) {
           getGenUiLivePool().saveState(cacheKey, decoded);
         }
       })
-      .catch((): void => { clearTimeout(timer); });
+      .catch((): void => {});
   }
 
   private teardownActiveDocument(): void {
@@ -337,9 +355,11 @@ export struct GenUiLiveSurface {
     return response;
   }
 
-  private handleInterceptRequest(url: string): WebResourceResponse {
+  private handleInterceptRequest(request: WebResourceRequest): WebResourceResponse {
+    if (request.getRequestMethod() !== 'GET') return this.buildBlockedResponse();
+    const url: string = request.getRequestUrl();
     const doc: GenUiLivePreparedDocument | null = this.preparedDoc;
-    if (doc !== null && url === doc.documentUrl) {
+    if (request.isMainFrame() && doc !== null && url === doc.documentUrl) {
       const response: WebResourceResponse = new WebResourceResponse();
       response.setResponseData(doc.html);
       response.setResponseEncoding('utf-8');
@@ -351,7 +371,7 @@ export struct GenUiLiveSurface {
       return response;
     }
     const runtimeName: GenUiLiveRuntimeName | null = resolveGenUiLiveRuntimeAsset(url);
-    if (runtimeName !== null) {
+    if (!request.isMainFrame() && runtimeName !== null && doc?.declaredRuntimes.includes(runtimeName)) {
       const scriptText: string | null = getGenUiLivePool().readRuntimeScript(runtimeName);
       if (scriptText !== null) {
         const response: WebResourceResponse = new WebResourceResponse();
@@ -363,6 +383,8 @@ export struct GenUiLiveSurface {
         response.setResponseHeader([
           { headerKey: 'Content-Type', headerValue: 'application/javascript; charset=utf-8' },
           { headerKey: 'X-Content-Type-Options', headerValue: 'nosniff' },
+          // The sandboxed document has an opaque origin. Module reads are limited to bundled bytes.
+          { headerKey: 'Access-Control-Allow-Origin', headerValue: '*' },
         ]);
         response.setResponseIsReady(true);
         return response;
@@ -387,9 +409,16 @@ export struct GenUiLiveSurface {
       this.webInstanceRevision++;
       this.prepareAndAcquire();
     } else {
-      this.slotGranted = false;
-      this.degradedReason = '实时页面渲染异常，已切换为文字摘要';
+      this.degrade('实时页面渲染异常');
     }
+  }
+
+  private degrade(reason: string): void {
+    this.teardownActiveDocument();
+    this.controllerAttached = false;
+    this.slotGranted = false;
+    this.degradedReason = reason;
+    getGenUiLivePool().release(this.slotKey());
   }
 
   private confirmPendingMessage(): void {
@@ -452,7 +481,7 @@ export struct GenUiLiveSurface {
       } else {
         ForEach([this.webInstanceRevision], (_rev: number): void => {
           Web({
-            src: this.preparedDoc !== null ? this.preparedDoc.documentUrl : '',
+            src: '',
             controller: this.controller,
             incognitoMode: true,
           })
@@ -490,13 +519,17 @@ export struct GenUiLiveSurface {
             })
             .onLoadIntercept((event: OnLoadInterceptEvent): boolean => {
               const url: string = event.data.getRequestUrl();
-              if (this.preparedDoc !== null && url === this.preparedDoc.documentUrl) {
-                return false;
-              }
-              return true;
+              if (event.data.isMainFrame()) return url !== this.preparedDoc?.documentUrl;
+              const runtime: GenUiLiveRuntimeName | null = resolveGenUiLiveRuntimeAsset(url);
+              return runtime === null || this.preparedDoc?.declaredRuntimes.includes(runtime) !== true;
             })
             .onInterceptRequest((event: OnInterceptRequestEvent): WebResourceResponse | null => {
-              return this.handleInterceptRequest(event.request.getRequestUrl());
+              return this.handleInterceptRequest(event.request);
+            })
+            .onErrorReceive((event: OnErrorReceiveEvent): void => {
+              if (event.request.isMainFrame() && event.request.getRequestUrl() === this.preparedDoc?.documentUrl) {
+                this.degrade('离线沙箱加载失败');
+              }
             })
             .onRenderExited((_event: OnRenderExitedEvent): void => {
               this.handleRenderCrash();

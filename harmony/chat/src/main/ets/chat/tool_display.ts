@@ -61,6 +61,7 @@ export const humanRemoteSubToolAction = (subTool: string | null | undefined): st
   if (clean === 'device_clipboard_read') return '读取剪贴板';
   if (clean === 'device_clipboard_write') return '写入剪贴板';
   if (clean === 'device_media_search' || clean === 'device_media_latest' || clean === 'device_media_read') return '查看图片';
+  if (clean === 'device_wake') return '唤醒设备';
   if (clean === 'device_status') return '查看设备状态';
   if (clean === 'file_open' || clean === 'mac_open_file') return '打开文件';
   if (clean === 'file_read' || clean === 'file_list' || clean === 'file_search') return '查看文件';

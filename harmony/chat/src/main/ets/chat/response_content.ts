@@ -398,8 +398,9 @@ const makeUiSegment = (
   };
 };
 
-const makeLegacySegments = (block: FenceBlock, body: string, streaming: boolean): ResponseContentSegment[] => {
-  const source: string = blockSource(block, body);
+const makeLegacySegments = (
+  block: FenceBlock, source: string, body: string, streaming: boolean,
+): ResponseContentSegment[] => {
   const legacy: GenerativeWidgetSegment[] = parseGenerativeWidgets(source, streaming);
   const result: ResponseContentSegment[] = [];
   for (const item of legacy) {
@@ -425,11 +426,6 @@ const makeLegacySegments = (block: FenceBlock, body: string, streaming: boolean)
     });
   }
   return result;
-};
-
-const blockSource = (block: FenceBlock, body: string): string => {
-  // Reconstructing the exact opener is unnecessary for the old parser; its fence scanner only needs the body.
-  return '```' + block.header + '\n' + body + (block.closed ? '\n```' : '');
 };
 
 const collectAssets = (segments: ReadonlyArray<ResponseContentSegment>): VisualArtifact[] => {
@@ -570,7 +566,7 @@ export const parseResponseContent = (
     } else if (header.kind === 'genui') {
       segments.push(makeGenUiSegment(block, body, streaming));
     } else {
-      segments.push(...makeLegacySegments(block, body, streaming));
+      segments.push(...makeLegacySegments(block, content.slice(block.sourceStart, block.end), body, streaming));
     }
     textStart = block.end;
   }

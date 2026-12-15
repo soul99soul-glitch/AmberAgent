@@ -13,7 +13,6 @@ import type {
   CrossDeviceSseEnvelope,
   CrossDeviceSseState,
   DeviceCallPollItem,
-  DeviceCapabilitiesSnapshot,
   DualSlotGatewayConfig,
   KeyValueStore,
   RawConversationHandoffItem,
@@ -29,7 +28,6 @@ import {
   normalizeCrossDeviceCallResponse,
   normalizeOrchestrationCardFromWire,
   upsertCrossDeviceCardInConversation,
-  normalizeDeviceCapabilitiesSnapshot,
   parseSseSyncHint,
   shouldFallbackToPolling,
 } from '@amber/chat-domain';
@@ -47,7 +45,7 @@ import {
   markCrossDeviceApiFeatureUnsupported,
   syncPersonalTodosWithCloud,
   syncRulesWithCloud,
-  updateCachedOnlineDevicePresence,
+  refreshCachedOnlineDevices,
 } from './CrossDeviceWave2Runtime.ets';
 import {
   autoAcceptIncomingHandoff,
@@ -83,6 +81,7 @@ class CrossDeviceSseRuntimeController {
   private idleTimer: number = -1;
   private mailboxFallbackTimer: number = -1;
   private connectionEpoch: number = 0;
+  private presenceRevision: number = 0;
   private listeners: Set<CrossDeviceSseListener> = new Set<CrossDeviceSseListener>();
   private stateListeners: Set<CrossDeviceSseStateListener> = new Set<CrossDeviceSseStateListener>();
 
@@ -310,7 +309,7 @@ class CrossDeviceSseRuntimeController {
         if (epoch !== this.connectionEpoch || !this.foreground) return;
         this.reconnectAttempt = 0;
         this.publishState('connected');
-        if (this.lastEventSeq === 0) this.recoverQueuedCalls(client, epoch);
+        if (this.lastEventSeq === 0) this.recoverQueuedCalls(client, conn, epoch);
         this.armIdleWatchdog(epoch, store);
       },
       onActivity: (): void => {
@@ -362,10 +361,10 @@ class CrossDeviceSseRuntimeController {
     });
   }
 
-  private recoverQueuedCalls(client: MacGatewayClient, epoch: number): void {
+  private recoverQueuedCalls(client: MacGatewayClient, conn: MacGatewayConnection, epoch: number): void {
     client.pollDeviceCalls(0).then((items: DeviceCallPollItem[]): void => {
       if (epoch !== this.connectionEpoch || !this.foreground) return;
-      for (const item of items) getDeviceToolMailboxRuntime().handleIncomingSseCall(item).catch((): void => {});
+      for (const item of items) getDeviceToolMailboxRuntime().handleIncomingSseCall(item, conn).catch((): void => {});
     }).catch((): void => {});
   }
 
@@ -375,15 +374,20 @@ class CrossDeviceSseRuntimeController {
     if (envelope.type === 'device_call.queued') {
       const item: DeviceCallPollItem | null = normalizeDeviceCallPollItem(envelope.payload as Partial<DeviceCallPollItem>);
       if (item !== null) {
-        getDeviceToolMailboxRuntime().handleIncomingSseCall(item).catch((): void => {});
+        getDeviceToolMailboxRuntime().handleIncomingSseCall(item, conn).catch((): void => {});
       }
     } else if (envelope.type === 'device.presence') {
-      const snap: DeviceCapabilitiesSnapshot | null = normalizeDeviceCapabilitiesSnapshot(
-        envelope.payload as Partial<DeviceCapabilitiesSnapshot>,
-      );
-      if (snap !== null) {
-        updateCachedOnlineDevicePresence(snap, conn);
-      }
+      // Never block queued RPCs on a presence GET, or trust a push payload as a pairing list.
+      const epoch = this.connectionEpoch;
+      const revision = ++this.presenceRevision;
+      const current = (): boolean => this.foreground && epoch === this.connectionEpoch &&
+        revision === this.presenceRevision;
+      refreshCachedOnlineDevices(store, current).then(async (): Promise<void> => {
+        if (current()) {
+          for (const listener of this.listeners) await listener(envelope);
+        }
+      }).catch((): void => {});
+      return;
     } else if (envelope.type === 'sync.hint') {
       const hint = parseSseSyncHint(envelope.payload);
       if (hint !== null) {
@@ -393,7 +397,7 @@ class CrossDeviceSseRuntimeController {
         else if (hint.domain === 'rules') syncRulesWithCloud(store).catch((): void => {});
       }
     } else if (envelope.type === 'stream.reset') {
-      this.recoverQueuedCalls(MacGatewayClient.of(conn), this.connectionEpoch);
+      this.recoverQueuedCalls(MacGatewayClient.of(conn), conn, this.connectionEpoch);
     } else if (envelope.type === 'handoff.created') {
       const item: ConversationHandoffItem | null = normalizeConversationHandoffItem(
         envelope.payload as RawConversationHandoffItem, 'cloud',

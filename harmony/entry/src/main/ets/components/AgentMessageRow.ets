@@ -34,6 +34,7 @@ import { ChatMessageSubAgentStep } from './ChatMessageSubAgentStep.ets';
 import { SubAgentReturnStackCapsule } from './SubAgentResultCard.ets';
 import { ChatMessageCouncilStep } from './ChatMessageCouncilStep.ets';
 import { WidgetMessageContent } from './WidgetMessageContent.ets';
+import { GENUI_LIVE_ARKWEB_RELEASED } from '../platform_impl/GenUiLivePool.ets';
 import { parseResponseContent, applySvgValidation, declaredResponseContentIds } from '@amber/chat-domain';
 import type {
   SmartUiDocument, SmartUiDraftSource, SmartUiScalar, SmartUiStateAccessor, SmartUiStateValue,
@@ -221,13 +222,14 @@ struct ParagraphBubbleCard {
     .translate({ y: this.revealOffsetY })
     .scale({ x: this.revealScale, y: this.revealScale, centerX: '0%', centerY: '50%' })
     .onAppear((): void => {
+      if (this.revealTimer !== -1) return;
       if (!this.shouldAnimateReveal || this.reduceMotion) {
         this.markBubbleRevealed();
         this.finishRevealLease();
         return;
       }
+      this.shouldAnimateReveal = false;
       this.markBubbleRevealed();
-      if (this.revealTimer !== -1) clearTimeout(this.revealTimer);
       // 延迟一帧确保首帧 opacity=0 已提交到合成器，再执行 520ms 柔和淡入上浮
       this.revealTimer = setTimeout((): void => {
         this.revealTimer = -1;
@@ -1047,7 +1049,8 @@ export struct AgentMessageRow {
           },
           fontSize: this.bodyFontSize(),
           fontColor: INK,
-          streaming: this.isActiveTailTextBlock(bi) && this.textDeltasLive,
+          streaming: this.isActiveTailTextBlock(bi),
+          segmentedText: !this.textDeltasLive,
           chatFontFamily: this.chatFontFamily,
           enableLatexRendering: this.enableLatexRendering,
           codeBlockAutoCollapse: this.codeBlockAutoCollapse,
@@ -1238,7 +1241,7 @@ export struct AgentMessageRow {
                 onSubmitEvent: (payload: GenUiSubmissionPayload): Promise<boolean> => this.onSubmitGenUiEvent(payload),
                 onContentGrow: (): void => { this.onTextGrow(); },
               })
-            } else if (this.genUiValidatedSurfaceOf(block.part.metadata) !== null &&
+            } else if (GENUI_LIVE_ARKWEB_RELEASED && this.genUiValidatedSurfaceOf(block.part.metadata) !== null &&
               this.genUiValidatedSurfaceOf(block.part.metadata)!.mode === GENUI_MODE_LIVE) {
               GenUiLiveSurface({
                 snapshot: this.genUiValidatedSurfaceOf(block.part.metadata)!,
@@ -1310,7 +1313,8 @@ export struct AgentMessageRow {
                 },
                 fontSize: this.bodyFontSize(),
                 fontColor: INK,
-                streaming: this.isActiveTailTextBlock(bi) && this.textDeltasLive,
+                streaming: this.isActiveTailTextBlock(bi),
+                segmentedText: !this.textDeltasLive,
                 chatFontFamily: this.chatFontFamily,
                 enableLatexRendering: this.enableLatexRendering,
                 codeBlockAutoCollapse: this.codeBlockAutoCollapse,

@@ -7,6 +7,7 @@ import { router, promptAction } from '@kit.ArkUI';
 import { webview } from '@kit.ArkWeb';
 import { http, connection } from '@kit.NetworkKit';
 import { util } from '@kit.ArkTS';
+import { getGenUiLivePool } from '../platform_impl/GenUiLivePool.ets';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import {
   BRIDGE_JS, injectMiniAppShell, MINI_APP_SHELL_BASE_URL, MiniAppUrlGuard,
@@ -85,7 +86,7 @@ export struct InlineMiniAppRuntime {
   @StorageProp('accentColor') accentColorStore: string = ACCENT;
   @Prop @Watch('onAppChanged') app: MiniAppRecord | null = null;
   @Prop @Watch('onRevealEligibilityChanged') revealEligible: boolean = false;
-  @Prop complete: boolean = false;
+  @Prop @Watch('onAppChanged') complete: boolean = false;
   onContentGrow: () => void = (): void => {};
   @State expanded: boolean = false;
   @State errorMessage: string = '';
@@ -95,6 +96,8 @@ export struct InlineMiniAppRuntime {
   private platform: MiniAppPlatform | null = null;
   private bridge: MiniAppBridgeImpl | null = null;
   private controller: webview.WebviewController = new webview.WebviewController();
+  @State private webSlotGranted: boolean = false;
+  private readonly webSlotKey: string = util.generateRandomUUID(false);
   private motion: UIGenerationMotion = new UIGenerationMotion(this.controller);
   private sessionToken: string = '';
   private imageCache: Map<string, WebResourceResponse> = new Map<string, WebResourceResponse>();
@@ -115,6 +118,7 @@ export struct InlineMiniAppRuntime {
   aboutToAppear(): void {
     this.alive = true;
     this.prepareRuntime();
+    this.updateActivity();
   }
 
   aboutToDisappear(): void {
@@ -126,21 +130,27 @@ export struct InlineMiniAppRuntime {
     this.closeBridge();
     this.imageCache.clear();
     this.attached = false;
+    getGenUiLivePool().release(this.webSlotKey);
   }
 
   private onAppChanged(): void {
     if (!this.alive) return;
     const app: MiniAppRecord | null = this.app;
-    if (app === null) {
+    if (app === null || !this.complete) {
       this.clearOwnInteraction();
       this.motion.cancel(false);
       this.runtimeRevision++;
       this.closeBridge();
       this.imageCache.clear();
+      this.attached = false;
+      this.mountedAppId = '';
+      getGenUiLivePool().release(this.webSlotKey);
+      this.webSlotGranted = false;
       return;
     }
     if (app.id === this.mountedAppId && app.version === this.mountedAppVersion) return;
     this.prepareRuntime();
+    this.updateActivity();
   }
 
   private prepareRuntime(): void {
@@ -539,13 +549,31 @@ export struct InlineMiniAppRuntime {
 
   private updateActivity(): void {
     const app: MiniAppRecord | null = this.app;
-    if (app === null || !this.alive) return;
+    if (app === null || !this.alive || !this.complete) return;
+    const pool = getGenUiLivePool();
     if (!this.isActive()) {
+      pool.setProtected(this.webSlotKey, false);
+      pool.setVisible(this.webSlotKey, false);
       this.clearOwnInteraction();
       this.motion.cancel(false);
       this.emitVisibility(false);
       this.closeBridge();
       return;
+    }
+    if (!this.webSlotGranted) {
+      this.webSlotGranted = pool.acquire(this.webSlotKey, 'web_preview', {
+        onEvicted: (): void => {
+          this.attached = false;
+          this.ready = false;
+          this.closeBridge();
+          this.controller = new webview.WebviewController();
+          this.motion = new UIGenerationMotion(this.controller);
+          this.webSlotGranted = false;
+        },
+      });
+    } else {
+      pool.setVisible(this.webSlotKey, true);
+      pool.setProtected(this.webSlotKey, this.isCanvasInteractionActive() || this.expanded);
     }
     if (this.attached && (!this.ready || this.activePageRevision !== this.activeRevision)) {
       this.loadApp(app, this.activeRevision);
@@ -569,7 +597,7 @@ export struct InlineMiniAppRuntime {
 
   build(): void {
     Column() {
-      if (this.app !== null && this.complete) {
+      if (this.app !== null && this.complete && this.webSlotGranted) {
         this.webView()
         Row() {
           if (this.isCanvasInteractionActive()) {
@@ -584,7 +612,7 @@ export struct InlineMiniAppRuntime {
             .fontSize(12)
             .fontColor(this.accentColorStore)
             .padding({ top: 10, bottom: 10, left: 12, right: 12 })
-            .onClick((): void => this.toggleExpanded())
+            .onClick((): void => { this.toggleExpanded(); this.updateActivity(); })
         }
         .width('100%').height(44)
         .justifyContent(FlexAlign.End)
@@ -592,6 +620,9 @@ export struct InlineMiniAppRuntime {
       }
       if (this.errorMessage.length > 0) {
         Text(this.errorMessage).fontSize(12).fontColor(ERROR).width('100%').padding(8)
+      } else if (!this.webSlotGranted && this.app !== null && this.complete) {
+        Text('点按加载小应用').fontSize(12).fontColor(this.accentColorStore).width('100%').padding(8)
+          .onClick((): void => { this.updateActivity(); })
       } else if (!this.ready && this.app !== null && this.complete) {
         Text('正在加载小应用…').fontSize(12).fontColor(INK3).width('100%').padding(8)
       }

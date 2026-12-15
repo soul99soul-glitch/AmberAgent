@@ -135,6 +135,7 @@ import {
   removeGatewaySlotConnection,
   primaryRemoteConnection,
   sameGatewaySlotPairing,
+  attachPeerAdvertisements,
   normalizeDeviceCallPollItems,
   normalizeDeviceCapabilitiesSnapshots,
   sortOnlineDevicesByPresence,
@@ -620,6 +621,7 @@ export class MacGatewayClient implements CloudDialogueClientLike {
   private port: number;
   private fingerprint: string;
   private token: string | null;
+  private selfDeviceId: string = '';
   private preferred: string | null = null;
   private mailboxPollEpoch: number = 0;
   private mailboxPollSession: rcp.Session | null = null;
@@ -641,7 +643,9 @@ export class MacGatewayClient implements CloudDialogueClientLike {
   }
 
   static of(c: MacGatewayConnection): MacGatewayClient {
-    return new MacGatewayClient(c.addrs, c.port, c.fingerprint, c.token);
+    const client = new MacGatewayClient(c.addrs, c.port, c.fingerprint, c.token);
+    client.selfDeviceId = c.deviceId;
+    return client;
   }
 
   async pair(secret: string, deviceName: string): Promise<PairResponse> {
@@ -1174,10 +1178,17 @@ export class MacGatewayClient implements CloudDialogueClientLike {
   }
 
   async getDeviceCapabilities(): Promise<DeviceCapabilitiesSnapshot[]> {
-    const text: string = await this.send('GET', '/v2/devices/capabilities', undefined);
-    if (text.trim().length === 0) return [];
-    const parsed: Partial<DeviceCapabilitiesSnapshot>[] = this.parseJson<Partial<DeviceCapabilitiesSnapshot>[]>(text);
-    return sortOnlineDevicesByPresence(normalizeDeviceCapabilitiesSnapshots(parsed));
+    const response = await this.sendWithResponse('GET', '/v2/devices/capabilities?peerDirect=1', undefined);
+    const marker = readResponseHeaderCaseInsensitive(response.headers, 'X-Amber-Peer-Direct');
+    const complete = marker === '1' || (Array.isArray(marker) && marker.length === 1 && marker[0] === '1');
+    if (!complete && response.text.trim().length === 0) return [];
+    const raw = this.parseJson<Partial<DeviceCapabilitiesSnapshot>[]>(response.text);
+    const devices = normalizeDeviceCapabilitiesSnapshots(raw);
+    if (complete && (!Array.isArray(raw) || !attachPeerAdvertisements(devices,
+      raw.map((item: Partial<DeviceCapabilitiesSnapshot>) => item?.peerDirect), this.selfDeviceId))) {
+      throw new MacGatewayError('invalid', '无法核对配对设备列表');
+    }
+    return sortOnlineDevicesByPresence(devices);
   }
 
   async renameDevice(deviceId: string, name: string): Promise<DeviceRenameResult> {
@@ -1505,6 +1516,7 @@ export class MacGatewayClient implements CloudDialogueClientLike {
   async createDeviceCall(
     targetDeviceId: string,
     req: CrossDeviceCallRequest,
+    canSend?: () => Promise<boolean>,
   ): Promise<CrossDeviceCallResponse> {
     const cleanTarget: string = targetDeviceId.trim();
     if (cleanTarget.length === 0) {
@@ -1527,7 +1539,7 @@ export class MacGatewayClient implements CloudDialogueClientLike {
       `/v2/devices/${encodeURIComponent(cleanTarget)}/calls`,
       JSON.stringify(payload),
       undefined,
-      undefined,
+      canSend,
       undefined,
       timeoutMs,
     );
@@ -1952,6 +1964,11 @@ export class MacGatewayClient implements CloudDialogueClientLike {
         if (eventsPollEpoch !== undefined && eventsPollEpoch !== this.eventsPollEpoch) break;
         const err: BusinessError = e as BusinessError;
         hilog.warn(DOMAIN, TAG, 'request %{public}s failed: %{public}d %{public}s', address, err.code, err.message);
+        // A device call may have reached the executor. Another address would create a new callId.
+        if (method === 'POST' && path.startsWith('/v2/devices/') && path.endsWith('/calls')) {
+          if (err.code === PIN_MISMATCH_CODE) throw new MacGatewayError('certificate', '设备证书不匹配');
+          throw new MacGatewayError('server', '暂时无法确认结果', 0, 'invocation_unknown');
+        }
         if (err.code === PIN_MISMATCH_CODE) sawPinMismatch = true;
         continue;
       } finally {

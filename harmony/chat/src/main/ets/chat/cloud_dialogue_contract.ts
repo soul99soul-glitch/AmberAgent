@@ -163,6 +163,8 @@ export interface CloudDialogueProactiveMeta {
   category?: string | null;
   topicKey?: string | null;
   checkPrompt?: string | null;
+  sourceLabel?: string | null;
+  expiresAtMs?: number | null;
 }
 
 export interface CloudDialogueApprovalPayload {
@@ -851,6 +853,11 @@ export const normalizeCloudDialogueEvent = (raw: Partial<CloudDialogueEvent>): C
     if (pTopicKey !== undefined) pMeta.topicKey = pTopicKey;
     const pCheckPrompt: string | undefined = readOptionalString(rawProactive.checkPrompt);
     if (pCheckPrompt !== undefined) pMeta.checkPrompt = pCheckPrompt;
+    const pSourceLabel: string | undefined = readOptionalString(rawProactive.sourceLabel);
+    if (pSourceLabel !== undefined) pMeta.sourceLabel = pSourceLabel;
+    if (typeof rawProactive.expiresAtMs === 'number' && Number.isFinite(rawProactive.expiresAtMs)) {
+      pMeta.expiresAtMs = rawProactive.expiresAtMs;
+    }
     ev.proactive = pMeta;
   }
   const signalId: string | undefined = readOptionalString(raw.proactiveSignalId)

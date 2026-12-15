@@ -8,6 +8,7 @@ import type { AgentTool, InputSchemaObj } from './tool.ts';
 import { makeAgentTool, makeInputSchemaObj } from './tool.ts';
 import type { UIMessagePart, UIMessagePartCrossDeviceCard } from './message.ts';
 import type { DeviceCapabilitiesSnapshot, DeviceToolSpec } from './device_tool_mailbox.ts';
+import { deviceCloudRoute } from './peer_direct.ts';
 import { formatOnlineDeviceToolSpecsForPrompt } from './device_tool_mailbox.ts';
 import type { CrossDeviceCallResponse } from './cross_device_contract.ts';
 import { humanCapabilityLabel } from './cross_device_contract.ts';
@@ -311,6 +312,7 @@ export interface CrossDeviceToolPort {
     waitSeconds?: number,
     orchestrationCardId?: string,
     onPending?: (response: CrossDeviceCallResponse) => Promise<void>,
+    authorizedTarget?: DeviceCapabilitiesSnapshot,
   ) => Promise<CrossDeviceCallResponse>;
   captureDeviceScreen: (deviceId: string) => Promise<CrossDeviceScreenSnapshotOutcome>;
   loadDeviceCallScreenshot?: (deviceId: string, screenshot: DeviceCallScreenshot) => Promise<string | null>;
@@ -463,7 +465,12 @@ export const createCrossDeviceTools = (
     );
     return found !== undefined ? found.deviceName : deviceId;
   };
-  const isDirectDeviceCapability = (name: string): boolean => name !== 'mac_run_task';
+  const canOffer = (device: DeviceCapabilitiesSnapshot, name: string): boolean => {
+    if (name === 'mac_run_task') return false;
+    if (name !== 'device_wake') return true;
+    return device.platform === 'android' && device.tools.includes(name) && device.consent?.['remoteWake'] === true
+      && deviceCloudRoute(device) !== 'offline';
+  };
 
   // 1. device_list — 无需审批
   const deviceListTool: AgentTool = makeAgentTool({
@@ -484,11 +491,13 @@ export const createCrossDeviceTools = (
             platform: d.platform,
             online: d.online === true,
             lastActiveAt: d.lastSeenAtMs ?? 0,
-            capabilities: d.tools.filter(isDirectDeviceCapability),
+            pushReachable: d.pushReachable === true,
+            route: deviceCloudRoute(d),
+            capabilities: d.tools.filter((tool: string) => canOffer(d, tool)),
           };
           if (d.toolSpecs !== undefined && d.toolSpecs.length > 0) {
             row['toolSpecs'] = serializeToolSpecs(d.toolSpecs.filter((spec: DeviceToolSpec): boolean =>
-              isDirectDeviceCapability(spec.name)));
+              canOffer(d, spec.name)));
           }
           return row;
         });
@@ -507,12 +516,12 @@ export const createCrossDeviceTools = (
   const specsSuffix: string = formatOnlineDeviceToolSpecsForPrompt(latestDevices.map(
     (device: DeviceCapabilitiesSnapshot): DeviceCapabilitiesSnapshot => ({
       ...device,
-      toolSpecs: device.toolSpecs?.filter((spec: DeviceToolSpec): boolean => isDirectDeviceCapability(spec.name)),
+      toolSpecs: device.toolSpecs?.filter((spec: DeviceToolSpec): boolean => canOffer(device, spec.name)),
     }),
   ));
   const deviceCallTool: AgentTool = makeAgentTool({
     name: 'device_call',
-    description: `仅用于调用目标设备已声明的确定性底层能力（如设备状态、读写剪贴板、Android 虚拟屏等）；给对方发消息、让对方思考回答或办事必须使用 send_to_device。连续多步调用跨设备能力时会自动在当前对话原地更新跨设备编排卡片。${specsSuffix}`,
+    description: `仅用于调用目标设备已声明的确定性底层能力（如设备状态、读写剪贴板、Android 虚拟屏等）。仅对已开启远程唤醒的 Android 使用 device_wake，参数 bringToForeground 可选，不能绕过安全锁。给对方发消息、让对方思考回答或办事必须使用 send_to_device。连续多步调用跨设备能力时会自动在当前对话原地更新跨设备编排卡片。${specsSuffix}`,
     parameters: (): InputSchemaObj => makeInputSchemaObj({
       deviceId: { type: 'string', description: '目标设备的 deviceId（来自 device_list）' },
       tool: { type: 'string', description: '目标设备 capabilities 中已声明的工具名' },
@@ -531,10 +540,36 @@ export const createCrossDeviceTools = (
       if (deviceId === null || toolName === null) {
         return [deviceCallErrorPart('invalid_request', '请指定目标设备和要调用的能力。')];
       }
-      if (!isDirectDeviceCapability(toolName)) {
+      if (toolName === 'mac_run_task') {
         return [deviceCallErrorPart('unsupported', '给 Mac 发消息或交代事情，请使用跨端发消息。')];
       }
       const rawArgs: JsonObject = readObjectArg(obj, 'arguments');
+      let authorizedTarget: DeviceCapabilitiesSnapshot | undefined;
+      if (toolName === 'device_wake') {
+        const inputArgs = obj['arguments'];
+        if (inputArgs === null || typeof inputArgs !== 'object' || Array.isArray(inputArgs) ||
+          Object.keys(rawArgs).some((key: string) => key !== 'bringToForeground' || typeof rawArgs[key] !== 'boolean')) {
+          return [deviceCallErrorPart('invalid_request', '唤醒只接受可选的布尔参数 bringToForeground。')];
+        }
+        try {
+          const selfId = await port.selfDeviceId();
+          const fresh = await port.listDevices();
+          const matches = fresh.filter((d: DeviceCapabilitiesSnapshot) => d.deviceId === deviceId);
+          if (!selfId.trim() || deviceId === selfId || matches.length !== 1 || matches[0].platform !== 'android') {
+            return [deviceCallErrorPart('unknown_target_device', '请指定另一台已配对的 Android 设备。')];
+          }
+          if (deviceCloudRoute(matches[0]) === 'offline') {
+            return [deviceCallErrorPart('device_offline', '目标设备当前离线。')];
+          }
+          if (!canOffer(matches[0], toolName)) {
+            return [deviceCallErrorPart('device_denied', '对方没有开放远程唤醒。')];
+          }
+          latestDevices = fresh;
+          authorizedTarget = matches[0];
+        } catch (_e) {
+          return [deviceCallErrorPart('device_list_failed', '暂时无法核对目标设备的唤醒授权。')];
+        }
+      }
       const args: JsonObject = enhanceCrossDeviceScreenCallArgs(toolName, rawArgs);
       const orchestrationId: string | null = readStringArg(obj, 'orchestrationId');
       const taskTitle: string | null = readStringArg(obj, 'taskTitle');
@@ -595,7 +630,7 @@ export const createCrossDeviceTools = (
           await port.persistCardToConversation?.(activeOrchestrationCard, null);
         };
         const resp: CrossDeviceCallResponse = await port.callDevice(
-          deviceId, toolName, args, 25, activeOrchestrationCard?.cardId, onPending);
+          deviceId, toolName, args, 25, activeOrchestrationCard?.cardId, onPending, authorizedTarget);
         const doneStep: OrchestrationStep = {
           stepId,
           title: stepTitle,

@@ -16,6 +16,9 @@ import type { GenUiLiveRuntimeName, GenUiPoolAcquireResult, GenUiPoolSlotKind } 
 const HILOG_DOMAIN: number = 0x0001;
 const HILOG_TAG: string = 'GenUi.LivePool';
 
+// Enable after API 12 device verification of response-header CSP, bridge, and zero external requests.
+export const GENUI_LIVE_ARKWEB_RELEASED: boolean = false;
+
 export interface GenUiLivePoolSlotListener {
   onEvicted: () => void;
 }

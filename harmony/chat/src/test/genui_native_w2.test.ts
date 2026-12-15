@@ -35,6 +35,7 @@ import {
   bindDirectGenUiToolResult,
   executeRenderNativeUiToolCall,
   findMatchingGenUiReceipts,
+  canSubmitGenUiReceipt,
   projectHarmonySearchOutput,
 } from '../main/ets/chat/genui_turn.ts';
 import { groupMessageParts } from '../main/ets/chat/message_grouping.ts';
@@ -531,8 +532,59 @@ test('zero-DDL serialization, string/object dual-read, search indexing exclusion
   ], { id: 'msg-user-before' });
 
   const branch: UIMessage[] = [earlierReceiptMsg, msgWithTool, receiptUserMsg];
+  assert.equal(canSubmitGenUiReceipt([earlierReceiptMsg, msgWithTool], submission.receipt), true);
+  assert.equal(canSubmitGenUiReceipt([receiptUserMsg], submission.receipt), false);
+  assert.equal(canSubmitGenUiReceipt([msgWithTool], { ...submission.receipt, revision: 2 }), false);
+  assert.equal(canSubmitGenUiReceipt([msgWithTool], { ...submission.receipt, action: 'ask' }), false);
+  assert.equal(canSubmitGenUiReceipt(branch, { ...submission.receipt, eventId: 'retry' }), false);
   const matched = findMatchingGenUiReceipts(branch, 'msg-src', 'native_s1', 1);
   assert.equal(matched.length, 1);
   assert.equal(matched[0].values['room'], 500);
   assert.equal(matched[0].derived['total'], 1980);
+});
+
+test('the normal no-tool turn advertises and persists a native fence only for an eligible model and prompt', async () => {
+  const fence = [
+    '前文', '', '```genui', '{"v":2,"op":"open","mode":"native","fallback":"摘要"}',
+    '{"op":"patch","ops":[{"op":"add","path":"/nodes/root","value":{"type":"Text","text":"详情"}}]}',
+    '{"op":"seal"}', '```', '', '后文',
+  ].join('\n');
+  for (const [supportsTools, prompt, expected] of [
+    [false, '帮我做个可调预算的住宿对比方案', true],
+    [true, '帮我做个可调预算的住宿对比方案', false],
+    [false, '你好', false],
+  ] as const) {
+    let advertised = false;
+    const conversation = makeConversation('fence-conv', [toMessageNode(makeUserMessage(prompt))]);
+    const result = await runAgenticToolLoop(conversation, {
+      assistant: makeAssistant(), inputTransformers: [], outputTransformers: [],
+      store: createMemoryConversationStore(),
+      provider: { async streamText() {} },
+    }, {
+      tools: [],
+      makeProviderForStep: () => ({
+        async streamText(messages, onChunk) {
+          advertised = messages.some((m) => m.role === 'system' && m.parts.some((p) =>
+            p.type === 'text' && p.text.includes('`genui` JSONL')));
+          onChunk({
+            choices: [{
+              index: 0, finishReason: 'stop', message: null,
+              delta: makeUIMessage('assistant', [{ type: 'text', text: fence, metadata: null }]),
+            }], usage: null,
+          });
+        },
+      }),
+      genUiTurn: {
+        setting: makeGenerativeUiSetting(), platform: 'harmony', modelSupportsTools: supportsTools,
+        allowsNativeFence: !supportsTools,
+        owner: { conversationId: conversation.id, branchNodeId: 'n', triggeringUserMessageId: 'u' },
+      },
+    });
+    const assistant = result.messageNodes.at(-1)!.messages[0];
+    assert.equal(advertised, expected);
+    assert.equal(assistant.parts.some((p) => p.type === 'text' &&
+      readGenUiSurfaceRawFromMetadata(p.metadata) !== null), expected);
+    assert.equal(assistant.parts.some((p) => p.type === 'text' && p.text.includes('后文')), true);
+    assert.equal(assistant.parts.some((p) => p.type === 'text' && p.text.includes('"op":"patch"')), false);
+  }
 });

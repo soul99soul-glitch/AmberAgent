@@ -214,3 +214,45 @@ test('SettingMacGatewayPage wires 3-state dot/label, sorting, and ForEach key wi
   assert.match(pageSource, /if \(state === 'standby'\) return WARNING_FG;/);
   assert.match(pageSource, /dev\.pushReachable === true/);
 });
+
+test('peerDirect requires a marked complete pairing response, preserves cloud presence and rejects pin collisions', async () => {
+  let headers = { 'x-AmBer-Peer-DireCt': ['1'] };
+  const peerDirect = { v: 1, spkiSha256: Buffer.alloc(32, 5).toString('base64') };
+  const self = { deviceId: CLOUD_CONN.deviceId, platform: 'harmony', live: true, tools: [] };
+  const peer = { deviceId: 'phone', platform: 'android', live: false, pushReachable: true, peerDirect, tools: [] };
+  let members = [self, peer];
+  const { gatewayExports } = loadGatewayAndWave2(async req => {
+    assert.equal(new URL(req.url).search, '?peerDirect=1');
+    return createJsonResponse(200, members, headers);
+  });
+  const client = gatewayExports.MacGatewayClient.of(CLOUD_CONN);
+  const list = await client.getDeviceCapabilities();
+  assert.deepEqual(list[1].peerDirect, peerDirect);
+  assert.equal(list[1].online, false);
+  assert.equal(list[1].pushReachable, true);
+  for (const bad of [[peer], [self, peer, peer], [self, peer, { ...peer, deviceId: 'third' }],
+    [self, { ...peer, peerDirect: { v: 1, spkiSha256: 'short' } }]]) {
+    members = bad;
+    await assert.rejects(client.getDeviceCapabilities(), /配对设备/);
+  }
+  headers = {};
+  members = [peer];
+  const old = await client.getDeviceCapabilities();
+  assert.equal(old[0].peerDirect, undefined);
+  assert.equal(old[0].deviceId, 'phone');
+});
+
+test('device call has one POST owner even if the gateway has multiple addresses', async () => {
+  let posted = 0;
+  const { gatewayExports } = loadGatewayAndWave2(async req => {
+    assert.equal(req.method, 'POST');
+    posted++;
+    throw new Error('response lost after write');
+  });
+  const client = gatewayExports.MacGatewayClient.of({ ...CLOUD_CONN, addrs: ['192.168.1.1', '192.168.1.2'] });
+  const request = { tool: 'device_wake', arguments: {}, waitSeconds: 20, conversationId: 'source' };
+  await assert.rejects(client.createDeviceCall('phone', request, async () => false), /配对/);
+  assert.equal(posted, 0);
+  await assert.rejects(client.createDeviceCall('phone', request), { errorCode: 'invocation_unknown' });
+  assert.equal(posted, 1);
+});

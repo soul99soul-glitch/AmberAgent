@@ -17,7 +17,7 @@ import {
   AGENT_SOUL_STORAGE_KEY, defaultAgentSoulState, parseAgentSoulState,
   DEFAULT_PROMPT_RENDERER_VERSION,
   asChatStreamProvider, buildAgentSoulPrompt, buildMemoryContext, resolveGenerativeWidgetInstruction,
-  buildGenUiPlannerPrompt, makeGenerativeUiSetting,
+  makeGenerativeUiSetting,
   buildRecentChatsPrompt, conversationWithMessagesAsNodes, createDocumentTransformer,
   createMiniAppOutputTransformer, createMiniAppPromptTransformer,
   createPlaceholderTransformer, createTemplateTransformer, createReasoningLevelMetadataTransformer,
@@ -34,6 +34,7 @@ import {
 } from '@amber/chat-domain';
 import { loadEpisodeLedger } from './chat/ChatEpisodeStore.ets';
 import { getSpecialistBotStore } from './SpecialistBotRuntime.ets';
+import { GENUI_LIVE_ARKWEB_RELEASED } from './GenUiLivePool.ets';
 import type { ChatRuntime, ChatProviderRuntime, ChatProviderChoice, TaskPrompts } from '../di/ChatRuntimeContracts.ets';
 import type {
   DetachedConversationContext, PreparedConversationSeed,
@@ -168,7 +169,7 @@ export const prepareConversationSeed = async (
       enabled: display.enableGenerativeWidgets,
       enableSemanticGeneration: display.enableGenUiSemanticGeneration,
       enableToolDirectBinding: display.enableGenUiToolDirectBinding,
-      enableLiveWidgets: display.enableGenUiLiveWidgets,
+      enableLiveWidgets: GENUI_LIVE_ARKWEB_RELEASED && display.enableGenUiLiveWidgets,
       maxWidgetCodeChars: display.genUiMaxWidgetCodeChars,
       maxWidgetHeightDp: display.genUiMaxWidgetHeightVp,
     }),
@@ -528,23 +529,9 @@ export const buildConversationTurnDeps = (ctx: DetachedConversationContext, port
     memorySystemBlocks: (): Promise<string[]> => memorySystemBlocks(ctx, ports),
     extraSystemBlocks: async (): Promise<string[]> => {
       const blocks: string[] = await extraSystemBlocks(ctx, ports, episodes);
-      if (seed.generativeWidgetsEnabled && seed.genUiSetting !== undefined) {
+      if (seed.generativeWidgetsEnabled && seed.genUiSetting?.enableSemanticGeneration === true) {
         const legacyDeclared: string = resolveGenerativeWidgetInstruction('declared-content-v1');
-        const filtered: string[] = blocks.filter((b: string): boolean => b !== legacyDeclared);
-        const plannerPrompt: string = buildGenUiPlannerPrompt({
-          setting: seed.genUiSetting,
-          messages: currentMessages(ctx.activeConversation()),
-          hasImageGenTool: seed.imageGenConfigured,
-          hasNativeUiTool: seed.genUiSetting.enableSemanticGeneration,
-          allowGenUiFence: false,
-          hasCompetingPrimarySurface: false,
-          hasLiveWidgetTool: seed.genUiSetting.enableSemanticGeneration && seed.genUiSetting.enableLiveWidgets,
-          allowLiveFence: false,
-        });
-        if (plannerPrompt.trim().length > 0) {
-          filtered.unshift(plannerPrompt);
-        }
-        return filtered;
+        return blocks.filter((b: string): boolean => b !== legacyDeclared);
       }
       return blocks;
     },

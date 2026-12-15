@@ -1,6 +1,7 @@
 // Trusted local renderer; generated HTML remains in an iframe without script permission.
 import { webview } from '@kit.ArkWeb';
 import { util } from '@kit.ArkTS';
+import { getGenUiLivePool } from '../platform_impl/GenUiLivePool.ets';
 import { sanitizeWidgetHtml, widgetDocument } from '@amber/chat-domain';
 import type { ThreeSceneSpec } from '@amber/chat-domain';
 import { ACCENT, INK3, LABEL, SURFACE2 } from '../design/tokens.ets';
@@ -70,6 +71,8 @@ export struct VisualArtifactPreview {
   @State expanded: boolean = false;
   @State threeSnapshot: string = '';
   private controller: webview.WebviewController = new webview.WebviewController();
+  @State private webSlotGranted: boolean = false;
+  private readonly webSlotKey: string = util.generateRandomUUID(false);
   private motion: UIGenerationMotion = new UIGenerationMotion(this.controller);
   private renderedRevision: number = -1;
   private attached: boolean = false;
@@ -204,8 +207,9 @@ export struct VisualArtifactPreview {
   private syncInteraction(): void {
     if (!this.alive) return;
     this.syncPreview();
+    this.syncWebSlot();
     if (this.renderer === 'threejs' && !this.mountsThree()) {
-      this.detachHost(true);
+      if (this.attached) this.detachHost(true);
       this.interactiveReady = false;
       return;
     }
@@ -221,6 +225,7 @@ export struct VisualArtifactPreview {
       this.sourceChanged();
     }
     this.requestedHost = this.hostKind();
+    this.syncWebSlot();
   }
 
   aboutToDisappear(): void {
@@ -233,6 +238,36 @@ export struct VisualArtifactPreview {
     if (this.timer !== -1) clearTimeout(this.timer);
     this.timer = -1;
     this.detachHost(true);
+    getGenUiLivePool().release(this.webSlotKey);
+  }
+
+  private syncWebSlot(): void {
+    if (!this.alive) return;
+    const pool = getGenUiLivePool();
+    if (this.renderer === 'threejs' && !this.mountsThree()) {
+      if (this.webSlotGranted) {
+        this.detachHost(true);
+        this.webSlotGranted = false;
+        pool.release(this.webSlotKey);
+      }
+      return;
+    }
+    if (!this.visible || this.backgrounded) {
+      pool.setProtected(this.webSlotKey, false);
+      pool.setVisible(this.webSlotKey, false);
+    } else if (this.webSlotGranted) {
+      pool.setVisible(this.webSlotKey, true);
+      pool.setProtected(this.webSlotKey, this.isInteracting() || this.expanded);
+    } else {
+      this.webSlotGranted = pool.acquire(this.webSlotKey, 'web_preview', {
+        onEvicted: (): void => {
+          this.detachHost(true);
+          this.controller = new webview.WebviewController();
+          this.motion = new UIGenerationMotion(this.controller);
+          this.webSlotGranted = false;
+        },
+      }, this.isInteracting() || this.expanded);
+    }
   }
 
   private sourceChanged(): void {
@@ -346,6 +381,7 @@ export struct VisualArtifactPreview {
     if (!this.visible || this.backgrounded) this.motion.cancel();
     if (!this.visible || this.backgrounded) clearArtifactInteraction(this.interactionOwner);
     this.syncPreview();
+    this.syncWebSlot();
     if (!this.alive || !this.attached) return;
     this.controller.runJavaScript(`window.AmberVisual.setActive(${this.visible && !this.backgrounded})`)
       .catch((): void => {});
@@ -419,7 +455,7 @@ export struct VisualArtifactPreview {
   build(): void {
     Column() {
       Stack() {
-      if (this.renderer !== 'threejs' || this.mountsThree()) {
+      if (this.webSlotGranted && (this.renderer !== 'threejs' || this.mountsThree())) {
         Scroll() {
           Stack() {
             ForEach([this.interactionOwner], (hostOwner: string): void => {
@@ -507,6 +543,9 @@ export struct VisualArtifactPreview {
           .visibility(this.isInteracting() && this.interactiveReady ? Visibility.Hidden : Visibility.Visible)
           .onClick((): void => { this.activateInteraction(); })
           .accessibilityText('点按开始操控三维画布，上下滑动浏览聊天')
+      } else if (!this.webSlotGranted) {
+        Text('点按加载预览').fontSize(LABEL).fontColor(this.accent).width('100%').height(44)
+          .textAlign(TextAlign.Center).onClick((): void => { this.syncWebSlot(); })
       }
       }
       .width('100%')
@@ -521,7 +560,7 @@ export struct VisualArtifactPreview {
       if (this.renderedHeight > 280) {
         Text(this.expanded ? '收起预览' : '展开预览').fontSize(LABEL).fontColor(this.accent)
           .height(44).width('100%').textAlign(TextAlign.Center)
-          .onClick((): void => { this.expanded = !this.expanded; })
+          .onClick((): void => { this.expanded = !this.expanded; this.syncWebSlot(); })
           .accessibilityText(this.expanded ? '收起生成内容预览' : '展开生成内容预览')
       }
       if (this.renderError.length > 0) {

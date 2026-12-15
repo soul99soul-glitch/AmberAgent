@@ -3039,6 +3039,11 @@ export class ChatCloudDialogueSession {
       conversationId: convId ?? (prev !== undefined ? prev.conversationId : null),
       feedbackState: prev !== undefined ? prev.feedbackState : null,
       checkPrompt: checkPrompt ?? (prev !== undefined ? (prev.checkPrompt ?? null) : null),
+      sourceLabel: ev.proactive?.sourceLabel ?? prev?.sourceLabel ?? null,
+      category: ev.proactive?.category ?? prev?.category ?? null,
+      topicKey: ev.proactive?.topicKey ?? prev?.topicKey ?? null,
+      expiresAtMs: ev.proactive?.expiresAtMs ?? prev?.expiresAtMs ?? null,
+      seq: ev.seq > 0 ? ev.seq : (prev?.seq ?? null),
     };
     const nextList: CloudProactiveCardItem[] = this.proactiveCards.slice();
     if (idx >= 0) {
@@ -3067,6 +3072,11 @@ export class ChatCloudDialogueSession {
         conversationId: cur.conversationId,
         feedbackState: 'dismiss',
         checkPrompt: cur.checkPrompt ?? null,
+        sourceLabel: cur.sourceLabel ?? null,
+        category: cur.category ?? null,
+        topicKey: cur.topicKey ?? null,
+        expiresAtMs: cur.expiresAtMs ?? null,
+        seq: cur.seq ?? null,
       };
       const next: CloudProactiveCardItem[] = this.proactiveCards.slice();
       next[idx] = updated;

@@ -345,6 +345,7 @@ export const deviceSupportsHandoff = (apiSupport: CrossDeviceApiSupportState): b
 
 export const humanCapabilityLabel = (capability: string): string => {
   const clean: string = capability.trim();
+  if (clean === 'device_wake') return '唤醒设备';
   if (clean === 'device_status') return '设备状态';
   if (clean === 'device_clipboard_read' || clean === 'device_clipboard_write') return '跨端剪贴板';
   if (clean === 'device_media_search' || clean === 'device_media_latest' || clean === 'device_media_read') return 'Amber 图片';
