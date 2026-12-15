@@ -217,6 +217,7 @@ internal fun MessagePartsBlock(
     // reads isStreamingText anyway (the `when (block)` doesn't enter Text).
     val lastBlockIdx = groupedParts.lastIndex
     val replyDeliveryMode = settings.displaySetting.replyDeliveryMode
+    val renderedGenUiSurfaceKeys = HashSet<String>()
     groupedParts.fastForEachIndexed { blockIdx, block ->
         when (block) {
             is MessagePartBlock.ThinkingBlock -> {
@@ -456,6 +457,22 @@ internal fun MessagePartsBlock(
                                 CrossDeviceCardView(card)
                             }
                         }
+                        val toolSurfaceJson = app.amber.core.ai.generative.GenUiAndroidRuntime.toolSurfaceJson(step.tool)
+                        if (toolSurfaceJson != null) {
+                            val dedupKey = app.amber.core.ai.generative.GenUiSurfaceSnapshot.fromJsonString(toolSurfaceJson)?.surfaceId
+                                ?: "tool:${step.tool.toolCallId}"
+                            if (renderedGenUiSurfaceKeys.add(dedupKey)) {
+                                val fallback = step.tool.output.filterIsInstance<UIMessagePart.Text>()
+                                    .firstOrNull()?.text.orEmpty()
+                                key("genui-tool-$dedupKey") {
+                                    GenUiSurfaceHost(
+                                        rawSurfaceJson = toolSurfaceJson,
+                                        fallbackText = fallback,
+                                        onFallbackAction = onGenerativeWidgetAction,
+                                    )
+                                }
+                            }
+                        }
                     }
                     if (!hasVisibleWidgetContent) {
                         ReasoningWidgetRescue(
@@ -533,6 +550,19 @@ internal fun MessagePartsBlock(
                                         }
                                     }
                                     } // end DisableSelection
+                                } else if (app.amber.core.ai.generative.GenUiAndroidRuntime.textSurfaceJson(part) != null) {
+                                    val rawSurfaceJson = app.amber.core.ai.generative.GenUiAndroidRuntime.textSurfaceJson(part)!!
+                                    val dedupKey = app.amber.core.ai.generative.GenUiSurfaceSnapshot.fromJsonString(rawSurfaceJson)?.surfaceId
+                                        ?: "text:$blockIdx"
+                                    if (renderedGenUiSurfaceKeys.add(dedupKey)) {
+                                        key("genui-text-$dedupKey") {
+                                            GenUiSurfaceHost(
+                                                rawSurfaceJson = rawSurfaceJson,
+                                                fallbackText = part.text,
+                                                onFallbackAction = onGenerativeWidgetAction,
+                                            )
+                                        }
+                                    }
                                 } else {
                                     // True only when this Text block is the very last block
                                     // in the message AND generation is ongoing. See lastBlockIdx

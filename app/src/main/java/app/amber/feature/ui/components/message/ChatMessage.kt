@@ -99,22 +99,26 @@ internal fun List<UIMessagePart>.hasVisibleChatMessageContent(
             is MessagePartBlock.ProcessScreenshotsBlock -> true
             is MessagePartBlock.ContentBlock -> when (val part = block.part) {
                 is UIMessagePart.Text -> {
-                    val displayText = MessageRenderCache.displayMarkdownText(
-                        text = part.text,
-                        regexes = regexes,
-                        role = MessageRole.ASSISTANT,
-                    )
-                    if (loading && idx == lastIdx) {
-                        committedSegmentedReplyPrefix(
-                            text = displayText,
-                            isStreaming = true,
-                        ).isNotEmpty() ||
-                            app.amber.core.ai.generative.StreamingFrontendArtifact.classify(
-                                displayText,
-                                hint = null,
-                            ) != null
+                    if (app.amber.core.ai.generative.GenUiAndroidRuntime.textSurfaceJson(part) != null) {
+                        true
                     } else {
-                        displayText.isNotBlank()
+                        val displayText = MessageRenderCache.displayMarkdownText(
+                            text = part.text,
+                            regexes = regexes,
+                            role = MessageRole.ASSISTANT,
+                        )
+                        if (loading && idx == lastIdx) {
+                            committedSegmentedReplyPrefix(
+                                text = displayText,
+                                isStreaming = true,
+                            ).isNotEmpty() ||
+                                app.amber.core.ai.generative.StreamingFrontendArtifact.classify(
+                                    displayText,
+                                    hint = null,
+                                ) != null
+                        } else {
+                            displayText.isNotBlank()
+                        }
                     }
                 }
                 is UIMessagePart.Image -> part.url.isNotBlank()

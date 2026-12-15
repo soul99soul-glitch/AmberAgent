@@ -64,6 +64,17 @@ internal fun VirtualizedAssistantText(
     onGenerativeWidgetAction: (String) -> Unit,
 ) {
     val handleClickCitation = rememberClickCitationHandler(fullMessageParts)
+    val textSurfaceJson = remember(part.metadata) {
+        app.amber.core.ai.generative.GenUiAndroidRuntime.textSurfaceJson(part)
+    }
+    if (textSurfaceJson != null) {
+        GenUiSurfaceHost(
+            rawSurfaceJson = textSurfaceJson,
+            fallbackText = part.text,
+            onFallbackAction = onGenerativeWidgetAction,
+        )
+        return
+    }
     MessageSelectionContainer(enabled = false) {
         if (markdownChild != null) {
             val blockCount = markdownChild.blockCount.coerceAtLeast(1)

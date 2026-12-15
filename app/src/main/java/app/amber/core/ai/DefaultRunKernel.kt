@@ -177,7 +177,28 @@ class DefaultRunKernel(
         )
 
         var messages: List<UIMessage> = session.messages
+        val baselineMessageIds = messages.mapTo(HashSet()) { it.id }
         val firstTurnUserId = messages.lastOrNull { it.role == MessageRole.USER }?.id
+        val genUiArbiter = app.amber.core.ai.generative.GenUiTurnArbiter(
+            owner = app.amber.core.ai.generative.GenUiTurnOwnerKey(
+                conversationId = conversation?.id?.toString().orEmpty(),
+                branchNodeId = conversation?.id?.toString().orEmpty(),
+                triggeringUserMessageId = firstTurnUserId?.toString().orEmpty(),
+            ),
+        ).also { arbiter ->
+            app.amber.core.ai.generative.GenUiAndroidRuntime.seedArbiterFromTurn(
+                arbiter = arbiter,
+                messages = messages,
+                triggeringUserMessageId = firstTurnUserId,
+            )
+            if (app.amber.core.ai.generative.GenerativeUiPlanner.widgetRequirement(settings.generativeUi, messages).required) {
+                arbiter.reserve(
+                    kind = app.amber.core.ai.generative.GenUiSurfaceSourceKind.REQUIRED_DELIVERY,
+                    sourceId = "required_delivery",
+                    candidateSurfaceId = "required_delivery",
+                )
+            }
+        }
         fun currentPermissions() = permissionContext.copy(
             approvedScreenPackages = approvedScreenPackagesForTurn(runId, messages),
         )
@@ -583,6 +604,23 @@ class DefaultRunKernel(
 
                 val awaitingExecution = completedAssistant.getTools().filterNot { it.isExecuted }
                 if (awaitingExecution.isEmpty()) {
+                    if (toolsInternal.isEmpty() &&
+                        settings.generativeUi.enabled &&
+                        settings.generativeUi.enableSemanticGeneration
+                    ) {
+                        val finalizedGenUi = app.amber.core.ai.generative.GenUiAndroidRuntime.finalizeAssistantGenUiFences(
+                            messages = messages,
+                            baselineMessageIds = baselineMessageIds,
+                            succeeded = true,
+                            setting = settings.generativeUi,
+                            allowsNativeFence = true,
+                            allowLiveMode = false,
+                        )
+                        if (finalizedGenUi != messages) {
+                            messages = finalizedGenUi
+                            emit(GenerationChunk.Messages(messages))
+                        }
+                    }
                     // 下一步仍能调用工具（非 FINAL 预算阶段）时才续跑，否则续跑也无法运行检查。
                     if (completionCheck != null &&
                         !completionNudged &&
@@ -780,52 +818,135 @@ class DefaultRunKernel(
             } else {
                 toolsInternal.associateBy { it.name }
             }
-            val rawExecutedTools = protocolFailures + classification.skipped + toolDispatcher.executeBatch(
-                tools = classification.toExecute,
-                toolDefinitions = toolDefinitionsForBatch,
-                autoApproveTools = autoApproveTools,
-                autoApproveHighRiskTools = autoApproveHighRiskTools,
-                autoApprovedToolNames = autoApprovedToolNames,
-                invocationContext = invocationContext,
-                prefetchedTools = speculativeRunner?.reusableResults(toolsToProcess).orEmpty(),
-                retrySetting = settings.generationRetry,
-                ledgerContext = if (durablePath) {
-                    ToolLedgerContext(
-                        runId = runId!!,
-                        turnId = stepIndex,
-                        ledger = toolEffectLedger!!,
-                        messagePersistenceCursor = messages.lastOrNull()?.id?.toString(),
-                        events = session.toolLifecycleEvents,
-                        preparedEffects = preparedEffects,
+            val (renderToExecute, businessToExecute) = classification.toExecute.partition {
+                app.amber.core.ai.generative.GenUiNativeContract.isRenderToolName(it.toolName)
+            }
+            genUiArbiter.beginToolBatch(businessToExecute.size)
+            val businessExecutedRaw = if (businessToExecute.isEmpty()) {
+                emptyList()
+            } else {
+                toolDispatcher.executeBatch(
+                    tools = businessToExecute,
+                    toolDefinitions = toolDefinitionsForBatch,
+                    autoApproveTools = autoApproveTools,
+                    autoApproveHighRiskTools = autoApproveHighRiskTools,
+                    autoApprovedToolNames = autoApprovedToolNames,
+                    invocationContext = invocationContext,
+                    prefetchedTools = speculativeRunner?.reusableResults(toolsToProcess).orEmpty(),
+                    retrySetting = settings.generationRetry,
+                    ledgerContext = if (durablePath) {
+                        ToolLedgerContext(
+                            runId = runId!!,
+                            turnId = stepIndex,
+                            ledger = toolEffectLedger!!,
+                            messagePersistenceCursor = messages.lastOrNull()?.id?.toString(),
+                            events = session.toolLifecycleEvents,
+                            preparedEffects = preparedEffects,
+                        )
+                    } else {
+                        null
+                    },
+                    capabilityPermissions = capabilityState,
+                    approvalHistoryFor = { tool ->
+                        capabilityPermissionStore.takeIf { capabilityState != null || tool.requiresIndividualScreenApproval() }
+                    },
+                    permissionContext = currentPermissions(),
+                    executionPolicy = executionPolicy,
+                    shouldAbortRemaining = hasPendingSteer,
+                    onToolStarted = { toolName ->
+                        activityStore?.recordToolExecutionStarted(conversation?.id?.toString(), toolName)
+                        interjectionController?.onPhaseChanged(
+                            phase = RunExecutionPhase.EXECUTING_TOOLS,
+                            activeToolName = toolName,
+                            completedToolCount = completedToolsCount,
+                        )
+                    },
+                    onToolFinished = { toolName ->
+                        activityStore?.recordToolExecutionFinished(conversation?.id?.toString(), toolName)
+                        completedToolsCount++
+                        interjectionController?.onPhaseChanged(
+                            phase = RunExecutionPhase.EXECUTING_TOOLS,
+                            activeToolName = null,
+                            completedToolCount = completedToolsCount,
+                        )
+                    },
+                )
+            }
+            val currentAssistantId = messages.lastOrNull()?.id?.toString().orEmpty()
+            val currentUserPrompt = messages.lastOrNull { it.role == MessageRole.USER }?.toText().orEmpty()
+            val businessExecuted = businessExecutedRaw.map { settledTool ->
+                genUiArbiter.markBusinessToolSettled()
+                if (!toolOutputIsFailure(settledTool.output)) {
+                    app.amber.core.ai.generative.GenUiAndroidRuntime.attachDirectBoundSurfaceIfEligible(
+                        tool = settledTool,
+                        userPrompt = currentUserPrompt,
+                        sourceMessageId = currentAssistantId,
+                        setting = settings.generativeUi,
+                        arbiter = genUiArbiter,
                     )
                 } else {
-                    null
-                },
-                capabilityPermissions = capabilityState,
-                approvalHistoryFor = { tool ->
-                    capabilityPermissionStore.takeIf { capabilityState != null || tool.requiresIndividualScreenApproval() }
-                },
-                permissionContext = currentPermissions(),
-                executionPolicy = executionPolicy,
-                shouldAbortRemaining = hasPendingSteer,
-                onToolStarted = { toolName ->
-                    activityStore?.recordToolExecutionStarted(conversation?.id?.toString(), toolName)
-                    interjectionController?.onPhaseChanged(
-                        phase = RunExecutionPhase.EXECUTING_TOOLS,
-                        activeToolName = toolName,
-                        completedToolCount = completedToolsCount,
+                    settledTool
+                }
+            }
+            val renderExecuted = renderToExecute.map { renderTool ->
+                val result = when (renderTool.toolName) {
+                    app.amber.core.ai.generative.GenUiNativeContract.RENDER_NATIVE_UI_TOOL_NAME ->
+                        app.amber.core.ai.generative.GenUiAndroidRuntime.executeRenderNativeUiTool(
+                            arguments = renderTool.input,
+                            toolCallId = renderTool.toolCallId,
+                            sourceMessageId = currentAssistantId,
+                            setting = settings.generativeUi,
+                            arbiter = genUiArbiter,
+                        )
+                    app.amber.core.ai.generative.GenUiNativeContract.RENDER_LIVE_WIDGET_TOOL_NAME ->
+                        app.amber.core.ai.generative.GenUiAndroidRuntime.executeRenderLiveWidgetTool(
+                            arguments = renderTool.input,
+                            toolCallId = renderTool.toolCallId,
+                            sourceMessageId = currentAssistantId,
+                            setting = settings.generativeUi,
+                            arbiter = genUiArbiter,
+                            liveExecutionAllowed = false,
+                        )
+                    else -> app.amber.core.ai.generative.GenUiToolExecutionResult.Failure(
+                        "unknown_render_tool: Unsupported render tool ${renderTool.toolName}",
                     )
-                },
-                onToolFinished = { toolName ->
-                    activityStore?.recordToolExecutionFinished(conversation?.id?.toString(), toolName)
-                    completedToolsCount++
-                    interjectionController?.onPhaseChanged(
-                        phase = RunExecutionPhase.EXECUTING_TOOLS,
-                        activeToolName = null,
-                        completedToolCount = completedToolsCount,
-                    )
-                },
-            )
+                }
+                val settledParts = when (result) {
+                    is app.amber.core.ai.generative.GenUiToolExecutionResult.Success -> result.output
+                    is app.amber.core.ai.generative.GenUiToolExecutionResult.Failure -> result.toToolOutputParts()
+                }
+                if (durablePath) {
+                    val effect = (preparedEffects[renderTool.toolCallId]
+                        ?: toolEffectLedger!!.getByToolCallId(renderTool.toolCallId)?.takeIf { it.runId == runId })
+                        ?.takeIf { it.status == ToolEffectStatus.PREPARED }
+                    if (effect != null) {
+                        runCatching {
+                            when (result) {
+                                is app.amber.core.ai.generative.GenUiToolExecutionResult.Success -> {
+                                    toolEffectLedger!!.markStarted(effect.effectId, "auto")
+                                    toolEffectLedger.finish(
+                                        effectId = effect.effectId,
+                                        output = result.output,
+                                    )
+                                }
+                                is app.amber.core.ai.generative.GenUiToolExecutionResult.Failure -> {
+                                    toolEffectLedger!!.fail(
+                                        effectId = effect.effectId,
+                                        errorCategory = "genui_validation_failed",
+                                        output = settledParts,
+                                    )
+                                }
+                            }
+                        }.onFailure { err ->
+                            Log.w(TAG, "render tool ledger transition failed for ${effect.effectId}", err)
+                        }
+                    }
+                }
+                renderTool.copy(output = settledParts)
+            }
+            val settledByCallId = (businessExecuted + renderExecuted).associateBy(UIMessagePart.Tool::toolCallId)
+            val orderedExecuted = classification.toExecute.mapNotNull { settledByCallId[it.toolCallId] }
+            val rawExecutedTools = protocolFailures + classification.skipped + orderedExecuted
             val executedTools = scriptJudgment?.annotate(rawExecutedTools, runId) ?: rawExecutedTools
 
             if (executedTools.isNotEmpty()) {

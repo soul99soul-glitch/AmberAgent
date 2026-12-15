@@ -211,6 +211,22 @@ internal class ChatPageInputActions(
         }
     }
 
+    fun sendGenUiEvent(summaryText: String, eventJson: String): Boolean {
+        val text = summaryText.trim()
+        if (text.isEmpty() || eventJson.isBlank()) return false
+        val metadata = kotlinx.serialization.json.buildJsonObject {
+            put(
+                app.amber.core.ai.generative.GenUiNativeContract.EVENT_METADATA_KEY,
+                kotlinx.serialization.json.JsonPrimitive(eventJson),
+            )
+        }
+        val parts = listOf(UIMessagePart.Text(text = text, metadata = metadata))
+        if (!checkConfiguration(null)) return false
+        return submission.sendWidgetAction(parts) { actionParts ->
+            sendMessage(actionParts, true, PendingUserMessageMode.FOLLOWUP, Uuid.random(), null) != null
+        }
+    }
+
     private fun checkConfiguration(editingMessage: Uuid?): Boolean {
         val canRouteWithoutChatModel = editingMessage == null && canSendWithoutChatModel()
         val issue = configurationIssue

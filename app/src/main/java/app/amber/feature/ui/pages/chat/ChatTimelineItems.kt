@@ -353,11 +353,26 @@ internal fun LazyListScope.chatTimelineItems(
                                 null
                             }
                         }
+                        val genUiBranchReceipts = remember(index, conversation.messageNodes) {
+                            if (node.currentMessage.role != MessageRole.ASSISTANT || index + 1 >= conversation.messageNodes.size) {
+                                emptyList()
+                            } else {
+                                buildList {
+                                    for (laterIdx in (index + 1) until conversation.messageNodes.size) {
+                                        val laterMsg = conversation.messageNodes[laterIdx].currentMessage
+                                        if (laterMsg.role == MessageRole.USER) {
+                                            addAll(app.amber.core.ai.generative.GenUiAndroidRuntime.eventReceipts(laterMsg))
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         CompositionLocalProvider(
                             LocalStreamingTextVisualActivity provides visualActivity,
                             LocalStreamingPresentationHandover provides
                                 (streamingHandover ?: ImmediateStreamingPresentationHandover),
                             app.amber.feature.ui.components.message.LocalStreamingFrontendHint provides streamingFrontendHint,
+                            app.amber.feature.ui.components.message.LocalGenUiBranchReceipts provides genUiBranchReceipts,
                         ) {
                         AmberTraceSection("Amber item message-${node.currentMessage.role.name.lowercase()}") {
                         ChatPerfNodeProbes(node.id.toString()) {

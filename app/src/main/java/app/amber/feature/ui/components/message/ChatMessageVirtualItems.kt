@@ -298,6 +298,10 @@ internal fun buildChatMessageVirtualItems(
                     val part = block.part
                     val keyBase = nextContentKey(part)
                     if (part is UIMessagePart.Text) {
+                        if (app.amber.core.ai.generative.GenUiAndroidRuntime.textSurfaceJson(part) != null) {
+                            add(ChatMessageVirtualItem.Content(block, keyBase))
+                            return@fastForEachIndexed
+                        }
                         val content = MessageRenderCache.visualRegexText(
                             text = part.text,
                             regexes = assistant.orEmpty(),

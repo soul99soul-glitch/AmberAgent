@@ -88,6 +88,8 @@ object ToolProfileFilter {
         "todo_complete",
         "todo_list",
         "leave_note",
+        "render_native_ui",
+        "render_live_widget",
     )
 
     private val WEB_READ_TOOLS = setOf(

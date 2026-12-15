@@ -481,6 +481,9 @@ internal fun ChatPageTimelineHost(
                 val onGenerativeWidgetActionStable: (String) -> Unit = remember(inputActions) {
                     { instruction -> inputActions.sendWidgetAction(instruction) }
                 }
+                val onGenUiEventSubmitStable: (String, String) -> Boolean = remember(inputActions) {
+                    { summaryText, eventJson -> inputActions.sendGenUiEvent(summaryText, eventJson) }
+                }
                 val onMiniAppModifyStable: (String) -> Boolean = remember(inputActions) {
                     inputActions::sendSuggestion
                 }
@@ -490,7 +493,10 @@ internal fun ChatPageTimelineHost(
                 val onEnsureTimelineLoadedStable: suspend () -> Conversation = remember(vm) {
                     { vm.ensureTimelineLoaded() }
                 }
-                CompositionLocalProvider(LocalOpenVoiceCallDetail provides onOpenVoiceCallDetailStable) {
+                CompositionLocalProvider(
+                    LocalOpenVoiceCallDetail provides onOpenVoiceCallDetailStable,
+                    app.amber.feature.ui.components.message.LocalGenUiEventSubmitter provides onGenUiEventSubmitStable,
+                ) {
                 ChatList(
                     innerPadding = innerPadding,
                     imeController = imeController,

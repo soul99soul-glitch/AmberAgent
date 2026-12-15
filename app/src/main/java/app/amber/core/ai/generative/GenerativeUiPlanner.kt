@@ -72,6 +72,11 @@ object GenerativeUiPlanner {
         messages: List<UIMessage>,
         hasImageGenTool: Boolean = false,
         settingsPath: String = "Settings → Models → Image Generation Model",
+        hasNativeUiTool: Boolean = false,
+        allowGenUiFence: Boolean = false,
+        hasCompetingPrimarySurface: Boolean = false,
+        hasLiveWidgetTool: Boolean = false,
+        allowLiveFence: Boolean = false,
     ): String {
         if (!setting.enabled) return ""
         val latestUserText = latestUserText(messages)
@@ -165,12 +170,74 @@ object GenerativeUiPlanner {
                 }
 
                 VisualRoute.PROSE -> {
-                    appendLine("Answer in normal Markdown. Do NOT create a widget unless the user explicitly asks for a visual.")
+                    val allowAutonomousNative = (hasNativeUiTool || allowGenUiFence) &&
+                        shouldOfferAutonomousNativeUi(
+                            setting = setting,
+                            messages = messages,
+                            hasCompetingPrimarySurface = hasCompetingPrimarySurface,
+                        )
+                    val allowAutonomousLive = (hasLiveWidgetTool || allowLiveFence) &&
+                        shouldOfferAutonomousLiveWidget(
+                            setting = setting,
+                            messages = messages,
+                            hasCompetingPrimarySurface = hasCompetingPrimarySurface,
+                        )
+                    if (allowAutonomousNative || allowAutonomousLive) {
+                        appendLine(
+                            GenUiCatalog.buildPromptGuidance(
+                                hasNativeTool = hasNativeUiTool && allowAutonomousNative,
+                                allowFenceFallback = allowGenUiFence && allowAutonomousNative,
+                                hasLiveTool = hasLiveWidgetTool && allowAutonomousLive,
+                                allowLiveFence = allowLiveFence && allowAutonomousLive,
+                            ),
+                        )
+                    } else {
+                        appendLine("Answer in normal Markdown. Do NOT create a widget unless the user explicitly asks for a visual.")
+                    }
                 }
             }
             appendLine("Never put show-widget or task-ui JSON, SVG, HTML, renderer/spec, or widget code in hidden reasoning/thinking content.")
             appendLine("Avoid decorative widgets, oversized hero layouts, repeated prose inside the graphic, and visuals that duplicate the surrounding answer.")
         }
+    }
+
+    fun shouldOfferAutonomousNativeUi(
+        setting: GenerativeUiSetting,
+        messages: List<UIMessage>,
+        hasCompetingPrimarySurface: Boolean = false,
+    ): Boolean {
+        if (!setting.enabled || !setting.enableSemanticGeneration || hasCompetingPrimarySurface) return false
+        val text = latestUserText(messages)
+        if (text.isBlank()) return false
+        val route = classifyRoute(text)
+        if (route != VisualRoute.PROSE) return false
+        val lower = text.lowercase().trim()
+        if (PLAIN_TEXT_ONLY_REGEX.containsMatchIn(lower)) return false
+        if (isCasualOrSimpleFact(lower)) return false
+        return true
+    }
+
+    fun shouldOfferAutonomousLiveWidget(
+        setting: GenerativeUiSetting,
+        messages: List<UIMessage>,
+        hasCompetingPrimarySurface: Boolean = false,
+    ): Boolean {
+        if (!setting.enableLiveWidgets) return false
+        return shouldOfferAutonomousNativeUi(
+            setting = setting,
+            messages = messages,
+            hasCompetingPrimarySurface = hasCompetingPrimarySurface,
+        )
+    }
+
+    internal fun isCasualOrSimpleFact(lowerTrimmed: String): Boolean {
+        val cleaned = lowerTrimmed.trimEnd('。', '.', '!', '！', '?', '？', '~', '～', ' ', '\n')
+        if (cleaned.isEmpty()) return true
+        if (cleaned in CASUAL_GREETINGS) return true
+        val hasDecisionCue = DECISION_OR_INTERACTIVE_CUES.any { it in cleaned }
+        if (hasDecisionCue) return false
+        if (SIMPLE_FACT_REGEX.containsMatchIn(cleaned) && cleaned.length <= 36) return true
+        return cleaned.length <= 8
     }
 
     /**
@@ -493,6 +560,28 @@ object GenerativeUiPlanner {
     )
     private val GENERIC_VISUAL_REGEX = Regex(
         """\b(draw|sketch|chart|graph|visualize|visualise|plot)\b""",
+        RegexOption.IGNORE_CASE,
+    )
+
+    private val PLAIN_TEXT_ONLY_REGEX = Regex(
+        """(?:只用文字|纯文本|只要文字|不用卡片|不要卡片|别用卡片|不要界面|不用界面|别给界面|不要交互|纯文字)|\b(?:plain\s+text|text\s+only|no\s+ui|no\s+cards?|no\s+widgets?)\b""",
+        RegexOption.IGNORE_CASE,
+    )
+
+    private val CASUAL_GREETINGS = setOf(
+        "你好", "您好", "嗨", "哈喽", "早", "早安", "早上好", "中午好", "下午好", "晚上好", "晚安",
+        "谢谢", "感谢", "多谢", "好的", "好", "嗯", "嗯嗯", "行", "收到", "明白", "知道了", "没问题",
+        "hello", "hi", "hey", "thanks", "thank you", "ok", "okay", "got it", "good morning", "good night",
+    )
+
+    private val DECISION_OR_INTERACTIVE_CUES = listOf(
+        "预算", "方案", "对比", "比较", "取舍", "规划", "行程", "安排", "选", "挑", "推荐", "配置",
+        "表单", "填", "计算", "算一下", "清单", "日程", "待办", "天气", "权衡", "计划",
+        "budget", "plan", "compare", "choose", "option", "itinerary", "schedule", "checklist", "estimate", "configure",
+    )
+
+    private val SIMPLE_FACT_REGEX = Regex(
+        """^(?:什么是|谁是|哪年|几号|几点|多少|首都|定义|解释一下|翻译|what\s+is|who\s+is|when\s+was|where\s+is|define\s+|translate\s+)""",
         RegexOption.IGNORE_CASE,
     )
 }

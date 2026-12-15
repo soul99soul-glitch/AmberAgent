@@ -208,15 +208,17 @@ class GenerationPromptsTest {
     }
 
     @Test
-    fun generativeUiPromptIncludesTaskUiProtocolAndRoutingBoundaries() {
-        val prompt = buildGenerativeUiPrompt(GenerativeUiSetting())
+    fun generativeUiPromptIncludesTaskUiProtocolWhenV2DisabledAndOmitsDualInjectionWhenV2Enabled() {
+        val v2EnabledPrompt = buildGenerativeUiPrompt(GenerativeUiSetting(enableSemanticGeneration = true))
+        assertFalse(v2EnabledPrompt.contains("```task-ui"))
 
-        assertTrue(prompt.contains("```task-ui"))
-        assertTrue(prompt.contains("\"kind\":\"decision|form|explore|study\""))
-        assertTrue(prompt.contains("flashcard_deck"))
-        assertTrue(prompt.contains("quiz_item"))
-        assertTrue(prompt.contains("score_summary"))
-        assertTrue(prompt.contains("value_field_id"))
-        assertTrue(prompt.contains("Do NOT use `full_html` PPT covers or MiniApp for flashcards or quizzes."))
+        val legacyPrompt = buildGenerativeUiPrompt(GenerativeUiSetting(enableSemanticGeneration = false))
+        assertTrue(legacyPrompt.contains("```task-ui"))
+        assertTrue(legacyPrompt.contains("\"kind\":\"decision|form|explore|study\""))
+        assertTrue(legacyPrompt.contains("flashcard_deck"))
+        assertTrue(legacyPrompt.contains("quiz_item"))
+        assertTrue(legacyPrompt.contains("score_summary"))
+        assertTrue(legacyPrompt.contains("value_field_id"))
+        assertTrue(legacyPrompt.contains("Do NOT use `full_html` PPT covers or MiniApp for flashcards or quizzes."))
     }
 }

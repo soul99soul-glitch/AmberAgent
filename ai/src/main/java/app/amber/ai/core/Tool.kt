@@ -40,6 +40,8 @@ sealed class InputSchema {
     data class Obj(
         val properties: JsonObject,
         val required: List<String>? = null,
+        val description: String? = null,
+        val additionalProperties: Boolean? = null,
         /**
          * P2-02 MCP namespace (parity plan §P2-02): original MCP server name
          * preserved inside the schema so routing stays stable even after the

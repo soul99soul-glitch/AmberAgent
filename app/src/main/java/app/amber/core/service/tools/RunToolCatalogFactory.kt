@@ -461,9 +461,22 @@ class RunToolCatalogFactory(
         val profiledMcpManagementTools = ToolProfileFilter
             .filter(mcpManagementTools, AMBER_AGENT_TOOL_PROFILE)
             .tools
+        val genUiForegroundTools = if (
+            conversationId != null &&
+            settings.agentRuntime.generativeUi.enabled &&
+            settings.agentRuntime.generativeUi.enableSemanticGeneration
+        ) {
+            listOf(app.amber.core.ai.generative.GenUiCatalog.renderNativeUiToolDeclaration())
+        } else {
+            emptyList()
+        }
+        val profiledGenUiTools = ToolProfileFilter
+            .filter(genUiForegroundTools, AMBER_AGENT_TOOL_PROFILE)
+            .tools
         val foregroundOnlyTools = profiledProviderConfigTools +
             profiledThemePackTools +
-            profiledMcpManagementTools
+            profiledMcpManagementTools +
+            profiledGenUiTools
         val foregroundRegistry = if (foregroundOnlyTools.isEmpty()) {
             effectiveRegistry
         } else {
@@ -480,7 +493,8 @@ class RunToolCatalogFactory(
                         recipeToolsProvider() +
                         profiledProviderConfigTools +
                         profiledThemePackTools +
-                        profiledMcpManagementTools
+                        profiledMcpManagementTools +
+                        profiledGenUiTools
                 )
             },
             semanticSearch = jevToolSemanticSearch?.forRun(runId),

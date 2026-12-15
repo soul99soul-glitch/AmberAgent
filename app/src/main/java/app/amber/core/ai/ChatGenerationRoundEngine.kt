@@ -432,12 +432,39 @@ class ChatGenerationRoundEngine(
             if (loopBudgetPrompt.isNotBlank()) add(loopBudgetPrompt)
             buildGenerativeUiPrompt(settings.generativeUi, model).takeIf { it.isNotBlank() }?.let(::add)
             val hasImageGenTool = tools.any { it.name == "generate_image" }
+            val hasNativeUiTool = tools.any {
+                it.name == app.amber.core.ai.generative.GenUiNativeContract.RENDER_NATIVE_UI_TOOL_NAME
+            }
+            val hasLiveWidgetTool = tools.any {
+                it.name == app.amber.core.ai.generative.GenUiNativeContract.RENDER_LIVE_WIDGET_TOOL_NAME
+            }
+            val lastUserText = messages.lastOrNull { it.role == MessageRole.USER }?.toText().orEmpty()
+            val hasMiniAppCompetition = settings.transformers.miniAppEnabled &&
+                app.amber.core.ai.transformers.MiniAppPromptTransformer.isExplicitMiniAppRequest(lastUserText)
+            val hasActiveSurfaceInTurn = run {
+                val userIdx = messages.indexOfLast { it.role == MessageRole.USER }
+                if (userIdx < 0) false else messages.drop(userIdx + 1).any { msg ->
+                    msg.role == MessageRole.ASSISTANT && msg.parts.any { part ->
+                        when (part) {
+                            is UIMessagePart.Text -> app.amber.core.ai.generative.GenUiAndroidRuntime.textSurfaceJson(part) != null
+                            is UIMessagePart.Tool -> app.amber.core.ai.generative.GenUiAndroidRuntime.toolSurfaceJson(part) != null
+                            else -> false
+                        }
+                    }
+                }
+            }
+            val allowGenUiFence = tools.isEmpty() && settings.generativeUi.enabled && settings.generativeUi.enableSemanticGeneration
             GenerativeUiPlanner.buildPrompt(
                 setting = settings.generativeUi,
                 messages = messages,
                 hasImageGenTool = hasImageGenTool,
                 settingsPath = context.getString(R.string.setting_page_model_and_services) +
                     " → " + context.getString(R.string.setting_model_page_image_gen_model),
+                hasNativeUiTool = hasNativeUiTool,
+                allowGenUiFence = allowGenUiFence,
+                hasCompetingPrimarySurface = hasMiniAppCompetition || hasActiveSurfaceInTurn,
+                hasLiveWidgetTool = hasLiveWidgetTool,
+                allowLiveFence = false,
             ).takeIf { it.isNotBlank() }?.let(::add)
             if (!settings.isolateAgentPersona && settings.enableRecentChatsReference) {
                 add(buildRecentChatsPrompt(conversationRepo, context.appLocale()))
