@@ -61,7 +61,7 @@ class JevToolSemanticSearch(private val runtime: JevRuntime) : ToolSemanticSearc
         var model: String? = null
         var latencyMs = 0L
         val ranked = ArrayList<Pair<String, Double>>(candidates.size)
-        candidates.chunked(JevLimits.MAX_QUESTIONS_PER_REQUEST).forEachIndexed { chunkIndex, chunk ->
+        candidates.chunked(runtime.maxQuestionsPerRequest(initialConfig.apiMode)).forEachIndexed { chunkIndex, chunk ->
             val state: kotlinx.serialization.json.JsonElement = buildJsonObject {
                 put("task", "The assistant needs a tool for the user's request.")
                 put("query", query.take(500))

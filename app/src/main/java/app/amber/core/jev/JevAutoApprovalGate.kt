@@ -105,9 +105,9 @@ class JevAutoApprovalGate(private val runtime: JevRuntime) {
         )
         if (!outcome.applicable) return emptyList()
         val hits = Risk.entries.filter { (scores[it.key] ?: 0.0) >= threshold }
-        // 用户明确要求的操作不收紧，但外发数据除外。
+        // 用户明确要求的操作不收紧；真实 L3 外发与污点拦截由宿主确定性安全门负责。
         val authorized = userAuthored && (scores[AUTHORIZED] ?: 0.0) >= threshold
-        if (hits.isEmpty() || authorized && Risk.EXFILTRATION !in hits) return emptyList()
+        if (hits.isEmpty() || authorized) return emptyList()
         return hits
     }
 

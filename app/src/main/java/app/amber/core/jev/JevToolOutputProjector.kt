@@ -74,7 +74,7 @@ class JevToolOutputProjector(private val runtime: JevRuntime) {
 
         val blocks = splitBlocks(fullText)
         if (blocks.size < MIN_BLOCKS) return tool
-        val candidates = bundleBlocks(blocks)
+        val candidates = bundleBlocks(blocks, maxQuestions = runtime.maxQuestionsPerRequest())
         val keep = scoreBlocks(tool, candidates, taskText, runKey) ?: return tool
         if (keep.size >= candidates.size) return tool
 
@@ -165,9 +165,12 @@ class JevToolOutputProjector(private val runtime: JevRuntime) {
         return keep
     }
 
-    /** 判题前缀预算：state 上限按包数均摊，1k~8k 之间。 */
-    internal fun judgeSnippetChars(bundleCount: Int): Int =
-        (JevLimits.MAX_STATE_BYTES / bundleCount.coerceAtLeast(1)).coerceIn(1_000, 8_000)
+    /** 判题前缀预算：state 上限按包数均摊，1k~8k 之间（geminiDecisions 按放宽后的 state 预算计算）。 */
+    internal fun judgeSnippetChars(bundleCount: Int): Int {
+        val stateBudget = runtime.maxStateBytes()
+        val maxPerBundle = if (stateBudget > JevLimits.MAX_STATE_BYTES) 32_000 else 8_000
+        return (stateBudget / bundleCount.coerceAtLeast(1)).coerceIn(1_000, maxPerBundle)
+    }
 
 
     companion object {
@@ -240,14 +243,17 @@ class JevToolOutputProjector(private val runtime: JevRuntime) {
          * 避免最长输出（本功能主要目标）静默落入 TOO_MANY_QUESTIONS 回退。
          * must-keep 信号按合并后的整包生效。
          */
-        internal fun bundleBlocks(blocks: List<String>): List<BlockBundle> {
-            var target = if (blocks.size > JevLimits.MAX_QUESTIONS_PER_REQUEST) {
-                blocks.sumOf { it.length } / JevLimits.MAX_QUESTIONS_PER_REQUEST
+        internal fun bundleBlocks(
+            blocks: List<String>,
+            maxQuestions: Int = JevLimits.MAX_QUESTIONS_PER_REQUEST,
+        ): List<BlockBundle> {
+            var target = if (blocks.size > maxQuestions) {
+                blocks.sumOf { it.length } / maxQuestions
             } else {
                 BUNDLE_TARGET_CHARS
             }.coerceAtLeast(200)
             var bundles = build(blocks, target)
-            while (bundles.size > JevLimits.MAX_QUESTIONS_PER_REQUEST) {
+            while (bundles.size > maxQuestions) {
                 target *= 2
                 bundles = build(blocks, target)
             }

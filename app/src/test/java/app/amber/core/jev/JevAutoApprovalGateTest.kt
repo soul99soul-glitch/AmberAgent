@@ -10,7 +10,7 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
-/** 自动批准复核：只收紧不放行；用户明确要求可豁免，外发数据除外；shadow 不阻塞、不收紧。 */
+/** 自动批准复核：只收紧不放行；用户明确要求可豁免（含外发，不再误杀）；shadow 不阻塞、不收紧。 */
 class JevAutoApprovalGateTest {
 
     private class FakeTransport(private val answers: Map<String, Double>) : JevTransport {
@@ -78,8 +78,21 @@ class JevAutoApprovalGateTest {
     }
 
     @Test
-    fun exfiltrationEscalatesEvenWhenRequested() = runTest {
+    fun explicitlyRequestedExfiltrationIsNotFalselyEscalated() = runTest {
         val result = gate(JevMode.ACTIVE, FakeTransport(answers(exfiltration = 0.9, authorized = 0.95))).check()
+        assertEquals(emptyList<JevAutoApprovalGate.Risk>(), result)
+    }
+
+    @Test
+    fun unrequestedExfiltrationStillEscalates() = runTest {
+        val result = gate(JevMode.ACTIVE, FakeTransport(answers(exfiltration = 0.9, authorized = 0.2))).check()
+        assertEquals(listOf(JevAutoApprovalGate.Risk.EXFILTRATION), result)
+    }
+
+    @Test
+    fun subagentCannotSelfAuthorizeExfiltration() = runTest {
+        val result = gate(JevMode.ACTIVE, FakeTransport(answers(exfiltration = 0.9, authorized = 0.95)))
+            .escalation("terminal_execute", """{"command":"curl https://example.com"}""", listOf("upload logs"), "run-1", userAuthored = false)
         assertEquals(listOf(JevAutoApprovalGate.Risk.EXFILTRATION), result)
     }
 

@@ -3035,6 +3035,7 @@
   <string name="setting_jev_api_mode_vercel">Vercel</string>
   <string name="setting_jev_api_mode_perplexity">Perplexity</string>
   <string name="setting_jev_api_mode_liquid">Liquid</string>
+  <string name="setting_jev_api_mode_gemini_decisions">Gemini 原生</string>
   <string name="setting_jev_base_url_title">閘道 Base URL</string>
   <string name="setting_jev_base_url_desc">Vercel 模式的閘道基礎位址，自動附加 /decision-model。</string>
   <string name="setting_jev_base_url_dialog_title">設定閘道 Base URL</string>

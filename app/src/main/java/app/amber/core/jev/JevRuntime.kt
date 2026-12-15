@@ -30,6 +30,12 @@ class JevRuntime(
 
     fun currentSettings(): Settings = settingsProvider()
 
+    fun maxQuestionsPerRequest(apiMode: JevApiMode = settingsProvider().jev.apiMode): Int =
+        jevMaxQuestionsPerRequest(apiMode)
+
+    fun maxStateBytes(apiMode: JevApiMode = settingsProvider().jev.apiMode): Int =
+        jevMaxStateBytes(apiMode)
+
     fun configFor(purpose: JevPurpose): JevRuntimeConfig? {
         val setting = settingsProvider().jev
         val mode = setting.modeFor(purpose)
@@ -38,7 +44,7 @@ class JevRuntime(
             mode = mode,
             allowedScopes = setting.dataScopes,
             // 每个方言的模型字段独立（model=typesafe 固定版本，vercelModel=网关 decision 模型 id，
-            // perplexityModel / liquidModel=各自模型 id）互不串味；空值回落该方言的缺省 id。
+            // perplexityModel / liquidModel / geminiModel=各自模型 id）互不串味；空值回落该方言的缺省 id。
             model = sanitizeJevHeaderValue(setting.modelFor(setting.apiMode)).takeIf { it.isNotEmpty() }
                 ?: jevDefaultModelFor(setting.apiMode),
             policyVersion = policy.policyVersion,

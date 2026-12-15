@@ -45,10 +45,10 @@ val jevModule = module {
         JevClient(
             OkHttpJevTransport(
                 chatClient.newBuilder()
-                    .connectTimeout(2, TimeUnit.SECONDS)
-                    .readTimeout(3, TimeUnit.SECONDS)
-                    .writeTimeout(3, TimeUnit.SECONDS)
-                    .callTimeout(5, TimeUnit.SECONDS)
+                    .connectTimeout(5, TimeUnit.SECONDS)
+                    .readTimeout(12, TimeUnit.SECONDS)
+                    .writeTimeout(10, TimeUnit.SECONDS)
+                    .callTimeout(15, TimeUnit.SECONDS)
                     .build(),
             ),
         )

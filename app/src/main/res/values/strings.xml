@@ -3127,6 +3127,7 @@ My task:</string>
   <string name="setting_jev_api_mode_vercel">Vercel</string>
   <string name="setting_jev_api_mode_perplexity">Perplexity</string>
   <string name="setting_jev_api_mode_liquid">Liquid</string>
+  <string name="setting_jev_api_mode_gemini_decisions">Gemini Decisions</string>
   <string name="setting_jev_base_url_title">Gateway base URL</string>
   <string name="setting_jev_base_url_desc">Gateway base URL for Vercel mode; /decision-model is appended.</string>
   <string name="setting_jev_base_url_dialog_title">Set gateway base URL</string>

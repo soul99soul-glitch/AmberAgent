@@ -27,10 +27,12 @@ enum class JevMode { OFF, SHADOW, ACTIVE }
  *   body 为 `{stateParts, questions}`（状态按有序文本块发送，模型走 `ai-model-id`
  *   header，题型 noul 在线上记作 boolean，spec 版本走 `ai-decision-model-specification-version`）；
  * - PERPLEXITY / LIQUID = 第三方 decision 模型，与原生 systemone 同构
- *   （body `{model, state, questions}`、答案内嵌 confidence），只有 endpoint 与模型 id 不同。
+ *   （body `{model, state, questions}`、答案内嵌 confidence），只有 endpoint 与模型 id 不同；
+ * - GEMINI_DECISIONS = Google 原生 Gemini Decisions API（`POST /v1beta/decisions`，
+ *   `x-goog-api-key` 鉴权，无图时 `input` 为纯字符串，带图时切分为多模态 content 数组）。
  */
 @Serializable
-enum class JevApiMode { TYPESAFE, VERCEL, PERPLEXITY, LIQUID }
+enum class JevApiMode { TYPESAFE, VERCEL, PERPLEXITY, LIQUID, GEMINI_DECISIONS }
 
 /** [requiredScopes]：该用途每次请求都需要的外发授权；运行时与设置页的可用性判断共用这一处定义。 */
 @Serializable
@@ -88,6 +90,8 @@ data class JevSetting(
     val perplexityModel: String? = null,
     /** LIQUID 模式的模型 id；null 用 [JevLimits.LIQUID_DEFAULT_MODEL]。 */
     val liquidModel: String? = null,
+    /** GEMINI_DECISIONS 模式的模型 id；null 用 [JevLimits.GEMINI_DECISIONS_DEFAULT_MODEL]。 */
+    val geminiModel: String? = null,
 ) {
     fun modeFor(purpose: JevPurpose): JevMode = if (!enabled) JevMode.OFF else purposes[purpose] ?: JevMode.OFF
 
@@ -97,6 +101,7 @@ data class JevSetting(
         JevApiMode.VERCEL -> vercelModel
         JevApiMode.PERPLEXITY -> perplexityModel
         JevApiMode.LIQUID -> liquidModel
+        JevApiMode.GEMINI_DECISIONS -> geminiModel
     }
 
     fun withModel(apiMode: JevApiMode, value: String?): JevSetting = when (apiMode) {
@@ -104,6 +109,7 @@ data class JevSetting(
         JevApiMode.VERCEL -> copy(vercelModel = value)
         JevApiMode.PERPLEXITY -> copy(perplexityModel = value)
         JevApiMode.LIQUID -> copy(liquidModel = value)
+        JevApiMode.GEMINI_DECISIONS -> copy(geminiModel = value)
     }
 }
 
@@ -286,6 +292,9 @@ object JevLimits {
     /** Liquid AI decision models 端点；模型 d1 / d1-ultra。 */
     const val LIQUID_ENDPOINT = "https://api.liquid.ai/decisions/v1/systemone"
     const val LIQUID_DEFAULT_MODEL = "d1"
+    /** Google 原生 Gemini Decisions API 端点与缺省模型。 */
+    const val GEMINI_DECISIONS_ENDPOINT = "https://generativelanguage.googleapis.com/v1beta/decisions"
+    const val GEMINI_DECISIONS_DEFAULT_MODEL = "gemini-decision-1"
     /** 连接测试与实验用；active 用途应使用经验收固定的 [JevSetting.model]。 */
     const val CONNECTION_TEST_MODEL = "jev-1.14.0"
     /** 推荐固定版本：图片/Box 与新协议均已验收的 1.14。 */
@@ -299,6 +308,9 @@ object JevLimits {
     /** VERCEL 走通用 chat 模型过网关，结构化输出常态 1~3s；沿用 1.2s 会把模式打成事实不可用。 */
     const val VERCEL_DECISION_DEADLINE_MS = 4_000L
 
+    /** Gemini Decisions 支持更大上下文与多图批量判题，放宽超时上限。 */
+    const val GEMINI_DECISIONS_DEADLINE_MS = 10_000L
+
     const val MAX_QUESTIONS_PER_REQUEST = 32
     const val MAX_CANDIDATES = 64
     const val MAX_STATE_BYTES = 48 * 1024
@@ -309,6 +321,13 @@ object JevLimits {
     const val MIN_IMAGE_EDGE_PX = 280
     const val MAX_IMAGE_EDGE_PX = 1568
     const val MAX_RESPONSE_BODY_BYTES = 256 * 1024
+
+    /** Gemini Decisions 放宽旧 Jev 窄上限（不影响 systemone/vercel/perplexity/liquid 既有边界）。 */
+    const val GEMINI_DECISIONS_MAX_QUESTIONS_PER_REQUEST = 128
+    const val GEMINI_DECISIONS_MAX_STATE_BYTES = 512 * 1024
+    const val GEMINI_DECISIONS_MAX_REQUEST_BODY_BYTES = 1024 * 1024
+    const val GEMINI_DECISIONS_MAX_IMAGE_REQUEST_BODY_BYTES = 8 * 1024 * 1024
+    const val GEMINI_DECISIONS_MAX_RESPONSE_BODY_BYTES = 1024 * 1024
 
     /** 在途上限：每 run 最多 1 个、App 全局最多 3 个实际请求。 */
     const val MAX_INFLIGHT_GLOBAL = 3
@@ -405,6 +424,7 @@ fun jevEndpointFor(apiMode: JevApiMode, baseUrl: String?): String = when (apiMod
             ?: JevLimits.VERCEL_DEFAULT_BASE_URL) + "/decision-model"
     JevApiMode.PERPLEXITY -> JevLimits.PERPLEXITY_ENDPOINT
     JevApiMode.LIQUID -> JevLimits.LIQUID_ENDPOINT
+    JevApiMode.GEMINI_DECISIONS -> JevLimits.GEMINI_DECISIONS_ENDPOINT
 }
 
 /**
@@ -415,10 +435,11 @@ fun jevSupportsImages(apiMode: JevApiMode): Boolean = when (apiMode) {
     JevApiMode.TYPESAFE -> true
     // 网关只有固定 1.14 支持图片；浮动别名不作为已验收版本。
     JevApiMode.VERCEL -> true
+    JevApiMode.GEMINI_DECISIONS -> true
     JevApiMode.PERPLEXITY, JevApiMode.LIQUID -> false
 }
 
-/** 只有原生 systemone 支持 Box 题型（Gateway 不支持）。 */
+/** 只有原生 systemone 支持 Box 题型（Gateway 与 Gemini Decisions 不支持）。 */
 fun jevSupportsBox(apiMode: JevApiMode): Boolean = apiMode == JevApiMode.TYPESAFE
 
 /** 未显式固定模型时该方言的缺省模型 id。 */
@@ -427,6 +448,7 @@ fun jevDefaultModelFor(apiMode: JevApiMode): String = when (apiMode) {
     JevApiMode.VERCEL -> JevLimits.VERCEL_DEFAULT_MODEL
     JevApiMode.PERPLEXITY -> JevLimits.PERPLEXITY_DEFAULT_MODEL
     JevApiMode.LIQUID -> JevLimits.LIQUID_DEFAULT_MODEL
+    JevApiMode.GEMINI_DECISIONS -> JevLimits.GEMINI_DECISIONS_DEFAULT_MODEL
 }
 
 /** 连接测试用的模型 id：TypeSafe 探测已验收的固定版本，其余用各自默认 id。 */
@@ -435,13 +457,47 @@ fun jevConnectionTestModelFor(apiMode: JevApiMode): String = when (apiMode) {
     JevApiMode.VERCEL -> JevLimits.VERCEL_DEFAULT_MODEL
     JevApiMode.PERPLEXITY -> JevLimits.PERPLEXITY_DEFAULT_MODEL
     JevApiMode.LIQUID -> JevLimits.LIQUID_DEFAULT_MODEL
+    JevApiMode.GEMINI_DECISIONS -> JevLimits.GEMINI_DECISIONS_DEFAULT_MODEL
 }
 
 /**
  * 单次 decide 总 deadline，按方言分档：VERCEL 经网关 + 通用模型显著更慢；
- * Perplexity / Liquid 是第三方托管的 decision 服务，与网关同档以免把可用服务判成超时。
+ * Perplexity / Liquid 是第三方托管的 decision 服务，与网关同档以免把可用服务判成超时；
+ * Gemini Decisions 支持大上下文与多图批量判题，放宽至独立上限。
  */
 fun jevDeadlineMs(apiMode: JevApiMode): Long = when (apiMode) {
     JevApiMode.TYPESAFE -> JevLimits.DECISION_DEADLINE_MS
     JevApiMode.VERCEL, JevApiMode.PERPLEXITY, JevApiMode.LIQUID -> JevLimits.VERCEL_DECISION_DEADLINE_MS
+    JevApiMode.GEMINI_DECISIONS -> JevLimits.GEMINI_DECISIONS_DEADLINE_MS
+}
+
+fun jevMaxQuestionsPerRequest(apiMode: JevApiMode): Int = when (apiMode) {
+    JevApiMode.GEMINI_DECISIONS -> JevLimits.GEMINI_DECISIONS_MAX_QUESTIONS_PER_REQUEST
+    JevApiMode.TYPESAFE, JevApiMode.VERCEL, JevApiMode.PERPLEXITY, JevApiMode.LIQUID ->
+        JevLimits.MAX_QUESTIONS_PER_REQUEST
+}
+
+fun jevMaxStateBytes(apiMode: JevApiMode): Int = when (apiMode) {
+    JevApiMode.GEMINI_DECISIONS -> JevLimits.GEMINI_DECISIONS_MAX_STATE_BYTES
+    JevApiMode.TYPESAFE, JevApiMode.VERCEL, JevApiMode.PERPLEXITY, JevApiMode.LIQUID ->
+        JevLimits.MAX_STATE_BYTES
+}
+
+fun jevMaxRequestBodyBytes(apiMode: JevApiMode, hasAssets: Boolean): Int = when (apiMode) {
+    JevApiMode.GEMINI_DECISIONS -> if (hasAssets) {
+        JevLimits.GEMINI_DECISIONS_MAX_IMAGE_REQUEST_BODY_BYTES
+    } else {
+        JevLimits.GEMINI_DECISIONS_MAX_REQUEST_BODY_BYTES
+    }
+    JevApiMode.TYPESAFE, JevApiMode.VERCEL, JevApiMode.PERPLEXITY, JevApiMode.LIQUID -> if (hasAssets) {
+        JevLimits.MAX_IMAGE_REQUEST_BODY_BYTES
+    } else {
+        JevLimits.MAX_REQUEST_BODY_BYTES
+    }
+}
+
+fun jevMaxResponseBodyBytes(apiMode: JevApiMode): Int = when (apiMode) {
+    JevApiMode.GEMINI_DECISIONS -> JevLimits.GEMINI_DECISIONS_MAX_RESPONSE_BODY_BYTES
+    JevApiMode.TYPESAFE, JevApiMode.VERCEL, JevApiMode.PERPLEXITY, JevApiMode.LIQUID ->
+        JevLimits.MAX_RESPONSE_BODY_BYTES
 }

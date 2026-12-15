@@ -64,7 +64,7 @@ fun createSearchTools(
                     - answers[].answer, source_service, service_id, query: provider-generated answers, separate from source-page snippets; repeated answers from the same source are deduplicated
                     - answers[].source_kind, builtin, variant_index: answer source and query-variant provenance
                     - sources[].service, service_id, accepted_selectors, status, result_count, error
-                    - If status=error with available_sources, retry once without services or with one exact selector from available_sources.
+                    - If status=error with available_sources, retry without services or with one exact selector from available_sources.
                     - search_service_hint (optional): free sources were weak; relay it to the user if the answer is limited by missing sources.
 
                     Citations:

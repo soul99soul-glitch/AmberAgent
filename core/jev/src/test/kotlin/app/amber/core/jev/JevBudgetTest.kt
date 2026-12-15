@@ -75,4 +75,15 @@ class JevBudgetTest {
         assertFalse(budget.consume("run-1", bodyBytes = 1, purpose = JevPurpose.PHONE_VERIFICATION))
         assertFalse(budget.consume("run-1", bodyBytes = 1, purpose = JevPurpose.PHONE_ACTIONS))
     }
+
+    @Test
+    fun geminiDecisionsRelaxesPhoneStateBudgetWithoutRelaxingTypesafe() {
+        val typesafeBudget = JevBudget(store(), clock = { 0L })
+        assertTrue(typesafeBudget.consume("run-ts", bodyBytes = JevBudget.PHONE_MAX_STATE_BYTES.toLong(), purpose = JevPurpose.PHONE_ACTIONS, apiMode = JevApiMode.TYPESAFE))
+        assertFalse(typesafeBudget.consume("run-ts", bodyBytes = 1, purpose = JevPurpose.PHONE_ACTIONS, apiMode = JevApiMode.TYPESAFE))
+
+        val geminiBudget = JevBudget(store(), clock = { 0L })
+        assertTrue(geminiBudget.consume("run-gem", bodyBytes = JevBudget.PHONE_MAX_STATE_BYTES.toLong(), purpose = JevPurpose.PHONE_ACTIONS, apiMode = JevApiMode.GEMINI_DECISIONS))
+        assertTrue(geminiBudget.consume("run-gem", bodyBytes = 512 * 1024L, purpose = JevPurpose.PHONE_ACTIONS, apiMode = JevApiMode.GEMINI_DECISIONS))
+    }
 }

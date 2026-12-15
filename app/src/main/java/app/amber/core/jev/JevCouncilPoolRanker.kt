@@ -47,7 +47,7 @@ class JevCouncilPoolRanker(private val runtime: JevRuntime) : CouncilPoolRanker 
         var model: String? = null
         var latencyMs = 0L
         val ranked = ArrayList<Pair<Uuid, Double>>(candidates.size)
-        candidates.chunked(JevLimits.MAX_QUESTIONS_PER_REQUEST).forEachIndexed { chunkIndex, chunk ->
+        candidates.chunked(runtime.maxQuestionsPerRequest()).forEachIndexed { chunkIndex, chunk ->
             val state: JsonElement = buildJsonObject {
                 put("task", "Pick models as council seats to analyze the user's objective from different angles.")
                 put("objective", objective.take(1_000))

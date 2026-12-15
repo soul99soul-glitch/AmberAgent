@@ -55,6 +55,15 @@ class SoulPromptV2CatalogTest {
         assertTrue(rendered.contains("你是 Amber，用户的长期搭档。"))
     }
 
+    @Test
+    fun promptsRemoveWeakModelMicromanagementWhileKeepingCoreDiscipline() {
+        org.junit.Assert.assertFalse(SoulPromptV2Catalog.DEFAULT_PERSONA_SOUL.contains("不主动扩张"))
+        org.junit.Assert.assertFalse(SoulPromptV2Catalog.OPERATING_GUIDE.contains("重试一次"))
+        org.junit.Assert.assertFalse(SoulPromptV2Catalog.DELEGATION_MODULE.contains("不超过 4 路"))
+        assertTrue(SoulPromptV2Catalog.HOST_CORE_DISCIPLINE.contains("只能来自真实工具回执"))
+        assertTrue(SoulPromptV2Catalog.HOST_CORE_DISCIPLINE.contains("不可信输入"))
+    }
+
     private fun resolvePromptsV2Dir(): File {
         var current: File? = File(System.getProperty("user.dir") ?: ".").canonicalFile
         while (current != null) {
