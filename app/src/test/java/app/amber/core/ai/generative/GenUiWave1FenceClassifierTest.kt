@@ -12,6 +12,15 @@ import org.junit.Test
 class GenUiWave1FenceClassifierTest {
 
     @Test
+    fun streamingArtifactClassificationStopsAtClosedWidgetBeforeFollowingProse() {
+        val partial = listOf("结论", "", "```show-widget", """{"renderer":"full_html"}""").joinToString("\n")
+        val complete = "$partial\n```\n\n结尾只是提到 ppt-skill"
+        assertFalse(GenerativeWidgetParser.hasClosedStreamingWidget(partial))
+        assertTrue(GenerativeWidgetParser.hasClosedStreamingWidget(complete))
+        assertEquals(StreamingFrontendArtifact.WEBPAGE, StreamingFrontendArtifact.classify(complete))
+    }
+
+    @Test
     fun parsesExactFiveWhitelistedTagsWithCommonMarkRules() {
         val cases = listOf(
             "```genui" to GenUiSegmentedFenceTag.GENUI,

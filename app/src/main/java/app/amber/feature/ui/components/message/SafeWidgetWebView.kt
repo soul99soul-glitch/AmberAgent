@@ -4,6 +4,7 @@ import android.annotation.SuppressLint
 import android.net.Uri
 import android.os.Handler
 import android.os.Looper
+import android.view.ViewGroup
 import android.webkit.JavascriptInterface
 import android.webkit.WebResourceRequest
 import android.webkit.WebSettings
@@ -17,6 +18,8 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -25,10 +28,12 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.Lifecycle
@@ -190,16 +195,36 @@ internal fun SafeGenerativeWidgetWebView(
     val deferMount = !streaming && !liveStreaming && !interactive && !fillContainer
     var mounted by remember { mutableStateOf(!deferMount) }
     var onScreen by remember { mutableStateOf(false) }
-    val poolSlotId = remember(cacheKey) { "preview:$cacheKey" }
-    DisposableEffect(poolSlotId, mounted, interactive, fillContainer) {
-        if (mounted && !interactive && !fillContainer) {
-            GenUiLivePool.acquireLegacyPreviewSlot(poolSlotId)
+    val needsInlineSlot = !interactive && !fillContainer
+    val poolSlotId = remember { "preview:${UUID.randomUUID()}" }
+    var hasSlot by remember { mutableStateOf(false) }
+
+    fun disposeWebView() {
+        activeWebView?.apply {
+            UIGenerationMotion.cancel(this)
+            stopLoading()
+            removeJavascriptInterface("AmberWidget")
+            (parent as? ViewGroup)?.removeView(this)
+            destroy()
         }
-        onDispose {
-            if (!interactive && !fillContainer) {
-                GenUiLivePool.releaseLegacyPreviewSlot(poolSlotId)
+        activeWebView = null
+        readyWebView = null
+        onWebViewReady(null)
+    }
+
+    LaunchedEffect(mounted, onScreen, needsInlineSlot) {
+        if (!needsInlineSlot || !mounted) return@LaunchedEffect
+        if (onScreen && !hasSlot) {
+            hasSlot = GenUiLivePool.acquireLegacyPreviewSlot(poolSlotId) {
+                disposeWebView()
+                hasSlot = false
             }
+        } else if (!onScreen && hasSlot) {
+            GenUiLivePool.coordinator.setVisibility(poolSlotId, visible = false)
+            delay(GenUiLivePoolCoordinator.OFFSCREEN_EVICTION_MS)
+            GenUiLivePool.coordinator.sweepExpiredOffscreen()
         }
+        if (onScreen && hasSlot) GenUiLivePool.coordinator.setVisibility(poolSlotId, visible = true)
     }
     if (!mounted) {
         LaunchedEffect(onScreen) {
@@ -218,15 +243,12 @@ internal fun SafeGenerativeWidgetWebView(
         modifier = modifier
             .fillMaxWidth()
             .then(if (fillContainer) Modifier.fillMaxSize() else Modifier.height(animatedHeight))
-            .then(
-                if (mounted) {
-                    Modifier
-                } else {
-                    Modifier.onGloballyPositioned { onScreen = it.boundsInWindow().height > 0f }
-                }
-            )
+            .onGloballyPositioned {
+                val bounds = it.boundsInWindow()
+                onScreen = bounds.height > 0f && bounds.width > 0f
+            }
     ) {
-        if (mounted) AndroidView(
+        if (mounted && (!needsInlineSlot || hasSlot)) AndroidView(
             modifier = Modifier.fillMaxSize(),
             factory = { ctx ->
                 WebView(ctx).apply {
@@ -295,30 +317,18 @@ internal fun SafeGenerativeWidgetWebView(
                 activeWebView = webView
                 onWebViewReady(webView)
             },
-        )
+        ) else if (mounted && onScreen && onTap != null) {
+            TextButton(onClick = onTap, modifier = Modifier.align(Alignment.Center)) {
+                Text(stringResource(app.amber.agent.R.string.code_block_expand))
+            }
+        }
     }
 
-    // CRITICAL: do NOT key this effect on cacheKey. cacheKey changes every time the widget's
-    // streaming widgetCode passes the take(120) prefix boundary or accumulates more lines —
-    // i.e. constantly during the first second of streaming. If we key on cacheKey, every change
-    // calls onDispose → webView.destroy() → the chromium sandbox process gets killed
-    // (logcat shows "isolated not needed" + "Death received" within 3s of stream start).
-    // AndroidView keeps the same WebView instance across recompositions, so the destroyed
-    // WebView stays in the layout tree but is silently dead — every subsequent
-    // evaluateJavascript call no-ops, ResizeObserver never fires, the inline card stays blank.
-    // The mid-card seems to work because user opens it after streaming is mostly done, so
-    // its cacheKey is stable from the start.
-    DisposableEffect(Unit) {
+    // The slot follows the composition, even when a streaming widget's cache key changes.
+    DisposableEffect(poolSlotId) {
         onDispose {
-            activeWebView?.apply {
-                UIGenerationMotion.cancel(this)
-                stopLoading()
-                removeJavascriptInterface("AmberWidget")
-                loadUrl("about:blank")
-                destroy()
-            }
-            activeWebView = null
-            onWebViewReady(null)
+            disposeWebView()
+            GenUiLivePool.releaseLegacyPreviewSlot(poolSlotId)
         }
     }
 

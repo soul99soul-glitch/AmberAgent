@@ -392,6 +392,7 @@ class AmberAgentApp : Application() {
             runCatching { koin?.getOrNull<app.amber.core.ai.AILoggingManager>()?.trimMemory() }
         }
         if (isForegroundLowMemory || isBackgroundPressure) {
+            app.amber.feature.ui.components.message.GenUiLivePool.coordinator.onMemoryPressure()
             val koin = org.koin.core.context.GlobalContext.getOrNull()
             koin?.getOrNull<AppScope>()?.launch(Dispatchers.Default) {
                 runCatching {

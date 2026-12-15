@@ -5,9 +5,10 @@ import android.content.Context
 import android.graphics.Color
 import android.os.Handler
 import android.os.Looper
+import android.view.MotionEvent
+import android.view.View
 import android.view.ViewGroup
 import android.webkit.GeolocationPermissions
-import android.webkit.JavascriptInterface
 import android.webkit.PermissionRequest
 import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebChromeClient
@@ -16,6 +17,7 @@ import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import androidx.webkit.WebViewCompat
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.JsonObject
@@ -232,13 +234,9 @@ class GenUiLivePoolCoordinator(
     }
 
     private fun evictOneLruLocked(onlyKind: GenUiInlineSlotKind?): Boolean {
-        val pool = slots.values.filter { slot ->
-            (onlyKind == null || slot.kind == onlyKind) && !slot.isProtected
-        }
-        // Prefer offscreen unprotected slots first; fall back to oldest unprotected visible slot only under pressure.
-        val victim = pool.filter { !it.visible }.minByOrNull { it.lastTouchedMs }
-            ?: pool.minByOrNull { it.lastTouchedMs }
-            ?: return false
+        val victim = slots.values
+            .filter { (onlyKind == null || it.kind == onlyKind) && !it.isProtected && !it.visible }
+            .minByOrNull { it.lastTouchedMs } ?: return false
         removeSlotLocked(victim.slotId)
         return true
     }
@@ -294,8 +292,20 @@ class GenUiLiveWebViewHost(
 
     val webView: WebView = WebView(context.applicationContext).apply {
         setBackgroundColor(Color.TRANSPARENT)
+        visibility = View.INVISIBLE
         isVerticalScrollBarEnabled = false
         isHorizontalScrollBarEnabled = false
+        setOnFocusChangeListener { _, focused ->
+            GenUiLivePool.coordinator.setProtection(slotId, focused = focused)
+        }
+        setOnTouchListener { _, event ->
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> GenUiLivePool.coordinator.setProtection(slotId, interacting = true)
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL ->
+                    GenUiLivePool.coordinator.setProtection(slotId, interacting = false)
+            }
+            false
+        }
         settings.apply {
             javaScriptEnabled = true
             blockNetworkLoads = true
@@ -312,21 +322,26 @@ class GenUiLiveWebViewHost(
             builtInZoomControls = false
             displayZoomControls = false
         }
-        addJavascriptInterface(
-            object {
-                @JavascriptInterface
-                fun postMessage(token: String, payloadJson: String): String {
-                    val gen = bridge.activeGeneration
-                    val reply = bridge.handleInboundRawJson(
-                        token = token,
-                        rawJson = payloadJson,
-                        fromGeneration = gen,
-                    )
-                    return reply.orEmpty()
-                }
-            },
+        // The CSP makes the origin opaque, so an HTTPS origin rule cannot inject the transport.
+        // Authorize each message using the browser's frame identity and this document's token.
+        WebViewCompat.addWebMessageListener(
+            this,
             GenUiMcpAppsBridgeScript.HANDLER_NAME,
-        )
+            setOf("*"),
+        ) { sender, message, origin, isMainFrame, replyProxy ->
+            if (disposed || sender !== this || !isMainFrame || origin.toString() != "null" ||
+                sender.url != pendingDocumentUrl || pendingDocumentUrl == null
+            ) return@addWebMessageListener
+            val wire = message.data ?: return@addWebMessageListener
+            val tokenEnd = wire.indexOf('\n')
+            if (tokenEnd != GenUiLiveSandbox.NONCE_LENGTH) return@addWebMessageListener
+            val reply = bridge.handleInboundRawJson(
+                token = wire.substring(0, tokenEnd),
+                rawJson = wire.substring(tokenEnd + 1),
+                fromGeneration = documentGeneration,
+            )
+            if (reply != null) replyProxy.postMessage(reply)
+        }
         webViewClient = object : WebViewClient() {
             override fun shouldInterceptRequest(
                 view: WebView?,
@@ -337,20 +352,15 @@ class GenUiLiveWebViewHost(
                 view: WebView?,
                 request: WebResourceRequest?,
             ): Boolean {
-                // Block all in-page navigations and redirects.
-                val allowed = GenUiLiveSandbox.isAllowedNavigation(
-                    destination = request?.url,
-                    isMainFrame = request?.isForMainFrame == true,
-                    pendingDocumentUrl = pendingDocumentUrl,
-                )
-                return !allowed
+                // The sole navigation is the host's loadUrl, which bypasses this callback.
+                return true
             }
 
             override fun onRenderProcessGone(
                 view: WebView?,
                 detail: RenderProcessGoneDetail?,
             ): Boolean {
-                mainHandler.post { onRenderCrash() }
+                mainHandler.post { if (!disposed) onRenderCrash() }
                 return true
             }
         }
@@ -417,14 +427,10 @@ class GenUiLiveWebViewHost(
             put("params", params)
         }.toString()
         val safeArg = GenUiMcpAppsBridgeScript.jsStringLiteral(envelope)
-        mainHandler.post {
-            if (!disposed) {
-                webView.evaluateJavascript(
-                    "window.__amberHostReceiveNotification && window.__amberHostReceiveNotification(JSON.parse($safeArg));",
-                    null,
-                )
-            }
-        }
+        webView.evaluateJavascript(
+            "window.__amberHostReceiveNotification && window.__amberHostReceiveNotification(JSON.parse($safeArg));",
+            null,
+        )
     }
 
     fun setFullscreenTracking(fullscreen: Boolean) {
@@ -485,19 +491,18 @@ class GenUiLiveWebViewHost(
 
     fun dispose() {
         if (disposed) return
-        disposed = true
         bridge.stopAcceptingBusinessMessages()
         bridge.sendResourceTeardown()
+        disposed = true
+        bridge.callbacks = null
         bridge.invalidateCurrentGeneration()
         activeDocId?.let(GenUiLiveSandbox::unregisterDocument)
         activeDocId = null
         pendingDocumentUrl = null
-        mainHandler.post {
-            (webView.parent as? ViewGroup)?.removeView(webView)
-            webView.stopLoading()
-            webView.removeJavascriptInterface(GenUiMcpAppsBridgeScript.HANDLER_NAME)
-            webView.destroy()
-        }
+        (webView.parent as? ViewGroup)?.removeView(webView)
+        webView.stopLoading()
+        WebViewCompat.removeWebMessageListener(webView, GenUiMcpAppsBridgeScript.HANDLER_NAME)
+        webView.destroy()
     }
 }
 
@@ -531,6 +536,7 @@ object GenUiLivePool {
         onRenderCrash: () -> Unit,
         onEvicted: () -> Unit,
     ): GenUiLiveWebViewHost? {
+        if (!GenUiLiveSandbox.supportsMessageChannel()) return null
         hosts[slotId]?.let { existing ->
             coordinator.acquireSlot(slotId, GenUiInlineSlotKind.LIVE) {
                 destroyHost(slotId)

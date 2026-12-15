@@ -248,6 +248,14 @@ class ChatService(
         messageId: Uuid = Uuid.random(),
         replyTo: app.amber.ai.ui.MessageReplyTo? = null,
     ): Boolean {
+        val genUiEvent = content.filterIsInstance<UIMessagePart.Text>().firstNotNullOfOrNull {
+            app.amber.core.ai.generative.GenUiAndroidRuntime.readEventReceipt(it)
+        }
+        if (genUiEvent != null &&
+            !app.amber.core.ai.generative.GenUiAndroidRuntime.canSubmitEvent(
+                genUiEvent, conversationStore.getConversationFlow(conversationId).value.messageNodes.map { it.currentMessage },
+            )
+        ) return false
         runCoordinator.onUserMessageSubmitted(conversationId)
         val localAsync = localAsyncTaskCoordinator
         if (localAsync != null) {

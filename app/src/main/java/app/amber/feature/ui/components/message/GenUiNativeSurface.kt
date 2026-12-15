@@ -127,6 +127,7 @@ internal object GenUiDraftStore {
     fun reset(key: String) {
         val state = obtain(key)
         state.overrides.clear()
+        state.tabSelections.clear()
         state.pendingEventId = newEventId()
     }
 
@@ -147,7 +148,6 @@ internal fun GenUiSurfaceHost(
     rawSurfaceJson: String,
     fallbackText: String,
     modifier: Modifier = Modifier,
-    onFallbackAction: (String) -> Unit = {},
 ) {
     val settings = app.amber.feature.ui.context.LocalSettings.current.agentRuntime.generativeUi
     val liveMaxChars = remember(settings.maxWidgetCodeChars) {
@@ -171,14 +171,12 @@ internal fun GenUiSurfaceHost(
             GenUiNativeSurface(
                 snapshot = snapshot,
                 modifier = modifier,
-                onFallbackAction = onFallbackAction,
             )
         }
         GenUiNativeContract.MODE_LIVE -> {
             GenUiLiveSurface(
                 snapshot = snapshot,
                 modifier = modifier,
-                onFallbackAction = onFallbackAction,
             )
         }
         else -> {
@@ -225,7 +223,6 @@ internal fun GenUiLiveFallbackCard(
 internal fun GenUiNativeSurface(
     snapshot: GenUiSurfaceSnapshot,
     modifier: Modifier = Modifier,
-    onFallbackAction: (String) -> Unit = {},
 ) {
     val draftKey = remember(snapshot.sourceMessageId, snapshot.surfaceId, snapshot.revision) {
         "${snapshot.sourceMessageId}|${snapshot.surfaceId}|${snapshot.revision}"
@@ -277,7 +274,7 @@ internal fun GenUiNativeSurface(
         { key, value ->
             draftState.overrides[key] = value
             draftState.pendingEventId = GenUiDraftStore.newEventId()
-            lastChangedKeys = setOf(key)
+            lastChangedKeys = lastChangedKeys.orEmpty() + key
             draftVersion++
         }
     }
@@ -288,19 +285,22 @@ internal fun GenUiNativeSurface(
             if (optionalBind != null && optionalBind.startsWith("/data/")) {
                 val dataKey = optionalBind.removePrefix("/data/")
                 draftState.overrides[dataKey] = JsonPrimitive(tabId)
-                lastChangedKeys = setOf(dataKey)
+                lastChangedKeys = lastChangedKeys.orEmpty() + dataKey
             }
             draftVersion++
         }
     }
 
+    val visibleSnapshot = remember(snapshot, effectiveData, draftVersion) {
+        GenUiAndroidRuntime.visibleSnapshot(snapshot, effectiveData, draftState.tabSelections)
+    }
     val onAction: (action: String, label: String, fields: List<String>) -> Unit = remember(
         snapshot,
         effectiveData,
         evalResult,
         isSubmitLocked,
         eventSubmitter,
-        onFallbackAction,
+        visibleSnapshot,
     ) {
         { action, label, fields ->
             when (action) {
@@ -311,7 +311,7 @@ internal fun GenUiNativeSurface(
                     draftVersion++
                 }
                 "submit", "ask" -> {
-                    if (action == "submit" && isSubmitLocked) {
+                    if (action == "submit" && (isSubmitLocked || draftState.localSubmitted)) {
                         // Submit is at-most-once per (sourceMessageId, surfaceId, revision).
                     } else {
                         val eventId = draftState.pendingEventId
@@ -321,7 +321,7 @@ internal fun GenUiNativeSurface(
                             )
                         if (!duplicateAsk) {
                             val submission = GenUiAndroidRuntime.buildEventSubmission(
-                                snapshot = snapshot,
+                                snapshot = visibleSnapshot,
                                 draftData = effectiveData,
                                 evalResult = evalResult,
                                 action = action,
@@ -330,12 +330,7 @@ internal fun GenUiNativeSurface(
                                 eventId = eventId,
                             )
                             if (submission != null) {
-                                val accepted = if (eventSubmitter != null) {
-                                    eventSubmitter(submission.summaryText, submission.eventJson)
-                                } else {
-                                    onFallbackAction(submission.summaryText)
-                                    true
-                                }
+                                val accepted = eventSubmitter?.invoke(submission.summaryText, submission.eventJson) == true
                                 if (accepted) {
                                     if (action == "submit") {
                                         draftState.localSubmitted = true
@@ -372,6 +367,8 @@ internal fun GenUiNativeSurface(
         onUpdateData = onUpdateData,
         onSelectTab = onSelectTab,
         onAction = onAction,
+        hasDisplayedFormulaError = GenUiAndroidRuntime.collectDisplayedComputedKeys(visibleSnapshot)
+            .any { it in evalResult.errors },
     )
 
     Box(modifier = modifier.fillMaxWidth()) {
@@ -392,6 +389,7 @@ private data class GenUiRenderContext(
     val onUpdateData: (String, JsonElement) -> Unit,
     val onSelectTab: (String, String, String?) -> Unit,
     val onAction: (action: String, label: String, fields: List<String>) -> Unit,
+    val hasDisplayedFormulaError: Boolean,
 ) {
     fun resolveBind(bind: String?): Pair<JsonElement?, Boolean> {
         if (bind == null) return null to false
@@ -409,10 +407,7 @@ private data class GenUiRenderContext(
         }
     }
 
-    fun hasDisplayedFormulaError(): Boolean {
-        val displayed = GenUiAndroidRuntime.collectDisplayedComputedKeys(snapshot)
-        return displayed.any { it in evalResult.errors }
-    }
+
 }
 
 @Composable
@@ -1245,7 +1240,7 @@ private fun GenUiActionBarNode(node: JsonObject, ctx: GenUiRenderContext) {
     val action = node.str("action") ?: return
     val label = node.str("label") ?: "确认"
     val fields = remember(node) { node.stringList("fields") }
-    val hasFormulaError = ctx.hasDisplayedFormulaError()
+    val hasFormulaError = ctx.hasDisplayedFormulaError
 
     when (action) {
         "reset" -> {

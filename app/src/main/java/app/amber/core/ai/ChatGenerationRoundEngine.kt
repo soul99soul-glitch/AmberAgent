@@ -453,8 +453,9 @@ class ChatGenerationRoundEngine(
                     }
                 }
             }
-            val allowGenUiFence = tools.isEmpty() && settings.generativeUi.enabled && settings.generativeUi.enableSemanticGeneration
-            val allowLiveFence = allowGenUiFence && settings.generativeUi.enableLiveWidgets
+            val allowGenUiFence = app.amber.ai.provider.ModelAbility.TOOL !in model.abilities && tools.isEmpty()
+            val allowLiveFence = allowGenUiFence && settings.generativeUi.enableLiveWidgets &&
+                app.amber.feature.ui.components.message.GenUiLiveSandbox.supportsMessageChannel()
             GenerativeUiPlanner.buildPrompt(
                 setting = settings.generativeUi,
                 messages = messages,

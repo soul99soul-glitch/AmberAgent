@@ -126,8 +126,14 @@ object GenUiMcpAppsBridgeScript {
                 }
               }
 
+              var hostBridge = window[HANDLER];
+              if (hostBridge) {
+                hostBridge.onmessage = function(event) {
+                  deliverHostMessage(JSON.parse(event.data));
+                };
+              }
+
               function sendRaw(payload) {
-                var hostBridge = window[HANDLER];
                 if (!hostBridge || typeof hostBridge.postMessage !== 'function') {
                   if (payload && payload.id !== undefined && payload.id !== null && pending.has(payload.id)) {
                     var e = pending.get(payload.id);
@@ -137,11 +143,7 @@ object GenUiMcpAppsBridgeScript {
                   return;
                 }
                 try {
-                  var replyRaw = hostBridge.postMessage(TOKEN, JSON.stringify(payload));
-                  if (replyRaw && typeof replyRaw === 'string') {
-                    var reply = JSON.parse(replyRaw);
-                    deliverHostMessage(reply);
-                  }
+                  hostBridge.postMessage(TOKEN + '\n' + JSON.stringify(payload));
                 } catch (err) {
                   if (payload && payload.id !== undefined && payload.id !== null && pending.has(payload.id)) {
                     var entry = pending.get(payload.id);
@@ -186,6 +188,7 @@ object GenUiMcpAppsBridgeScript {
                   if (cleanup) cleanup();
                   pending.forEach(function(entry) { entry.reject({ code: -32002, message: 'document closed' }); });
                   pending.clear();
+                  if (hostBridge) hostBridge.onmessage = null;
                   listeners.forEach(function(fn) { try { fn(msg); } catch (_) {} });
                   listeners.clear();
                   return;
@@ -442,7 +445,7 @@ class GenUiMcpAppsBridgeController(
             is JsonPrimitive -> when {
                 rawId.isString -> "string:${rawId.content}"
                 rawId.booleanOrNull != null -> null
-                rawId.doubleOrNull?.isFinite() == true -> "number:${rawId.content}"
+                rawId.doubleOrNull?.isFinite() == true -> "number:${rawId.doubleOrNull?.plus(0.0)}"
                 else -> null
             }
             else -> null

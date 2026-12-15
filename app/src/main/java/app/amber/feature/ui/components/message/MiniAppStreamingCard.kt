@@ -85,7 +85,8 @@ internal fun MiniAppStreamingCard(
     val tokens = LocalAmberTokens.current
     val reduceMotion = remember(context) { UIGenerationMotion.isReduceMotionEnabled(context) }
 
-    var showCode by remember { mutableStateOf(false) }
+    val canShowCode = artifact != StreamingFrontendArtifact.PRESENTATION
+    var showCode by remember(artifact) { mutableStateOf(false) }
     val preview = remember { MiniAppStreamingCodePreview() }
     val codeText = remember(content, showCode) {
         if (!showCode) {
@@ -117,9 +118,9 @@ internal fun MiniAppStreamingCard(
         modifier = modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(16.dp))
-            .clickable(role = Role.Button) { showCode = !showCode }
+            .then(if (canShowCode) Modifier.clickable(role = Role.Button) { showCode = !showCode } else Modifier)
             .animateContentSize(animationSpec = tween(durationMillis = 220, easing = FastOutSlowInEasing))
-            .semantics { contentDescription = "$title，点按切换预览与代码" },
+            .semantics { contentDescription = if (canShowCode) "$title，点按切换预览与代码" else title },
         shape = RoundedCornerShape(16.dp),
         color = cardBg,
         contentColor = tokens.ink,
@@ -153,14 +154,16 @@ internal fun MiniAppStreamingCard(
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f),
                 )
-                Icon(
-                    imageVector = Lucide.ChevronDown,
-                    contentDescription = null,
-                    modifier = Modifier
-                        .size(14.dp)
-                        .rotate(chevronRotation),
-                    tint = tokens.ink3,
-                )
+                if (canShowCode) {
+                    Icon(
+                        imageVector = Lucide.ChevronDown,
+                        contentDescription = null,
+                        modifier = Modifier
+                            .size(14.dp)
+                            .rotate(chevronRotation),
+                        tint = tokens.ink3,
+                    )
+                }
             }
 
             Box(

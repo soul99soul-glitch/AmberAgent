@@ -213,7 +213,9 @@ internal class ChatPageInputActions(
 
     fun sendGenUiEvent(summaryText: String, eventJson: String): Boolean {
         val text = summaryText.trim()
-        if (text.isEmpty() || eventJson.isBlank()) return false
+        if (text.isEmpty() || eventJson.isBlank() || cloudDialogueModeState ||
+            !input.isCurrentConversation(conversationId)
+        ) return false
         val metadata = kotlinx.serialization.json.buildJsonObject {
             put(
                 app.amber.core.ai.generative.GenUiNativeContract.EVENT_METADATA_KEY,

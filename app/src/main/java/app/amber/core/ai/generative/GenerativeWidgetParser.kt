@@ -96,8 +96,19 @@ object GenerativeWidgetParser {
      * opening fence in [prefix], aligned with iOS `IOSGenerativeWidgetParser.streamingWidgetBody(in:)`.
      */
     fun streamingWidgetBody(prefix: String): String? {
+        val marker = streamingWidgetOpening(prefix) ?: return null
+        val end = closingFenceAfter(prefix, marker)?.first ?: prefix.length
+        return prefix.substring(marker.nextLineStart, end)
+    }
+
+    fun hasClosedStreamingWidget(text: String): Boolean {
+        val marker = streamingWidgetOpening(text) ?: return false
+        return closingFenceAfter(text, marker) != null
+    }
+
+    private fun streamingWidgetOpening(prefix: String): GenUiFenceClassifier.FenceMatch? {
         if ("widget" !in prefix && "generative-ui" !in prefix) return null
-        val marker = GenUiFenceClassifier.findTopLevelOpeningFence(
+        return GenUiFenceClassifier.findTopLevelOpeningFence(
             text = prefix,
             startIndex = 0,
             streaming = true,
@@ -107,8 +118,7 @@ object GenerativeWidgetParser {
                 GenUiSegmentedFenceTag.WIDGET,
                 GenUiSegmentedFenceTag.GENERATIVE_UI,
             )
-        } ?: return null
-        return prefix.substring(marker.nextLineStart)
+        }
     }
 
     private fun nextWidgetFence(

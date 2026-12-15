@@ -840,6 +840,44 @@ object GenUiAndroidRuntime {
             .mapNotNull(::readEventReceipt)
     }
 
+    /** Recheck the selected assistant variant and earlier receipts at local send admission. */
+    fun canSubmitEvent(
+        receipt: GenUiEventReceipt,
+        messages: List<app.amber.ai.ui.UIMessage>,
+    ): Boolean {
+        if (receipt.v != GenUiNativeContract.PROTOCOL_VERSION || receipt.eventId.isBlank()) return false
+        val sourceIndex = messages.indexOfLast {
+            it.role == app.amber.ai.core.MessageRole.ASSISTANT && it.id.toString() == receipt.sourceMessageId
+        }
+        if (sourceIndex < 0) return false
+        val source = messages[sourceIndex].parts.asSequence().mapNotNull { part ->
+            when (part) {
+                is app.amber.ai.ui.UIMessagePart.Text -> textSurfaceJson(part)
+                is app.amber.ai.ui.UIMessagePart.Tool -> toolSurfaceJson(part)
+                else -> null
+            }
+        }.mapNotNull { decodeValidatedSurface(it, GenUiNativeContract.MAX_LIVE_BYTES).snapshot }
+            .firstOrNull {
+                it.surfaceId == receipt.surfaceId && it.revision == receipt.revision &&
+                    it.sourceMessageId == receipt.sourceMessageId
+            } ?: return false
+        val actionAllowed = when (source.mode) {
+            GenUiNativeContract.MODE_LIVE -> receipt.action == "ask"
+            GenUiNativeContract.MODE_NATIVE -> (receipt.action == "ask" || receipt.action == "submit") &&
+                source.nodes.values.any {
+                    (it["type"] as? JsonPrimitive)?.content == "ActionBar" &&
+                        (it["action"] as? JsonPrimitive)?.content == receipt.action
+                }
+            else -> false
+        }
+        if (!actionAllowed) return false
+        return messages.asSequence().drop(sourceIndex + 1).flatMap { eventReceipts(it).asSequence() }.none {
+            it.sourceMessageId == receipt.sourceMessageId && it.surfaceId == receipt.surfaceId &&
+                it.revision == receipt.revision &&
+                (it.eventId == receipt.eventId || (receipt.action == "submit" && it.action == "submit"))
+        }
+    }
+
     fun decodeValidatedSurface(
         rawSurfaceJson: String,
         maxLiveChars: Int = GenUiNativeContract.DEFAULT_MAX_LIVE_CHARS,
@@ -997,6 +1035,7 @@ object GenUiAndroidRuntime {
         setting: app.amber.core.settings.GenerativeUiSetting,
         arbiter: GenUiTurnArbiter?,
         liveExecutionAllowed: Boolean = true,
+        liveDocumentIssue: (GenUiSurfaceSnapshot) -> String? = { null },
     ): GenUiToolExecutionResult {
         if (!liveExecutionAllowed || !setting.enabled || !setting.enableSemanticGeneration || !setting.enableLiveWidgets) {
             return GenUiToolExecutionResult.Failure("disabled: Inline live widgets are disabled in settings.")
@@ -1026,6 +1065,10 @@ object GenUiAndroidRuntime {
         if (!outcome.valid || snapshot == null) {
             arbiter?.releaseOrDegrade(sourceId = toolCallId)
             return GenUiToolExecutionResult.Failure(formatValidationFailure(outcome.diagnostics))
+        }
+        liveDocumentIssue(snapshot)?.let { reason ->
+            arbiter?.releaseOrDegrade(sourceId = toolCallId)
+            return GenUiToolExecutionResult.Failure("live_document_rejected: $reason")
         }
         val surfaceJson = runCatching { snapshot.toJsonString() }.getOrNull()
         if (surfaceJson == null) {
@@ -1158,6 +1201,7 @@ object GenUiAndroidRuntime {
         setting: app.amber.core.settings.GenerativeUiSetting,
         allowsNativeFence: Boolean,
         allowLiveMode: Boolean = false,
+        liveDocumentIssue: (GenUiSurfaceSnapshot) -> String? = { null },
     ): List<app.amber.ai.ui.UIMessage> {
         var allowSurface = succeeded && allowsNativeFence && setting.enabled && setting.enableSemanticGeneration
         if (allowSurface) {
@@ -1235,12 +1279,15 @@ object GenUiAndroidRuntime {
                     } else {
                         app.amber.ai.ui.UIMessagePart.Text(text = seg.text)
                     }
-                    if (allowSurface && seg.surfaceJson != null) {
+                    val surface = seg.surfaceJson?.let(GenUiSurfaceSnapshot::fromJsonString)
+                    if (allowSurface && surface != null &&
+                        (surface.mode != GenUiNativeContract.MODE_LIVE || liveDocumentIssue(surface) == null)
+                    ) {
                         nextParts.add(
                             mergeTextMetadata(
                                 part = base,
                                 key = GenUiNativeContract.SURFACE_METADATA_KEY,
-                                valueJsonString = seg.surfaceJson,
+                                valueJsonString = checkNotNull(seg.surfaceJson),
                             ),
                         )
                         allowSurface = false
@@ -1307,6 +1354,33 @@ object GenUiAndroidRuntime {
             receipt = receipt,
             eventJson = eventJson,
         )
+    }
+
+    fun visibleSnapshot(
+        snapshot: GenUiSurfaceSnapshot,
+        data: Map<String, JsonElement>,
+        tabSelections: Map<String, String>,
+    ): GenUiSurfaceSnapshot {
+        val visible = LinkedHashMap<String, JsonObject>()
+        fun visit(nodeId: String) {
+            val node = snapshot.nodes[nodeId] ?: return
+            visible[nodeId] = node
+            val tabs = (node["tabs"] as? JsonArray).orEmpty().filterIsInstance<JsonObject>()
+            if (tabs.isNotEmpty()) {
+                val boundTab = (node["bind"] as? JsonPrimitive)?.contentOrNull
+                    ?.removePrefix("/data/")?.let { (data[it] as? JsonPrimitive)?.contentOrNull }
+                val selectedId = tabSelections[nodeId] ?: boundTab
+                val selected = tabs.firstOrNull { (it["id"] as? JsonPrimitive)?.content == selectedId }
+                    ?: tabs.first()
+                (selected["child"] as? JsonPrimitive)?.content?.let(::visit)
+            } else {
+                (node["children"] as? JsonArray).orEmpty().forEach { child ->
+                    (child as? JsonPrimitive)?.content?.let(::visit)
+                }
+            }
+        }
+        visit(snapshot.root)
+        return snapshot.copy(nodes = visible)
     }
 
     fun collectVisibleEditableDataKeys(snapshot: GenUiSurfaceSnapshot): Set<String> {

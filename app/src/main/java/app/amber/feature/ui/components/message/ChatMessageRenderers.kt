@@ -71,7 +71,6 @@ internal fun VirtualizedAssistantText(
         GenUiSurfaceHost(
             rawSurfaceJson = textSurfaceJson,
             fallbackText = part.text,
-            onFallbackAction = onGenerativeWidgetAction,
         )
         return
     }
@@ -220,6 +219,9 @@ internal fun AssistantMarkdownBlockOrWidgets(
     val streamingArtifact = remember(displayContent, sourceStreaming, streamingFrontendHint) {
         if (sourceStreaming) {
             StreamingFrontendArtifact.classify(displayContent, hint = streamingFrontendHint)
+                ?.takeIf { it == StreamingFrontendArtifact.MINI_APP ||
+                    !GenerativeWidgetParser.hasClosedStreamingWidget(displayContent)
+                }
         } else {
             null
         }

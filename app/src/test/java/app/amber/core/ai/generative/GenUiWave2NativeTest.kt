@@ -26,6 +26,59 @@ class GenUiWave2NativeTest {
     """.trimIndent()
 
     @Test
+    fun receiptOmitsInputsAndDerivedValuesFromInactiveTab() {
+        val input = """
+            {"fallback":"预算","nodes":[
+                {"id":"root","type":"Card","children":["choices","sum","go"]},
+                {"id":"choices","type":"Tabs","tabs":[
+                    {"id":"hotel","label":"住宿","child":"room"},
+                    {"id":"travel","label":"交通","child":"flight"}]},
+                {"id":"room","type":"Slider","bind":"/data/room","min":240,"max":760},
+                {"id":"flight","type":"Slider","bind":"/data/flight","min":100,"max":1000},
+                {"id":"sum","type":"Metric","bind":"/computed/total"},
+                {"id":"go","type":"ActionBar","action":"submit","label":"确认","fields":["room","flight"]}
+            ],"data":{"room":420,"flight":500},"computed":{"total":{"fn":"add","args":[
+                {"ref":"/data/room"},{"ref":"/data/flight"}]}}}
+        """.trimIndent()
+        val snapshot = requireNotNull(GenUiStreamReducer.fromRenderNativeToolInput(
+            toolInputJson = input, surfaceId = "native_tabs",
+        ).snapshot)
+        val visible = GenUiAndroidRuntime.visibleSnapshot(snapshot, snapshot.data, mapOf("choices" to "travel"))
+        val submission = requireNotNull(GenUiAndroidRuntime.buildEventSubmission(
+            snapshot = visible, draftData = snapshot.data,
+            evalResult = GenUiFormulaEngine.evaluate(snapshot.data, snapshot.computed),
+            action = "submit", actionLabel = "确认", fields = listOf("room", "flight"), eventId = "evt_1",
+        ))
+        assertEquals(setOf("flight"), submission.receipt.values.keys)
+        assertTrue(submission.receipt.derived.isEmpty())
+    }
+
+    @Test
+    fun receiptRequiresSelectedSourceVersionAndDeduplicatesAfterSource() {
+        val source = UIMessage(role = MessageRole.ASSISTANT, parts = emptyList())
+        val snapshot = requireNotNull(GenUiStreamReducer.fromRenderNativeToolInput(
+            toolInputJson = contractVectorJson,
+            surfaceId = "native_call",
+            sourceMessageId = source.id.toString(),
+        ).snapshot)
+        val message = source.copy(parts = listOf(GenUiAndroidRuntime.mergeTextMetadata(
+            UIMessagePart.Text(snapshot.fallback), GenUiNativeContract.SURFACE_METADATA_KEY, snapshot.toJsonString(),
+        )))
+        val receipt = GenUiEventReceipt(
+            eventId = "event_1", surfaceId = snapshot.surfaceId, revision = snapshot.revision,
+            sourceMessageId = snapshot.sourceMessageId, action = "submit",
+        )
+        val prior = UIMessage(role = MessageRole.USER, parts = listOf(GenUiAndroidRuntime.mergeTextMetadata(
+            UIMessagePart.Text("确认"), GenUiNativeContract.EVENT_METADATA_KEY, receipt.toJsonString(),
+        )))
+        assertTrue(GenUiAndroidRuntime.canSubmitEvent(receipt, listOf(prior, message)))
+        assertFalse(GenUiAndroidRuntime.canSubmitEvent(receipt, listOf(source)))
+        assertFalse(GenUiAndroidRuntime.canSubmitEvent(receipt.copy(revision = 2), listOf(message)))
+        assertFalse(GenUiAndroidRuntime.canSubmitEvent(receipt.copy(action = "ask"), listOf(message)))
+        assertFalse(GenUiAndroidRuntime.canSubmitEvent(receipt.copy(eventId = "event_2"), listOf(message, prior)))
+    }
+
+    @Test
     fun contractGoldenVectorEvaluatesAndRecomputes420To500() {
         val outcome = GenUiStreamReducer.fromRenderNativeToolInput(
             toolInputJson = contractVectorJson,

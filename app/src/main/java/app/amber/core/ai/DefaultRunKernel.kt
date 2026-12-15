@@ -48,6 +48,11 @@ import app.amber.core.settings.CapabilityFlags
 import app.amber.core.model.AMBER_AGENT_ID
 import app.amber.agent.BuildConfig
 import app.amber.agent.R
+import app.amber.ai.provider.ModelAbility
+import app.amber.core.ai.generative.GenUiNativeContract
+import app.amber.core.ai.generative.GenerativeUiPlanner
+import app.amber.core.ai.transformers.MiniAppPromptTransformer
+import app.amber.feature.ui.components.message.GenUiLiveSandbox
 import java.util.Locale
 import kotlin.time.Clock
 
@@ -114,6 +119,10 @@ class DefaultRunKernel(
     private val scriptJudgment: app.amber.core.jev.JevScriptJudgment? = null,
     private val activityStore: AgentToolActivityStore? = null,
 ) : RunKernel {
+    private fun liveDocumentIssue(snapshot: app.amber.core.ai.generative.GenUiSurfaceSnapshot): String? =
+        GenUiLiveSandbox.validateInlineSnapshot(snapshot) { assetPath ->
+            runCatching { context.assets.open(assetPath).close() }.isSuccess
+        }
 
     override fun run(session: GenerationRunSession): Flow<GenerationChunk> = flow {
         var parked = false
@@ -198,6 +207,15 @@ class DefaultRunKernel(
                     candidateSurfaceId = "required_delivery",
                 )
             }
+        }
+        fun mayOfferGenUi(currentMessages: List<UIMessage>): Boolean {
+            val latestUserText = currentMessages.lastOrNull { it.role == MessageRole.USER }?.toText().orEmpty()
+            return GenerativeUiPlanner.shouldOfferAutonomousNativeUi(
+                setting = settings.generativeUi,
+                messages = currentMessages,
+                hasCompetingPrimarySurface = settings.transformers.miniAppEnabled &&
+                    MiniAppPromptTransformer.isExplicitMiniAppRequest(latestUserText),
+            )
         }
         fun currentPermissions() = permissionContext.copy(
             approvedScreenPackages = approvedScreenPackagesForTurn(runId, messages),
@@ -338,15 +356,18 @@ class DefaultRunKernel(
                 maxSteps = maxSteps,
                 hasResumableTools = hasResumableTools,
             )
-            val toolsInternal = buildList {
-                Log.i(TAG, "generateInternal: build tools")
-                addAll(
-                    if (shouldHideToolsForBudget) {
-                        emptyList()
-                    } else {
-                        exposedTools
+            val genUiEligible = mayOfferGenUi(messages)
+            val toolsInternal = if (shouldHideToolsForBudget) {
+                emptyList()
+            } else {
+                exposedTools.filter { tool ->
+                    when (tool.name) {
+                        GenUiNativeContract.RENDER_NATIVE_UI_TOOL_NAME -> genUiEligible
+                        GenUiNativeContract.RENDER_LIVE_WIDGET_TOOL_NAME ->
+                            genUiEligible && GenUiLiveSandbox.supportsMessageChannel()
+                        else -> true
                     }
-                )
+                }
             }
             // Speculative execution is disabled on the durable path: a
             // speculative run bypasses the write-ahead ledger (no prepare —
@@ -418,6 +439,8 @@ class DefaultRunKernel(
                     completedToolCount = completedToolsCount,
                 )
                 val preRoundMessages = messages
+                val allowsGenUiFence = ModelAbility.TOOL !in model.abilities && toolsInternal.isEmpty() &&
+                    mayOfferGenUi(preRoundMessages)
                 val preRoundMessageIds = preRoundMessages.mapTo(hashSetOf()) { it.id }
                 var streamingVisualBaselineReady = false
                 val roundRequest = GenerationRoundRequest(
@@ -604,17 +627,16 @@ class DefaultRunKernel(
 
                 val awaitingExecution = completedAssistant.getTools().filterNot { it.isExecuted }
                 if (awaitingExecution.isEmpty()) {
-                    if (toolsInternal.isEmpty() &&
-                        settings.generativeUi.enabled &&
-                        settings.generativeUi.enableSemanticGeneration
-                    ) {
+                    if (messages.lastOrNull()?.parts?.any { it is UIMessagePart.Text && "genui" in it.text } == true) {
                         val finalizedGenUi = app.amber.core.ai.generative.GenUiAndroidRuntime.finalizeAssistantGenUiFences(
                             messages = messages,
                             baselineMessageIds = baselineMessageIds,
                             succeeded = true,
                             setting = settings.generativeUi,
-                            allowsNativeFence = true,
-                            allowLiveMode = settings.generativeUi.enableLiveWidgets,
+                            allowsNativeFence = allowsGenUiFence,
+                            allowLiveMode = allowsGenUiFence && settings.generativeUi.enableLiveWidgets &&
+                                GenUiLiveSandbox.supportsMessageChannel(),
+                            liveDocumentIssue = ::liveDocumentIssue,
                         )
                         if (finalizedGenUi != messages) {
                             messages = finalizedGenUi
@@ -889,8 +911,12 @@ class DefaultRunKernel(
                 }
             }
             val renderExecuted = renderToExecute.map { renderTool ->
-                val result = when (renderTool.toolName) {
-                    app.amber.core.ai.generative.GenUiNativeContract.RENDER_NATIVE_UI_TOOL_NAME ->
+                val result = when {
+                    renderTool.toolName !in toolDefinitionsForBatch ->
+                        app.amber.core.ai.generative.GenUiToolExecutionResult.Failure(
+                            "disabled: This render tool is unavailable for the current turn.",
+                        )
+                    renderTool.toolName == GenUiNativeContract.RENDER_NATIVE_UI_TOOL_NAME ->
                         app.amber.core.ai.generative.GenUiAndroidRuntime.executeRenderNativeUiTool(
                             arguments = renderTool.input,
                             toolCallId = renderTool.toolCallId,
@@ -898,14 +924,15 @@ class DefaultRunKernel(
                             setting = settings.generativeUi,
                             arbiter = genUiArbiter,
                         )
-                    app.amber.core.ai.generative.GenUiNativeContract.RENDER_LIVE_WIDGET_TOOL_NAME ->
+                    renderTool.toolName == GenUiNativeContract.RENDER_LIVE_WIDGET_TOOL_NAME ->
                         app.amber.core.ai.generative.GenUiAndroidRuntime.executeRenderLiveWidgetTool(
                             arguments = renderTool.input,
                             toolCallId = renderTool.toolCallId,
                             sourceMessageId = currentAssistantId,
                             setting = settings.generativeUi,
                             arbiter = genUiArbiter,
-                            liveExecutionAllowed = true,
+                            liveExecutionAllowed = GenUiLiveSandbox.supportsMessageChannel(),
+                            liveDocumentIssue = ::liveDocumentIssue,
                         )
                     else -> app.amber.core.ai.generative.GenUiToolExecutionResult.Failure(
                         "unknown_render_tool: Unsupported render tool ${renderTool.toolName}",

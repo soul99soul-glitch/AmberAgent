@@ -1,5 +1,6 @@
 package app.amber.feature.ui.components.message
 
+import android.view.View
 import android.widget.FrameLayout
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
@@ -32,7 +33,6 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -51,7 +51,6 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import app.amber.core.ai.generative.GenUiAndroidRuntime
 import app.amber.core.ai.generative.GenUiEventReceipt
-import app.amber.core.ai.generative.GenUiNativeContract
 import app.amber.core.ai.generative.GenUiSurfaceSnapshot
 import app.amber.core.utils.toCssHex
 import app.amber.feature.ui.context.LocalSettings
@@ -63,7 +62,6 @@ import com.composables.icons.lucide.Minimize2
 import com.composables.icons.lucide.Play
 import com.composables.icons.lucide.Sparkles
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.launch
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
@@ -79,11 +77,9 @@ import kotlinx.serialization.json.contentOrNull
 internal fun GenUiLiveSurface(
     snapshot: GenUiSurfaceSnapshot,
     modifier: Modifier = Modifier,
-    onFallbackAction: (String) -> Unit = {},
 ) {
     val context = LocalContext.current
     val density = LocalDensity.current
-    val scope = rememberCoroutineScope()
     val tokens = LocalAmberTokens.current
     val chatTheme = LocalChatTheme.current
     val settings = LocalSettings.current.agentRuntime.generativeUi
@@ -149,41 +145,41 @@ internal fun GenUiLiveSurface(
     var exceedsInlineCap by remember(slotId) { mutableStateOf(false) }
     var viewportWidthDp by remember(slotId) { mutableIntStateOf(360) }
     var isExpanded by remember(slotId) { mutableStateOf(false) }
-    var isVisibleInViewport by remember(slotId) { mutableStateOf(true) }
-    var manualMountRequested by remember(slotId) { mutableStateOf(false) }
-    var poolEvicted by remember(slotId) { mutableStateOf(false) }
+    var isVisibleInViewport by remember(slotId) { mutableStateOf(false) }
+    var mountAttempt by remember(slotId) { mutableIntStateOf(0) }
     var crashCount by remember(slotId) { mutableIntStateOf(0) }
     var crashDegraded by remember(slotId) { mutableStateOf(false) }
     var pendingConfirmation by remember(slotId) { mutableStateOf<GenUiMcpPendingMessageConfirmation?>(null) }
     var hostInstance by remember(slotId) { mutableStateOf<GenUiLiveWebViewHost?>(null) }
 
-    val channelToken = remember(slotId, crashCount) { GenUiLiveSandbox.generateNonce() }
-    val preparedOutcome = remember(rawHtml, declaredRuntimes, liveTheme.themeSignature, liveMaxChars, channelToken) {
-        GenUiLiveSandbox.prepareInlineDocument(
+    val cardBg = chatTheme.widgetCanvas.takeIf { it.isSpecified } ?: tokens.surface
+    val borderColor = chatTheme.surfaceEdge.takeIf { it.isSpecified } ?: tokens.line
+    val bridgeSupported = remember { GenUiLiveSandbox.supportsMessageChannel() }
+    val canMountLive = settings.enableLiveWidgets && bridgeSupported && !crashDegraded
+
+    // Acquire or rebuild WebView host from the process-wide pool (never creating inside Compose recomposition).
+    LaunchedEffect(slotId, canMountLive, isVisibleInViewport, isExpanded, crashCount, mountAttempt) {
+        if (!canMountLive) {
+            GenUiLivePool.destroyHost(slotId)
+            hostInstance = null
+            pendingConfirmation = null
+            isExpanded = false
+            return@LaunchedEffect
+        }
+        if ((!isVisibleInViewport && !isExpanded) || hostInstance != null) return@LaunchedEffect
+        val channelToken = GenUiLiveSandbox.generateNonce()
+        val prepared = GenUiLiveSandbox.prepareInlineDocument(
             rawHtml = rawHtml,
             runtimes = declaredRuntimes,
             theme = liveTheme,
             displayMode = if (isExpanded) "fullscreen" else "inline",
             channelToken = channelToken,
             maxChars = liveMaxChars,
-            assetAvailable = { assetPath ->
-                runCatching { context.assets.open(assetPath).close(); true }.getOrDefault(false)
-            },
-        )
-    }
-
-    val cardBg = chatTheme.widgetCanvas.takeIf { it.isSpecified } ?: tokens.surface
-    val borderColor = chatTheme.surfaceEdge.takeIf { it.isSpecified } ?: tokens.line
-    val canMountLive = settings.enableLiveWidgets &&
-        preparedOutcome.valid &&
-        preparedOutcome.prepared != null &&
-        !crashDegraded &&
-        (!poolEvicted || manualMountRequested)
-
-    // Acquire or rebuild WebView host from the process-wide pool (never creating inside Compose recomposition).
-    LaunchedEffect(slotId, canMountLive, crashCount) {
-        if (!canMountLive) return@LaunchedEffect
-        val prepared = preparedOutcome.prepared ?: return@LaunchedEffect
+            assetAvailable = { path -> runCatching { context.assets.open(path).close() }.isSuccess },
+        ).prepared ?: run {
+            crashDegraded = true
+            return@LaunchedEffect
+        }
         val hostContext = GenUiMcpHostContext(
             theme = liveTheme,
             viewportWidth = viewportWidthDp,
@@ -198,29 +194,24 @@ internal fun GenUiLiveSurface(
             stateKey = stateKey,
             hostContext = hostContext,
             onRenderCrash = {
-                if (GenUiLivePool.coordinator.recordCrashAndCanRebuild(slotId)) {
-                    GenUiLivePool.destroyHost(slotId)
-                    hostInstance = null
+                GenUiLivePool.destroyHost(slotId)
+                hostInstance = null
+                pendingConfirmation = null
+                if (crashCount < GenUiLivePoolCoordinator.MAX_CRASH_REBUILDS) {
                     crashCount++
                 } else {
-                    GenUiLivePool.destroyHost(slotId)
-                    hostInstance = null
                     crashDegraded = true
                 }
             },
             onEvicted = {
                 hostInstance = null
-                poolEvicted = true
-                manualMountRequested = false
+                pendingConfirmation = null
             },
         )
-        if (obtained == null) {
-            poolEvicted = true
-            return@LaunchedEffect
-        }
-        poolEvicted = false
+        if (obtained == null) return@LaunchedEffect
         obtained.bridge.callbacks = object : GenUiMcpAppsBridgeController.Callbacks {
             override fun onInitialized() {
+                obtained.webView.visibility = View.VISIBLE
                 GenUiLivePool.stateCache.get(stateKey)?.let { saved ->
                     obtained.restoreState(saved)
                 }
@@ -282,30 +273,36 @@ internal fun GenUiLiveSurface(
         GenUiLivePool.coordinator.setVisibility(slotId, visible = isVisibleInViewport || isExpanded)
         if (!isVisibleInViewport && !isExpanded && hostInstance != null) {
             delay(GenUiLivePoolCoordinator.OFFSCREEN_EVICTION_MS)
-            val host = hostInstance
-            if (host != null && !isVisibleInViewport && !isExpanded) {
-                host.exportState(350L)?.let { saved ->
-                    GenUiLivePool.stateCache.save(stateKey, saved)
-                }
-                GenUiLivePool.coordinator.sweepExpiredOffscreen()
-            }
+            val host = hostInstance ?: return@LaunchedEffect
+            host.exportState()?.let { GenUiLivePool.stateCache.save(stateKey, it) }
+            if (!isVisibleInViewport && !isExpanded) GenUiLivePool.coordinator.sweepExpiredOffscreen()
         }
     }
 
     DisposableEffect(slotId) {
-        onDispose {
-            val host = hostInstance
-            if (host != null) {
-                scope.launch {
-                    host.exportState(350L)?.let { saved ->
-                        GenUiLivePool.stateCache.save(stateKey, saved)
-                    }
-                    GenUiLivePool.destroyHost(slotId)
-                }
-            } else {
-                GenUiLivePool.coordinator.releaseSlot(slotId)
-            }
+        onDispose { GenUiLivePool.destroyHost(slotId) }
+    }
+
+    LaunchedEffect(hostInstance) {
+        val host = hostInstance ?: return@LaunchedEffect
+        delay(3_000)
+        if (!host.bridge.isInitializedForActiveGeneration) {
+            // A provider that cannot deliver the sandboxed handshake gets the readable summary.
+            crashDegraded = true
         }
+    }
+
+    fun confirmMessage(pending: GenUiMcpPendingMessageConfirmation) {
+        if (pendingConfirmation?.id != pending.id) return
+        val receipt = GenUiEventReceipt(
+            eventId = pending.id,
+            surfaceId = snapshot.surfaceId,
+            revision = snapshot.revision,
+            sourceMessageId = snapshot.sourceMessageId,
+            action = "ask",
+            values = pending.stagedModelContext,
+        )
+        if (eventSubmitter?.invoke(pending.text, receipt.toJsonString()) == true) pendingConfirmation = null
     }
 
     Surface(
@@ -378,7 +375,7 @@ internal fun GenUiLiveSurface(
 
             // Body: either degraded fallback, pool placeholder, or mounted inline WebView
             when {
-                !settings.enableLiveWidgets || !preparedOutcome.valid || crashDegraded -> {
+                !canMountLive -> {
                     Text(
                         text = snapshot.fallback,
                         style = MaterialTheme.typography.bodyMedium,
@@ -400,10 +397,7 @@ internal fun GenUiLiveSurface(
                             color = tokens.ink2,
                         )
                         OutlinedButton(
-                            onClick = {
-                                poolEvicted = false
-                                manualMountRequested = true
-                            },
+                            onClick = { mountAttempt++ },
                             shape = RoundedCornerShape(10.dp),
                         ) {
                             Icon(
@@ -449,26 +443,7 @@ internal fun GenUiLiveSurface(
                 pendingConfirmation?.let { pending ->
                     LiveMessageConfirmationBanner(
                         pending = pending,
-                        onConfirm = {
-                            val receipt = GenUiEventReceipt(
-                                v = GenUiNativeContract.PROTOCOL_VERSION,
-                                eventId = GenUiDraftStore.newEventId(),
-                                surfaceId = snapshot.surfaceId,
-                                revision = snapshot.revision,
-                                sourceMessageId = snapshot.sourceMessageId,
-                                action = "ask",
-                                values = pending.stagedModelContext,
-                            )
-                            val accepted = if (eventSubmitter != null) {
-                                eventSubmitter(pending.text, receipt.toJsonString())
-                            } else {
-                                onFallbackAction(pending.text)
-                                true
-                            }
-                            if (accepted) {
-                                pendingConfirmation = null
-                            }
-                        },
+                        onConfirm = { confirmMessage(pending) },
                         onCancel = { pendingConfirmation = null },
                     )
                 }
@@ -524,26 +499,7 @@ internal fun GenUiLiveSurface(
                         Box(modifier = Modifier.padding(12.dp)) {
                             LiveMessageConfirmationBanner(
                                 pending = pending,
-                                onConfirm = {
-                                    val receipt = GenUiEventReceipt(
-                                        v = GenUiNativeContract.PROTOCOL_VERSION,
-                                        eventId = GenUiDraftStore.newEventId(),
-                                        surfaceId = snapshot.surfaceId,
-                                        revision = snapshot.revision,
-                                        sourceMessageId = snapshot.sourceMessageId,
-                                        action = "ask",
-                                        values = pending.stagedModelContext,
-                                    )
-                                    val accepted = if (eventSubmitter != null) {
-                                        eventSubmitter(pending.text, receipt.toJsonString())
-                                    } else {
-                                        onFallbackAction(pending.text)
-                                        true
-                                    }
-                                    if (accepted) {
-                                        pendingConfirmation = null
-                                    }
-                                },
+                                onConfirm = { confirmMessage(pending) },
                                 onCancel = { pendingConfirmation = null },
                             )
                         }

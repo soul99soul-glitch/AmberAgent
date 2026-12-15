@@ -33,7 +33,6 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
@@ -468,7 +467,6 @@ internal fun MessagePartsBlock(
                                     GenUiSurfaceHost(
                                         rawSurfaceJson = toolSurfaceJson,
                                         fallbackText = fallback,
-                                        onFallbackAction = onGenerativeWidgetAction,
                                     )
                                 }
                             }
@@ -559,7 +557,6 @@ internal fun MessagePartsBlock(
                                             GenUiSurfaceHost(
                                                 rawSurfaceJson = rawSurfaceJson,
                                                 fallbackText = part.text,
-                                                onFallbackAction = onGenerativeWidgetAction,
                                             )
                                         }
                                     }
@@ -581,19 +578,18 @@ internal fun MessagePartsBlock(
                                         StreamingFrontendArtifact.classify(
                                             assistantDisplayText,
                                             hint = streamingFrontendHint,
-                                        ) != null
-                                    var committedSegmentedLen by remember(messageId) {
-                                        mutableIntStateOf(if (isStreamingText) 0 else assistantDisplayText.length)
+                                        ) == StreamingFrontendArtifact.MINI_APP
+                                    var committedSegmentedText by remember(messageId, blockIdx) {
+                                        mutableStateOf(if (isStreamingText) "" else assistantDisplayText)
                                     }
                                     val visibleAssistantText = if (isSegmentedDelivery && !isStreamingFrontendArtifact) {
                                         val committed = committedSegmentedReplyPrefix(
                                             text = assistantDisplayText,
                                             isStreaming = isStreamingText,
-                                            previouslyCommittedLength = committedSegmentedLen,
+                                            previouslyCommittedLength = committedSegmentedText.length
+                                                .takeIf { assistantDisplayText.startsWith(committedSegmentedText) } ?: 0,
                                         )
-                                        if (committed.length > committedSegmentedLen) {
-                                            committedSegmentedLen = committed.length
-                                        }
+                                        committedSegmentedText = committed
                                         committed
                                     } else {
                                         assistantDisplayText

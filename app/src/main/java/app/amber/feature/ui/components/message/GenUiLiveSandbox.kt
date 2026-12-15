@@ -5,6 +5,10 @@ import android.net.Uri
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import androidx.webkit.WebViewAssetLoader
+import androidx.webkit.WebViewFeature
+import app.amber.core.ai.generative.GenUiSurfaceSnapshot
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonPrimitive
 import app.amber.core.ai.generative.GuizangHtmlDeckValidator
 import java.io.ByteArrayInputStream
 import java.security.SecureRandom
@@ -177,6 +181,9 @@ object GenUiLiveSandbox {
     const val LIVE_RUNTIME_PREFIX: String = "/runtime/"
     const val MAX_LIVE_BYTES: Int = 64 * 1024
     const val DEFAULT_MAX_LIVE_CHARS: Int = 12_000
+    const val NONCE_LENGTH: Int = 22
+
+    fun supportsMessageChannel(): Boolean = WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)
 
     private val secureRandom = SecureRandom()
     private val runtimeAssetPaths: Map<String, String> = mapOf(
@@ -259,6 +266,10 @@ object GenUiLiveSandbox {
         .addPathHandler(LIVE_RUNTIME_PREFIX) { path ->
             val key = runtimeFileNameToKey(path.trimStart('/'))
                 ?: return@addPathHandler forbiddenResponse("Runtime not allowed")
+            val doc = allowedDocId()?.let(activeDocuments::get)
+            if (doc == null || key !in doc.declaredRuntimes) {
+                return@addPathHandler forbiddenResponse("Runtime not authorized for this document")
+            }
             val assetPath = runtimeAssetPath(key) ?: return@addPathHandler forbiddenResponse("Runtime not mapped")
             val bytes = assetOpener(assetPath) ?: return@addPathHandler forbiddenResponse("Runtime missing")
             WebResourceResponse(
@@ -268,6 +279,8 @@ object GenUiLiveSandbox {
                 "OK",
                 mapOf(
                     "Content-Type" to "application/javascript; charset=utf-8",
+                    // The sandbox has an opaque origin, including for local ES module imports.
+                    "Access-Control-Allow-Origin" to "null",
                     "X-Content-Type-Options" to "nosniff",
                     "Cache-Control" to "no-store",
                 ),
@@ -286,7 +299,10 @@ object GenUiLiveSandbox {
         request: WebResourceRequest?,
     ): WebResourceResponse {
         val uri = request?.url ?: return forbiddenResponse("Missing request URL")
-        if (!isControlledLiveUri(uri)) {
+        if (request.isRedirect || request.method != "GET" || uri.query != null || !isControlledLiveUri(uri) ||
+            (request.isForMainFrame && !uri.path.orEmpty().startsWith(LIVE_DOC_PREFIX)) ||
+            (!request.isForMainFrame && !uri.path.orEmpty().startsWith(LIVE_RUNTIME_PREFIX))
+        ) {
             return forbiddenResponse("External requests are blocked in offline Live sandbox")
         }
         return assetLoader.shouldInterceptRequest(uri)
@@ -296,16 +312,7 @@ object GenUiLiveSandbox {
     fun isControlledLiveUri(uri: Uri?): Boolean {
         if (uri == null) return false
         return uri.scheme.equals("https", ignoreCase = true) &&
-            uri.host.equals(LIVE_DOMAIN, ignoreCase = true)
-    }
-
-    fun isAllowedNavigation(
-        destination: Uri?,
-        isMainFrame: Boolean,
-        pendingDocumentUrl: String?,
-    ): Boolean {
-        if (destination == null || !isMainFrame || pendingDocumentUrl.isNullOrEmpty()) return false
-        return destination.toString() == pendingDocumentUrl && isControlledLiveUri(destination)
+            uri.encodedAuthority == LIVE_DOMAIN
     }
 
     fun forbiddenResponse(reason: String = "Blocked"): WebResourceResponse = WebResourceResponse(
@@ -345,36 +352,9 @@ object GenUiLiveSandbox {
         }
 
         val normalizedRuntimes = normalizeRuntimes(runtimes)
-        for (rt in normalizedRuntimes) {
-            val assetPath = runtimeAssetPath(rt)
-            if (assetPath == null || !assetAvailable(assetPath)) {
-                return GenUiLiveValidationOutcome(
-                    valid = false,
-                    reason = "missing bundled offline runtime: $rt",
-                )
-            }
-        }
-
-        // Rewrite ONLY explicitly allowed local runtime URLs to our isolated offline origin.
         val rewritten = rewriteAllowedLocalRuntimeUrls(trimmed)
-
-        for ((regex, reason) in BLOCKED_PATTERNS) {
-            if (regex.containsMatchIn(rewritten)) {
-                return GenUiLiveValidationOutcome(valid = false, reason = reason)
-            }
-        }
-
-        // Reject any residual external http/https/wss/ftp URL outside our isolated local runtime base.
-        if (RESIDUAL_REMOTE_URL_REGEX.containsMatchIn(rewritten)) {
-            return GenUiLiveValidationOutcome(
-                valid = false,
-                reason = "external network URL is not allowed in offline live widget",
-            )
-        }
-
-        // Verify all <script src="..."> and ES module imports resolve to bundled local runtimes that exist.
-        validateScriptsAndImports(rewritten, assetAvailable)?.let { err ->
-            return GenUiLiveValidationOutcome(valid = false, reason = err)
+        validateOfflineContent(rewritten, normalizedRuntimes, assetAvailable)?.let { reason ->
+            return GenUiLiveValidationOutcome(valid = false, reason = reason)
         }
 
         val nonce = generateNonce()
@@ -406,7 +386,7 @@ object GenUiLiveSandbox {
             if (runtimeTags.isNotEmpty()) appendLine(runtimeTags)
         }.trimEnd()
 
-        val assembled = assembleFullDocument(noncedHtml, headInjection, displayMode)
+        val assembled = assembleFullDocument(noncedHtml, headInjection)
         return GenUiLiveValidationOutcome(
             valid = true,
             prepared = GenUiLivePreparedDocument(
@@ -416,9 +396,36 @@ object GenUiLiveSandbox {
                 nonce = nonce,
                 contentSecurityPolicy = csp,
                 responseHeaders = headers,
-                declaredRuntimes = normalizedRuntimes,
+                declaredRuntimes = (normalizedRuntimes + runtimeAssetPaths.keys.filter {
+                    "$LIVE_RUNTIME_BASE$it.min.js" in rewritten
+                }).distinct(),
             ),
         )
+    }
+
+    fun validateInlineSnapshot(snapshot: GenUiSurfaceSnapshot, assetAvailable: (String) -> Boolean): String? {
+        val live = snapshot.live ?: return "missing live document"
+        val html = (live["html"] as? JsonPrimitive)?.content ?: return "missing live HTML"
+        val runtimes = (live["runtime"] as? JsonArray).orEmpty().mapNotNull { (it as? JsonPrimitive)?.content }
+        return validateOfflineContent(rewriteAllowedLocalRuntimeUrls(html), runtimes, assetAvailable)
+    }
+
+    private fun validateOfflineContent(
+        rewrittenHtml: String,
+        runtimes: List<String>,
+        assetAvailable: (String) -> Boolean,
+    ): String? {
+        for (runtime in runtimes) {
+            val path = runtimeAssetPath(runtime)
+            if (path == null || !assetAvailable(path)) return "missing bundled offline runtime: $runtime"
+        }
+        for ((regex, reason) in BLOCKED_PATTERNS) {
+            if (regex.containsMatchIn(rewrittenHtml)) return reason
+        }
+        if (RESIDUAL_REMOTE_URL_REGEX.containsMatchIn(rewrittenHtml)) {
+            return "external network URL is not allowed in offline live widget"
+        }
+        return validateScriptsAndImports(rewrittenHtml, assetAvailable)
     }
 
     private fun buildNetworkHardeningScript(nonce: String): String = """
@@ -515,43 +522,10 @@ object GenUiLiveSandbox {
             if (url in html) null else """<script nonce="$nonce" src="$url"></script>"""
         }.joinToString("\n")
 
-    private fun assembleFullDocument(html: String, headInjection: String, displayMode: String): String {
-        val headMatch = HEAD_OPEN_REGEX.find(html)
-        var out = when {
-            headMatch != null -> {
-                val insertAt = headMatch.range.last + 1
-                html.substring(0, insertAt) + "\n$headInjection\n" + html.substring(insertAt)
-            }
-            HTML_OPEN_REGEX.containsMatchIn(html) -> {
-                val htmlMatch = HTML_OPEN_REGEX.find(html)!!
-                val insertAt = htmlMatch.range.last + 1
-                html.substring(0, insertAt) + "\n<head>\n$headInjection\n</head>\n" + html.substring(insertAt)
-            }
-            else -> {
-                return """
-                    <!DOCTYPE html>
-                    <html>
-                    <head>
-                    $headInjection
-                    </head>
-                    <body data-amber-display-mode="$displayMode">
-                    $html
-                    </body>
-                    </html>
-                """.trimIndent()
-            }
-        }
-        val bodyMatch = BODY_OPEN_REGEX.find(out)
-        if (bodyMatch != null && !bodyMatch.value.contains("data-amber-display-mode", ignoreCase = true)) {
-            val tag = bodyMatch.value
-            val closeIdx = tag.lastIndexOf('>')
-            if (closeIdx > 0) {
-                val updated = "${tag.substring(0, closeIdx)} data-amber-display-mode=\"$displayMode\">"
-                out = out.substring(0, bodyMatch.range.first) + updated + out.substring(bodyMatch.range.last + 1)
-            }
-        }
-        return out
-    }
+    // Chromium creates the head for these leading tokens. This puts the host scripts before
+    // widget markup even if the widget supplies its own HTML/head, comments or a fragment.
+    private fun assembleFullDocument(html: String, headInjection: String): String =
+        "<!DOCTYPE html>\n$headInjection\n$html"
 
     private fun escapeAttr(value: String): String =
         value.replace("&", "&amp;")
@@ -582,9 +556,6 @@ object GenUiLiveSandbox {
         """\s+nonce\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)""",
         RegexOption.IGNORE_CASE,
     )
-    private val HEAD_OPEN_REGEX = Regex("""<head\b[^>]*>""", RegexOption.IGNORE_CASE)
-    private val HTML_OPEN_REGEX = Regex("""<html\b[^>]*>""", RegexOption.IGNORE_CASE)
-    private val BODY_OPEN_REGEX = Regex("""<body\b[^>]*>""", RegexOption.IGNORE_CASE)
 
     private val BLOCKED_PATTERNS: List<Pair<Regex, String>> = listOf(
         Regex("""file://""", RegexOption.IGNORE_CASE) to "file:// is forbidden in inline live widgets",

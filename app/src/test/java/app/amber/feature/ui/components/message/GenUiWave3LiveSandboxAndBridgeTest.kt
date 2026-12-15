@@ -134,10 +134,10 @@ class GenUiWave3LiveSandboxAndBridgeTest {
                 allowedDocId = { prepared.docId },
                 assetOpener = { "/* bundled */".toByteArray() },
             )
-            fun fakeReq(url: String): WebResourceRequest = object : WebResourceRequest {
+            fun fakeReq(url: String, mainFrame: Boolean = true, redirect: Boolean = false): WebResourceRequest = object : WebResourceRequest {
                 override fun getUrl(): Uri = Uri.parse(url)
-                override fun isForMainFrame(): Boolean = true
-                override fun isRedirect(): Boolean = false
+                override fun isForMainFrame(): Boolean = mainFrame
+                override fun isRedirect(): Boolean = redirect
                 override fun hasGesture(): Boolean = false
                 override fun getMethod(): String = "GET"
                 override fun getRequestHeaders(): MutableMap<String, String> = mutableMapOf()
@@ -151,9 +151,10 @@ class GenUiWave3LiveSandboxAndBridgeTest {
             // Authorized local runtime -> 200
             val rtResp = GenUiLiveSandbox.interceptRequest(
                 loader,
-                fakeReq("https://live.amberagent.local/runtime/three.min.js"),
+                fakeReq("https://live.amberagent.local/runtime/three.min.js", mainFrame = false),
             )
             assertEquals(200, rtResp.statusCode)
+            assertEquals("null", rtResp.responseHeaders["Access-Control-Allow-Origin"])
 
             // External URL, wrong docId, unknown runtime, vchart -> explicit 403
             for (blockedUrl in listOf(
@@ -167,10 +168,10 @@ class GenUiWave3LiveSandboxAndBridgeTest {
                 assertEquals("Expected 403 for $blockedUrl", 403, resp.statusCode)
             }
 
-            // Navigation guard allows ONLY exact pending document URL in main frame
-            assertTrue(GenUiLiveSandbox.isAllowedNavigation(Uri.parse(prepared.documentUrl), true, prepared.documentUrl))
-            assertFalse(GenUiLiveSandbox.isAllowedNavigation(Uri.parse("https://example.com"), true, prepared.documentUrl))
-            assertFalse(GenUiLiveSandbox.isAllowedNavigation(Uri.parse(prepared.documentUrl), false, prepared.documentUrl))
+            assertEquals(403, GenUiLiveSandbox.interceptRequest(loader, fakeReq(prepared.documentUrl, redirect = true)).statusCode)
+            assertEquals(403, GenUiLiveSandbox.interceptRequest(loader, fakeReq(prepared.documentUrl, mainFrame = false)).statusCode)
+            val undeclaredRuntime = fakeReq("https://live.amberagent.local/runtime/motion.min.js", mainFrame = false)
+            assertEquals(403, GenUiLiveSandbox.interceptRequest(loader, undeclaredRuntime).statusCode)
         } finally {
             GenUiLiveSandbox.unregisterDocument(prepared.docId)
         }
@@ -376,6 +377,10 @@ class GenUiWave3LiveSandboxAndBridgeTest {
         val l2 = requireNotNull(pool.acquireSlot("l2", GenUiInlineSlotKind.LIVE))
         assertEquals(4, pool.totalActiveCount())
         assertEquals(2, pool.liveActiveCount())
+
+        // A visible slot stays mounted while another visible card waits for capacity.
+        assertNull(pool.acquireSlot("l3", GenUiInlineSlotKind.LIVE))
+        assertNull(pool.acquireSlot("p3", GenUiInlineSlotKind.PREVIEW))
 
         // Protect l1 (fullscreen) and l2 (interacting): 3rd Live cannot evict protected slots
         pool.setProtection("l1", fullscreen = true)
