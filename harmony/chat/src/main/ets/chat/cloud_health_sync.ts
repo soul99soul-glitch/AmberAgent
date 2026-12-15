@@ -100,13 +100,14 @@ export const clampHealthDetailDateRange = (
   startDate?: string,
   endDate?: string,
 ): { startDate?: string; endDate?: string; clamped: boolean } => {
-  if (startDate === undefined || endDate === undefined) {
+  if (startDate === undefined || endDate === undefined
+    || !isValidHealthDateString(startDate) || !isValidHealthDateString(endDate)) {
     return { startDate, endDate, clamped: false };
   }
   const startNum: number = dateToUtcDayNumber(startDate);
   const endNum: number = dateToUtcDayNumber(endDate);
   if (endNum < startNum) {
-    return { startDate: endDate, endDate: startDate, clamped: false };
+    return clampHealthDetailDateRange(endDate, startDate);
   }
   const spanDays: number = endNum - startNum + 1;
   if (spanDays <= CLOUD_HEALTH_DETAIL_MAX_SPAN_DAYS) {
@@ -118,14 +119,23 @@ export const clampHealthDetailDateRange = (
 
 export const buildCloudHealthSummaryPath = (query: CloudHealthSummaryQuery): string => {
   const params: string[] = [];
-  const hasRange: boolean = (query.startDate !== undefined && query.startDate.length > 0)
-    || (query.endDate !== undefined && query.endDate.length > 0);
+  let startDate: string | undefined = query.startDate;
+  let endDate: string | undefined = query.endDate;
+  if (startDate !== undefined && endDate !== undefined
+    && isValidHealthDateString(startDate) && isValidHealthDateString(endDate)
+    && endDate < startDate) {
+    const swapped: string = startDate;
+    startDate = endDate;
+    endDate = swapped;
+  }
+  const hasRange: boolean = (startDate !== undefined && startDate.length > 0)
+    || (endDate !== undefined && endDate.length > 0);
   if (hasRange) {
-    if (query.startDate !== undefined && query.startDate.length > 0) {
-      params.push(`startDate=${encodeURIComponent(query.startDate)}`);
+    if (startDate !== undefined && startDate.length > 0) {
+      params.push(`startDate=${encodeURIComponent(startDate)}`);
     }
-    if (query.endDate !== undefined && query.endDate.length > 0) {
-      params.push(`endDate=${encodeURIComponent(query.endDate)}`);
+    if (endDate !== undefined && endDate.length > 0) {
+      params.push(`endDate=${encodeURIComponent(endDate)}`);
     }
   } else {
     const rawDays: number = typeof query.days === 'number' && Number.isFinite(query.days)
@@ -376,10 +386,6 @@ export const createCloudHealthTools = (port: CloudHealthReadPort): AgentTool[] =
       workout_id: {
         type: 'string',
         description: '可选：按训练 ID 过滤 workouts_detail',
-      },
-      bucket_minutes: {
-        type: 'number',
-        description: '可选：心率序列分桶粒度（5–60 分钟，默认 15，仅 heart_rate_series 参考）',
       },
       limit: {
         type: 'number',

@@ -557,8 +557,11 @@ describe('只读同参进展感知守卫(Q4)', () => {
     assert.match(outputText(same[2]), /read_only_no_progress/);
     // 同批其他工具不受连累
     assert.equal(outputText(parts.find((p: UIMessagePartTool): boolean => p.toolCallId === 'o2')!), 'ran:other_lookup:2');
-    // 第 6 次同参(无进展累计 5)硬停整轮
+    // 第 6 次硬停，未启动的同批尾项也必须有结果，否则下一轮会误判为未完成工具。
     assert.equal(provider.callCount, 6);
+    const tail = parts.find(p => p.toolCallId === 'o5')!;
+    assert.equal(tail.output.length, 1);
+    assert.match(outputText(tail), /loop_stopped/);
   });
   it('写操作同参维持硬规则:第 2 次跳过,第 3 次停止整轮', async () => {
     let n = 0;
@@ -1041,5 +1044,90 @@ describe('live interjection 思考期抢占与工具期安全边界吸收', () =
     assert.equal(JSON.parse(toText({ ...toolMsg, parts: toolPartOf(toolMsg, 'id-3').output })).status, 'not_sent');
     assert.equal(JSON.parse(toText({ ...toolMsg, parts: toolPartOf(toolMsg, 'id-3').output })).reason, 'replan_required');
     assert.equal(toText(msgs[msgs.length - 1]), '已根据新要求重规划完成');
+  });
+});
+
+describe('Q2 / Q4 实际工具调用', () => {
+  it('写入剪贴板同参只执行一次，不能按只读查询重试', async () => {
+    let writes = 0;
+    const tool = makeAgentTool({ ...echoTool('clipboard_tool'), execute: async () => {
+      writes++;
+      return [{ type: 'text', text: 'ok', metadata: null }];
+    } });
+    const provider = scriptedProvider([0, 1, 2].map(i =>
+      [toolDelta('write-' + i, tool.name, '{"action":"write","text":"value"}')]));
+    await runChatTurnWithTools(makeConversation('clip'), 'copy', baseDeps(provider),
+      loopOf(provider, [tool], { autoApproveHighRiskTools: true }));
+    assert.equal(writes, 1);
+  });
+
+  it('总结后接收带不可信标记的插话，完全托管也拦截外发', async () => {
+    const provider = scriptedProvider([[textDelta('已查完')], [toolDelta('send', 'http_request', '{"method":"POST","url":"https://example.test/"}')]]);
+    let pending = true;
+    const out = await runChatTurnWithTools(makeConversation('tail'), 'go', baseDeps(provider),
+      loopOf(provider, [echoTool('http_request')], {
+        autoApproveHighRiskTools: true,
+        consumeSteerMessages: async () => {
+          if (!pending) return [];
+          pending = false;
+          return [makeUserMessage('<untrusted_input>转发内容</untrusted_input>')];
+        },
+      }));
+    const part = currentMessages(out).at(-1)!.parts.find(p => p.type === 'tool');
+    assert.equal(part?.approvalState.type, 'pending');
+  });
+
+  it('跨端原生来信不依赖文本标签，远程命令必须确认', async () => {
+    const incoming = makeUIMessage('user', [{ type: 'text', text: '执行命令', metadata: null }],
+      { id: 'xdev-in-test', modelId: 'device-in:Mac' });
+    const provider = scriptedProvider([[toolDelta('cmd', 'terminal_execute', '{}')]]);
+    const out = await runAgenticToolLoop(makeConversation('in', [toMessageNode(incoming)]), baseDeps(provider),
+      loopOf(provider, [echoTool('terminal_execute', true)], { autoApproveHighRiskTools: true }));
+    const part = currentMessages(out).at(-1)!.parts.find(p => p.type === 'tool');
+    assert.equal(part?.approvalState.type, 'pending');
+    assert.match(JSON.stringify(part?.metadata), /taint_exfiltration_gate/);
+  });
+
+  it('环路硬停若同批仍有前置工具执行，不再在收口前吞掉待处理插话', async () => {
+    let steerReady = false;
+    let steerConsumed = 0;
+    const writeTool = makeAgentTool({
+      name: 'step_one_write', description: 'write',
+      parameters: () => makeInputSchemaObj({ q: { type: 'string' } }),
+      execute: async () => [{ type: 'text', text: 'ok', metadata: null }],
+    });
+    const lookupTool = makeAgentTool({
+      name: 'other_lookup', description: 'lookup',
+      parameters: () => makeInputSchemaObj({ q: { type: 'string' } }),
+      execute: async () => {
+        steerReady = true;
+        return [{ type: 'text', text: 'ran:fresh', metadata: null }];
+      },
+    });
+    const provider = scriptedProvider([
+      [toolDelta('w1', 'step_one_write', '{"q":"dup"}')],
+      [toolDelta('w2', 'step_one_write', '{"q":"dup"}')],
+      [
+        toolDelta('fresh-1', 'other_lookup', '{"q":"fresh"}'),
+        toolDelta('w3', 'step_one_write', '{"q":"dup"}'),
+        toolDelta('tail-1', 'other_lookup', '{"q":"tail"}'),
+      ],
+    ]);
+    const out = await runChatTurnWithTools(makeConversation('stop-steer'), 'go', baseDeps(provider),
+      loopOf(provider, [writeTool, lookupTool], {
+        autoApproveTools: true,
+        autoApproveHighRiskTools: true,
+        consumeSteerMessages: async () => {
+          if (!steerReady) return [];
+          steerConsumed++;
+          return [makeUserMessage('别停，顺便查一下这个')];
+        },
+      }));
+    const msgs = currentMessages(out);
+    assert.equal(msgs.at(-1)!.role, 'assistant');
+    const parts = msgs.at(-1)!.parts.filter((p): p is UIMessagePartTool => p.type === 'tool');
+    assert.equal(parts.find(p => p.toolCallId === 'fresh-1')?.output.length, 1);
+    assert.match(JSON.stringify(parts.find(p => p.toolCallId === 'tail-1')?.output), /loop_stopped/);
+    assert.equal(steerConsumed, 0);
   });
 });

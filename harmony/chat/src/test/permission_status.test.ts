@@ -219,6 +219,8 @@ test('Wave 3: 新增本机与跨端能力工具映射反映选择器和健康读
   assert.ok(clipCap.toolNames.includes('clipboard_tool'));
   assert.ok(clipCap.toolNames.includes('device_clipboard_write'));
   const crossCap = capabilityById('cross_device');
+  assert.ok(crossCap.toolNames.includes('health_summary_read'));
+  assert.ok(crossCap.toolNames.includes('health_detail_read'));
   assert.ok(crossCap.toolNames.includes('amber_drop_send'));
   assert.ok(crossCap.toolNames.includes('cross_device_list'));
   assert.ok(crossCap.toolNames.includes('device_status'));

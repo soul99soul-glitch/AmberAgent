@@ -111,6 +111,10 @@ test('Q1: fresh install defaults to dailyAuto (standard) while existing persiste
   assert.equal(freshSnap.autoApproveAllToolCalls, true);
   assert.equal(freshSnap.autoApproveHighRiskToolCalls, false);
 
+  await prefs.seedAgentRuntimeForNewInstall(freshKv);
+  await chat.saveAssistants(freshKv, [chat.makeAssistant({ name: '默认助手' })]);
+  assert.equal((await prefs.loadAgentRuntimeSnapshot(freshKv)).executionMode, 'standard');
+
   // Toggling an unrelated setting on a fresh install preserves dailyAuto (standard)
   const afterToggle = await prefs.updateAgentRuntimePermissions(freshKv, { smartRiskReviewEnabled: true });
   assert.equal(afterToggle.executionMode, 'standard');
@@ -131,4 +135,34 @@ test('Q1: fresh install defaults to dailyAuto (standard) while existing persiste
   const cautiousAfterToggle = await prefs.updateAgentRuntimePermissions(existingCautiousKv, { smartRiskReviewEnabled: true });
   assert.equal(cautiousAfterToggle.executionMode, 'cautious');
   assert.equal(cautiousAfterToggle.autoApproveAllToolCalls, false);
+});
+
+test('Q1: a seeded assistant identifies an existing installation even without runtime preferences', async () => {
+  const prefs = load('AgentRuntimePrefs.ets', { '@amber/chat-domain': chat, '@kit.LocalizationKit': {},
+    './AtomicJsonFile.ets': { sharedKvMutex: { withLock: (_key, run) => run() } } });
+  const kv = chat.createMemoryKeyValueStore();
+  await chat.saveAssistants(kv, [chat.makeAssistant({ name: '默认助手' })]);
+  assert.equal((await prefs.loadAgentRuntimeSnapshot(kv)).executionMode, 'cautious');
+  assert.equal((await prefs.updateAgentSoulMarkdown(kv, 'custom')).executionMode, 'cautious');
+});
+
+test('Q1: corrupt stored preferences never enable auto approval', async () => {
+  const prefs = load('AgentRuntimePrefs.ets', { '@amber/chat-domain': chat, '@kit.LocalizationKit': {},
+    './AtomicJsonFile.ets': { sharedKvMutex: { withLock: (_key, run) => run() } } });
+  const kv = chat.createMemoryKeyValueStore();
+  await kv.put(prefs.AGENT_RUNTIME_KEY, '{');
+  assert.equal((await prefs.loadAgentRuntimeSnapshot(kv)).autoApproveAllToolCalls, false);
+});
+
+test('Q1: first prompt settings write keeps the new install trust mode', async () => {
+  const mutex = { sharedKvMutex: { withLock: (_key, run) => run() } };
+  const prefs = load('AgentRuntimePrefs.ets', { '@amber/chat-domain': chat, '@kit.LocalizationKit': {},
+    './AtomicJsonFile.ets': mutex });
+  const store = load('PromptConfigStore.ets', { '@amber/chat-domain': chat, '@kit.CoreFileKit': {},
+    '@kit.PerformanceAnalysisKit': {}, '@kit.ArkTS': {}, '@amber/deepread-domain': {},
+    './AtomicJsonFile.ets': mutex, './AgentRuntimePrefs.ets': prefs });
+  const kv = chat.createMemoryKeyValueStore();
+  const port = store.createEntryAgentPromptSettingsPort(kv);
+  await port.updateSubAgentSetting(chat.makeSubAgentRuntimeSetting({ enabled: true }));
+  assert.equal((await prefs.loadAgentRuntimeSnapshot(kv)).executionMode, 'standard');
 });

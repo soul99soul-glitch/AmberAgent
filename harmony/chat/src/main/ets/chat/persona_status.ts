@@ -376,13 +376,19 @@ export const cleanImmediateAck = (raw: string | null | undefined): string | null
 export const mergeImmediateAckIntoAssistantMessage = (
   ack: string | null | undefined,
   message: UIMessage,
+  idOverride?: string,
 ): UIMessage => {
   const trimmedAck: string = typeof ack === 'string' ? ack.trim() : '';
-  if (trimmedAck.length === 0 || message.role !== 'assistant') return message;
+  const nextId: string = idOverride !== undefined && idOverride.length > 0 ? idOverride : message.id;
+  if (trimmedAck.length === 0 || message.role !== 'assistant') {
+    return nextId === message.id ? message : { ...message, id: nextId };
+  }
   for (let i: number = 0; i < message.parts.length; i++) {
     const part: UIMessagePart = message.parts[i];
     if (part.type === 'text') {
-      if (part.text.trim().startsWith(trimmedAck)) return message;
+      if (part.text.trim().startsWith(trimmedAck)) {
+        return nextId === message.id ? message : { ...message, id: nextId };
+      }
       break;
     }
   }
@@ -395,6 +401,7 @@ export const mergeImmediateAckIntoAssistantMessage = (
     .concat([ackPart], message.parts.slice(insertIndex));
   return {
     ...message,
+    id: nextId,
     parts: nextParts,
   };
 };
@@ -426,13 +433,13 @@ export class ImmediateAckRequest {
 
   refresh(prompt: string | null, isAddition: boolean = false): void {
     this.cancelRequest();
-    if (this.disposed || prompt === null || prompt.trim().length === 0) return;
+    // Only Step 0 consumes this request. Later steering has its own interjection flow.
+    if (this.disposed || this.consumed) return;
     if (isAddition) {
       this.mainBodyArrived = false;
-      this.consumed = false;
       this.emitted = null;
     }
-    if (this.mainBodyArrived) return;
+    if (this.mainBodyArrived || prompt === null || prompt.trim().length === 0) return;
     const controller: AbortControllerLike = this.createController();
     this.controller = controller;
     this.timer = setTimeout((): void => {

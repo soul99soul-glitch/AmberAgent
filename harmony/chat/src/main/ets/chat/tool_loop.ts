@@ -24,7 +24,7 @@ import type { Conversation, MessageNode } from './conversation.ts';
 import { currentMessages, makeMessageNode, nodeCurrentMessage, toMessageNode } from './conversation.ts';
 import type { MessageReplyTo, UIMessage, UIMessagePart, UIMessagePartTool } from './message.ts';
 import { canToolResumeExecution, isToolExecuted, makeUIMessage, makeUserMessage } from './message.ts';
-import { toolMutatesState } from './tool_policy.ts';
+import { toolInvocationPolicyFromText } from './tool_policy.ts';
 import { toolOutputJson } from './tool_activity.ts';
 import { nowIso } from './ids.ts';
 import { conversationHasPendingTools } from './tool_approval.ts';
@@ -50,8 +50,7 @@ import type { PermissionDecision } from './tool_permission.ts';
 import { mergeImmediateAckIntoAssistantMessage } from './persona_status.ts';
 import {
   collectTurnTaintSourcesFromMessages,
-  isUntrustedTaintSourceTool,
-  UNTRUSTED_INPUT_TAG_RE,
+  isUntrustedToolResult, TURN_TAINT_KEY,
 } from './taint_gate.ts';
 import type { AgentToolDispatcher, ToolBatchResultPair } from './tool_dispatcher.ts';
 import {
@@ -124,14 +123,14 @@ const withNoProgressOutput = (tool: UIMessagePartTool, noProgress: number): UIMe
 // 执行后记录只读调用的结果:与上次同参结果一致计一次无进展,否则清零。
 const recordReadOnlyProgress = (
   results: UIMessagePartTool[], progress: Map<string, ReadOnlyProgress>,
-  isReadOnly: (name: string) => boolean,
+  isReadOnly: (call: UIMessagePartTool) => boolean,
 ): void => {
   // 有写操作执行过,外部状态可能已变:只读进展记录作废,重新观察。
-  if (results.some((result: UIMessagePartTool): boolean => !isReadOnly(result.toolName) && isToolExecuted(result))) {
+  if (results.some((result: UIMessagePartTool): boolean => !isReadOnly(result) && isToolExecuted(result))) {
     progress.clear();
   }
   for (const result of results) {
-    if (!isReadOnly(result.toolName) || GUARD_REPEATABLE_TOOLS.has(result.toolName) || !isToolExecuted(result)) continue;
+    if (!isReadOnly(result) || GUARD_REPEATABLE_TOOLS.has(result.toolName) || !isToolExecuted(result)) continue;
     const sig: string = toolSignature(result);
     const output: string = JSON.stringify(result.output);
     const prior: ReadOnlyProgress | undefined = progress.get(sig);
@@ -143,8 +142,8 @@ const recordReadOnlyProgress = (
 
 interface ToolLoopGuardOutcome {
   toExecute: UIMessagePartTool[];
-  skipped: UIMessagePartTool[];
-  stopping: UIMessagePartTool | null;
+  skipped: ToolBatchResultPair[];
+  stopped: boolean;
 }
 
 const withGuardOutput = (
@@ -168,31 +167,36 @@ const withGuardOutput = (
 const classifyToolCallDuplicates = (
   tools: UIMessagePartTool[], executedSignatures: Map<string, number>,
   readOnlyProgress: Map<string, ReadOnlyProgress> = new Map(),
-  isReadOnly: (name: string) => boolean = (): boolean => false,
+  isReadOnly: (call: UIMessagePartTool) => boolean = (): boolean => false,
 ): ToolLoopGuardOutcome => {
   const toExecute: UIMessagePartTool[] = [];
-  const skipped: UIMessagePartTool[] = [];
-  let stopping: UIMessagePartTool | null = null;
+  const skipped: ToolBatchResultPair[] = [];
+  let stopped: boolean = false;
   const batchSeen: Map<string, number> = new Map();
   const readBatchSeen: Set<string> = new Set();
   for (const tool of tools) {
+    if (stopped) {
+      const output: UIMessagePart = {
+        type: 'text', metadata: null, text: JSON.stringify({ status: 'not_sent', reason: 'loop_stopped' }),
+      };
+      skipped.push({ input: tool, result: { ...tool, output: [output] } });
+      continue;
+    }
     const sig: string = toolSignature(tool);
     const repeatable: boolean = GUARD_REPEATABLE_TOOLS.has(tool.toolName);
-    if (!repeatable && isReadOnly(tool.toolName)) {
+    if (!repeatable && isReadOnly(tool)) {
       if (readBatchSeen.has(sig)) {
-        skipped.push(withGuardOutput(tool, 2, true));
+        skipped.push({ input: tool, result: withGuardOutput(tool, 2, true) });
         continue;
       }
       readBatchSeen.add(sig);
       const state: ReadOnlyProgress | undefined = readOnlyProgress.get(sig);
       if (state === undefined || state.noProgress === 0) {
         toExecute.push(tool);
-      } else if (state.noProgress + 1 >= READ_ONLY_NO_PROGRESS_STOP) {
-        stopping = withNoProgressOutput(tool, state.noProgress + 1);
-        break;
       } else {
         state.noProgress += 1;
-        skipped.push(withNoProgressOutput(tool, state.noProgress));
+        skipped.push({ input: tool, result: withNoProgressOutput(tool, state.noProgress) });
+        stopped = state.noProgress >= READ_ONLY_NO_PROGRESS_STOP;
       }
       continue;
     }
@@ -204,17 +208,17 @@ const classifyToolCallDuplicates = (
       toExecute.push(tool);
     } else if (occurrence === 2) {
       batchSeen.set(sig, batchCount + 1);
-      skipped.push(withGuardOutput(tool, 2, batchCount > 0));
+      skipped.push({ input: tool, result: withGuardOutput(tool, 2, batchCount > 0) });
     } else {
-      stopping = withGuardOutput(tool, occurrence, false);
-      break;
+      skipped.push({ input: tool, result: withGuardOutput(tool, occurrence, batchCount > 0) });
+      stopped = true;
     }
   }
   // 签名表合并:批内所有出现(含 skipped/stopping)都计入,防下一步重复泛滥
   batchSeen.forEach((count: number, sig: string): void => {
     executedSignatures.set(sig, (executedSignatures.get(sig) ?? 0) + count);
   });
-  return { toExecute, skipped, stopping };
+  return { toExecute, skipped, stopped };
 };
 import type { ToolExposureState } from './tool_exposure.ts';
 import { createToolExposureState } from './tool_exposure.ts';
@@ -521,16 +525,20 @@ const runToolLoopCore = async (
   }
   let completedFenceStep: boolean = false;
   dispatcher.setTurnTaintSources(collectTurnTaintSourcesFromMessages(initialMessages));
-  const observeSteerTaint = (steers: ReadonlyArray<UIMessage>): void => {
-    for (let i: number = 0; i < steers.length; i++) {
-      for (let j: number = 0; j < steers[i].parts.length; j++) {
-        const part: UIMessagePart = steers[i].parts[j];
-        if (part.type === 'text' && UNTRUSTED_INPUT_TAG_RE.test(part.text)) {
-          dispatcher.addTurnTaintSource('untrusted_input');
-          return;
-        }
-      }
+  // 插话与被打断的生成属于同一轮。审批后会从最新 user 消息重建来源。
+  const mergeSteers = (steers: UIMessage[]): Conversation => {
+    for (const source of collectTurnTaintSourcesFromMessages(steers, 0)) {
+      dispatcher.addTurnTaintSource(source);
     }
+    if (!dispatcher.isTurnTainted()) return mergeSteerMessages(conv, steers);
+    const marked = steers.map((message: UIMessage): UIMessage => {
+      const parts = message.parts.slice();
+      if (parts.length > 0) {
+        parts[0] = { ...parts[0], metadata: { ...parts[0].metadata, [TURN_TAINT_KEY]: true } };
+      }
+      return { ...message, parts };
+    });
+    return mergeSteerMessages(conv, marked);
   };
 
   for (let stepIndex = 0; stepIndex < maxSteps; stepIndex++) {
@@ -540,8 +548,7 @@ const runToolLoopCore = async (
       && loop.hasPendingSteer?.() === true && loop.consumeSteerMessages !== undefined) {
       const earlySteers: UIMessage[] = await loop.consumeSteerMessages();
       if (earlySteers.length > 0) {
-        observeSteerTaint(earlySteers);
-        conv = mergeSteerMessages(conv, earlySteers);
+        conv = mergeSteers(earlySteers);
         await deps.store.save(conv);
         emitSnapshot(conv, deps, ctx);
       }
@@ -557,9 +564,6 @@ const runToolLoopCore = async (
     const goalAdapter: RecipeLoopAdapter | undefined = loop.goalAdapter;
     const supportsPackage = (name: string): boolean => recipeAdapter?.supports(name) === true
       || pluginAdapter?.supports(name) === true || goalAdapter?.supports(name) === true;
-    // 第三方 MCP 自称只读不作降级依据;包工具(Recipe/Plugin/Goal)按原规则守护。
-    const isReadOnlyTool = (name: string): boolean =>
-      !toolMutatesState(name) && !name.startsWith('mcp') && !supportsPackage(name);
     const baseMessages: UIMessage[] = currentMessages(conv);
     const lastMsg: UIMessage | undefined = baseMessages.length > 0
       ? baseMessages[baseMessages.length - 1]
@@ -604,6 +608,15 @@ const runToolLoopCore = async (
       ? [] : toolExposure.toolsForStep();
     const stepDefsMap = new Map<string, AgentTool>(
       stepTools.map((t: AgentTool): [string, AgentTool] => [t.name, t]));
+    // 只放宽已暴露的只读查询。剪贴板、HTTP 等工具必须按实际参数区分读写。
+    const isReadOnlyTool = (call: UIMessagePartTool): boolean => {
+      const name: string = call.toolName;
+      const def: AgentTool | undefined = stepDefsMap.get(name);
+      if (def === undefined || name.startsWith('mcp') || supportsPackage(name)) return false;
+      const query = /(^|_)(read|list|search|lookup|query|status|get|info|find|latest|recall)(_|$)/.test(name)
+        || ['scrape_web', 'http_request', 'clipboard_tool', 'wm_signed_fetch', 'wm_act', 'device_call'].includes(name);
+      return query && toolInvocationPolicyFromText(def, call.input).tier === 'L0';
+    };
     const stepAllowsFence: boolean = genUiCfg !== undefined && genUiCfg.allowsNativeFence === true &&
       genUiCfg.modelSupportsTools === false && stepTools.length === 0 && !acknowledgeAsyncDispatch &&
       shouldOfferAutonomousNativeUi(genUiCfg.setting, baseMessages, genUiArbiter?.checkpoint().phase === 'SEALED');
@@ -766,7 +779,7 @@ const runToolLoopCore = async (
         if (loop.consumeSteerMessages !== undefined) {
           const preemptSteers: UIMessage[] = await loop.consumeSteerMessages();
           if (preemptSteers.length > 0) {
-            conv = mergeSteerMessages(conv, preemptSteers);
+            conv = mergeSteers(preemptSteers);
             await deps.store.save(conv);
             emitSnapshot(conv, deps, ctx);
           }
@@ -840,7 +853,7 @@ const runToolLoopCore = async (
           && loop.consumeSteerMessages !== undefined) {
           const tailSteers: UIMessage[] = await loop.consumeSteerMessages();
           if (tailSteers.length > 0) {
-            conv = mergeSteerMessages(conv, tailSteers);
+            conv = mergeSteers(tailSteers);
             await deps.store.save(conv);
             emitSnapshot(conv, deps, ctx);
             continue;
@@ -914,21 +927,12 @@ const runToolLoopCore = async (
       const guardOutcome: ToolLoopGuardOutcome =
         classifyToolCallDuplicates(toolsToProcess, executedSignatures, readOnlyProgress, isReadOnlyTool);
       toolsToProcess = guardOutcome.toExecute;
-      if (guardOutcome.skipped.length > 0 || guardOutcome.stopping !== null) {
-        for (const skippedTool of guardOutcome.skipped) {
-          clearSecretToolPart(skippedTool);
-        }
-        const guardPairs: ToolBatchResultPair[] = guardOutcome.skipped.map(
-          (t: UIMessagePartTool): ToolBatchResultPair => ({ input: t, result: t }));
-        if (guardOutcome.stopping !== null) {
-          const stopTool: UIMessagePartTool = guardOutcome.stopping;
-          clearSecretToolPart(stopTool);
-          guardPairs.push({ input: stopTool, result: stopTool });
-        }
-        conv = rewriteLastMessageTools(conv, guardPairs);
+      if (guardOutcome.skipped.length > 0) {
+        for (const pair of guardOutcome.skipped) clearSecretToolPart(pair.input);
+        conv = rewriteLastMessageTools(conv, guardOutcome.skipped);
         await deps.store.save(conv);
         emitSnapshot(conv, deps, ctx);
-        if (guardOutcome.stopping !== null) guardStopped = true;
+        guardStopped = guardOutcome.stopped;
         guardSkippedAll = toolsToProcess.length === 0 && !guardStopped;
       }
     } else {
@@ -956,7 +960,7 @@ const runToolLoopCore = async (
       }
       const boundarySteers: UIMessage[] = await loop.consumeSteerMessages();
       if (boundarySteers.length > 0) {
-        conv = mergeSteerMessages(conv, boundarySteers);
+        conv = mergeSteers(boundarySteers);
         await deps.store.save(conv);
         emitSnapshot(conv, deps, ctx);
       }
@@ -1126,8 +1130,7 @@ const runToolLoopCore = async (
     // Q2 确定性 taint 追踪：本轮任意外部不可信来源工具产出结果后，标记本轮为 tainted。
     for (let i: number = 0; i < executedPairs.length; i++) {
       const executedTool: UIMessagePartTool = executedPairs[i].result;
-      if (isToolExecuted(executedTool) && executedTool.approvalState.type !== 'denied'
-        && isUntrustedTaintSourceTool(executedTool.toolName, executedTool.input)) {
+      if (isUntrustedToolResult(executedTool)) {
         dispatcher.addTurnTaintSource(executedTool.toolName);
       }
     }
@@ -1148,7 +1151,7 @@ const runToolLoopCore = async (
         clearSecretToolPart(pair.result);
       }
     }
-    if (loop.manualToolCallId !== undefined) break;
+    if (loop.manualToolCallId !== undefined || guardStopped) break;
     acknowledgeAsyncDispatch = executedPairs.some((pair: ToolBatchResultPair): boolean =>
       pair.result.toolName === 'subagent_start' && toolOutputJson(pair.result)['status'] === 'dispatched');
     if (acknowledgeAsyncDispatch) continue;
@@ -1158,8 +1161,7 @@ const runToolLoopCore = async (
       ? await loop.consumeSteerMessages()
       : [];
     if (steerMessages.length > 0) {
-      observeSteerTaint(steerMessages);
-      conv = mergeSteerMessages(conv, steerMessages);
+      conv = mergeSteers(steerMessages);
       await deps.store.save(conv);
       emitSnapshot(conv, deps, ctx);
     } else if (stepIndex === 0 && !recipeBatch && loop.manualToolCallId === undefined) {

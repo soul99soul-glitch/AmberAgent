@@ -11,6 +11,7 @@ import { createFileStore } from '../platform_impl/FileStore.ets';
 import type { ConversationRepository, KeyValueStore, Assistant, CompactStore, SearchSettings } from '@amber/chat-domain';
 import { loadAssistants, makeAssistant, saveAssistants, SessionAccessGrantStore, AgentToolActivityStore, loadSearchPrefs } from '@amber/chat-domain';
 import { createChatKvStore } from '../platform_impl/ChatKvStore.ets';
+import { seedAgentRuntimeForNewInstall } from '../platform_impl/AgentRuntimePrefs.ets';
 import { createEntrySecretFieldStore } from '../platform_impl/ProviderKeyVault.ets';
 import { initializeEntryGoogleAuth } from '../platform_impl/GoogleAuthSupport.ets';
 import { createEntryCompactStore } from '../platform_impl/EntryCompactStore.ets';
@@ -121,6 +122,7 @@ export const createAppResources = (ports: AppResourcesPorts): AppResources => {
         // 空库:种子落库 — 临时 id 不存在于 KV 时,扩展/工具/MCP/记忆等子页
         // (裸 loadAssistants 按 id find)会报"助手不存在"
         const seeded: Assistant[] = [makeAssistant({ name: '默认助手' })];
+        if (loaded === null) await seedAgentRuntimeForNewInstall(kv);
         await saveAssistants(kv, seeded);
         return seeded;
     };

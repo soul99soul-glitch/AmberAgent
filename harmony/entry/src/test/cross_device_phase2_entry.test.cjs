@@ -1419,3 +1419,27 @@ test('Harmony device_call validates a fresh Android wake target before the only 
   assert.equal(JSON.parse(second.text).status, 'failed');
   assert.equal(rcpCalls.filter(req => req.method === 'POST').length, 1);
 });
+
+test('H-2: paired Harmony health tools use authenticated cloud reads and preserve detail shards', async () => {
+  const kv = createMemoryKv({ [domain.CLOUD_GATEWAY_SLOT_KEY]: JSON.stringify(CLOUD_CONN) });
+  const { toolsExports, rcpCalls } = loadPhase2EntryHarness(async (req) => {
+    const url = new URL(req.url);
+    assert.equal(req.method, 'GET');
+    assert.equal(req.headers.authorization, 'Bearer ' + CLOUD_CONN.token);
+    assert.equal(url.hostname, CLOUD_CONN.addrs[0]);
+    if (url.pathname === '/v2/health/summary') {
+      assert.equal(url.searchParams.get('includeWorkouts'), 'false');
+      return createJsonResponse(200, { days: [{ date: '2026-12-15' }] });
+    }
+    assert.equal(url.pathname, '/v2/health/detail');
+    assert.equal(url.searchParams.get('domain'), 'sleep_stages');
+    assert.equal(url.searchParams.get('date'), '2026-12-15');
+    return createJsonResponse(200, { items: [{ date: '2026-12-15', payload: { stages: ['deep'] } }] });
+  });
+  const [summary, detail] = toolsExports.createEntryCloudHealthTools(kv);
+  const [overview] = await summary.execute({ include_workouts: false });
+  assert.equal(JSON.parse(overview.text).hasData, true);
+  const [result] = await detail.execute({ domain: 'sleep_stages', date: '2026-12-15' });
+  assert.deepEqual(JSON.parse(result.text).items[0].payload.stages, ['deep']);
+  assert.equal(rcpCalls.length, 2);
+});

@@ -282,6 +282,7 @@ const hasMutatingNameHint = (name: string): boolean => {
 };
 
 export const toolMutatesState = (name: string): boolean => {
+  if (L2_TERMINAL_MUTATING_TOOLS.includes(name)) return true;
   if (name === 'theme_pack_import') return true;
   if (name === 'voice_call') return true;
   if (name === 'provider_configure' || name === 'settings_set_model_slot') return true;

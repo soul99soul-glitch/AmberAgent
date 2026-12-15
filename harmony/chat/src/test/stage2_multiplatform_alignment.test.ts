@@ -557,3 +557,43 @@ describe('Track 4: Voice / TTS Internal Status Anti-Leak Guard', () => {
     assert.equal(normalizeForSpeech('正在调用 health_summary_read'), '');
   });
 });
+
+it('R3: steering after Step 0 must not reopen an ack that can no longer be consumed', async () => {
+  let requests = 0;
+  const ack = new ImmediateAckRequest(createTestAbortController, async () => {
+    requests++;
+    return '我先去核对';
+  }, () => {}, 2000, 0);
+  ack.consume();
+  ack.refresh('追加', true);
+  await new Promise(r => setTimeout(r, 15));
+  assert.equal(requests, 0);
+  assert.equal(ack.text, '');
+});
+
+it('H-2: reversed long date ranges are normalized before applying the detail window', () => {
+  assert.deepEqual(clampHealthDetailDateRange('2026-12-15', '2026-10-01'),
+    { startDate: '2026-11-15', endDate: '2026-12-15', clamped: true });
+  // Empty or invalid date side must not produce NaN strings
+  assert.deepEqual(clampHealthDetailDateRange('2026-12-15', ''),
+    { startDate: '2026-12-15', endDate: '', clamped: false });
+  assert.equal(
+    buildCloudHealthSummaryPath({ startDate: '2026-12-15', endDate: '2026-12-01' }),
+    '/v2/health/summary?startDate=2026-12-01&endDate=2026-12-15&includeWorkouts=true',
+  );
+});
+
+it('Q2: tainted turn blocks private-network GET SSRF while allowing public GET', () => {
+  const httpTool = makeAgentTool({ name: 'http_request', description: 'http', execute: async () => [] });
+  const localInput = JSON.stringify({ method: 'GET', url: 'http://127.0.0.1:8080/admin' });
+  const publicInput = JSON.stringify({ method: 'GET', url: 'https://example.com/status' });
+  assert.equal(isTaintProtectedSinkTool('http_request', localInput, toolInvocationPolicy(httpTool, JSON.parse(localInput))), true);
+  assert.equal(isTaintProtectedSinkTool('http_request', publicInput, toolInvocationPolicy(httpTool, JSON.parse(publicInput))), false);
+});
+
+it('R3: mergeImmediateAckIntoAssistantMessage applies optional idOverride cleanly', () => {
+  const msg = makeUIMessage('assistant', [{ type: 'text', text: '正文', metadata: null }], { id: 'orig-id' });
+  const merged = mergeImmediateAckIntoAssistantMessage('我先查一下', msg, 'ack-id');
+  assert.equal(merged.id, 'ack-id');
+  assert.equal((merged.parts[0] as { text: string }).text, '我先查一下');
+});

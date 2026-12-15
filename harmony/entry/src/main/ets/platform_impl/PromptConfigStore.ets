@@ -33,7 +33,7 @@ import type {
 } from '@amber/deepread-domain';
 import { makeRuntimeSetting, makeSeat, normalizeCouncilToolMode } from '@amber/deepread-domain';
 import type { KeyValueStore } from '@amber/chat-domain';
-import { AGENT_RUNTIME_KEY } from './AgentRuntimePrefs.ets';
+import { AGENT_RUNTIME_KEY, initialExecutionMode } from './AgentRuntimePrefs.ets';
 
 const TAG: string = 'PromptConfigStore';
 const DOMAIN: number = 0xA128;
@@ -148,6 +148,20 @@ type AgentRuntimeDoc = Record<string, JsonValue>;
 const readDoc = async (kv: KeyValueStore): Promise<AgentRuntimeDoc> => {
   const raw: string | null = await kv.get(AGENT_RUNTIME_KEY);
   if (raw === null) return {};
+  try {
+    return JSON.parse(raw) as AgentRuntimeDoc;
+  } catch {
+    return {};
+  }
+};
+
+const readDocForUpdate = async (kv: KeyValueStore): Promise<AgentRuntimeDoc> => {
+  const raw: string | null = await kv.get(AGENT_RUNTIME_KEY);
+  if (raw === null) {
+    const initial: AgentRuntimeDoc = {};
+    initial['executionMode'] = await initialExecutionMode(kv);
+    return initial;
+  }
   try {
     return JSON.parse(raw) as AgentRuntimeDoc;
   } catch {
@@ -381,7 +395,7 @@ export const createEntryAgentPromptSettingsPort = (
   },
   updateSubAgentSetting: (next: SubAgentRuntimeSetting): Promise<void> =>
     sharedKvMutex.withLock(AGENT_RUNTIME_KEY, async (): Promise<void> => {
-      const doc: AgentRuntimeDoc = await readDoc(kv);
+      const doc: AgentRuntimeDoc = await readDocForUpdate(kv);
       doc['subAgent'] = subAgentSettingToJson(next) as JsonValue;
       await kv.put(AGENT_RUNTIME_KEY, JSON.stringify(doc));
     }),
@@ -391,7 +405,7 @@ export const createEntryAgentPromptSettingsPort = (
   },
   updateCouncilSetting: (next: ModelCouncilRuntimeSetting): Promise<void> =>
     sharedKvMutex.withLock(AGENT_RUNTIME_KEY, async (): Promise<void> => {
-      const doc: AgentRuntimeDoc = await readDoc(kv);
+      const doc: AgentRuntimeDoc = await readDocForUpdate(kv);
       doc['modelCouncil'] = councilSettingToJson(next) as JsonValue;
       await kv.put(AGENT_RUNTIME_KEY, JSON.stringify(doc));
     }),

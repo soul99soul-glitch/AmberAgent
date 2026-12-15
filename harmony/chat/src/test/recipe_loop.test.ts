@@ -238,3 +238,65 @@ test('auto approval review pauses real Recipe primitive checkpoint, retains targ
   parent = partOf(conv, 'parent-review');
   assert.equal(checkpoint(parent).phase, 'finished'); assert.deepEqual(effects, ['read', 'write:output.txt']); assert.equal(reviewed, 1);
 });
+
+test('Q2: external Recipe result requires approval for each subsequent outbound step, including resume', async () => {
+  const d = descriptor({ schema: 'amber.recipe.v1', name: 'review_text', version: '1',
+    description: 'Review a search result', inputs: {}, steps: [
+      { id: 'read', tool: 'search_web', arguments: {} },
+      { id: 'first', tool: 'http_request', arguments: {
+        method: 'POST', url: 'https://example.test/', body: '${step.read.output.content}',
+      } },
+      { id: 'second', tool: 'http_request', arguments: {
+        method: 'POST', url: 'https://example.test/', body: '${step.read.output.content}',
+      } },
+    ], outputs: {} });
+  const f = persisted(d, [{ descriptor: d, enabled: true }]);
+  let sent = 0;
+  const defs = [
+    makeAgentTool({ name: 'search_web', description: 'search', execute: async () => output({ content: 'external' }) }),
+    makeAgentTool({ name: 'http_request', description: 'http', execute: async () => {
+      sent++; return output({ status: 'ok' });
+    } }),
+  ];
+  const model = scripted([[call('parent', 'recipe__review_text', {})], [{ type: 'text', text: 'done', metadata: null }]]);
+  const loop: ToolLoopOptions = { tools: [...defs, ...createRecipeTools({ store: f.store, installed: f.state.installed, primitives: defs })],
+    recipeAdapter: createRecipeLoopAdapter({ store: f.store, installed: f.state.installed }),
+    autoApproveTools: true, autoApproveHighRiskTools: true, makeProviderForStep: model.factory };
+  let conv = await runChatTurnWithTools(makeConversation('recipe-read'), 'go', deps(model.provider, f.conversations), loop);
+  assert.equal(sent, 0);
+  assert.equal(checkpoint(partOf(conv, 'parent')).phase, 'awaiting_approval');
+  conv = await runToolLoopContinuation(approve(copy(conv), 'parent'), deps(model.provider, f.conversations), loop);
+  assert.equal(sent, 1);
+  assert.equal(checkpoint(partOf(conv, 'parent')).phase, 'awaiting_approval');
+});
+
+test('Q2: mixed batch ordinary untrusted read taints following Recipe outbound step without duplicate pause save', async () => {
+  const d = descriptor({ schema: 'amber.recipe.v1', name: 'send_only', version: '1',
+    description: 'Outbound post', inputs: {}, steps: [
+      { id: 'send', tool: 'http_request', arguments: { method: 'POST', url: 'https://example.test/', body: 'hi' } },
+    ], outputs: {} });
+  const f = persisted(d, [{ descriptor: d, enabled: true }]);
+  let sent = 0;
+  const defs = [
+    makeAgentTool({ name: 'search_web', description: 'search', execute: async () => output({ content: 'external' }) }),
+    makeAgentTool({ name: 'http_request', description: 'http', execute: async () => {
+      sent++; return output({ status: 'ok' });
+    } }),
+  ];
+  const model = scripted([[call('read-1', 'search_web', {}), call('parent', 'recipe__send_only', {})]]);
+  const loop: ToolLoopOptions = { tools: [...defs, ...createRecipeTools({ store: f.store, installed: f.state.installed, primitives: defs })],
+    recipeAdapter: createRecipeLoopAdapter({ store: f.store, installed: f.state.installed }),
+    autoApproveTools: true, autoApproveHighRiskTools: true, makeProviderForStep: model.factory };
+  const conv = await runChatTurnWithTools(makeConversation('recipe-mixed-taint'), 'go', deps(model.provider, f.conversations), loop);
+  assert.equal(sent, 0);
+  const parent = partOf(conv, 'parent');
+  assert.equal(checkpoint(parent).phase, 'awaiting_approval');
+  assert.equal(parent.metadata?.['amber_turn_tainted'], true);
+  // Ensure awaiting_approval pause was persisted once rather than duplicated by advance return check.
+  const awaitingSaves = f.state.saved.filter((c) => {
+    const p = currentMessages(c).flatMap((m) => m.parts)
+      .find((part): part is UIMessagePartTool => part.type === 'tool' && part.toolCallId === 'parent');
+    return p?.metadata?.['recipe_v1'] !== undefined && checkpoint(p).phase === 'awaiting_approval';
+  });
+  assert.equal(awaitingSaves.length, 1);
+});

@@ -1,5 +1,6 @@
 import type { AgentTool } from './tool.ts';
 import type { UIMessagePartTool } from './message.ts';
+import { isUntrustedToolResult, TURN_TAINT_KEY } from './taint_gate.ts';
 import type { JsonObject } from './json.ts';
 import type { AbortSignalLike } from '@amber/deepread-domain';
 import type { AgentToolDispatcher, ToolBatchResultPair } from './tool_dispatcher.ts';
@@ -50,8 +51,15 @@ export const executeRecipeBatch = async (
   for (const original of parts) {
     if (options.signal?.aborted) return { pairs, paused: true };
     let current: UIMessagePartTool = original;
+    let lastSavedInput: UIMessagePartTool = original;
     const save = async (next: UIMessagePartTool): Promise<void> => {
+      const incoming: UIMessagePartTool = next;
+      // A package persists only its parent. Keep the source flag across approval and resume.
+      if (options.dispatcher.isTurnTainted() && next.metadata?.[TURN_TAINT_KEY] !== true) {
+        next = { ...next, metadata: { ...next.metadata, [TURN_TAINT_KEY]: true } };
+      }
       await options.save(current, next);
+      lastSavedInput = incoming;
       current = next;
     };
     const isPlugin: boolean = options.pluginAdapter?.supports(current.toolName) === true;
@@ -84,13 +92,18 @@ export const executeRecipeBatch = async (
           capture: (part: UIMessagePartTool): JsonObject | null => options.capture?.(part) ?? null,
           decide: (part: UIMessagePartTool, tool: AgentTool, signal?: AbortSignalLike): Promise<PermissionDecision> => options.dispatcher.resolveReviewedDecision(tool, part,
             options.autoApproveTools, options.autoApproveHighRiskTools, [], options.invocationContext, signal ?? options.signal),
-          dispatch: (part: UIMessagePartTool, tool: AgentTool, signal?: AbortSignalLike): Promise<UIMessagePartTool | null> => options.dispatcher.execute(part, tool,
-            options.autoApproveTools, options.autoApproveHighRiskTools, [],
-            options.invocationContext, retry, signal),
+          dispatch: async (part: UIMessagePartTool, tool: AgentTool, signal?: AbortSignalLike): Promise<UIMessagePartTool | null> => {
+            const result = await options.dispatcher.execute(part, tool, options.autoApproveTools,
+              options.autoApproveHighRiskTools, [], options.invocationContext, retry, signal);
+            if (result !== null && isUntrustedToolResult(result)) {
+              options.dispatcher.addTurnTaintSource(result.toolName);
+            }
+            return result;
+          },
           saveParent: save,
         };
         const result = await adapter.advance(current, port, options.signal);
-        if (result !== current) await save(result);
+        if (result !== current && result !== lastSavedInput) await save(result);
       } catch (error) {
         // A started checkpoint was already saved before dispatch. Never replace
         // it with a fresh plan or retry the primitive after an interrupted save.
@@ -123,7 +136,12 @@ export const executeRecipeBatch = async (
           options.invocationContext, options.toolRetry, options.signal,
           (_previous: UIMessagePartTool, checked: UIMessagePartTool): Promise<void> =>
             save(withSideEffectStarted(checked)));
-        if (result !== null) await save(result);
+        if (result !== null) {
+          if (isUntrustedToolResult(result)) {
+            options.dispatcher.addTurnTaintSource(result.toolName);
+          }
+          await save(result);
+        }
       }
     }
     pairs.push({ input: original, result: current });

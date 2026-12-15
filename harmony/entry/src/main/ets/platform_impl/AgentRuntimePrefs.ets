@@ -11,7 +11,7 @@ import type {
   KeyValueStore, MemoryRecallSetting, ReasoningLevel, ToolExecutionMode, PerToolPolicyOverride, ExecutionModeFlags,
 } from '@amber/chat-domain';
 import {
-  DEFAULT_AUTO_MODEL_ID, DEFAULT_AGENT_MAX_TOOL_LOOP_STEPS, normalizeAgentToolLoopSteps,
+  ASSISTANTS_KEY, DEFAULT_AUTO_MODEL_ID, DEFAULT_AGENT_MAX_TOOL_LOOP_STEPS, normalizeAgentToolLoopSteps,
   DEFAULT_MEMORY_RECALL_SETTING, DEFAULT_PROMPT_RENDERER_VERSION, resolveAgentSoulMarkdownReadOnly,
   resolveExecutionMode, executionModeToFlags,
 } from '@amber/chat-domain';
@@ -192,7 +192,7 @@ const defaultMemoryRecall = (): MemoryRecallSetting => ({
   debug: DEFAULT_MEMORY_RECALL_SETTING.debug,
 });
 
-export const defaultAgentRuntimeSnapshot = (): AgentRuntimeSnapshot => ({
+export const defaultAgentRuntimeSnapshot = (mode: ToolExecutionMode = 'standard'): AgentRuntimeSnapshot => ({
   enableTimeReminder: false,
   injectCurrentTimePerTurn: true,
   enableRecentChatsReference: true,
@@ -219,9 +219,9 @@ export const defaultAgentRuntimeSnapshot = (): AgentRuntimeSnapshot => ({
     daydreamReasoningLevel: 'high',
   },
   // Q1: 全新安装默认日常自动（dailyAuto = 'standard'）；已持久化旧配置走 storedExecutionFlags 保持原值，严禁静默迁移老用户。
-  executionMode: 'standard',
-  autoApproveAllToolCalls: true,
-  autoApproveHighRiskToolCalls: false,
+  executionMode: mode,
+  autoApproveAllToolCalls: mode !== 'cautious',
+  autoApproveHighRiskToolCalls: mode === 'full_auto',
   smartRiskReviewEnabled: false,
   toolPolicyOverrides: {},
   speculativeToolExecution: { enabled: false, maxConcurrentTools: 4 },
@@ -314,16 +314,23 @@ const storedExecutionFlags = (raw: AgentRuntimeJson): ExecutionModeFlags => {
   };
 };
 
-// 全新安装（KV 尚无记录）首次写回任一设置项时，锚定全新安装默认信任档 dailyAuto ('standard')，
-// 避免改一个无关开关后把新装用户静默降回 cautious；老用户已有 KV 记录时原样解析，绝不静默迁移。
+// 旧版首次进入聊天会保存助手，但未改过设置的用户没有 agent_runtime。
+export const initialExecutionMode = async (kv: KeyValueStore): Promise<ToolExecutionMode> =>
+  (await kv.get(ASSISTANTS_KEY)) === null ? 'standard' : 'cautious';
+
+// 在首次创建助手前固定新装档位，不能覆盖并发写入或恢复的旧偏好。
+export const seedAgentRuntimeForNewInstall = (kv: KeyValueStore): Promise<void> =>
+  sharedKvMutex.withLock(AGENT_RUNTIME_KEY, async (): Promise<void> => {
+    if (await kv.get(AGENT_RUNTIME_KEY) === null && await initialExecutionMode(kv) === 'standard') {
+      const root: AgentRuntimeJson = { executionMode: 'standard' };
+      await kv.put(AGENT_RUNTIME_KEY, JSON.stringify(root));
+    }
+  });
+
 const readAgentRuntimeRootForUpdate = async (kv: KeyValueStore): Promise<AgentRuntimeJson> => {
   const raw: string | null = await kv.get(AGENT_RUNTIME_KEY);
   if (raw === null) {
-    return {
-      executionMode: 'standard',
-      autoApproveAllToolCalls: true,
-      autoApproveHighRiskToolCalls: false,
-    };
+    return { executionMode: await initialExecutionMode(kv) };
   }
   try {
     return JSON.parse(raw) as AgentRuntimeJson;
@@ -351,7 +358,7 @@ const parseToolPolicyOverrides = (
 // AgentPrefs.kt:47-51 — 缺失/解析失败 → 默认(enableTimeReminder=false)
 export const loadAgentRuntimeSnapshot = async (kv: KeyValueStore): Promise<AgentRuntimeSnapshot> => {
   const raw: string | null = await kv.get(AGENT_RUNTIME_KEY);
-  if (raw === null) return defaultAgentRuntimeSnapshot();
+  if (raw === null) return defaultAgentRuntimeSnapshot(await initialExecutionMode(kv));
   try {
     const parsed: AgentRuntimeJson = JSON.parse(raw) as AgentRuntimeJson;
     const savedFlags: ExecutionModeFlags = storedExecutionFlags(parsed);
@@ -403,7 +410,7 @@ export const loadAgentRuntimeSnapshot = async (kv: KeyValueStore): Promise<Agent
       },
     };
   } catch {
-    return defaultAgentRuntimeSnapshot();
+    return defaultAgentRuntimeSnapshot('cautious');
   }
 };
 

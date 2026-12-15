@@ -113,7 +113,7 @@ function loadAgentSoulSyncModule(gatewayMod, kvStore, appStorageMock) {
     (name) => {
       if (name === '@amber/chat-domain') return domain;
       if (name === '@kit.PerformanceAnalysisKit') return { hilog: { warn() {}, info() {}, debug() {} } };
-      if (name.endsWith('/AppContainer.ets')) return { getChatKvStore: () => kvStore };
+      if (name === './ChatKvStoreProvider.ets') return { resolveChatKvStore: () => kvStore };
       if (name.endsWith('/MacGatewayClient.ets')) return gatewayMod;
       throw new Error(`Unexpected dependency in AgentSoulSync: ${name}`);
     },
@@ -130,6 +130,7 @@ function loadCloudDialogueModule(gatewayMod) {
     (name) => {
       if (name === '@amber/chat-domain') return domain;
       if (name.endsWith('/MacGatewayClient.ets')) return gatewayMod;
+      if (name.endsWith('/CrossDeviceWave2Runtime.ets')) return { loadDialogueResultAttachments: async () => [] };
       throw new Error(`Unexpected dependency in ChatCloudDialogueSession: ${name}`);
     },
     (ctor) => ctor,

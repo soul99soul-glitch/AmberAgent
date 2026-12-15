@@ -72,73 +72,86 @@ const streamChunkText = (chunk: MessageChunk): string => {
   if (first.message !== null) return toText(first.message);
   return '';
 };
+const streamSingleLineAuxiliaryReply = async (
+  seed: PreparedConversationSeed,
+  ports: ConversationAuxiliaryPorts,
+  prompt: string,
+  signal: AbortSignalLike,
+  temperature: number,
+  maxTokens: number,
+  streamMaxChars: number,
+): Promise<string> => {
+  const references: TaskModelReference[] = [await ports.readTitleReference(), await ports.readSuggestionReference()];
+  if (signal.aborted) return '';
+  const choice: ChatProviderChoice | null = await ports.resolveTaskChoiceChain(references, seed.runtime.resolvedChoice);
+  if (choice === null || signal.aborted) return '';
+  const headers: Record<string, string> = {};
+  for (const header of choice.model.customHeaders) {
+    const name: string = header.name.trim();
+    if (name.length > 0) headers[name] = header.value.trim();
+  }
+  const api: OpenAIChatApi = await ports.prepareProviderApi(choice.provider, headers);
+  if (signal.aborted) return '';
+  const baseModel: ChatModel = toChatModel(choice.model);
+  const toolFreeModel: ChatModel = makeChatModel({
+    modelId: baseModel.modelId,
+    displayName: baseModel.displayName,
+    abilities: baseModel.abilities,
+    inputModalities: baseModel.inputModalities,
+    outputModalities: baseModel.outputModalities,
+    tools: [],
+  });
+  const params: TextGenerationParams = makeTextGenerationParams({
+    model: toolFreeModel,
+    temperature,
+    maxTokens,
+    tools: [],
+    reasoningLevel: 'off',
+  });
+  const streamController: EntryAbortController = new EntryAbortController();
+  const onOuterAbort = (): void => { streamController.abort(); };
+  signal.addEventListener?.('abort', onOuterAbort);
+  let collected: string = '';
+  let firstSegment: string = '';
+  let earlyStopped: boolean = false;
+  try {
+    await api.streamText([makeUserMessage(prompt)], params, (chunk: MessageChunk): void => {
+      if (earlyStopped || streamController.signal.aborted) return;
+      const piece: string = streamChunkText(chunk);
+      if (piece.length === 0) return;
+      collected += piece;
+      const trimmedStart: string = collected.replace(/^[\r\n]+/, '');
+      if (trimmedStart.length === 0) return;
+      const nlIndex: number = trimmedStart.search(/[\r\n]/);
+      if (nlIndex >= 0) {
+        firstSegment = trimmedStart.slice(0, nlIndex);
+        earlyStopped = true;
+        streamController.abort();
+        return;
+      }
+      if (trimmedStart.length > streamMaxChars) {
+        firstSegment = trimmedStart;
+        earlyStopped = true;
+        streamController.abort();
+      }
+    }, { signal: streamController.signal });
+  } catch (error) {
+    if (!earlyStopped) throw error as Error;
+  } finally {
+    signal.removeEventListener?.('abort', onOuterAbort);
+  }
+  if (signal.aborted) return '';
+  return earlyStopped ? firstSegment : collected;
+};
+
 export const createPersonaStatusRequest = (
   seed: PreparedConversationSeed, ports: ConversationAuxiliaryPorts, onChange: () => void,
 ): PersonaStatusRequest => new PersonaStatusRequest(
   (): EntryAbortController => new EntryAbortController(),
-  async (prompt: string, signal: AbortSignalLike): Promise<string> => {
-    const references: TaskModelReference[] = [await ports.readTitleReference(), await ports.readSuggestionReference()];
-    if (signal.aborted) return '';
-    const choice: ChatProviderChoice | null = await ports.resolveTaskChoiceChain(references, seed.runtime.resolvedChoice);
-    if (choice === null || signal.aborted) return '';
-    const headers: Record<string, string> = {};
-    for (const header of choice.model.customHeaders) {
-      const name: string = header.name.trim();
-      if (name.length > 0) headers[name] = header.value.trim();
-    }
-    const api: OpenAIChatApi = await ports.prepareProviderApi(choice.provider, headers);
-    if (signal.aborted) return '';
-    const baseModel: ChatModel = toChatModel(choice.model);
-    const toolFreeModel: ChatModel = makeChatModel({
-      modelId: baseModel.modelId,
-      displayName: baseModel.displayName,
-      abilities: baseModel.abilities,
-      inputModalities: baseModel.inputModalities,
-      outputModalities: baseModel.outputModalities,
-      tools: [],
-    });
-    const params: TextGenerationParams = makeTextGenerationParams({
-      model: toolFreeModel,
-      temperature: PERSONA_STATUS_TEMPERATURE,
-      maxTokens: PERSONA_STATUS_MAX_TOKENS,
-      tools: [],
-      reasoningLevel: 'off',
-    });
-    const streamController: EntryAbortController = new EntryAbortController();
-    const onOuterAbort = (): void => { streamController.abort(); };
-    signal.addEventListener?.('abort', onOuterAbort);
-    let collected: string = '';
-    let firstSegment: string = '';
-    let earlyStopped: boolean = false;
-    try {
-      await api.streamText([makeUserMessage(prompt)], params, (chunk: MessageChunk): void => {
-        if (earlyStopped || streamController.signal.aborted) return;
-        const piece: string = streamChunkText(chunk);
-        if (piece.length === 0) return;
-        collected += piece;
-        const trimmedStart: string = collected.replace(/^[\r\n]+/, '');
-        if (trimmedStart.length === 0) return;
-        const nlIndex: number = trimmedStart.search(/[\r\n]/);
-        if (nlIndex >= 0) {
-          firstSegment = trimmedStart.slice(0, nlIndex);
-          earlyStopped = true;
-          streamController.abort();
-          return;
-        }
-        if (trimmedStart.length > PERSONA_STATUS_STREAM_MAX_CHARS) {
-          firstSegment = trimmedStart;
-          earlyStopped = true;
-          streamController.abort();
-        }
-      }, { signal: streamController.signal });
-    } catch (error) {
-      if (!earlyStopped) throw error as Error;
-    } finally {
-      signal.removeEventListener?.('abort', onOuterAbort);
-    }
-    if (signal.aborted) return '';
-    return earlyStopped ? firstSegment : collected;
-  },
+  (prompt: string, signal: AbortSignalLike): Promise<string> => streamSingleLineAuxiliaryReply(
+    seed, ports, prompt, signal,
+    PERSONA_STATUS_TEMPERATURE, PERSONA_STATUS_MAX_TOKENS, PERSONA_STATUS_STREAM_MAX_CHARS,
+  ),
   onChange,
 );
 
@@ -160,69 +173,10 @@ export const createImmediateAckRequest = (
   seed: PreparedConversationSeed, ports: ConversationAuxiliaryPorts, onChange: () => void,
 ): ImmediateAckRequest => new ImmediateAckRequest(
   (): EntryAbortController => new EntryAbortController(),
-  async (prompt: string, signal: AbortSignalLike): Promise<string> => {
-    const references: TaskModelReference[] = [await ports.readTitleReference(), await ports.readSuggestionReference()];
-    if (signal.aborted) return '';
-    const choice: ChatProviderChoice | null = await ports.resolveTaskChoiceChain(references, seed.runtime.resolvedChoice);
-    if (choice === null || signal.aborted) return '';
-    const headers: Record<string, string> = {};
-    for (const header of choice.model.customHeaders) {
-      const name: string = header.name.trim();
-      if (name.length > 0) headers[name] = header.value.trim();
-    }
-    const api: OpenAIChatApi = await ports.prepareProviderApi(choice.provider, headers);
-    if (signal.aborted) return '';
-    const baseModel: ChatModel = toChatModel(choice.model);
-    const toolFreeModel: ChatModel = makeChatModel({
-      modelId: baseModel.modelId,
-      displayName: baseModel.displayName,
-      abilities: baseModel.abilities,
-      inputModalities: baseModel.inputModalities,
-      outputModalities: baseModel.outputModalities,
-      tools: [],
-    });
-    const params: TextGenerationParams = makeTextGenerationParams({
-      model: toolFreeModel,
-      temperature: IMMEDIATE_ACK_TEMPERATURE,
-      maxTokens: IMMEDIATE_ACK_MAX_TOKENS,
-      tools: [],
-      reasoningLevel: 'off',
-    });
-    const streamController: EntryAbortController = new EntryAbortController();
-    const onOuterAbort = (): void => { streamController.abort(); };
-    signal.addEventListener?.('abort', onOuterAbort);
-    let collected: string = '';
-    let firstSegment: string = '';
-    let earlyStopped: boolean = false;
-    try {
-      await api.streamText([makeUserMessage(prompt)], params, (chunk: MessageChunk): void => {
-        if (earlyStopped || streamController.signal.aborted) return;
-        const piece: string = streamChunkText(chunk);
-        if (piece.length === 0) return;
-        collected += piece;
-        const trimmedStart: string = collected.replace(/^[\r\n]+/, '');
-        if (trimmedStart.length === 0) return;
-        const nlIndex: number = trimmedStart.search(/[\r\n]/);
-        if (nlIndex >= 0) {
-          firstSegment = trimmedStart.slice(0, nlIndex);
-          earlyStopped = true;
-          streamController.abort();
-          return;
-        }
-        if (trimmedStart.length > IMMEDIATE_ACK_STREAM_MAX_CHARS) {
-          firstSegment = trimmedStart;
-          earlyStopped = true;
-          streamController.abort();
-        }
-      }, { signal: streamController.signal });
-    } catch (error) {
-      if (!earlyStopped) throw error as Error;
-    } finally {
-      signal.removeEventListener?.('abort', onOuterAbort);
-    }
-    if (signal.aborted) return '';
-    return earlyStopped ? firstSegment : collected;
-  },
+  (prompt: string, signal: AbortSignalLike): Promise<string> => streamSingleLineAuxiliaryReply(
+    seed, ports, prompt, signal,
+    IMMEDIATE_ACK_TEMPERATURE, IMMEDIATE_ACK_MAX_TOKENS, IMMEDIATE_ACK_STREAM_MAX_CHARS,
+  ),
   onChange,
   IMMEDIATE_ACK_TIMEOUT_MS,
 );

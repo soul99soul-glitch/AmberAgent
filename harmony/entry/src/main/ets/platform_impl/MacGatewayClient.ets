@@ -1388,18 +1388,20 @@ export class MacGatewayClient implements CloudDialogueClientLike {
     }
     const trustedBiometric: boolean = !byVoice && req.decision === 'approve'
       && isVerifiedForegroundBiometricTrust(trustContext);
-    const headers: Record<string, string> = !byVoice && trustContext !== undefined
+    const headers: Record<string, string> = trustedBiometric && trustContext !== undefined
       ? buildMacDecisionTrustHeaders(trustContext)
-      : { 'X-Amber-Surface': byVoice ? 'voice' : 'app' };
-    const wireReq: ApprovalResolveRequest = trustedBiometric
-      ? { ...req, trustedForeground: true, biometricVerified: true }
-      : {
-        decision: req.decision,
-        answer: req.answer,
-        reason: req.reason,
-        actorDeviceId: req.actorDeviceId,
-        actorPlatform: req.actorPlatform,
-      };
+      : { 'X-Amber-Surface': byVoice ? 'voice' : (trustContext?.surface ?? 'app') };
+    const wireReq: ApprovalResolveRequest = {
+      decision: req.decision,
+      answer: req.answer,
+      reason: req.reason,
+      actorDeviceId: req.actorDeviceId,
+      actorPlatform: req.actorPlatform,
+    };
+    if (trustedBiometric) {
+      wireReq.trustedForeground = true;
+      wireReq.biometricVerified = true;
+    }
     const response: SendResponse = await this.sendWithResponse(
       'POST',
       `/v2/approvals/${encodeURIComponent(cleanId)}/resolve`,

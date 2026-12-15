@@ -443,9 +443,10 @@ export class ConversationRunService {
           const lastIdx: number = value.streamingTail.length - 1;
           const tailMsg: UIMessage = value.streamingTail[lastIdx];
           if (tailMsg.role === 'assistant') {
-            const merged: UIMessage = mergeImmediateAckIntoAssistantMessage(ackText, tailMsg);
-            value.streamingTail = value.streamingTail.slice(0, lastIdx)
-              .concat([{ ...merged, id: record.immediateAckMessageId }]);
+            const merged: UIMessage = mergeImmediateAckIntoAssistantMessage(
+              ackText, tailMsg, record.immediateAckMessageId,
+            );
+            value.streamingTail = value.streamingTail.slice(0, lastIdx).concat([merged]);
           }
         }
       }

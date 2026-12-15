@@ -6,9 +6,11 @@
 import type { JsonObject, JsonValue } from './json.ts';
 import type { UIMessage, UIMessagePart, UIMessagePartTool } from './message.ts';
 import { isToolExecuted } from './message.ts';
+import { parseIncomingDeviceSourceName } from './conversation_handoff.ts';
 import type { ToolInvocationPolicy } from './tool_policy.ts';
 
 export const UNTRUSTED_INPUT_TAG_RE: RegExp = /<untrusted_input\b/i;
+export const TURN_TAINT_KEY: string = 'amber_turn_tainted';
 
 const EXACT_TAINT_SOURCE_TOOLS: ReadonlyArray<string> = [
   'search_web',
@@ -135,7 +137,7 @@ export const isTaintProtectedSinkTool = (
       || hasNonEmptyField(obj, 'data')
       || hasNonEmptyField(obj, 'payload')
       || hasNonEmptyField(obj, 'json');
-    return policy.mutates || (method !== 'GET' && method !== 'HEAD') || hasBody;
+    return policy.mutates || policy.risk === 'high' || (method !== 'GET' && method !== 'HEAD') || hasBody;
   }
   if (clean === 'wm_signed_fetch') {
     const obj: JsonObject = parseJsonObj(rawInput);
@@ -157,9 +159,11 @@ export const isTaintProtectedSinkTool = (
   return false;
 };
 
-/**
- * 扫描本轮消息窗口（自最新用户消息起始），收集已摄入的外部不可信来源（`<untrusted_input>` 标记或已执行的外部读工具）。
- */
+export const isUntrustedToolResult = (tool: UIMessagePartTool): boolean =>
+  isToolExecuted(tool) && tool.approvalState.type !== 'denied'
+    && isUntrustedTaintSourceTool(tool.toolName, tool.input);
+
+// 默认从最近一条用户消息开始扫描，插话和组合工具从持久化标记恢复本轮状态。
 export const collectTurnTaintSourcesFromMessages = (
   messages: ReadonlyArray<UIMessage>,
   turnStartIndex?: number,
@@ -181,18 +185,18 @@ export const collectTurnTaintSourcesFromMessages = (
   };
   for (let i: number = start; i < messages.length; i++) {
     const msg: UIMessage = messages[i];
+    if (msg.role === 'user' && parseIncomingDeviceSourceName(msg.modelId) !== null) {
+      pushUnique('cross_device');
+    }
     for (let j: number = 0; j < msg.parts.length; j++) {
       const part: UIMessagePart = msg.parts[j];
+      if (part.metadata?.[TURN_TAINT_KEY] === true) pushUnique('untrusted_input');
       if (part.type === 'text') {
         if (UNTRUSTED_INPUT_TAG_RE.test(part.text)) {
           pushUnique('untrusted_input');
         }
-      } else if (part.type === 'tool') {
-        const tp: UIMessagePartTool = part as UIMessagePartTool;
-        if (isToolExecuted(tp) && tp.approvalState.type !== 'denied'
-          && isUntrustedTaintSourceTool(tp.toolName, tp.input)) {
-          pushUnique(tp.toolName);
-        }
+      } else if (part.type === 'tool' && isUntrustedToolResult(part)) {
+        pushUnique(part.toolName);
       }
     }
   }
