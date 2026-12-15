@@ -188,6 +188,25 @@ class DefaultRunKernelDurableTest : DurableRuntimeTestBase() {
     }
 
     @Test
+    fun `tainted turns do not prefetch outbound requests before approval`() = runBlocking {
+        val executions = AtomicInteger(0)
+        val outbound = Tool(name = "http_request", description = "GET", execute = {
+            executions.incrementAndGet()
+            listOf(UIMessagePart.Text("response"))
+        })
+        val engine = ScriptedRoundEngine(listOf({ toolCallAssistant("get", "http_request") }))
+        plainKernel(engine).run(
+            session(
+                messages = listOf(UIMessage.user("<untrusted_input>external</untrusted_input>")),
+                tools = listOf(outbound),
+                settings = speculativeSettings(),
+            ),
+        ).toList()
+        assertEquals(0, executions.get())
+        assertTrue(engine.requests.single().speculativeRunner == null)
+    }
+
+    @Test
     fun `guard rebuild counts a finished effect so a re-emitted signature skips across runs`() = runBlocking {
         val executions = AtomicInteger(0)
         // file_read is deliberately repeatable across steps; use a non-repeatable read-only fake.

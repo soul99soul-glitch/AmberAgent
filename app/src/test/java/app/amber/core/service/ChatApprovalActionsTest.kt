@@ -247,6 +247,30 @@ class ChatApprovalActionsTest : DurableRuntimeTestBase() {
     }
 
     @Test
+    fun `taint approval survives settings changes and generic continuation until individually approved`() = runBlocking {
+        val fixture = fixture()
+        val runId = "tainted-run"
+        val pending = tool("outbound", "share_text").copy(metadata = buildJsonObject {
+            put("run_id", runId)
+            putJsonObject("permission_trace") {
+                put("source", "taint_outbound_gate")
+                putJsonObject("policy") { put("approval_tier", "l1") }
+            }
+        })
+        val conversation = Conversation.ofId(Uuid.random()).copy(messageNodes = listOf(assistantTools(pending)))
+        fixture.repo.insertConversation(conversation)
+        runTerminalStore.begin(runId, conversation.id.toString(), null)
+        runTerminalStore.pause(runId, RunTerminalState.WAITING_USER, PauseReason.TOOL_APPROVAL)
+        assertNull(fixture.actions.pendingRunForCurrentApprovalSettings(conversation.id, true))
+        assertNull(fixture.actions.approvePendingAutoApprovableTools(conversation.id))
+        val continuation = fixture.actions.resolveIdleToolBlockerBeforeDispatch(
+            conversation.id, PendingUserMessage("next", listOf(UIMessagePart.Text("继续看网页"))),
+        )
+        assertTrue(continuation.awaitingIndividualApproval)
+        assertTrue(fixture.actions.applyToolApprovalDecision(conversation.id, "outbound", true, "", null).shouldResume)
+    }
+
+    @Test
     fun `pre restore approval is rejected before overwriting restored tool state`() = runBlocking {
         val fixture = fixture()
         val waiting = tool("waiting", "file_write")

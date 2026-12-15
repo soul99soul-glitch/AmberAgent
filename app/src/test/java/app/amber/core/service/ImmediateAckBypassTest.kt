@@ -113,6 +113,28 @@ class ImmediateAckBypassTest {
     }
 
     @Test
+    fun `ack arriving after the first non prose chunk keeps its existing message identity`() = runBlocking {
+        val finish = CompletableDeferred<Unit>()
+        val slot = ImmediateAckSlot()
+        val generator = ImmediateAckGenerator(client = ImmediateAckClient { _, _, _ ->
+            finish.await()
+            "我先查一下"
+        })
+        val published = CompletableDeferred<EmittedImmediateAck>()
+        val request = ImmediateAckRequest(Uuid.random(), "Amber", "", latestUserMessage = "查一下")
+        slot.beginInitial(this, generator, request) { published.complete(it) }
+        val first = UIMessage.assistant("")
+        slot.applyToStreamedMessages(listOf(first), emptySet())
+        finish.complete(Unit)
+        val ack = kotlinx.coroutines.withTimeout(2000) { published.await() }
+        assertEquals(first.id, ack.messageId)
+        val body = first.copy(parts = listOf(UIMessagePart.Text("结果")))
+        val merged = slot.applyToStreamedMessages(listOf(body), emptySet()).single()
+        assertEquals(first.id, merged.id)
+        assertTrue(merged.toText().contains("结果"))
+    }
+
+    @Test
     fun `ImmediateAckSlot times out cleanly and falls back without emitting bubble`() = runBlocking {
         val published = AtomicReference<EmittedImmediateAck?>(null)
         val generator = ImmediateAckGenerator(
@@ -156,5 +178,79 @@ class ImmediateAckBypassTest {
         val bypass = SoulPromptV2Catalog.renderOperatingGuide(hostImmediateAckEnabled = true)
         assertTrue(bypass.contains(SoulPromptV2Catalog.IMMEDIATE_ACK_HOST_NOTICE))
         assertNotNull(SoulPromptV2Catalog.IMMEDIATE_ACK_CONTRACT)
+    }
+
+    @Test
+    fun `unmerged provisional ack is returned by clear for retraction and cleared once absorbed`() = runBlocking {
+        val generator = ImmediateAckGenerator(client = ImmediateAckClient { _, _, _ -> "我先看看" })
+        val request = ImmediateAckRequest(Uuid.random(), "Amber", "", latestUserMessage = "帮我查一下")
+
+        // 1) Main run fails before emitting any assistant message -> clear() returns provisional id to retract.
+        val failedSlot = ImmediateAckSlot()
+        val failedPublished = CompletableDeferred<EmittedImmediateAck>()
+        failedSlot.beginInitial(this, generator, request) { ack ->
+            assertTrue(failedSlot.claimProvisionalPublish(ack))
+            failedPublished.complete(ack)
+        }
+        val orphanAck = kotlinx.coroutines.withTimeout(2000) { failedPublished.await() }
+        assertEquals(orphanAck.messageId, failedSlot.clear())
+        assertNull(failedSlot.clear())
+
+        // 2) Main stream absorbs the provisional ack -> clear() returns null (keep real message).
+        val mergedSlot = ImmediateAckSlot()
+        val mergedPublished = CompletableDeferred<EmittedImmediateAck>()
+        mergedSlot.beginInitial(this, generator, request) { ack ->
+            assertTrue(mergedSlot.claimProvisionalPublish(ack))
+            mergedPublished.complete(ack)
+        }
+        val mergedAck = kotlinx.coroutines.withTimeout(2000) { mergedPublished.await() }
+        val merged = mergedSlot.applyToStreamedMessages(listOf(UIMessage.assistant("查到了。")), emptySet()).single()
+        assertEquals(mergedAck.messageId, merged.id)
+        assertNull(mergedSlot.clear())
+    }
+
+    @Test
+    fun `steer preemption retracts remapped ack id and pre-round steer keeps post-steer reply below steer`() = runBlocking {
+        val generator = ImmediateAckGenerator(client = ImmediateAckClient { _, _, _ -> "我先查一下" })
+        val request = ImmediateAckRequest(Uuid.random(), "Amber", "", latestUserMessage = "查一下配置")
+
+        // 1) Mid-round steer preemption retracts bound assistant -> remapped ack id is retracted too.
+        val u1 = UIMessage.user("查一下配置")
+        val u2 = UIMessage.user("算了改查天气")
+        val slot1 = ImmediateAckSlot()
+        val pub1 = CompletableDeferred<EmittedImmediateAck>()
+        slot1.beginInitial(this, generator, request, anchorMessageId = u1.id) { ack ->
+            slot1.claimProvisionalPublish(ack)
+            pub1.complete(ack)
+        }
+        val ack1 = kotlinx.coroutines.withTimeout(2000) { pub1.await() }
+        val abortedAssistant = UIMessage.assistant("")
+        val patched1 = slot1.applyToStreamedChunk(listOf(u1, abortedAssistant), emptySet())
+        assertEquals(ack1.messageId, patched1.messages.last().id)
+
+        val retractedPatch = slot1.applyToStreamedChunk(
+            messages = listOf(u1, u2),
+            preExistingAssistantIds = emptySet(),
+            retractedMessageIds = setOf(abortedAssistant.id),
+        )
+        assertTrue(ack1.messageId in retractedPatch.retractedMessageIds)
+        val postSteerAssistant = UIMessage.assistant("今天晴。")
+        val afterSteer = slot1.applyToStreamedChunk(listOf(u1, u2, postSteerAssistant), emptySet())
+        assertEquals(postSteerAssistant.id, afterSteer.messages.last().id)
+
+        // 2) Pre-round steer lands before any assistant chunk -> post-steer reply does not teleport onto ack id.
+        val slot2 = ImmediateAckSlot()
+        val pub2 = CompletableDeferred<EmittedImmediateAck>()
+        slot2.beginInitial(this, generator, request, anchorMessageId = u1.id) { ack ->
+            slot2.claimProvisionalPublish(ack)
+            pub2.complete(ack)
+        }
+        val ack2 = kotlinx.coroutines.withTimeout(2000) { pub2.await() }
+        val replyAfterSteer = UIMessage.assistant("今天晴，22度。")
+        val patch2 = slot2.applyToStreamedChunk(listOf(u1, u2, replyAfterSteer), emptySet())
+        assertEquals(replyAfterSteer.id, patch2.messages.last().id)
+        assertFalse(patch2.messages.last().id == ack2.messageId)
+        assertEquals("今天晴，22度。", patch2.messages.last().toText())
+        assertNull(slot2.clear())
     }
 }

@@ -59,7 +59,7 @@ import app.amber.core.jev.jevDefaultModelFor
 import app.amber.core.jev.sanitizeJevApiKey
 import app.amber.core.jev.sanitizeJevHeaderValue
 import app.amber.core.settings.secret.SecretStore
-import app.amber.core.di.JevApiKeyDescriptor
+import app.amber.core.di.jevApiKeyDescriptor
 import app.amber.core.utils.plus
 import app.amber.feature.ui.components.ds.amberCanvas
 import app.amber.feature.ui.components.nav.BackButton
@@ -159,10 +159,13 @@ fun SettingJevPage(vm: SettingVM = koinViewModel()) {
                     )
                     item(
                         modifier = Modifier.settingTwoLine(),
-                        onClick = { editingKey = true },
+                        onClick = {
+                            keyInput = ""
+                            editingKey = true
+                        },
                         headlineContent = { Text(stringResource(R.string.setting_jev_key_title)) },
                         supportingContent = {
-                            Text(jev.apiKeyMask ?: stringResource(R.string.setting_jev_key_unset))
+                            Text(jev.activeApiKeyMask ?: stringResource(R.string.setting_jev_key_unset))
                         },
                         trailingContent = { SettingChevron() },
                     )
@@ -189,6 +192,7 @@ fun SettingJevPage(vm: SettingVM = koinViewModel()) {
                                         // 旧端点上测出的连接结果对新方言无意义，一并清掉。
                                         coordinator.onCredentialOrScopeChanged()
                                         connection = null
+                                        keyInput = ""
                                     }
                                 },
                                 optionToString = { mode -> mode.label() },
@@ -601,11 +605,11 @@ fun SettingJevPage(vm: SettingVM = koinViewModel()) {
                                 Text(stringResource(R.string.setting_jev_key_hint))
                             },
                         )
-                        if (jev.apiKeyMask != null) {
+                        if (jev.activeApiKeyMask != null) {
                             TextButton(
                                 onClick = {
-                                    secretStore.delete(JevApiKeyDescriptor)
-                                    updateJev { it.copy(apiKeyMask = null) }
+                                    secretStore.delete(jevApiKeyDescriptor(jev.apiMode))
+                                    updateJev { it.withApiKeyMask(jev.apiMode, null) }
                                     coordinator.onCredentialOrScopeChanged()
                                     connection = null
                                     keyInput = ""
@@ -622,9 +626,9 @@ fun SettingJevPage(vm: SettingVM = koinViewModel()) {
                         onClick = {
                             val sanitized = sanitizeJevApiKey(keyInput)
                             if (sanitized.isNotEmpty()) {
-                                secretStore.update(JevApiKeyDescriptor, sanitized)
+                                secretStore.update(jevApiKeyDescriptor(jev.apiMode), sanitized)
                                 val mask = maskKey(sanitized)
-                                updateJev { it.copy(apiKeyMask = mask) }
+                                updateJev { it.withApiKeyMask(jev.apiMode, mask) }
                                 coordinator.onCredentialOrScopeChanged()
                                 connection = null
                             }
@@ -870,7 +874,7 @@ private fun JevPurpose.unavailableReason(jev: JevSetting): String? {
     val missing = requiredScopes - jev.dataScopes
     return when {
         !jev.enabled -> stringResource(R.string.setting_jev_unavailable_master_off)
-        jev.apiKeyMask == null -> stringResource(R.string.setting_jev_unavailable_no_key)
+        jev.activeApiKeyMask == null -> stringResource(R.string.setting_jev_unavailable_no_key)
         missing.isNotEmpty() -> stringResource(
             R.string.setting_jev_unavailable_scopes,
             missing.map { it.title() }.joinToString(stringResource(R.string.setting_jev_list_separator)),

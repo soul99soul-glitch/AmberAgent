@@ -160,6 +160,7 @@ class ChatSessionResolverImpl(
 
         // Legacy messageRange parity (variant regenerate): generate from a
         // window of the conversation instead of the whole message list.
+        val provisionalAckId = conversationStore.sessionOrNull(conversationId)?.immediateAck?.currentEmitted?.messageId
         val messages = conversation.currentMessages.let { all ->
             val start = input.messageRangeStart
             val end = input.messageRangeEndExclusive
@@ -174,6 +175,9 @@ class ChatSessionResolverImpl(
             } else {
                 all.filterNot { it.isEphemeralInterjectionMessage || it.isVoiceCallSummary }
             }
+        }.let { selected ->
+            // An unusually fast ack can publish before the session snapshot is loaded.
+            if (provisionalAckId == null) selected else selected.filterNot { it.id == provisionalAckId }
         }
 
         val specialistBot = specialistBotStore?.resolveTurnBot(conversationId, messages)

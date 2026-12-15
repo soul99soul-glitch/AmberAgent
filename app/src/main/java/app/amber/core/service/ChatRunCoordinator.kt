@@ -514,13 +514,15 @@ class ChatRunCoordinator(
                     latestUserMessage = appendedText,
                     isAppendedMidRun = true,
                 )
-                triggerSessionImmediateAck(
-                    conversationId = conversationId,
-                    session = session,
-                    anchorMessageNodeId = session.state.value.messageNodes.lastOrNull()?.id,
-                    latestUserMessage = appendedText,
-                    isAppendedMidRun = true,
-                )
+                if (pendingMessage.mode == PendingUserMessageMode.STEER) {
+                    triggerSessionImmediateAck(
+                        conversationId = conversationId,
+                        session = session,
+                        anchorMessageNodeId = session.state.value.messageNodes.lastOrNull()?.id,
+                        latestUserMessage = appendedText,
+                        isAppendedMidRun = true,
+                    )
+                }
             }
             return true
         }
@@ -1087,7 +1089,9 @@ class ChatRunCoordinator(
 
         val immediateAckActiveForTurn = immediateAckGenerator.isEnabled &&
             !disableTools &&
+            taskLaunch == null &&
             expectedPausedRunId == null &&
+            messageRange == null &&
             userMessageText.isNotBlank() &&
             roundtrip == null
         val effectiveExtraSystemPrompt = listOfNotNull(
@@ -1260,7 +1264,7 @@ class ChatRunCoordinator(
             throw cancelled
         } finally {
             session.livingStatus.clear()
-            session.immediateAck.clear()
+            clearSessionImmediateAck(conversationStore, conversationId)
             // Terminal snapshots precede the independent handler's durable cleanup.
             // Keep dispatch ownership through that cleanup before draining the next input.
             launchedRunId?.let { runId ->
@@ -1959,7 +1963,7 @@ class ChatRunCoordinator(
         val cancelled = parkedUnconfirmedPause || cancelledByOwner || cancelledBySession ||
             cancelledPersistedWaitingRun || cancelledKernelRun || pausedRoundtrip != null
         conversationStore.sessionOrNull(conversationId)?.livingStatus?.clear()
-        conversationStore.sessionOrNull(conversationId)?.immediateAck?.clear()
+        clearSessionImmediateAck(conversationStore, conversationId)
         if (cancelledBySession) {
             withContext(NonCancellable) { sessionJob!!.join() }
         }
@@ -2099,11 +2103,15 @@ class ChatRunCoordinator(
         isAppendedMidRun: Boolean,
     ) {
         if (!immediateAckGenerator.isEnabled || latestUserMessage.isBlank()) return
+        val conversation = conversationStore.getConversationFlowOrNull(conversationId)?.value
+        val anchorMessageId = anchorMessageNodeId?.let { anchor ->
+            conversation?.messageNodes?.lastOrNull { it.id == anchor || it.currentMessage.id == anchor }?.currentMessage?.id
+        }
         val base = buildPersonaLivingStatusRequest(
             conversationId = conversationId,
             soulState = agentSoulStore?.state?.value,
             settings = settingsStore.settingsFlow.value,
-            conversation = conversationStore.getConversationFlowOrNull(conversationId)?.value,
+            conversation = conversation,
             latestUserMessage = latestUserMessage,
             isAppendedMidRun = isAppendedMidRun,
         )
@@ -2126,10 +2134,18 @@ class ChatRunCoordinator(
                 parts = listOf(UIMessagePart.Text(emitted.text)),
             )
             conversationStore.updateConversationState(conversationId) { current ->
-                if (current.messageNodes.any { node -> node.messages.any { it.id == emitted.messageId } }) {
-                    current
+                val nodes = current.messageNodes.toMutableList()
+                val existing = nodes.indexOfLast { it.currentMessage.id == emitted.messageId }
+                if (existing >= 0) {
+                    if (session.immediateAck.currentEmitted != emitted) return@updateConversationState current
+                    val node = nodes[existing]
+                    val merged = mergingImmediateAck(emitted.text, node.currentMessage)
+                    if (merged == node.currentMessage) return@updateConversationState current
+                    nodes[existing] = node.copy(messages = node.messages.toMutableList().apply {
+                        this[node.selectIndex] = merged
+                    })
                 } else {
-                    val nodes = current.messageNodes.toMutableList()
+                    if (!session.immediateAck.claimProvisionalPublish(emitted)) return@updateConversationState current
                     val anchorIdx = anchorMessageNodeId?.let { anchor ->
                         nodes.indexOfLast { it.id == anchor || it.currentMessage.id == anchor }
                     } ?: -1
@@ -2138,8 +2154,8 @@ class ChatRunCoordinator(
                     } else {
                         nodes.add(provisional.toMessageNode())
                     }
-                    current.copy(messageNodes = nodes)
                 }
+                current.copy(messageNodes = nodes)
             }
         }
         if (isAppendedMidRun) {
@@ -2155,12 +2171,24 @@ class ChatRunCoordinator(
                 scope = appScope,
                 generator = immediateAckGenerator,
                 request = request,
+                anchorMessageId = anchorMessageId,
                 canApply = canApply,
                 onPublished = onPublished,
             )
         }
     }
 
+}
+
+internal fun clearSessionImmediateAck(
+    conversationStore: ConversationStore,
+    conversationId: Uuid,
+) {
+    val danglingProvisionalId = conversationStore.sessionOrNull(conversationId)?.immediateAck?.clear() ?: return
+    conversationStore.updateConversationState(conversationId) { current ->
+        val filtered = current.messageNodes.filterNot { it.currentMessage.id == danglingProvisionalId }
+        if (filtered.size == current.messageNodes.size) current else current.copy(messageNodes = filtered)
+    }
 }
 
 internal fun Conversation.lastLocalDialogueNode(): MessageNode? =

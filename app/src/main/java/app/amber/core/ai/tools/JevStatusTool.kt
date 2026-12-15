@@ -71,8 +71,8 @@ fun createJevStatusTool(
             val effectiveModel = sanitizeJevHeaderValue(jev.modelFor(jev.apiMode)).takeIf { it.isNotEmpty() }
                 ?: jevDefaultModelFor(jev.apiMode)
             put("model", effectiveModel)
-            put("api_key_configured", jev.apiKeyMask != null)
-            jev.apiKeyMask?.let { put("api_key_mask", it) }
+            put("api_key_configured", jev.activeApiKeyMask != null)
+            jev.activeApiKeyMask?.let { put("api_key_mask", it) }
             put(
                 "settings_path",
                 displayContext.getString(R.string.setting_page_model_and_services) +

@@ -127,14 +127,15 @@ class ChatTurnAgent(
             ).collect { chunk ->
                 when (chunk) {
                     is GenerationChunk.Messages -> {
-                        val effectiveMessages = hooks?.prepareStreamedMessages?.invoke(
+                        val (effectiveMessages, effectiveRetractedIds) = hooks?.prepareStreamedChunk?.invoke(
                             chunk.messages,
                             preExistingAssistantIds,
-                        ) ?: chunk.messages
+                            chunk.retractedMessageIds,
+                        ) ?: (chunk.messages to chunk.retractedMessageIds)
                         val screenRunId = hooks?.backgroundScreenId?.invoke()
                         val streamingTailId = effectiveMessages.lastOrNull()?.id?.takeIf { tailId ->
                             chunk.update.streamingTailMessageId != null &&
-                                screenRunId == null && chunk.retractedMessageIds.isEmpty() &&
+                                screenRunId == null && effectiveRetractedIds.isEmpty() &&
                                 lastMessages.size == effectiveMessages.size &&
                                 lastMessages.lastOrNull()?.id == tailId &&
                                 (0 until effectiveMessages.lastIndex).all { lastMessages[it] === effectiveMessages[it] }
@@ -156,7 +157,7 @@ class ChatTurnAgent(
                                 generatedMessages = effectiveMessages,
                                 sourceStartIndex = input.messageRangeStart,
                                 anchorNodeId = anchorNodeUuid,
-                                retractedMessageIds = chunk.retractedMessageIds,
+                                retractedMessageIds = effectiveRetractedIds,
                                 screenRunId = screenRunId,
                                 streamingTailMessageId = streamingTailId,
                             )
@@ -559,9 +560,12 @@ class ChatRunHooks(
     val backgroundScreenId: () -> String? = { null },
     /** In-loop terminal signal (approval pause / step limit) to persist. */
     val onTerminal: suspend (runId: String, terminal: GenerationTerminal) -> Unit = { _, _ -> },
-    /** Optional per-chunk transform (e.g. R3 immediate-ack merge and first-to-arrive cancellation). */
-    val prepareStreamedMessages: (messages: List<UIMessage>, preExistingAssistantIds: Set<Uuid>) -> List<UIMessage> =
-        { messages, _ -> messages },
+    /** Optional per-chunk transform (e.g. R3 immediate-ack merge, retraction mapping, and cancellation). */
+    val prepareStreamedChunk: (
+        messages: List<UIMessage>,
+        preExistingAssistantIds: Set<Uuid>,
+        retractedMessageIds: Set<Uuid>,
+    ) -> Pair<List<UIMessage>, Set<Uuid>> = { messages, _, retracted -> messages to retracted },
     /** Streaming message updates, forwarded to the live-status notification. */
     val onStreamingMessages: suspend (runId: String, messages: List<UIMessage>) -> Unit = { _, _ -> },
     /**

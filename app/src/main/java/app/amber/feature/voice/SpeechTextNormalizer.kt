@@ -25,6 +25,12 @@ object SpeechTextNormalizer {
     private val italicUnderscoreRegex = Regex("""(?<!\w)_([^_\n]+)_(?!\w)""")
     private val multiSpaceRegex = Regex("""[ \t]{2,}""")
     private val thinkBlockRegex = Regex("""<think\b[^>]*>[\s\S]*?</think>""", RegexOption.IGNORE_CASE)
+    private val openThinkRegex = Regex("""<think\b""", RegexOption.IGNORE_CASE)
+
+    internal fun stripClosedThinking(text: String): String = thinkBlockRegex.replace(text, " ")
+
+    internal fun openThinkingStart(text: String): Int? = openThinkRegex.find(text)?.range?.first
+
     private val internalStatusLineRegex = Regex(
         """^\s*(?:[•·…]+\s*)?(?:正在思考(?:\s*[·•:：…].*|[….]+)?|思考了\s*\d+\s*秒(?:\s*[·•].*)?|正在整理回复[….…]*|正在调用\s+\S+.*|调用工具\s*[:：].*|执行工具\s*[:：].*|等待工具审批.*|正在由\s*Amber\s*主脑处理.*)\s*$""",
         RegexOption.IGNORE_CASE,
@@ -32,7 +38,8 @@ object SpeechTextNormalizer {
 
     fun normalizeForSpeech(raw: String): String {
         var text = stripAssistantBubbleSplitMarkers(raw, stripIncompleteStreamingTail = true)
-        text = thinkBlockRegex.replace(text, " ")
+        text = stripClosedThinking(text)
+        openThinkingStart(text)?.let { text = text.take(it) }
         if (text.isBlank()) return ""
 
         // 1. Replace fenced code blocks (closed and unclosed trailing fences).
@@ -276,7 +283,10 @@ class StreamingSentenceChunker {
 
     private fun drainReadyChunks(): List<String> {
         val chunks = mutableListOf<String>()
-        var current = rawBuffer.toString()
+        // Never cut a sentence or emit a code cue inside a partial reasoning block.
+        val stripped = SpeechTextNormalizer.stripClosedThinking(rawBuffer.toString())
+        if (SpeechTextNormalizer.openThinkingStart(stripped) != null) return chunks
+        var current = stripped
 
         // Guard against splitting inside an open Markdown code fence.
         val fenceCount = countCodeFenceLines(current)
@@ -450,7 +460,7 @@ class StreamingSentenceChunker {
         if (openIdx < 0) return false
         val suffix = text.substring(openIdx)
         if (suffix.contains('>')) return false
-        return "<amber-split/>".startsWith(suffix.lowercase())
+        return "<amber-split/>".startsWith(suffix.lowercase()) || "<think>".startsWith(suffix.lowercase())
     }
 
     companion object {

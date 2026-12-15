@@ -19,6 +19,7 @@ import app.amber.feature.runtime.RunRecoveryService
 import app.amber.feature.runtime.RunTerminalState
 import app.amber.feature.runtime.RunTerminalStore
 import app.amber.feature.runtime.ToolEffectLedger
+import app.amber.feature.runtime.TurnTaintPolicy
 import app.amber.feature.runtime.argsDigest
 import app.amber.core.utils.withSettledCredentialArgumentsRedacted
 import app.amber.feature.runtime.requiresIndividualScreenApproval
@@ -207,6 +208,7 @@ class ChatApprovalActions(
             pendingTools.any { tool ->
                 tool.toolName == ASK_USER_TOOL_NAME ||
                     tool.toolName == TOOL_THEME_PACK_IMPORT ||
+                    TurnTaintPolicy.requiresIndividualApproval(tool) ||
                     (smartRiskReviewEnabled && hasSmartRiskHold(tool.metadata)) ||
                     (tool.metadata?.get("run_id") as? JsonPrimitive)?.contentOrNull != waitingRun.runId
             }
@@ -267,7 +269,7 @@ class ChatApprovalActions(
             return false
         }
         val trace = metadata?.get("permission_trace") as? JsonObject ?: return false
-        if (trace["source"] == JsonPrimitive("capability")) return false
+        if (trace["source"] == JsonPrimitive("capability") || TurnTaintPolicy.requiresIndividualApproval(this)) return false
         val policy = trace["policy"] as? JsonObject ?: return false
         val tier = policy["approval_tier"]
         return if (tier != null) {
@@ -446,7 +448,8 @@ class ChatApprovalActions(
         )
         val explicitApproval = message.isToolApprovalContinuation()
         if (explicitApproval && blockingTools.any {
-                it.isPending && (it.toolName == TOOL_THEME_PACK_IMPORT || it.requiresIndividualScreenApproval())
+                it.isPending && (it.toolName == TOOL_THEME_PACK_IMPORT || it.requiresIndividualScreenApproval() ||
+                    TurnTaintPolicy.requiresIndividualApproval(it))
             }
         ) {
             return IdleToolBlockerDecision(

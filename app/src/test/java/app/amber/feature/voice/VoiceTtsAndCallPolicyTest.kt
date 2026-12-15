@@ -75,6 +75,18 @@ class VoiceTtsAndCallPolicyTest {
     }
 
     @Test
+    fun `streaming speech hides thinking before sentence and fence detection even across deltas`() {
+        val chunker = StreamingSentenceChunker()
+        assertTrue(chunker.append("<thi").isEmpty())
+        assertTrue(chunker.append("nk>内部思考不应读出。\n```kotlin\n").isEmpty())
+        val spoken = chunker.append("```\n</think>这是要说的正文。") + chunker.finish()
+        assertEquals(listOf("这是要说的正文。"), spoken)
+        assertEquals("保留正文", SpeechTextNormalizer.normalizeForSpeech("保留正文<THINK>未闭合内容"))
+        assertTrue(chunker.append("<think>现在中途断流。").isEmpty())
+        assertTrue(chunker.finish().isEmpty())
+    }
+
+    @Test
     fun `CloudTtsClient builds endpoints and decodes MiniMax hex safely`() {
         assertEquals(
             "https://api.openai.com/v1/audio/speech",

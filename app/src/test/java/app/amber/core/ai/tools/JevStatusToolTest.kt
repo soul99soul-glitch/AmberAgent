@@ -172,6 +172,17 @@ class JevStatusToolTest {
     }
 
     @Test
+    fun `gemini decisions never reuses the previous service key or mask`() {
+        val old = JevSetting(apiKeyMask = "old…mask")
+        val google = old.copy(apiMode = JevApiMode.GEMINI_DECISIONS)
+        assertFalse(app.amber.core.di.jevApiKeyDescriptor(old.apiMode) == app.amber.core.di.jevApiKeyDescriptor(google.apiMode))
+        assertEquals("false", payload(Settings(jev = google))["api_key_configured"]!!.jsonPrimitive.content)
+        val configured = google.withApiKeyMask(google.apiMode, "new…mask")
+        assertEquals("new…mask", payload(Settings(jev = configured))["api_key_mask"]!!.jsonPrimitive.content)
+        assertEquals(old.apiKeyMask, configured.copy(apiMode = old.apiMode).activeApiKeyMask)
+    }
+
+    @Test
     fun `gemini decisions mode reports api mode endpoint and default model`() {
         val out = payload(
             Settings(

@@ -315,6 +315,7 @@ class PermissionDecisionResolver(
         // longer override full-autonomous mode (autoApproveHighRiskTools).
         val scopedScreenGrant = accessibilityDelegationGranted && invocationContext == ToolInvocationContext.Normal &&
             (tool.toolName == "screen_run_goal" || tool.toolName == "screen_open_app")
+        var capabilityDecision: PermissionDecision? = null
         if (capabilityPermissions != null && capability != null) {
             val adjustment = adjustForCapability(
                 capability = capability,
@@ -327,7 +328,7 @@ class PermissionDecisionResolver(
             )
             capabilityPolicyScope = adjustment.scope
             if (adjustment.hardDecision != null) {
-                return decision(
+                capabilityDecision = decision(
                     adjustment.hardDecision,
                     adjustment.reason ?: localized.capabilityPolicyBlocked(capability.id),
                     "capability",
@@ -336,6 +337,9 @@ class PermissionDecisionResolver(
             }
             policy = adjustment.adjusted
         }
+        // A capability denial wins. A capability ASK must retain the stricter per-call
+        // confirmation below so generic continuation cannot approve a tainted action.
+        if (capabilityDecision?.action == PermissionDecisionAction.DENY) return capabilityDecision
         // Q2 deterministic anti-exfiltration taint hard gate: once untrusted external content
         // enters the active turn, unapproved outbound or high-risk write sinks always require
         // explicit human confirmation regardless of trust tier or in-run auto-approval.
@@ -347,6 +351,7 @@ class PermissionDecisionResolver(
                 policy,
             )
         }
+        if (capabilityDecision != null) return capabilityDecision
         val crossDeviceApproval = when (tool.toolName) {
             app.amber.feature.tools.TOOL_SEND_TO_DEVICE,
             app.amber.feature.tools.TOOL_DEVICE_SCREEN_SNAPSHOT,

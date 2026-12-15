@@ -19,7 +19,7 @@ import java.util.concurrent.ConcurrentHashMap
  */
 class JevDecisionCoordinator(
     private val client: JevClient,
-    private val apiKeyProvider: () -> String?,
+    private val apiKeyProvider: (JevApiMode) -> String?,
     usageStore: JevUsageStore = JevUsageStore.IN_MEMORY,
     private val clock: () -> Long = System::currentTimeMillis,
     val metrics: JevMetrics = JevMetrics(),
@@ -79,7 +79,7 @@ class JevDecisionCoordinator(
         cooldownRemainingMs = (cooldownUntil - clock()).coerceAtLeast(0),
     )
 
-    fun hasApiKey(): Boolean = sanitizeJevApiKey(apiKeyProvider()).isNotEmpty()
+    fun hasApiKey(apiMode: JevApiMode): Boolean = sanitizeJevApiKey(apiKeyProvider(apiMode)).isNotEmpty()
 
     suspend fun decide(
         purpose: JevPurpose,
@@ -103,7 +103,7 @@ class JevDecisionCoordinator(
         if (state.toString().toByteArray(Charsets.UTF_8).size > jevMaxStateBytes(config.apiMode)) {
             return skipped(purpose, config, JevSkipReason.STATE_TOO_LARGE)
         }
-        val apiKey = sanitizeJevApiKey(apiKeyProvider())
+        val apiKey = sanitizeJevApiKey(apiKeyProvider(config.apiMode))
         if (apiKey.isEmpty()) return skipped(purpose, config, JevSkipReason.NO_KEY)
         val cleanModel = sanitizeJevHeaderValue(config.model)
         if (cleanModel.isEmpty()) return skipped(purpose, config, JevSkipReason.NO_MODEL)
@@ -331,7 +331,7 @@ class JevDecisionCoordinator(
         model: String? = null,
     ): JevConnectionTestResult {
         val requestRevision = configurationRevision
-        val apiKey = sanitizeJevApiKey(apiKeyProvider())
+        val apiKey = sanitizeJevApiKey(apiKeyProvider(apiMode))
         if (apiKey.isEmpty()) return JevConnectionTestResult(keyMissing = true)
         val testModel = sanitizeJevHeaderValue(model).takeIf { it.isNotEmpty() } ?: jevConnectionTestModelFor(apiMode)
         val question = JevQuestion.Noul(

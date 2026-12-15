@@ -11,6 +11,7 @@ import app.amber.core.jev.hasSmartRiskHold
 import app.amber.feature.runtime.PermissionDecision
 import app.amber.feature.runtime.PermissionDecisionAction
 import app.amber.feature.runtime.ToolInvocationContext
+import app.amber.feature.runtime.TurnTaintPolicy
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
@@ -83,8 +84,12 @@ internal class ApprovalBatchPlanner(
                 waitingTools.isNotEmpty() &&
                 waitingTools.all { it.toolCallId in initialPendingToolCallIds } &&
                 // In full-autonomous mode, nested recipe screen steps follow the unified L2 policy
-                // instead of forcing per-step prompts. Only active opt-in Smart Risk Review holds remain pinned.
-                waitingTools.none { smartRiskReviewEnabled && hasSmartRiskHold(it.metadata) }
+                // instead of forcing per-step prompts. Taint-gated calls and active Smart Risk
+                // Review holds remain pinned for explicit confirmation.
+                waitingTools.none {
+                    TurnTaintPolicy.requiresIndividualApproval(it) ||
+                        (smartRiskReviewEnabled && hasSmartRiskHold(it.metadata))
+                }
         val autoToolsToRecheck = buildList {
             if (pendingTools.isNotEmpty()) addAll(deferredAutoTools)
             if (canReleaseAllWaitingToolsWithHighRisk) {

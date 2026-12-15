@@ -58,11 +58,13 @@ class CloudHealthSyncToolsTest {
               "cacheWindowDays": 90,
               "outsideCacheWindow": false,
               "sourceDevices": [
+                { "deviceId": "dev-ios-2", "deviceName": "iPad", "platform": "ios" },
                 { "deviceId": "dev-ios-1", "deviceName": "iPhone 18 Pro", "platform": "ios", "lastSyncedAtEpochMs": 1797349200000 }
               ],
               "days": [
                 {
                   "date": "2026-12-15",
+                  "deviceId": "dev-ios-1",
                   "capturedAtEpochMs": 1797349200000,
                   "activity": { "steps": 9420 },
                   "sleep": { "totalAsleepMinutes": 452.0 }
@@ -72,6 +74,7 @@ class CloudHealthSyncToolsTest {
             """.trimIndent(),
         ).jsonObject
 
+        var queriedRange: Pair<String?, String?>? = null
         val fakeCloud = object : CloudHealthSyncReader {
             override suspend fun getHealthSummary(
                 days: Int?,
@@ -79,7 +82,10 @@ class CloudHealthSyncToolsTest {
                 endDate: String?,
                 deviceId: String?,
                 includeWorkouts: Boolean,
-            ): Result<JsonObject> = Result.success(cloudPayload)
+            ): Result<JsonObject> {
+                queriedRange = startDate to endDate
+                return Result.success(cloudPayload)
+            }
 
             override suspend fun getHealthDetail(
                 domain: String,
@@ -118,14 +124,15 @@ class CloudHealthSyncToolsTest {
         val out = (tool.execute(buildJsonObject { put("days", 2) }).single() as UIMessagePart.Text).text
         val root = json.parseToJsonElement(out).jsonObject
 
+        assertEquals("2026-12-14" to "2026-12-15", queriedRange)
         assertTrue(root["ok"]!!.jsonPrimitive.boolean)
         assertEquals("ok", root["cloudStatus"]!!.jsonPrimitive.content)
         assertEquals("ok", root["localHealthConnectStatus"]!!.jsonPrimitive.content)
 
         val devices = root["sourceDevices"]!!.jsonArray
-        assertEquals(2, devices.size)
-        assertEquals("dev-ios-1", devices[0].jsonObject["deviceId"]!!.jsonPrimitive.content)
-        assertEquals(ANDROID_LOCAL_HEALTH_DEVICE_ID, devices[1].jsonObject["deviceId"]!!.jsonPrimitive.content)
+        assertEquals(3, devices.size)
+        assertEquals("dev-ios-1", devices[1].jsonObject["deviceId"]!!.jsonPrimitive.content)
+        assertEquals(ANDROID_LOCAL_HEALTH_DEVICE_ID, devices[2].jsonObject["deviceId"]!!.jsonPrimitive.content)
 
         val days = root["days"]!!.jsonArray
         assertEquals(2, days.size)
@@ -134,6 +141,18 @@ class CloudHealthSyncToolsTest {
         assertEquals("local_health_connect", days[1].jsonObject["source"]!!.jsonPrimitive.content)
         assertEquals("Xiaomi M261DB", days[1].jsonObject["sourceDevice"]!!.jsonObject["deviceName"]!!.jsonPrimitive.content)
         assertEquals(3210, days[1].jsonObject["activity"]!!.jsonObject["steps"]!!.jsonPrimitive.int)
+    }
+
+    @Test
+    fun `health tools reject nonexistent calendar dates before reading either source`() = runBlocking {
+        val input = buildJsonObject {
+            put("domain", "sleep_stages")
+            put("start_date", "2026-02-30")
+        }
+        for (tool in listOf(createHealthSummaryReadTool(null, null), createHealthDetailReadTool(null))) {
+            val result = (tool.execute(input).single() as UIMessagePart.Text).text
+            assertEquals("invalid_start_date", json.parseToJsonElement(result).jsonObject["error"]?.jsonPrimitive?.content)
+        }
     }
 
     @Test
@@ -200,6 +219,7 @@ class CloudHealthSyncToolsTest {
         assertEquals("not_paired", notPairedRoot["cloudStatus"]!!.jsonPrimitive.content)
         assertTrue(notPairedRoot["coverage_note"]!!.jsonPrimitive.content.contains("尚未配对"))
 
+        var capturedDate: String? = null
         var capturedDomain: String? = null
         var capturedWorkoutId: String? = null
         val cloudDetail = json.parseToJsonElement(
@@ -219,13 +239,20 @@ class CloudHealthSyncToolsTest {
             """.trimIndent(),
         ).jsonObject
         val detailTool = createHealthDetailReadTool(
+            todayProvider = { LocalDate.of(2026, 12, 16) },
             cloudReader = object : CloudHealthSyncReader {
                 override suspend fun getHealthSummary(days: Int?, startDate: String?, endDate: String?, deviceId: String?, includeWorkouts: Boolean) =
                     Result.failure<JsonObject>(MacGatewayException.NotFound("not_found"))
 
                 override suspend fun getHealthDetail(domain: String, date: String?, startDate: String?, endDate: String?, workoutId: String?, deviceId: String?): Result<JsonObject> {
+                    capturedDate = date
                     capturedDomain = domain
                     capturedWorkoutId = workoutId
+                    if (domain == "heart_rate_series") {
+                        return Result.success(json.parseToJsonElement(
+                            """{"items":[{"payload":{"bucketMinutes":15,"buckets":[]}}]}""",
+                        ).jsonObject)
+                    }
                     return Result.success(cloudDetail)
                 }
             },
@@ -236,9 +263,52 @@ class CloudHealthSyncToolsTest {
             put("workout_id", "uuid-workout-1")
         }).single() as UIMessagePart.Text).text
         val okRoot = json.parseToJsonElement(okOut).jsonObject
-        assertEquals("workouts_detail", capturedDomain)
         assertEquals("uuid-workout-1", capturedWorkoutId)
+        assertEquals("2026-12-15", capturedDate)
+        detailTool.execute(buildJsonObject { put("domain", "workouts_detail") })
+        assertEquals("2026-12-16", capturedDate)
+        assertEquals("workouts_detail", capturedDomain)
         assertEquals("ok", okRoot["cloudStatus"]!!.jsonPrimitive.content)
         assertEquals(1, okRoot["items"]!!.jsonArray.size)
+
+        val heart = detailTool.execute(buildJsonObject {
+            put("domain", "heart_rate_series")
+            put("bucket_minutes", 5)
+        }).single() as UIMessagePart.Text
+        val series = json.parseToJsonElement(heart.text).jsonObject
+        assertTrue(series["coverage_note"]!!.jsonPrimitive.content.contains("5 分钟"))
+        assertEquals(15, series["items"]!!.jsonArray.single().jsonObject["payload"]!!.jsonObject["bucketMinutes"]!!.jsonPrimitive.int)
+    }
+
+    @Test
+    fun `health_detail_read resolves explicit local bounds for partial ranges and rejects spans over 31 days`() = runBlocking {
+        var capturedRange: Triple<String?, String?, String?>? = null
+        val detailTool = createHealthDetailReadTool(
+            todayProvider = { LocalDate.of(2026, 12, 16) },
+            cloudReader = object : CloudHealthSyncReader {
+                override suspend fun getHealthSummary(days: Int?, startDate: String?, endDate: String?, deviceId: String?, includeWorkouts: Boolean) =
+                    error("unused")
+
+                override suspend fun getHealthDetail(domain: String, date: String?, startDate: String?, endDate: String?, workoutId: String?, deviceId: String?): Result<JsonObject> {
+                    capturedRange = Triple(date, startDate, endDate)
+                    return Result.success(buildJsonObject { put("items", kotlinx.serialization.json.JsonArray(emptyList())) })
+                }
+            },
+        )
+
+        detailTool.execute(buildJsonObject {
+            put("domain", "sleep_stages")
+            put("start_date", "2026-12-16")
+        })
+        assertEquals(Triple(null, "2026-12-16", "2026-12-16"), capturedRange)
+
+        capturedRange = null
+        val tooWideOut = (detailTool.execute(buildJsonObject {
+            put("domain", "sleep_stages")
+            put("start_date", "2026-11-01")
+            put("end_date", "2026-12-16")
+        }).single() as UIMessagePart.Text).text
+        assertEquals("invalid_date_range", json.parseToJsonElement(tooWideOut).jsonObject["error"]?.jsonPrimitive?.content)
+        assertEquals(null, capturedRange)
     }
 }

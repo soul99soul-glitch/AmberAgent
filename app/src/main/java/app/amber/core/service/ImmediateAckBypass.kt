@@ -369,6 +369,11 @@ data class EmittedImmediateAck(
     val messageId: Uuid,
 )
 
+internal data class ImmediateAckStreamPatch(
+    val messages: List<UIMessage>,
+    val retractedMessageIds: Set<Uuid>,
+)
+
 /**
  * Per-run transient coordinator for the parallel immediate-ack bypass (R3 Route C).
  *
@@ -384,6 +389,9 @@ internal class ImmediateAckSlot {
     private var inFlightJob: Job? = null
     private var eligible: Boolean = false
     private var mainBodyArrived: Boolean = false
+    private var anchorMessageId: Uuid? = null
+    private var streamedAssistantId: Uuid? = null
+    private var provisionalMessageId: Uuid? = null
     private var emitted: EmittedImmediateAck? = null
 
     val currentEmitted: EmittedImmediateAck?
@@ -393,6 +401,7 @@ internal class ImmediateAckSlot {
         scope: CoroutineScope,
         generator: ImmediateAckGenerator,
         request: ImmediateAckRequest,
+        anchorMessageId: Uuid? = null,
         canApply: () -> Boolean = { true },
         onPublished: (EmittedImmediateAck) -> Unit,
     ) {
@@ -404,6 +413,9 @@ internal class ImmediateAckSlot {
             gen = ++generation
             eligible = true
             mainBodyArrived = false
+            this.anchorMessageId = anchorMessageId
+            streamedAssistantId = null
+            provisionalMessageId = null
             emitted = null
         }
         launchRequest(
@@ -428,7 +440,7 @@ internal class ImmediateAckSlot {
         val gen: Long
         synchronized(lock) {
             // Do not emit a second ack bubble if an ack or main prose was already emitted for this turn.
-            if (emitted != null || mainBodyArrived) return
+            if (!eligible || emitted != null || mainBodyArrived) return
             inFlightJob?.cancel()
             inFlightJob = null
             gen = ++generation
@@ -443,6 +455,18 @@ internal class ImmediateAckSlot {
             canApply = canApply,
             onPublished = onPublished,
         )
+    }
+
+    /**
+     * Marks [ack] as owning a standalone provisional node in the timeline. Returns false if the
+     * slot was already cleared or superseded before the state update ran.
+     */
+    fun claimProvisionalPublish(ack: EmittedImmediateAck): Boolean = synchronized(lock) {
+        if (emitted != ack) return@synchronized false
+        if (streamedAssistantId == null) {
+            provisionalMessageId = ack.messageId
+        }
+        true
     }
 
     /** Called as soon as visible main assistant text arrives; immediately cancels in-flight ack. */
@@ -460,31 +484,92 @@ internal class ImmediateAckSlot {
     fun applyToStreamedMessages(
         messages: List<UIMessage>,
         preExistingAssistantIds: Set<Uuid>,
-    ): List<UIMessage> {
+    ): List<UIMessage> = applyToStreamedChunk(
+        messages = messages,
+        preExistingAssistantIds = preExistingAssistantIds,
+        retractedMessageIds = emptySet(),
+    ).messages
+
+    /**
+     * Applies the emitted ack to a streamed chunk while keeping steer/retraction ordering intact:
+     * - If the kernel retracts the bound assistant round (mid-round steer preemption), also retract
+     *   the remapped ack node id and detach the slot so the post-steer reply renders below the steer.
+     * - If a steer message landed between the anchored user message and the first surviving assistant
+     *   message, keep the already-shown ack above the steer and let the post-steer reply keep its own id.
+     */
+    fun applyToStreamedChunk(
+        messages: List<UIMessage>,
+        preExistingAssistantIds: Set<Uuid>,
+        retractedMessageIds: Set<Uuid> = emptySet(),
+    ): ImmediateAckStreamPatch {
+        synchronized(lock) {
+            val active = emitted
+            val boundId = streamedAssistantId
+            if (active != null && boundId != null && boundId in retractedMessageIds) {
+                emitted = null
+                streamedAssistantId = null
+                provisionalMessageId = null
+                return ImmediateAckStreamPatch(messages, retractedMessageIds + active.messageId)
+            }
+        }
         val firstNewAssistantIdx = messages.indexOfFirst { msg ->
             msg.role == MessageRole.ASSISTANT && msg.id !in preExistingAssistantIds
         }
-        if (firstNewAssistantIdx < 0) return messages
-
-        val target = messages[firstNewAssistantIdx]
-        if (target.visibleProseCharCount() > 0) {
-            onMainBodyArrived()
+        val target = messages.getOrNull(firstNewAssistantIdx) ?: run {
+            synchronized(lock) { streamedAssistantId = null }
+            return ImmediateAckStreamPatch(messages, retractedMessageIds)
         }
-        val activeAck = synchronized(lock) { emitted } ?: return messages
+        val activeAck = synchronized(lock) {
+            val current = emitted
+            val anchor = anchorMessageId
+            if (current != null && anchor != null && hasInterveningUserMessage(messages, anchor, firstNewAssistantIdx)) {
+                emitted = null
+                provisionalMessageId = null
+                streamedAssistantId = target.id
+                if (!mainBodyArrived && target.visibleProseCharCount() > 0) onMainBodyArrived()
+                return@synchronized null
+            }
+            // A reasoning/tool chunk may already own a timeline node before the ack wins.
+            streamedAssistantId = target.id
+            if (!mainBodyArrived && target.visibleProseCharCount() > 0) onMainBodyArrived()
+            if (current != null) provisionalMessageId = null
+            current
+        } ?: return ImmediateAckStreamPatch(messages, retractedMessageIds)
         val merged = mergingImmediateAck(activeAck.text, into = target).copy(id = activeAck.messageId)
-        if (merged == target) return messages
-        return messages.toMutableList().apply { this[firstNewAssistantIdx] = merged }
+        val updatedMessages = if (merged == target) {
+            messages
+        } else {
+            messages.toMutableList().apply { this[firstNewAssistantIdx] = merged }
+        }
+        return ImmediateAckStreamPatch(updatedMessages, retractedMessageIds)
     }
 
-    fun clear() {
-        synchronized(lock) {
-            ++generation
-            inFlightJob?.cancel()
-            inFlightJob = null
-            eligible = false
-            mainBodyArrived = false
-            emitted = null
+    /** Clears transient state and returns any still-unmerged provisional node id to retract. */
+    fun clear(): Uuid? = synchronized(lock) {
+        ++generation
+        inFlightJob?.cancel()
+        inFlightJob = null
+        val danglingProvisional = provisionalMessageId
+        eligible = false
+        mainBodyArrived = false
+        anchorMessageId = null
+        streamedAssistantId = null
+        provisionalMessageId = null
+        emitted = null
+        danglingProvisional
+    }
+
+    private fun hasInterveningUserMessage(
+        messages: List<UIMessage>,
+        anchorId: Uuid,
+        assistantIdx: Int,
+    ): Boolean {
+        val anchorIdx = messages.indexOfFirst { it.id == anchorId }
+        if (anchorIdx < 0 || anchorIdx + 1 >= assistantIdx) return false
+        for (i in (anchorIdx + 1) until assistantIdx) {
+            if (messages[i].role == MessageRole.USER) return true
         }
+        return false
     }
 
     private fun launchRequest(
@@ -508,7 +593,7 @@ internal class ImmediateAckSlot {
             val phrase = generator.generate(request) ?: return@launch
             val published = synchronized(lock) {
                 if (generation == expectedGeneration && eligible && !mainBodyArrived && emitted == null && canApply()) {
-                    EmittedImmediateAck(text = phrase, messageId = Uuid.random()).also {
+                    EmittedImmediateAck(text = phrase, messageId = streamedAssistantId ?: Uuid.random()).also {
                         emitted = it
                         eligible = false
                     }

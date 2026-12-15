@@ -92,7 +92,14 @@ data class JevSetting(
     val liquidModel: String? = null,
     /** GEMINI_DECISIONS 模式的模型 id；null 用 [JevLimits.GEMINI_DECISIONS_DEFAULT_MODEL]。 */
     val geminiModel: String? = null,
+    val geminiApiKeyMask: String? = null,
 ) {
+    val activeApiKeyMask: String?
+        get() = if (apiMode == JevApiMode.GEMINI_DECISIONS) geminiApiKeyMask else apiKeyMask
+
+    fun withApiKeyMask(mode: JevApiMode, mask: String?): JevSetting =
+        if (mode == JevApiMode.GEMINI_DECISIONS) copy(geminiApiKeyMask = mask) else copy(apiKeyMask = mask)
+
     fun modeFor(purpose: JevPurpose): JevMode = if (!enabled) JevMode.OFF else purposes[purpose] ?: JevMode.OFF
 
     /** 当前方言下用户显式固定的模型；null = 未配置，按 [defaultModelFor] 回落。 */

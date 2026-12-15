@@ -36,6 +36,7 @@ import app.amber.feature.runtime.ToolEffect
 import app.amber.feature.runtime.ToolEffectLedger
 import app.amber.feature.runtime.ToolEffectProtocolMismatchException
 import app.amber.feature.runtime.ToolEffectStatus
+import app.amber.feature.runtime.TurnTaintPolicy
 import app.amber.feature.runtime.ToolLedgerContext
 import app.amber.feature.tools.CapabilityPolicy
 import app.amber.feature.tools.ToolEffectClass
@@ -220,7 +221,9 @@ class DefaultRunKernel(
         fun currentPermissions() = permissionContext.copy(
             approvedScreenPackages = approvedScreenPackagesForTurn(runId, messages),
         )
-        fun isCurrentTurnTainted() = app.amber.feature.runtime.TurnTaintPolicy.isTurnTainted(messages)
+        // Steers and host completion prompts append USER messages within the same run.
+        val turnStartIndex = TurnTaintPolicy.turnStartIndex(messages, runId)
+        fun isCurrentTurnTainted() = TurnTaintPolicy.isTurnTainted(messages, turnStartIndex)
         val approvalPlanner = ApprovalBatchPlanner(
             autoApproveHighRiskTools = autoApproveHighRiskTools,
             invocationContext = invocationContext,
@@ -455,7 +458,8 @@ class DefaultRunKernel(
                     stream = settings.streamOutput,
                     processingStatus = processingStatus,
                     conversation = conversation,
-                    speculativeRunner = speculativeRunner,
+                    // Check after draining steers, before any speculative request is dispatched.
+                    speculativeRunner = speculativeRunner?.takeUnless { isCurrentTurnTainted() },
                     loopBudgetPrompt = loopBudgetPrompt,
                     // A stored Responses response can resume only the first
                     // model round; later rounds must start fresh requests.

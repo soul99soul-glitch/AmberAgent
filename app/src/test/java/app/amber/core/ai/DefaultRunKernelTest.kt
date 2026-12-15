@@ -724,7 +724,7 @@ class DefaultRunKernelTest : DurableRuntimeTestBase() {
     )
 
     @Test
-    fun `run completion releases the shared screen session`() = runTest {
+    fun `run completion releases turn ownership but keeps the shared display until explicit stop`() = runTest {
         val id = "direct-end"
         var closedReason: String? = null
         val session = object : app.amber.core.automation.display.PhoneDisplaySession {
@@ -740,11 +740,19 @@ class DefaultRunKernelTest : DurableRuntimeTestBase() {
         val display = app.amber.feature.tools.SharedScreenDisplay(live, 720, 1600,
             app.amber.core.automation.DefaultScreenOcrEngine(testContext(), capture),
             screenshot = { error("unexpected capture") }, sessionFault = { null }, notifier = null)
+        app.amber.feature.tools.SharedScreenDisplays.reserve(id)
         app.amber.feature.tools.SharedScreenDisplays.register(display)
-        kernel(FakeRoundEngine(listOf({ textAssistant("完成") }))).run(
-            session(listOf(UIMessage.user("完成")), runId = id),
-        ).toList()
-        assertEquals("run_finished", closedReason)
+        try {
+            kernel(FakeRoundEngine(listOf({ textAssistant("完成") }))).run(
+                session(listOf(UIMessage.user("完成")), runId = id),
+            ).toList()
+            assertTrue(!app.amber.feature.tools.SharedScreenDisplays.expectsVirtual(id))
+            assertNull(closedReason)
+            assertEquals(live, app.amber.core.automation.display.VirtualDisplayRunRegistry.get(id))
+        } finally {
+            app.amber.feature.tools.SharedScreenDisplays.finish(id, "screen_stop")
+        }
+        assertEquals("screen_stop", closedReason)
         assertEquals(null, app.amber.core.automation.display.VirtualDisplayRunRegistry.get(id))
     }
 
@@ -857,6 +865,46 @@ class DefaultRunKernelTest : DurableRuntimeTestBase() {
 
         assertEquals(2, engine.requests.size)
         assertEquals(listOf(GenerationTerminal.StepLimit), terminals)
+    }
+
+    @Test
+    fun `steering during a turn cannot lift the outbound gate after web input`() = runTest {
+        val sent = mutableListOf<String>()
+        val terminals = mutableListOf<GenerationTerminal>()
+        val engine = FakeRoundEngine(listOf(
+            { toolCallAssistant("read", "scrape_web") },
+            { toolCallAssistant("send", "http_request") },
+        ))
+        val chunks = kernel(engine).run(
+            session(
+                messages = listOf(UIMessage.user("看看网页")),
+                tools = listOf(
+                    Tool(name = "scrape_web", description = "read", execute = { listOf(UIMessagePart.Text("external")) }),
+                    approvalTool("http_request", sent),
+                ),
+                terminals = terminals,
+                steer = listOf(UIMessage.user("再看看")),
+                autoApproveHighRiskTools = true,
+            ),
+        ).toList()
+        assertTrue(sent.isEmpty())
+        assertEquals(listOf(GenerationTerminal.WaitingUser), terminals)
+        assertTrue(lastMessages(chunks).last().getTools().single().isPending)
+
+        // Resuming the parked taint-gated call without durable run_id must still require explicit
+        // user approval even with autoApproveHighRiskTools enabled.
+        val resumeTerminals = mutableListOf<GenerationTerminal>()
+        val resumeChunks = kernel(FakeRoundEngine(emptyList())).run(
+            session(
+                messages = lastMessages(chunks),
+                tools = listOf(approvalTool("http_request", sent)),
+                terminals = resumeTerminals,
+                autoApproveHighRiskTools = true,
+            ),
+        ).toList()
+        assertTrue(sent.isEmpty())
+        assertEquals(listOf(GenerationTerminal.WaitingUser), resumeTerminals)
+        assertTrue(resumeChunks.isEmpty())
     }
 
     @Test

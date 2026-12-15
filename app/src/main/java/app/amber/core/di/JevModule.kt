@@ -12,6 +12,7 @@ import app.amber.feature.tools.ScreenAutomationTools
 import app.amber.core.jev.AndroidJevUsageStore
 import app.amber.core.jev.FileJevCalibrationStore
 import app.amber.core.jev.JevCalibrationStore
+import app.amber.core.jev.JevApiMode
 import app.amber.core.jev.JevClient
 import app.amber.core.jev.JevDecisionCoordinator
 import app.amber.core.jev.JevMemoryReranker
@@ -37,6 +38,12 @@ import java.util.concurrent.TimeUnit
 /** Jev 判断服务的 Key 存放位置；真实值只进 SecretStore，Settings 仅留掩码。 */
 val JevApiKeyDescriptor = SecretDescriptor(scope = "jev", ownerId = "default", fieldName = "apiKey")
 
+private val GeminiDecisionsApiKeyDescriptor =
+    SecretDescriptor(scope = "jev", ownerId = "gemini_decisions", fieldName = "apiKey")
+
+internal fun jevApiKeyDescriptor(mode: JevApiMode): SecretDescriptor =
+    if (mode == JevApiMode.GEMINI_DECISIONS) GeminiDecisionsApiKeyDescriptor else JevApiKeyDescriptor
+
 val jevModule = module {
     single {
         // 独立于长超时的全局聊天客户端：判断服务需要紧凑超时兜底
@@ -56,7 +63,7 @@ val jevModule = module {
     single {
         JevDecisionCoordinator(
             client = get(),
-            apiKeyProvider = { get<SecretStore>().read(JevApiKeyDescriptor) },
+            apiKeyProvider = { mode -> get<SecretStore>().read(jevApiKeyDescriptor(mode)) },
             usageStore = AndroidJevUsageStore(androidContext()),
         )
     }

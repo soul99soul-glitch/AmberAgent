@@ -9,6 +9,8 @@ import app.amber.feature.tools.ToolInvocationPolicy
 import app.amber.feature.tools.ToolRisk
 import app.amber.feature.tools.capability
 import java.util.Locale
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 
 /**
  * Deterministic per-turn anti-exfiltration taint policy (Q2).
@@ -31,6 +33,7 @@ object TurnTaintPolicy {
         "webview_open",
         "webview_search_open",
         "webview_read",
+        "webview_wait_for_load",
         "webview_find_text",
         "webview_links",
         "webview_open_link",
@@ -42,9 +45,7 @@ object TurnTaintPolicy {
         "mcp_call_tool",
     )
 
-    private val UNTRUSTED_INGESTION_PREFIXES = listOf(
-        "wm_",
-        "mcp__",
+    private val WEB_ADAPTER_PREFIXES = listOf(
         "bilibili_",
         "feishu_docs_",
         "github_",
@@ -52,6 +53,11 @@ object TurnTaintPolicy {
         "juejin_",
         "reddit_",
         "zhihu_",
+    )
+
+    private val LOCAL_WEB_ADAPTER_READ_TOOLS = setOf(
+        "feishu_docs_snapshot",
+        "feishu_docs_network_summary",
     )
 
     private val UNTRUSTED_INGESTION_KEYWORDS = listOf(
@@ -66,6 +72,14 @@ object TurnTaintPolicy {
 
     private val OUTBOUND_EXFIL_TOOLS = setOf(
         "http_request",
+        "search_web",
+        "scrape_web",
+        "webview_open",
+        "webview_search_open",
+        "webview_open_link",
+        "wm_open",
+        "wm_run_goal",
+        "wm_fetch_replay",
         "wm_signed_fetch",
         "download_file",
         "sms_send",
@@ -132,17 +146,27 @@ object TurnTaintPolicy {
         val normalized = toolName.trim().lowercase(Locale.ROOT)
         if (normalized.isEmpty()) return false
         if (normalized in UNTRUSTED_INGESTION_TOOLS) return true
-        if (UNTRUSTED_INGESTION_PREFIXES.any(normalized::startsWith)) return true
+        if (normalized.startsWith("wm_") || normalized.startsWith("mcp__")) return true
+        if (WEB_ADAPTER_PREFIXES.any(normalized::startsWith)) return true
         return UNTRUSTED_INGESTION_KEYWORDS.any(normalized::contains)
     }
 
-    /**
-     * Scans only the active turn (from the last [MessageRole.USER] message onward) to decide
-     * whether untrusted external content has entered the model's context in this turn.
-     */
-    fun isTurnTainted(messages: List<UIMessage>): Boolean {
-        if (messages.isEmpty()) return false
-        val turnStartIndex = messages.indexOfLast { it.role == MessageRole.USER }.coerceAtLeast(0)
+    fun requiresIndividualApproval(tool: UIMessagePart.Tool): Boolean {
+        val trace = tool.metadata?.get("permission_trace") as? JsonObject
+        return trace?.get("source") == JsonPrimitive(SOURCE_TAINT_OUTBOUND_GATE)
+    }
+
+    /** On resume use the same run's first tool, even if a steer added another user message. */
+    fun turnStartIndex(messages: List<UIMessage>, runId: String? = null): Int {
+        val runKey = runId?.let { JsonPrimitive(it) }
+        val firstRunTool = if (runKey == null) -1 else messages.indexOfFirst { message ->
+            message.parts.any { it is UIMessagePart.Tool && it.metadata?.get("run_id") == runKey }
+        }
+        val beforeTools = if (firstRunTool < 0) messages else messages.subList(0, firstRunTool)
+        return beforeTools.indexOfLast { it.role == MessageRole.USER }.coerceAtLeast(0)
+    }
+
+    fun isTurnTainted(messages: List<UIMessage>, turnStartIndex: Int = turnStartIndex(messages)): Boolean {
         for (i in turnStartIndex until messages.size) {
             val message = messages[i]
             for (part in message.parts) {
@@ -182,6 +206,9 @@ object TurnTaintPolicy {
         val normalized = tool.toolName.trim().lowercase(Locale.ROOT)
         if (normalized in OUTBOUND_EXFIL_TOOLS) return true
         if (normalized.startsWith("mcp__")) return true
+        if (WEB_ADAPTER_PREFIXES.any(normalized::startsWith) &&
+            normalized !in LOCAL_WEB_ADAPTER_READ_TOOLS
+        ) return true
         if (policy.risk == ToolRisk.High) return true
         val cap = toolDef.capability()
         if (cap != null && cap in HIGH_RISK_WRITE_CAPABILITIES && (policy.mutates || policy.risk != ToolRisk.Normal)) {

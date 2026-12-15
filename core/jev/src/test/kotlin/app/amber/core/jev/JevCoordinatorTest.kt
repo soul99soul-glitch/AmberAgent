@@ -1419,7 +1419,7 @@ class JevGeminiDecisionsTest {
         }
         val coordinator = JevDecisionCoordinator(
             client = JevClient(transport = transport),
-            apiKeyProvider = { "AIza-key" },
+            apiKeyProvider = { mode -> if (mode == JevApiMode.GEMINI_DECISIONS) "AIza-key" else null },
             usageStore = JevUsageStore.IN_MEMORY,
             clock = { 1_000_000L },
         )
@@ -1428,6 +1428,9 @@ class JevGeminiDecisionsTest {
             model = "gemini-decision-1",
             endpoint = JevLimits.GEMINI_DECISIONS_ENDPOINT,
         )
+
+        assertTrue(coordinator.connectionTest(JevApiMode.TYPESAFE).keyMissing)
+        assertTrue(transport.requests.isEmpty())
 
         // 40 questions and >48 KiB state succeed on GEMINI_DECISIONS.
         val geminiDecision = coordinator.decide(
