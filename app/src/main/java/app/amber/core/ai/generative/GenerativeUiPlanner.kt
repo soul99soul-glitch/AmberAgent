@@ -113,17 +113,26 @@ object GenerativeUiPlanner {
                     }
                 }
 
-                VisualRoute.SLIDES, VisualRoute.READABLE_PAGE -> {
+                VisualRoute.SLIDES -> {
+                    if (toolMediated) {
+                        appendLine("The user asked for a presentation/deck but also requested tools, skills, subagents, files, or external context.")
+                        appendLine("Use the requested tool/skill/subagent first. Do NOT create a widget for routing, progress, plan, or status summaries.")
+                        appendLine("After the real tool/skill/subagent result exists, the final artifact must be one full_html show-widget deck preview in the chat. Do NOT turn the deck into a MiniApp, a standalone webpage, or an ordinary HTML widget.")
+                    } else {
+                        appendLine("The user asked for a multi-slide presentation / deck. Emit one show-widget with renderer \"${GuizangHtmlDeckValidator.RENDERER}\" and a complete HTML deck in spec.html, NOT an inline SVG.")
+                    }
+                    appendLine("All PPT/deck HTML previews use renderer \"${GuizangHtmlDeckValidator.RENDERER}\". This is the single full-featured HTML path for normal decks and guizang-style dynamic PPTs.")
+                    appendLine("For full_html, spec.html must use `<div id=\"deck\">` with `<section class=\"slide ...\">` pages and AmberAgent local Motion/Lucide/Three runtime URLs when those libraries are needed, not CDN scripts.")
+                    appendLine("Pick a sensible deck length (4-8 slides) unless the user specified a count. Use a complete HTML document with CSS and any needed inline JS.")
+                    appendLine("Keep slide content concise; each slide is one idea.")
+                }
+
+                VisualRoute.READABLE_PAGE -> {
                     if (toolMediated) {
                         appendLine("Use the requested tools or skills to collect the source material first. Do NOT create a widget for routing, progress, plan, or status summaries.")
                     }
-                    if (route == VisualRoute.SLIDES) {
-                        appendLine("Deliver the presentation as one ```html-deck fence containing the complete HTML document.")
-                        appendLine("""Use <div id="deck"> with one <section class="slide"> per idea. Support touch paging and keep each slide legible on a phone.""")
-                    } else {
-                        appendLine("Deliver the reading page as one ```html-page fence containing the complete HTML document.")
-                        appendLine("Use a single vertically scrolling <main> or <article>, descriptive headings, and wrapping text. Allow long sections to grow with their content.")
-                    }
+                    appendLine("Deliver the reading page as one ```html-page fence containing the complete HTML document.")
+                    appendLine("Use a single vertically scrolling <main> or <article>, descriptive headings, and wrapping text. Allow long sections to grow with their content.")
                     appendLine("Write raw HTML inside the fence with a descriptive <title> and visible heading. Amber creates the chat cover. Use self-contained styles and only bundled runtime scripts.")
                 }
 

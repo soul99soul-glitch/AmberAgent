@@ -129,9 +129,9 @@ class GenerativeUiPlannerTest {
         )
 
         assertTrue(prompt.contains("Do NOT create a widget for routing, progress, plan, or status summaries."))
-        assertTrue(prompt.contains("```html-deck"))
-        assertTrue(prompt.contains("complete HTML document"))
-        assertFalse(prompt.contains("spec.html"))
+        assertTrue(prompt.contains("full_html"))
+        assertTrue(prompt.contains("spec.html"))
+        assertTrue(prompt.contains("""<div id="deck">"""))
     }
 
     @Test
@@ -145,7 +145,8 @@ class GenerativeUiPlannerTest {
             messages = listOf(userMessage("用 guizang skill 做一个演示")),
         )
 
-        assertTrue(prompt.contains("```html-deck"))
+        assertTrue(prompt.contains("full_html"))
+        assertTrue(prompt.contains("spec.html"))
         assertTrue(requirement.required)
         assertTrue(requirement.expectSlides)
         assertTrue(requirement.expectFullHtmlDeck)
@@ -163,7 +164,8 @@ class GenerativeUiPlannerTest {
         val prompt = GenerativeUiPlanner.buildPrompt(setting = setting, messages = messages)
         val requirement = GenerativeUiPlanner.widgetRequirement(setting = setting, messages = messages)
 
-        assertTrue(prompt.contains("```html-deck"))
+        assertTrue(prompt.contains("show-widget"))
+        assertTrue(prompt.contains("full_html"))
         assertTrue(prompt.contains("""<div id="deck">"""))
         assertTrue(requirement.required)
         assertTrue(requirement.expectSlides)

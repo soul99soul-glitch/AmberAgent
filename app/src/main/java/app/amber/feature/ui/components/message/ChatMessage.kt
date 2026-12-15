@@ -108,7 +108,11 @@ internal fun List<UIMessagePart>.hasVisibleChatMessageContent(
                         committedSegmentedReplyPrefix(
                             text = displayText,
                             isStreaming = true,
-                        ).isNotEmpty()
+                        ).isNotEmpty() ||
+                            app.amber.core.ai.generative.StreamingFrontendArtifact.classify(
+                                displayText,
+                                hint = null,
+                            ) != null
                     } else {
                         displayText.isNotBlank()
                     }

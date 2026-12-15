@@ -35,6 +35,12 @@ object MiniAppOutputTransformer : OutputMessageTransformer, KoinComponent {
         val textPartIndex = message.parts.indexOfLast { it is UIMessagePart.Text }
         if (textPartIndex < 0) return messages
         val textPart = message.parts[textPartIndex] as UIMessagePart.Text
+        // Presentations / show-widget decks must never be persisted into the MiniApp repository.
+        if (app.amber.core.ai.generative.GenerativeWidgetParser.containsWidgetFence(textPart.text) ||
+            app.amber.core.ai.generative.GenerativeWidgetParser.containsFullHtmlDeckPayload(textPart.text)
+        ) {
+            return messages
+        }
         if (!mightContainMiniApp(textPart.text)) return messages
         val output = parser.parseOrNull(textPart.text) ?: return messages
         val revisionAppId = MiniAppPromptTransformer.revisionAppId(lastUserText)

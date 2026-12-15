@@ -22,6 +22,7 @@ import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawWithContent
@@ -35,9 +36,11 @@ import androidx.compose.ui.unit.dp
 import app.amber.ai.ui.UIMessagePart
 import app.amber.core.model.AssistantAffectScope
 import app.amber.core.model.AssistantRegex
+import app.amber.core.ai.generative.GenUiFenceClassifier
 import app.amber.core.ai.generative.GenerativeWidgetCopy
 import app.amber.core.ai.generative.GenerativeWidgetParser
 import app.amber.core.ai.generative.GenerativeWidgetSegment
+import app.amber.core.ai.generative.StreamingFrontendArtifact
 import app.amber.feature.ui.components.richtext.MarkdownBlock
 import app.amber.feature.ui.components.richtext.MarkdownTopLevelBlock
 import app.amber.feature.ui.components.richtext.SegmentedBlockEntranceScope
@@ -172,11 +175,14 @@ private fun BlockAttachments(attachments: List<BlockAttachment>) {
     }
 }
 
+internal val LocalStreamingFrontendHint = staticCompositionLocalOf<StreamingFrontendArtifact?> { null }
+
 @Composable
 internal fun AssistantMarkdownBlockOrWidgets(
     content: String,
     modifier: Modifier = Modifier,
     streaming: Boolean,
+    sourceStreaming: Boolean = streaming,
     deferStreamingParse: Boolean = false,
     segmentedBlockEntranceScope: SegmentedBlockEntranceScope? = null,
     /**
@@ -196,24 +202,80 @@ internal fun AssistantMarkdownBlockOrWidgets(
     val context = LocalContext.current
     val generativeWidgetCopy = remember(context) { GenerativeWidgetCopy.from(context) }
     val generativeUiEnabled = LocalSettings.current.agentRuntime.generativeUi.enabled
-    val parsedWidgetSegments = remember(generativeUiEnabled, content, streaming, generativeWidgetCopy) {
-        if (!generativeUiEnabled || !GenerativeWidgetParser.mightContainWidgetOrStandalonePayload(content)) {
+    val streamingFrontendHint = LocalStreamingFrontendHint.current
+    val displayContent = remember(content, sourceStreaming) {
+        GenUiFenceClassifier.displayText(content, streaming = sourceStreaming)
+    }
+    val streamingArtifact = remember(displayContent, sourceStreaming, streamingFrontendHint) {
+        if (sourceStreaming) {
+            StreamingFrontendArtifact.classify(displayContent, hint = streamingFrontendHint)
+        } else {
+            null
+        }
+    }
+    if (streamingArtifact != null) {
+        val leadingProse = remember(displayContent) {
+            val match = GenUiFenceClassifier.findTopLevelOpeningFence(
+                text = displayContent,
+                startIndex = 0,
+                streaming = true,
+            ) { it.genUiTag != null }
+            match?.let { displayContent.substring(0, it.lineStart).trim() }?.takeIf { it.isNotEmpty() }
+        }
+        val cardKey = "streaming-frontend-${streamingArtifact.name}"
+        val animateCard = segmentedBlockEntranceScope != null &&
+            remember(segmentedBlockEntranceScope, cardKey) {
+                !segmentedBlockEntranceScope.shouldSkipEntrance(cardKey)
+            }
+        if (segmentedBlockEntranceScope != null) {
+            SideEffect {
+                segmentedBlockEntranceScope.commitRenderedKeys(listOf(cardKey))
+            }
+        }
+        Column(
+            modifier = modifier,
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            if (leadingProse != null) {
+                MarkdownBlock(
+                    content = leadingProse,
+                    streaming = false,
+                    segmentedBlockEntranceScope = segmentedBlockEntranceScope,
+                    segmentedBlockKeyPrefix = "frontend-lead:",
+                    onClickCitation = onClickCitation,
+                )
+            }
+            MiniAppStreamingCard(
+                content = displayContent,
+                streaming = true,
+                copy = generativeWidgetCopy,
+                artifact = streamingArtifact,
+                modifier = Modifier.segmentedBlockEntrance(animate = animateCard),
+            )
+        }
+        return
+    }
+    val parsedWidgetSegments = remember(generativeUiEnabled, displayContent, sourceStreaming, generativeWidgetCopy) {
+        if (!generativeUiEnabled || !GenerativeWidgetParser.mightContainWidgetOrStandalonePayload(displayContent)) {
             null
         } else {
             val segments = GenerativeWidgetParser.parse(
-                content,
-                streaming = streaming,
+                displayContent,
+                streaming = sourceStreaming,
                 copy = generativeWidgetCopy,
             )
             val isPlainUnchangedText = segments.size == 1 &&
                 segments[0] is GenerativeWidgetSegment.Text &&
-                (segments[0] as GenerativeWidgetSegment.Text).content == content
+                (segments[0] as GenerativeWidgetSegment.Text).content == displayContent
             if (isPlainUnchangedText) null else segments
         }
     }
     val canRenderWidget = parsedWidgetSegments != null
 
-    if (!canRenderWidget && content.looksLikeMiniAppJsonPayload()) {
+    val settledMiniAppArtifact = remember(canRenderWidget, displayContent) {
+        if (canRenderWidget) null else StreamingFrontendArtifact.classify(displayContent, hint = null)
+    }
+    if (!canRenderWidget && settledMiniAppArtifact == StreamingFrontendArtifact.MINI_APP) {
         val miniAppKey = "miniapp-card"
         val animateMiniApp = segmentedBlockEntranceScope != null &&
             remember(segmentedBlockEntranceScope, miniAppKey) {
@@ -225,9 +287,10 @@ internal fun AssistantMarkdownBlockOrWidgets(
             }
         }
         MiniAppStreamingCard(
-            content = content,
-            streaming = streaming,
+            content = displayContent,
+            streaming = sourceStreaming,
             copy = generativeWidgetCopy,
+            artifact = settledMiniAppArtifact,
             modifier = modifier.segmentedBlockEntrance(animate = animateMiniApp),
         )
         return
@@ -237,12 +300,12 @@ internal fun AssistantMarkdownBlockOrWidgets(
         // The slot owns the whole streaming→drain window (the caller keeps it
         // alive until the pacing buffer settles); `streaming` here already
         // flipped false at generation end while the tail is still draining.
-        if (streamingMarkdownContent != null) {
+        if (streamingMarkdownContent != null && displayContent == content) {
             streamingMarkdownContent()
             return
         }
         MarkdownBlock(
-            content = content,
+            content = displayContent,
             modifier = modifier,
             // Forward streaming so the tail block of the assistant response fades in
             // smoothly on each 200ms flush instead of popping. See MarkdownBlock kdoc.
@@ -271,7 +334,7 @@ internal fun AssistantMarkdownBlockOrWidgets(
                 // Without this guard each accumulator flush would re-fade every
                 // historical Text segment on every recompose, which reads as the
                 // whole reply "blinking" instead of just the tail growing.
-                val segmentStreaming = streaming && index == lastSegmentIdx
+                val segmentStreaming = sourceStreaming && index == lastSegmentIdx
                 var slotSawStreaming by remember { mutableStateOf(false) }
                 if (segmentStreaming ||
                     segment is GenerativeWidgetSegment.Loading ||
@@ -282,8 +345,8 @@ internal fun AssistantMarkdownBlockOrWidgets(
                 when (segment) {
                     is GenerativeWidgetSegment.Text -> MarkdownBlock(
                         content = segment.content,
-                        streaming = segmentStreaming,
-                        deferStreamingParse = deferStreamingParse && segmentStreaming,
+                        streaming = streaming && index == lastSegmentIdx,
+                        deferStreamingParse = deferStreamingParse && streaming && index == lastSegmentIdx,
                         segmentedBlockEntranceScope = segmentedBlockEntranceScope,
                         segmentedBlockKeyPrefix = "seg-$index:",
                         onStreamingVisibleFrame = if (segmentStreaming || onStreamingVisibleFrame != null) {
@@ -309,7 +372,7 @@ internal fun AssistantMarkdownBlockOrWidgets(
                         Box(modifier = Modifier.segmentedBlockEntrance(animate = animateCard)) {
                             GenerativeWidgetCard(
                                 widget = segment,
-                                isStreaming = segmentStreaming || (slotSawStreaming && streaming),
+                                isStreaming = segmentStreaming || (slotSawStreaming && sourceStreaming),
                                 onAction = onGenerativeWidgetAction,
                             )
                         }
@@ -348,18 +411,8 @@ internal fun AssistantMarkdownBlockOrWidgets(
     }
 }
 
-internal fun String.looksLikeMiniAppJsonPayload(): Boolean {
-    val text = trimStart()
-    if (!text.startsWith("{") && !text.startsWith("```")) return false
-
-    var score = 0
-    if ("\"title\"" in text) score++
-    if ("\"description\"" in text) score++
-    if ("\"html\"" in text || "<html" in text || "<!DOCTYPE html" in text) score += 2
-    if ("\"permissions\"" in text) score++
-    if ("\"category\"" in text) score++
-    return score >= 3
-}
+internal fun String.looksLikeMiniAppJsonPayload(): Boolean =
+    StreamingFrontendArtifact.classify(this, hint = null) == StreamingFrontendArtifact.MINI_APP
 
 @Composable
 internal fun ReasoningWidgetRescue(

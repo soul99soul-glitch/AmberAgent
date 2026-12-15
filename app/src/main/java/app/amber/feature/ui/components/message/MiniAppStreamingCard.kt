@@ -53,6 +53,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import app.amber.core.ai.generative.GenerativeWidgetCopy
+import app.amber.core.ai.generative.StreamingFrontendArtifact
 import app.amber.feature.miniapp.MiniAppStreamingCodePreview
 import app.amber.feature.ui.pages.chat.LocalChatTheme
 import app.amber.feature.ui.theme.JetbrainsMono
@@ -77,6 +78,7 @@ internal fun MiniAppStreamingCard(
     streaming: Boolean,
     copy: GenerativeWidgetCopy,
     modifier: Modifier = Modifier,
+    artifact: StreamingFrontendArtifact = StreamingFrontendArtifact.MINI_APP,
 ) {
     val context = LocalContext.current
     val chatTheme = LocalChatTheme.current
@@ -100,11 +102,7 @@ internal fun MiniAppStreamingCard(
         }
     }
 
-    val title = when {
-        showCode && streaming -> "正在生成前端代码"
-        streaming -> copy.miniAppGenerating
-        else -> copy.miniAppJsonTitle
-    }
+    val title = artifact.title(generating = streaming, showingCode = showCode)
     val chevronRotation by animateFloatAsState(
         targetValue = if (showCode) 180f else 0f,
         animationSpec = tween(durationMillis = 200, easing = FastOutSlowInEasing),

@@ -166,6 +166,7 @@ internal fun buildGenerativeUiPrompt(setting: GenerativeUiSetting, model: Model?
                 appendLine("- For interactive charts with hover tooltips and animations, use renderer \"vchart\" with a VChart spec: {\"title\":\"...\",\"renderer\":\"vchart\",\"spec\":{\"type\":\"bar\",\"data\":[{\"values\":[{\"x\":\"A\",\"y\":10}]}],\"xField\":\"x\",\"yField\":\"y\"}}.")
                 appendLine("- VChart spec follows VChart 2.x API: type, data, xField, yField, seriesField, color, legends, tooltip, title, etc.")
             }
+            appendLine("- For slide presentations / decks / PPT / 幻灯片 / 演示文稿, emit one `show-widget` JSON block with `renderer: \"${GuizangHtmlDeckValidator.RENDERER}\"` and a complete HTML deck in `spec.html` containing `<div id=\"deck\">` and `<section class=\"slide ...\">` pages (default 4-8 slides unless specified), plus a tiny static cover SVG in `widget_code`. Do NOT turn a PPT into a MiniApp.")
             appendLine("- $HTML_DOCUMENT_OUTPUT_GUIDANCE")
             appendLine("- If the user only asks about existing slides, a file, or messages in a PPT discussion group, answer the question in prose.")
             appendLine("- Keep pages in normal document flow with responsive widths and wrapping text. Give each slide one main idea and room for its heading on a phone.")

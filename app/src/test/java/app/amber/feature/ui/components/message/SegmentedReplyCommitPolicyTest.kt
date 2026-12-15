@@ -145,4 +145,22 @@ class SegmentedReplyCommitPolicyTest {
             ),
         )
     }
+
+    @Test
+    fun whitelistedShowWidgetFenceStreamsLiveWhileGenUiFenceStaysIsolated() {
+        val widgetStream = "前文介绍\n\n```show-widget\n{\"title\":\"A\",\"widget_code\":\"<svg><rect"
+        val widgetCommitted = committedSegmentedReplyPrefix(widgetStream, isStreaming = true)
+        assertEquals(widgetStream, widgetCommitted)
+
+        // Trailing potential closing fence holds back until non-fence characters or newline arrive.
+        val maybeClosing = "```show-widget\n{\"title\":\"A\"}\n``"
+        assertEquals(
+            "```show-widget\n{\"title\":\"A\"}\n",
+            committedSegmentedReplyPrefix(maybeClosing, isStreaming = true),
+        )
+
+        // genui fence commits preceding prose cleanly and isolates JSONL body until closing fence.
+        val genUiStream = "先看结论。\n\n```genui\n{\"v\":2,\"op\":\"open\",\"mode\":\"native\",\"fallback\":\"摘要\"}\n"
+        assertEquals("先看结论。", committedSegmentedReplyPrefix(genUiStream, isStreaming = true))
+    }
 }

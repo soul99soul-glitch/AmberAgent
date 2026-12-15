@@ -82,8 +82,11 @@ import app.amber.agent.Screen
 import app.amber.core.model.AssistantRegex
 import app.amber.core.service.ConversationPresentationRevealTracker
 import app.amber.core.settings.ReplyDeliveryMode
+import app.amber.core.ai.generative.GenUiFenceClassifier
+import app.amber.core.ai.generative.GenUiSegmentedFenceTag
 import app.amber.core.ai.generative.GenerativeWidgetCopy
 import app.amber.core.ai.generative.GenerativeWidgetParser
+import app.amber.core.ai.generative.StreamingFrontendArtifact
 import app.amber.feature.ui.components.media.ChatVideoCard
 import app.amber.feature.ui.components.media.ChatAudioPlaybackDialog
 import app.amber.feature.ui.components.richtext.GlobalSegmentedBlockEntranceRegistry
@@ -543,10 +546,16 @@ internal fun MessagePartsBlock(
                                         regexes = regexes,
                                         role = MessageRole.ASSISTANT,
                                     )
+                                    val streamingFrontendHint = LocalStreamingFrontendHint.current
+                                    val isStreamingFrontendArtifact = isStreamingText &&
+                                        StreamingFrontendArtifact.classify(
+                                            assistantDisplayText,
+                                            hint = streamingFrontendHint,
+                                        ) != null
                                     var committedSegmentedLen by remember(messageId) {
                                         mutableIntStateOf(if (isStreamingText) 0 else assistantDisplayText.length)
                                     }
-                                    val visibleAssistantText = if (isSegmentedDelivery) {
+                                    val visibleAssistantText = if (isSegmentedDelivery && !isStreamingFrontendArtifact) {
                                         val committed = committedSegmentedReplyPrefix(
                                             text = assistantDisplayText,
                                             isStreaming = isStreamingText,
@@ -702,6 +711,7 @@ internal fun MessagePartsBlock(
                                                                     AssistantMarkdownBlockOrWidgets(
                                                                         content = segmentText,
                                                                         streaming = false,
+                                                                        sourceStreaming = isStreamingText && bubbleIndex == bubbleSegments.lastIndex,
                                                                         deferStreamingParse = false,
                                                                         segmentedBlockEntranceScope = if (singleUnifiedBubble) {
                                                                             segmentedEntranceScope
@@ -822,6 +832,7 @@ internal fun MessagePartsBlock(
                                                             AssistantMarkdownBlockOrWidgets(
                                                                 content = cleanVisibleText,
                                                                 streaming = effectiveStreaming,
+                                                                sourceStreaming = isStreamingText,
                                                                 deferStreamingParse = deferStreamingParse && effectiveStreaming,
                                                                 segmentedBlockEntranceScope = segmentedEntranceScope,
                                                                 streamingMarkdownContent = streamingMarkdownContent,
@@ -893,6 +904,7 @@ internal fun MessagePartsBlock(
                                                 content = cleanVisibleText,
                                                 onClickCitation = handleClickCitation,
                                                 streaming = effectiveStreaming,
+                                                sourceStreaming = isStreamingText,
                                                 deferStreamingParse = deferStreamingParse && effectiveStreaming,
                                                 segmentedBlockEntranceScope = segmentedEntranceScope,
                                                 streamingMarkdownContent = streamingMarkdownContent,
@@ -1285,57 +1297,89 @@ internal fun splitConversationalAssistantBubbles(
  * - Once streaming finishes (`isStreaming == false`), flushes the full `text` immediately for a
  *   unified entrance reveal.
  */
-internal fun committedSegmentedReplyPrefix(
+internal data class SegmentedReplyCommitDecision(
+    val committedLength: Int,
+    val activeGenUiFence: GenUiFenceClassifier.ActiveGenUiFence? = null,
+) {
+    val hasIsolatedGenUiFence: Boolean
+        get() = activeGenUiFence?.tag == GenUiSegmentedFenceTag.GENUI
+}
+
+internal fun evaluateSegmentedReplyCommit(
     text: String,
     isStreaming: Boolean,
     previouslyCommittedLength: Int = 0,
-): String {
-    if (!isStreaming) return text
-    if (text.isEmpty()) return ""
+): SegmentedReplyCommitDecision {
+    if (!isStreaming) return SegmentedReplyCommitDecision(committedLength = text.length)
+    if (text.isEmpty()) return SegmentedReplyCommitDecision(committedLength = 0)
 
     val safePrevious = previouslyCommittedLength.coerceIn(0, text.length)
     var fenceChar: Char? = null
     var fenceLen = 0
+    var activeGenUiFence: GenUiFenceClassifier.ActiveGenUiFence? = null
     var insideMathBlock = false
+    val blockContext = GenUiFenceClassifier.BlockContext()
     var lastNonBlankContentEnd = 0
     var hasUncommittedBlockContent = false
     var committedEnd = 0
 
     var lineStart = 0
     while (lineStart < text.length) {
-        var lineContentEnd = lineStart
-        while (lineContentEnd < text.length && text[lineContentEnd] != '\n' && text[lineContentEnd] != '\r') {
-            lineContentEnd++
-        }
-        val hasNewline = lineContentEnd < text.length
-        if (!hasNewline) break
-
-        var lineEnd = lineContentEnd + 1
-        if (text[lineContentEnd] == '\r' && lineEnd < text.length && text[lineEnd] == '\n') {
-            lineEnd++
-        }
-        val trimmed = text.substring(lineStart, lineContentEnd).trim()
-
-        // Track fenced code blocks (``` or ~~~) so `<amber-split/>` inside code is ignored.
-        if (fenceChar != null) {
-            val first = trimmed.firstOrNull()
-            if (first == fenceChar) {
-                var run = 0
-                while (run < trimmed.length && trimmed[run] == first) run++
-                if (run >= fenceLen && trimmed.substring(run).isBlank()) {
-                    fenceChar = null
-                    fenceLen = 0
+        val lineBreak = GenUiFenceClassifier.findLineBreak(text, lineStart)
+        if (!lineBreak.hasNewline) {
+            val active = activeGenUiFence
+            if (active != null && active.streamsInlinePreview) {
+                val trailingSlice = text.subSequence(lineStart, lineBreak.contentEnd)
+                if (!GenUiFenceClassifier.trailingLineMayBecomeClosingFence(trailingSlice, active.marker)) {
+                    committedEnd = lineBreak.contentEnd
                 }
             }
-            if (trimmed.isNotEmpty()) {
-                lastNonBlankContentEnd = lineContentEnd
-                hasUncommittedBlockContent = true
+            break
+        }
+        if (lineBreak.endsWithLoneCarriageReturn) {
+            break
+        }
+
+        val lineContentEnd = lineBreak.contentEnd
+        val lineEnd = lineBreak.nextLineStart
+        val lineSlice = text.subSequence(lineStart, lineContentEnd)
+        val trimmed = GenUiFenceClassifier.trimHorizontalWhitespace(lineSlice)
+
+        // 1. Inside an open fenced block (``` or ~~~).
+        val currentFence = fenceChar
+        if (currentFence != null) {
+            if (GenUiFenceClassifier.isClosingFence(lineSlice, marker = currentFence, minLength = fenceLen)) {
+                val closedGenUi = activeGenUiFence
+                fenceChar = null
+                fenceLen = 0
+                activeGenUiFence = null
+                if (closedGenUi != null) {
+                    committedEnd = if (closedGenUi.streamsInlinePreview) lineContentEnd else lineEnd
+                    hasUncommittedBlockContent = false
+                } else if (trimmed.isNotEmpty()) {
+                    lastNonBlankContentEnd = lineContentEnd
+                    hasUncommittedBlockContent = true
+                }
+            } else {
+                val active = activeGenUiFence
+                if (active != null) {
+                    activeGenUiFence = active.copy(lastCompleteLineEnd = lineContentEnd)
+                    if (active.streamsInlinePreview) {
+                        committedEnd = lineEnd
+                        hasUncommittedBlockContent = false
+                    }
+                } else if (trimmed.isNotEmpty()) {
+                    lastNonBlankContentEnd = lineContentEnd
+                    hasUncommittedBlockContent = true
+                }
             }
             lineStart = lineEnd
             continue
         }
 
-        // Track multi-line display math blocks ($$) so `<amber-split/>` inside math is ignored.
+        val isTopLevel = blockContext.isTopLevel(lineSlice)
+
+        // 2. Inside multi-line display math blocks ($$).
         if (insideMathBlock) {
             if (trimmed.isNotEmpty()) {
                 lastNonBlankContentEnd = lineContentEnd
@@ -1356,7 +1400,7 @@ internal fun committedSegmentedReplyPrefix(
             continue
         }
 
-        // Explicit standalone `<amber-split/>` commits the completed preceding bubble.
+        // 3. Explicit standalone `<amber-split/>` commits the completed preceding bubble.
         if (app.amber.core.ai.isStandaloneAssistantBubbleSplitLine(trimmed)) {
             if (hasUncommittedBlockContent) {
                 committedEnd = lastNonBlankContentEnd
@@ -1366,22 +1410,40 @@ internal fun committedSegmentedReplyPrefix(
             continue
         }
 
-        // Opening a fenced code block (``` or ~~~)
-        val first = trimmed[0]
-        if (first == '`' || first == '~') {
-            var run = 0
-            while (run < trimmed.length && trimmed[run] == first) run++
-            if (run >= 3) {
-                fenceChar = first
-                fenceLen = run
+        // 4. Opening a fenced code block (``` or ~~~) — whitelisted top-level GenUI fences bypass buffering.
+        val opening = GenUiFenceClassifier.parseOpeningFence(lineSlice)
+        if (opening != null) {
+            fenceChar = opening.marker
+            fenceLen = opening.runLength
+            val genUiTag = if (isTopLevel) opening.genUiTag else null
+            if (genUiTag != null) {
+                val active = GenUiFenceClassifier.ActiveGenUiFence(
+                    tag = genUiTag,
+                    marker = opening.marker,
+                    runLength = opening.runLength,
+                    fenceStart = lineStart,
+                    bodyStart = lineEnd,
+                    lastCompleteLineEnd = lineEnd,
+                )
+                activeGenUiFence = active
+                if (active.streamsInlinePreview) {
+                    committedEnd = lineEnd
+                    hasUncommittedBlockContent = false
+                } else {
+                    if (hasUncommittedBlockContent) {
+                        committedEnd = lastNonBlankContentEnd
+                        hasUncommittedBlockContent = false
+                    }
+                }
+            } else {
                 lastNonBlankContentEnd = lineContentEnd
                 hasUncommittedBlockContent = true
-                lineStart = lineEnd
-                continue
             }
+            lineStart = lineEnd
+            continue
         }
 
-        // Opening a display math block ($$)
+        // 5. Opening a display math block ($$).
         if (trimmed.startsWith("$$")) {
             val singleLineMath = trimmed.length >= 4 && trimmed.endsWith("$$")
             if (!singleLineMath) {
@@ -1393,12 +1455,34 @@ internal fun committedSegmentedReplyPrefix(
             continue
         }
 
-        // Regular non-blank line
+        // 6. Regular non-blank line.
         lastNonBlankContentEnd = lineContentEnd
         hasUncommittedBlockContent = true
         lineStart = lineEnd
     }
 
-    val finalEnd = maxOf(committedEnd, safePrevious).coerceAtMost(text.length)
-    return if (finalEnd == 0) "" else text.substring(0, finalEnd)
+    val isolatedFenceCap = activeGenUiFence
+        ?.takeIf { !it.streamsInlinePreview }
+        ?.fenceStart
+        ?: text.length
+    val boundedPrevious = safePrevious.coerceAtMost(isolatedFenceCap)
+    val finalEnd = maxOf(committedEnd, boundedPrevious).coerceAtMost(isolatedFenceCap)
+    return SegmentedReplyCommitDecision(
+        committedLength = finalEnd,
+        activeGenUiFence = activeGenUiFence,
+    )
+}
+
+internal fun committedSegmentedReplyPrefix(
+    text: String,
+    isStreaming: Boolean,
+    previouslyCommittedLength: Int = 0,
+): String {
+    if (!isStreaming) return text
+    val decision = evaluateSegmentedReplyCommit(
+        text = text,
+        isStreaming = true,
+        previouslyCommittedLength = previouslyCommittedLength,
+    )
+    return if (decision.committedLength == 0) "" else text.substring(0, decision.committedLength)
 }

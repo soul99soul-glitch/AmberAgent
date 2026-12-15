@@ -46,11 +46,10 @@ data class GenerativeWidgetAction(
 }
 
 object GenerativeWidgetParser {
-    private val fenceLine = Regex("""(?m)^[ \t]*(`{3,})[ \t]*([^`\r\n]*)\r?(?:\n|\z)""")
-    private val closingFence = Regex("""(?m)^[ \t]*(`{3,})[ \t]*\r?(?:\n|\z)""")
     private val documentTags = setOf("html-page", "html-deck", "amber-html")
     private val taskTags = setOf("task-ui", "task_ui", "intelligent-ui", "intelligent_ui", "adaptive-ui")
-    private val widgetTags = setOf("show-widget", "widget", "generative-ui") + taskTags + documentTags
+    private val streamingWidgetEnvelopeTags = setOf("show-widget", "widget", "generative-ui")
+    private val widgetTags = streamingWidgetEnvelopeTags + taskTags + documentTags
     private val renderableTagRegex = Regex(
         """<\s*(?:svg|div|section|article|table|ul|ol|p|figure|main|aside|header|footer)\b""",
         RegexOption.IGNORE_CASE,
@@ -66,18 +65,23 @@ object GenerativeWidgetParser {
         "todo",
     )
     private val json = Json { ignoreUnknownKeys = true }
-    private fun MatchResult.fenceTag(): String = groupValues[2].takeWhile { !it.isWhitespace() }.lowercase()
+    private fun GenUiFenceClassifier.OpeningFence.normalizedTag(): String =
+        info.takeWhile { !it.isWhitespace() }.lowercase()
 
-    private fun closingFenceAfter(content: String, opening: MatchResult): MatchResult? =
-        closingFence.findAll(content, opening.range.last + 1)
-            .firstOrNull { it.groupValues[1].length >= opening.groupValues[1].length }
+    private fun closingFenceAfter(content: String, opening: GenUiFenceClassifier.FenceMatch): IntRange? =
+        GenUiFenceClassifier.findClosingFenceAfter(
+            text = content,
+            startIndex = opening.nextLineStart,
+            marker = opening.opening.marker,
+            minLength = opening.opening.runLength,
+        )
 
     /**
      * Zero-allocation regex-free pre-filter: returns false immediately for ordinary markdown/plain
-     * text that has no triple-backtick fence and does not begin with `{` or `<`.
+     * text that has no triple-backtick/tilde fence and does not begin with `{` or `<`.
      */
     internal fun mightContainWidgetOrStandalonePayload(content: String): Boolean {
-        if (content.contains("```")) return true
+        if (content.contains("```") || content.contains("~~~")) return true
         for (i in content.indices) {
             val ch = content[i]
             if (!ch.isWhitespace()) {
@@ -87,16 +91,41 @@ object GenerativeWidgetParser {
         return false
     }
 
-    private fun nextWidgetFence(content: String, start: Int): MatchResult? {
-        if (content.indexOf("```", startIndex = start) < 0) return null
-        var cursor = start
-        while (cursor < content.length) {
-            val opening = fenceLine.find(content, cursor) ?: return null
-            if (opening.fenceTag() in widgetTags) return opening
-            // A protocol example inside a Markdown code block is ordinary source text.
-            cursor = (closingFenceAfter(content, opening) ?: return null).range.last + 1
+    /**
+     * Returns the raw body slice after the first top-level `show-widget` / `widget` / `generative-ui`
+     * opening fence in [prefix], aligned with iOS `IOSGenerativeWidgetParser.streamingWidgetBody(in:)`.
+     */
+    fun streamingWidgetBody(prefix: String): String? {
+        if ("widget" !in prefix && "generative-ui" !in prefix) return null
+        val marker = GenUiFenceClassifier.findTopLevelOpeningFence(
+            text = prefix,
+            startIndex = 0,
+            streaming = true,
+        ) { opening ->
+            opening.genUiTag in setOf(
+                GenUiSegmentedFenceTag.SHOW_WIDGET,
+                GenUiSegmentedFenceTag.WIDGET,
+                GenUiSegmentedFenceTag.GENERATIVE_UI,
+            )
+        } ?: return null
+        return prefix.substring(marker.nextLineStart)
+    }
+
+    private fun nextWidgetFence(
+        content: String,
+        start: Int,
+        streaming: Boolean = false,
+    ): GenUiFenceClassifier.FenceMatch? {
+        if (content.indexOf("```", startIndex = start) < 0 && content.indexOf("~~~", startIndex = start) < 0) {
+            return null
         }
-        return null
+        return GenUiFenceClassifier.findTopLevelOpeningFence(
+            text = content,
+            startIndex = start,
+            streaming = true,
+        ) { opening ->
+            opening.normalizedTag() in widgetTags
+        }
     }
 
     private fun looksLikeTaskUiJsonFragment(fragment: String): Boolean {
@@ -107,14 +136,14 @@ object GenerativeWidgetParser {
     }
 
     fun containsWidgetFence(content: String): Boolean =
-        content.contains("```") && nextWidgetFence(content, 0) != null
+        (content.contains("```") || content.contains("~~~")) && nextWidgetFence(content, 0, streaming = true) != null
 
     fun textOutsideWidgetFences(content: String): String = buildString {
         var cursor = 0
         while (cursor < content.length) {
-            val opening = nextWidgetFence(content, cursor) ?: break
-            append(content, cursor, opening.range.first)
-            cursor = closingFenceAfter(content, opening)?.range?.last?.plus(1) ?: content.length
+            val opening = nextWidgetFence(content, cursor, streaming = true) ?: break
+            append(content, cursor, opening.lineStart)
+            cursor = closingFenceAfter(content, opening)?.last?.plus(1) ?: content.length
         }
         append(content, cursor, content.length)
     }
@@ -197,13 +226,13 @@ object GenerativeWidgetParser {
         var foundWidgetMarker = false
 
         while (cursor < content.length) {
-            val marker = nextWidgetFence(content, cursor) ?: break
+            val marker = nextWidgetFence(content, cursor, streaming = streaming) ?: break
             foundWidgetMarker = true
-            val tag = marker.fenceTag()
+            val tag = marker.opening.normalizedTag()
             val isTaskUiFence = tag in taskTags
-            appendTextSegment(segments, content.substring(cursor, marker.range.first))
+            appendTextSegment(segments, content.substring(cursor, marker.lineStart))
 
-            val afterMarker = marker.range.last + 1
+            val afterMarker = marker.nextLineStart
             if (tag in documentTags) {
                 val end = closingFenceAfter(content, marker)
                 if (end == null) {
@@ -214,7 +243,7 @@ object GenerativeWidgetParser {
                     }
                     return segments
                 }
-                val html = content.substring(afterMarker, end.range.first).trim()
+                val html = content.substring(afterMarker, end.first).trim()
                 val validation = GuizangHtmlDeckValidator.validateHtml(html)
                 if (validation.valid) {
                     segments += buildFullHtmlWidget(html, copy, fenceTag = tag)
@@ -222,7 +251,7 @@ object GenerativeWidgetParser {
                     onDocumentIssue(validation.reason ?: "invalid HTML document")
                     appendTextSegment(segments, copy.incompleteFullHtmlMessage)
                 }
-                cursor = end.range.last + 1
+                cursor = end.last + 1
                 continue
             }
             val jsonStart = content.indexOf('{', afterMarker)
@@ -237,7 +266,7 @@ object GenerativeWidgetParser {
                     }
                     return segments
                 }
-                val widgetFragment = content.substring(marker.range.first)
+                val widgetFragment = content.substring(marker.lineStart)
                 if (!appendIncompleteFullHtmlMessage(segments, widgetFragment, copy)) {
                     appendTextSegment(segments, widgetFragment)
                 }
@@ -248,14 +277,14 @@ object GenerativeWidgetParser {
             if (jsonEnd >= 0) {
                 val jsonText = content.substring(jsonStart, jsonEnd + 1)
                 if (isRetiredLocalDeck(jsonText)) {
-                    cursor = skipTrailingFence(content, jsonEnd + 1)
+                    cursor = skipTrailingFence(content, jsonEnd + 1, marker.opening)
                     continue
                 }
                 if (isTaskUiFence) {
                     val taskDoc = IntelligentUiParser.parseDocument(jsonText, copy)
                     if (taskDoc != null) {
                         segments += GenerativeWidgetSegment.TaskUi(document = taskDoc, complete = true)
-                        cursor = skipTrailingFence(content, jsonEnd + 1)
+                        cursor = skipTrailingFence(content, jsonEnd + 1, marker.opening)
                         continue
                     }
                 }
@@ -266,15 +295,15 @@ object GenerativeWidgetParser {
                 }
                 if (rejectedDocument) {
                     appendTextSegment(segments, copy.incompleteFullHtmlMessage)
-                    cursor = skipTrailingFence(content, jsonEnd + 1)
+                    cursor = skipTrailingFence(content, jsonEnd + 1, marker.opening)
                     continue
                 }
                 if (widget != null) {
                     segments += widget.copy(complete = true)
-                    cursor = skipTrailingFence(content, jsonEnd + 1)
+                    cursor = skipTrailingFence(content, jsonEnd + 1, marker.opening)
                 } else {
-                    val fallbackEnd = skipTrailingFence(content, jsonEnd + 1)
-                    val widgetFragment = content.substring(marker.range.first, fallbackEnd)
+                    val fallbackEnd = skipTrailingFence(content, jsonEnd + 1, marker.opening)
+                    val widgetFragment = content.substring(marker.lineStart, fallbackEnd)
                     val fallbackTaskDoc = if (!looksLikeFullHtmlWidgetFragment(widgetFragment)) {
                         IntelligentUiParser.parseDocument(jsonText, copy)
                     } else {
@@ -314,7 +343,7 @@ object GenerativeWidgetParser {
                 return segments
             }
 
-            val widgetFragment = content.substring(marker.range.first)
+            val widgetFragment = content.substring(marker.lineStart)
             if (!appendIncompleteFullHtmlMessage(segments, widgetFragment, copy)) {
                 appendTextSegment(segments, widgetFragment)
             }
@@ -790,10 +819,16 @@ object GenerativeWidgetParser {
         return slides
     }
 
-    private val trailingJsonFence = Regex("""\s*`{3,}[ \t]*\r?(?:\n|\z)""")
-
-    private fun skipTrailingFence(text: String, start: Int): Int =
-        trailingJsonFence.matchAt(text, start)?.range?.last?.plus(1) ?: start
+    private fun skipTrailingFence(
+        text: String,
+        start: Int,
+        opening: GenUiFenceClassifier.OpeningFence,
+    ): Int = GenUiFenceClassifier.skipTrailingClosingFence(
+        text = text,
+        startIndex = start,
+        marker = opening.marker,
+        minLength = opening.runLength,
+    )
 
     // Partial-stream string extraction. Malformed \u sequences (e.g. \u123 with 3 chars)
     // keep the literal 'u' — this is intentional: the partial value is a best-effort preview

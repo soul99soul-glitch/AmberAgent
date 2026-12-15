@@ -80,15 +80,29 @@ internal object GenerativeUiRepairPolicy {
                 Do not put `task-ui` JSON inside hidden reasoning, and do not use `full_html` PPT covers or MiniApp for flashcards/quizzes.
             """.trimIndent()
         }
-        if (requirement.expectFullHtmlDeck || requirement.expectSlides) {
-            val format = if (requirement.expectSlides) {
-                "使用 html-deck 围栏，正文为包含 <div id=\"deck\"> 和 <section class=\"slide\"> 的横滑幻灯片。"
-            } else {
-                "使用 html-page 围栏，正文为用 <main> 或 <article> 排版、可竖向滚动的手机阅读页。"
-            }
+        if (requirement.expectFullHtmlDeck && requirement.expectSlides) {
+            return """
+                **Visible Full HTML Deck Repair**
+                The previous output did not produce a valid full_html deck: $issue
+                Reply in visible content immediately with exactly one fenced `show-widget` JSON block, but do not begin the block until the full JSON can be completed in this response. Do not output a MiniApp, standalone webpage, generic HTML app, Markdown-only answer, or hidden-only reasoning.
+                `renderer` must be `${GuizangHtmlDeckValidator.RENDERER}`; `widget_code` is only a static SVG cover; `spec.html` is the full live deck HTML.
+                `spec.html` must contain `<div id="deck">` and one or more `<section class="slide ...">` pages.
+                Scripts may only use ${GuizangHtmlDeckValidator.LOCAL_MOTION_URL}, ${GuizangHtmlDeckValidator.LOCAL_LUCIDE_URL}, and ${GuizangHtmlDeckValidator.LOCAL_THREE_URL}. Do not use CDN script URLs.
+                Preserve the requested content and style; keep the JSON valid, complete, and compact enough to fit. Never emit partial spec.html.
+            """.trimIndent()
+        }
+        if (requirement.expectSlides) {
+            return """
+                **Visible Slide Deck Repair**
+                The previous output did not produce a valid deck card: $issue
+                Reply in visible content immediately with exactly one fenced `show-widget` JSON block. Use renderer `${GuizangHtmlDeckValidator.RENDERER}` and put a complete mobile-readable HTML deck in `spec.html` with `<div id="deck">` and `<section class="slide ...">` pages.
+                Do not output a MiniApp, standalone webpage, Markdown-only answer, hidden-only reasoning, or partial spec.html.
+            """.trimIndent()
+        }
+        if (requirement.expectFullHtmlDeck) {
             return """
                 上一次回复未生成所需的完整文档（$issue）。请根据已有材料补全。
-                $format
+                使用 html-page 围栏，正文为用 <main> 或 <article> 排版、可竖向滚动的手机阅读页。
                 在可见回复中直接写入完整 HTML，设置有意义的 title 和首个标题，并闭合围栏。
                 只使用内嵌素材或 Amber 自带的离线资源。如果材料不足，请在正文中如实说明。
             """.trimIndent()

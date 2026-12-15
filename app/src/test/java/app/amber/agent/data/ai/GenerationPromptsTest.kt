@@ -135,7 +135,8 @@ class GenerationPromptsTest {
         assertTrue(prompt.contains(GuizangHtmlDeckValidator.LOCAL_THREE_URL))
         assertTrue(prompt.contains("canvas, WebGL, SVG, Motion animations"))
         assertTrue(prompt.contains("close the fence"))
-        assertFalse(prompt.contains("spec.html"))
+        assertTrue(prompt.contains("spec.html"))
+        assertTrue(prompt.contains("full_html"))
         assertFalse(prompt.contains("widget_code cover/status"))
     }
 

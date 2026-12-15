@@ -332,10 +332,32 @@ internal fun LazyListScope.chatTimelineItems(
                         val onToggleFavoriteRow = remember(node, onToggleFavorite) {
                             { onToggleFavorite?.invoke(node); Unit }
                         }
+                        val streamingFrontendHint = remember(
+                            isLastMessage,
+                            isLoadingMessage,
+                            index,
+                            conversation.messageNodes,
+                            settings.agentRuntime.generativeUi,
+                            settings.agentRuntime.miniApp.enabled,
+                        ) {
+                            if (isLastMessage && isLoadingMessage && node.currentMessage.role == MessageRole.ASSISTANT) {
+                                val priorMessages = conversation.messageNodes
+                                    .take(index + 1)
+                                    .map { it.currentMessage }
+                                app.amber.core.ai.generative.StreamingFrontendArtifact.inferHint(
+                                    messages = priorMessages,
+                                    generativeUiSetting = settings.agentRuntime.generativeUi,
+                                    miniAppEnabled = settings.agentRuntime.miniApp.enabled,
+                                )
+                            } else {
+                                null
+                            }
+                        }
                         CompositionLocalProvider(
                             LocalStreamingTextVisualActivity provides visualActivity,
                             LocalStreamingPresentationHandover provides
                                 (streamingHandover ?: ImmediateStreamingPresentationHandover),
+                            app.amber.feature.ui.components.message.LocalStreamingFrontendHint provides streamingFrontendHint,
                         ) {
                         AmberTraceSection("Amber item message-${node.currentMessage.role.name.lowercase()}") {
                         ChatPerfNodeProbes(node.id.toString()) {
