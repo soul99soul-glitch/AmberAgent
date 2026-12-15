@@ -454,6 +454,7 @@ class ChatGenerationRoundEngine(
                 }
             }
             val allowGenUiFence = tools.isEmpty() && settings.generativeUi.enabled && settings.generativeUi.enableSemanticGeneration
+            val allowLiveFence = allowGenUiFence && settings.generativeUi.enableLiveWidgets
             GenerativeUiPlanner.buildPrompt(
                 setting = settings.generativeUi,
                 messages = messages,
@@ -464,7 +465,7 @@ class ChatGenerationRoundEngine(
                 allowGenUiFence = allowGenUiFence,
                 hasCompetingPrimarySurface = hasMiniAppCompetition || hasActiveSurfaceInTurn,
                 hasLiveWidgetTool = hasLiveWidgetTool,
-                allowLiveFence = false,
+                allowLiveFence = allowLiveFence,
             ).takeIf { it.isNotBlank() }?.let(::add)
             if (!settings.isolateAgentPersona && settings.enableRecentChatsReference) {
                 add(buildRecentChatsPrompt(conversationRepo, context.appLocale()))

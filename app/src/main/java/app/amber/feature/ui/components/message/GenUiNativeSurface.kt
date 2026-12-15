@@ -175,10 +175,10 @@ internal fun GenUiSurfaceHost(
             )
         }
         GenUiNativeContract.MODE_LIVE -> {
-            // Wave 3 mounts GenUiLiveSurface here; until W3 live gate is active, render clean fallback.
-            GenUiLiveFallbackCard(
+            GenUiLiveSurface(
                 snapshot = snapshot,
                 modifier = modifier,
+                onFallbackAction = onFallbackAction,
             )
         }
         else -> {

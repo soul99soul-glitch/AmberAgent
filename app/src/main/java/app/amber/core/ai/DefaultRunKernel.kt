@@ -614,7 +614,7 @@ class DefaultRunKernel(
                             succeeded = true,
                             setting = settings.generativeUi,
                             allowsNativeFence = true,
-                            allowLiveMode = false,
+                            allowLiveMode = settings.generativeUi.enableLiveWidgets,
                         )
                         if (finalizedGenUi != messages) {
                             messages = finalizedGenUi
@@ -905,7 +905,7 @@ class DefaultRunKernel(
                             sourceMessageId = currentAssistantId,
                             setting = settings.generativeUi,
                             arbiter = genUiArbiter,
-                            liveExecutionAllowed = false,
+                            liveExecutionAllowed = true,
                         )
                     else -> app.amber.core.ai.generative.GenUiToolExecutionResult.Failure(
                         "unknown_render_tool: Unsupported render tool ${renderTool.toolName}",

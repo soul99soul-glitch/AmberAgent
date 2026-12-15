@@ -466,7 +466,12 @@ class RunToolCatalogFactory(
             settings.agentRuntime.generativeUi.enabled &&
             settings.agentRuntime.generativeUi.enableSemanticGeneration
         ) {
-            listOf(app.amber.core.ai.generative.GenUiCatalog.renderNativeUiToolDeclaration())
+            buildList {
+                add(app.amber.core.ai.generative.GenUiCatalog.renderNativeUiToolDeclaration())
+                if (settings.agentRuntime.generativeUi.enableLiveWidgets) {
+                    add(app.amber.core.ai.generative.GenUiCatalog.renderLiveWidgetToolDeclaration())
+                }
+            }
         } else {
             emptyList()
         }

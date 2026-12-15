@@ -190,6 +190,17 @@ internal fun SafeGenerativeWidgetWebView(
     val deferMount = !streaming && !liveStreaming && !interactive && !fillContainer
     var mounted by remember { mutableStateOf(!deferMount) }
     var onScreen by remember { mutableStateOf(false) }
+    val poolSlotId = remember(cacheKey) { "preview:$cacheKey" }
+    DisposableEffect(poolSlotId, mounted, interactive, fillContainer) {
+        if (mounted && !interactive && !fillContainer) {
+            GenUiLivePool.acquireLegacyPreviewSlot(poolSlotId)
+        }
+        onDispose {
+            if (!interactive && !fillContainer) {
+                GenUiLivePool.releaseLegacyPreviewSlot(poolSlotId)
+            }
+        }
+    }
     if (!mounted) {
         LaunchedEffect(onScreen) {
             WebViewWarmUp.request(context)
