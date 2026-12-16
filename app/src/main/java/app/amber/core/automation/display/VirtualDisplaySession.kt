@@ -163,6 +163,16 @@ class VirtualDisplaySession internal constructor(
         }
     }
 
+    internal fun pressBack(): Int {
+        val observed = controller.observedTargetPackage() ?: return 0
+        var result = 0
+        val valid = runGuardedDispatch {
+            result = bridge.pressBack(generation, displayId, observed)
+            result != 0
+        }
+        return if (valid) result else 0
+    }
+
     fun injectKey(event: KeyEvent): Boolean {
         val observedPackageName = controller.observedTargetPackage() ?: return false
         return runGuardedDispatch {

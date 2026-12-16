@@ -2038,6 +2038,9 @@ class CrossDeviceTools(
                             put("targetDeviceId", targetDevice.deviceId)
                             put("targetDeviceName", targetName)
                             put("awaitingReply", true)
+                            if (app.amber.feature.voice.VoiceCallRuntimeRegistry.isActive(convIdStr)) {
+                                put("message", "$targetName 正在处理，回执会自动推送到当前通话。")
+                            }
                         }.toString(),
                     ),
                 )

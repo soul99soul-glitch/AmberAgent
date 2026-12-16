@@ -116,7 +116,15 @@ val appModule = module {
             deviceToolDelegate = delegate,
             filesManager = get(),
             personalTodoStore = get(),
-        )
+        ).also { gateway ->
+            gateway.receipts.voice = { receipt ->
+                app.amber.feature.voice.VoiceCallRuntimeRegistry.isActive(receipt.conversationId.toString()) &&
+                    get<VoiceCallSessionManager>().enqueueReceipt(receipt)
+            }
+            gateway.receipts.continueChat = { receipt ->
+                get<app.amber.core.service.ChatRunCoordinator>().continueReceipt(receipt.conversationId, receipt.summary)
+            }
+        }
     }
 
     single {

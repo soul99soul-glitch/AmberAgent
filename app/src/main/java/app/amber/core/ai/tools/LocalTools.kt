@@ -56,6 +56,7 @@ class LocalTools(
 ) {
     val javascriptTool by lazy { createJavascriptTool() }
 
+    private val locationTool by lazy { CurrentLocationTool(context).tool }
     val timeTool by lazy { createTimeTool(context.appLocale()) }
 
     val clipboardTool by lazy {
@@ -129,6 +130,7 @@ class LocalTools(
         }
         // Local read-only clock is always exposed regardless of legacy option flags.
         tools.add(timeTool)
+        tools.add(locationTool)
         if (options.contains(LocalToolOption.Clipboard)) {
             tools.add(clipboardTool)
         }

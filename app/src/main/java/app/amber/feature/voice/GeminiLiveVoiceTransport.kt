@@ -285,7 +285,7 @@ internal object GeminiLiveProtocol {
         append("\n\n")
         append(
             "【Gemini Live 工具桥接补充】\n" +
-                "- 上述需要发起主脑委派（delegation）的场景（含联网查询、个人记忆/待办、虚拟屏控屏、发图/存相册、跨端 Mac/云端执行，以及用户说拜拜/挂断时的控制指令），请直接调用非阻塞工具 `$DELEGATION_TOOL_NAME`，将需求写入 `prompt` 参数。\n" +
+                "- 查询用户当前位置、附近地点或导航打车时，委派主脑先调用 get_current_location 获取当前位置，再配合地图或出行工具。上述需要发起主脑委派（delegation）的场景（含联网查询、个人记忆/待办、虚拟屏控屏、发图/存相册、跨端 Mac/云端执行、向 iPhone、小米、OPPO、鸿蒙发送任务、查在线设备或最新回执，以及用户说拜拜/挂断时的控制指令），请直接调用非阻塞工具 `$DELEGATION_TOOL_NAME`，将需求写入 `prompt` 参数。\n" +
                 "- `$DELEGATION_TOOL_NAME` 会在后台异步执行，期间请自然继续和用户聊天或简短安抚，待工具结果返回后再用 1–2 句自然口语播报结论。",
         )
     }
@@ -1037,15 +1037,15 @@ internal class GeminiLiveVoiceTransport(
         channel: CodexRealtimeContextAppendChannel?,
     ) {
         val trimmed = text.trim()
-        if (isStopped || trimmed.isEmpty()) return
+        if (trimmed.isEmpty()) return
         silentResumeJob?.join()
-        if (isStopped) return
+        check(!isStopped)
         val frame = if (channel == CodexRealtimeContextAppendChannel.COMMENTARY) {
             GeminiLiveProtocol.buildClientContentFrame(turns = listOf("user" to trimmed), turnComplete = false)
         } else {
             GeminiLiveProtocol.buildRealtimeTextFrame(trimmed)
         }
-        activeSocket.get()?.sendText(frame)
+        check(activeSocket.get()?.sendText(frame) == true) { "Gemini Live context delivery failed" }
     }
 
     override fun setInputMuted(muted: Boolean) {

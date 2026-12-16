@@ -144,6 +144,32 @@ internal fun <S> AnimatedContentTransitionScope<S>.routePopTransition(): Content
         slideOutHorizontally(animationSpec = RouteTransitionSpec) { it }
 
 class RouteActivity : FragmentActivity() {
+    private var locationRequest: kotlinx.coroutines.CompletableDeferred<Unit>? = null
+    private val locationPermissions = registerForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) {
+        locationRequest?.complete(Unit)
+        locationRequest = null
+    }
+
+    internal suspend fun requestLocationPermission(precise: Boolean) {
+        locationRequest?.let { return it.await() }
+        val request = kotlinx.coroutines.CompletableDeferred<Unit>()
+        locationRequest = request
+        val permissions = if (precise) {
+            arrayOf(Manifest.permission.ACCESS_COARSE_LOCATION, Manifest.permission.ACCESS_FINE_LOCATION)
+        } else arrayOf(Manifest.permission.ACCESS_COARSE_LOCATION)
+        try {
+            locationPermissions.launch(permissions)
+        } catch (error: RuntimeException) {
+            locationRequest = null
+            request.complete(Unit)
+            throw error
+        }
+        request.await()
+        lifecycle.withResumed { Unit }
+    }
+
     private val highlighter by inject<Highlighter>()
     private val okHttpClient by inject<OkHttpClient>()
     private val settingsStore by inject<SettingsAggregator>()
@@ -164,6 +190,8 @@ class RouteActivity : FragmentActivity() {
     internal val volumeKeyListeners = mutableListOf<(isVolumeUp: Boolean) -> Boolean>()
 
     companion object {
+        internal var foreground: RouteActivity? = null
+            private set
         private var resumedRoutes = 0
         internal val isResumed get() = resumedRoutes > 0
 
@@ -179,15 +207,18 @@ class RouteActivity : FragmentActivity() {
 
     override fun onResume() {
         super.onResume()
+        foreground = this
         resumedRoutes++
     }
 
     override fun onPause() {
+        if (foreground === this) foreground = null
         resumedRoutes--
         super.onPause()
     }
 
     override fun onDestroy() {
+        locationRequest?.complete(Unit)
         if (isFinishing && isTaskRoot) {
             val appScope by inject<AppScope>()
             appScope.launch {

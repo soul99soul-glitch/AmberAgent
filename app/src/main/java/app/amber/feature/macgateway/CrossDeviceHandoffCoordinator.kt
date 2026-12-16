@@ -987,7 +987,13 @@ class CrossDeviceHandoffCoordinator(
         )
         when (outcome) {
             DialogueNodeAppendResult.Rejected -> return false
-            DialogueNodeAppendResult.Inserted -> ChatSendTransitionTracker.markLiveAssistantArrival(messageId.toString())
+            DialogueNodeAppendResult.Inserted -> {
+                ChatSendTransitionTracker.markLiveAssistantArrival(messageId.toString())
+                macGatewayRepository.receipts.inserted(
+                    DeviceReceipt(destinationId, returnKey.ifBlank { messageId.toString() }, sourceLabel, body, item.status == "failed" || item.status == "error"),
+                    item.sourceDeviceId,
+                )
+            }
             DialogueNodeAppendResult.AlreadyPresent -> Unit
         }
         return true

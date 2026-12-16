@@ -442,6 +442,10 @@ class CodexRealtimeSignalingClientTest {
 
         transport.stop()
         assertTrue(peerEngine.closed)
+        val failure = runCatching {
+            transport.injectContext("receipt", CodexRealtimeContextAppendChannel.SPEAKABLE)
+        }.exceptionOrNull()
+        assertTrue(failure is IllegalStateException)
     }
 
     @Test

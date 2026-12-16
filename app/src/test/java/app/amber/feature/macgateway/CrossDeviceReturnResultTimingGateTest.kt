@@ -313,6 +313,8 @@ class CrossDeviceReturnResultTimingGateTest {
     fun `busy generation defers without persist or ack deduplicates repeats and flushes fifo on completion`() = runBlocking {
         val h = createHarness()
         try {
+            val spoken = CopyOnWriteArrayList<String>()
+            h.macRepo.receipts.voice = { spoken.add(it.key) }
             // Conversation C is actively generating.
             val finishGeneration = CompletableDeferred<Unit>()
             val genJob = h.scope.launch { finishGeneration.await() }
@@ -351,6 +353,7 @@ class CrossDeviceReturnResultTimingGateTest {
             assertTrue(h.deletedIds.isEmpty())
             assertEquals(listOf("rt_1", "rt_2"), h.coordinator.deferredReturnResultKeys(h.convC))
 
+            assertTrue(spoken.isEmpty())
             // 3. Complete local generation -> deferred queue flushes immediately in strict FIFO order & ACKs all handoff IDs.
             finishGeneration.complete(Unit)
             genJob.join()
@@ -358,6 +361,7 @@ class CrossDeviceReturnResultTimingGateTest {
                 while (!h.deletedIds.containsAll(listOf("hnd_1", "hnd_1_dup", "hnd_2"))) delay(20L)
             }
             val messages = h.convRepo.getConversationById(h.convC)!!.currentMessages
+            assertEquals(listOf("rt_1", "rt_2"), spoken.toList())
             assertEquals(2, messages.size)
             assertEquals(MessageRole.ASSISTANT, messages[0].role)
             assertEquals("第一条结果", (messages[0].parts.single() as UIMessagePart.Text).text)

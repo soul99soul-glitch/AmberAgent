@@ -75,8 +75,9 @@ internal fun resolveAgentPersonaDisplayName(
     isDefault: Boolean,
     displayName: String,
     hostSource: String? = null,
+    botName: String? = null,
 ): String {
-    val base = if (isDefault) {
+    val base = botName?.trim()?.takeIf { it.isNotEmpty() } ?: if (isDefault) {
         "amber"
     } else {
         displayName.trim().ifBlank { "amber" }
@@ -102,9 +103,10 @@ fun ChatMessageAssistantAvatar(
     var showSoulSheet by remember { mutableStateOf(false) }
     val hostSource = message.dialogueSourceLabel
     val activeBotName = app.amber.feature.ui.pages.chat.LocalPersonalAgentStage.current?.activeBotDisplayName
-    if (message.role == MessageRole.ASSISTANT && (model != null || hostSource != null) && showName) {
-        val displayLabel = activeBotName?.takeIf { it.isNotBlank() }
-            ?: resolveAgentPersonaDisplayName(soulState.isDefault, soulState.displayName, hostSource)
+    if (message.role == MessageRole.ASSISTANT && (hostSource != null || (model != null && showName))) {
+        val displayLabel = resolveAgentPersonaDisplayName(
+            soulState.isDefault, soulState.displayName, hostSource, activeBotName,
+        )
         Text(
             text = displayLabel,
             modifier = if (activeBotName.isNullOrBlank()) modifier.clickable { showSoulSheet = true } else modifier,

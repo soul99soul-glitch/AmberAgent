@@ -574,6 +574,24 @@ class CrossDeviceUnifiedP0Test {
         assertEquals("把刚才讨论的周末计划接着整理成清单", ctxReq.messages?.last()?.text)
         assertEquals("user", ctxReq.messages?.last()?.role)
 
+        assertFalse("message" in withCtxJson)
+        val registry = app.amber.feature.voice.VoiceCallRuntimeRegistry
+        registry.activate(convId.toString())
+        try {
+            val voiceTools = singleTools.keys
+            assertTrue(voiceTools.containsAll(listOf("send_to_device", "device_list", "device_call")))
+            val spoken = kotlinx.coroutines.withContext(
+                CrossDeviceOutboundAuthorization.forSendToDevice(conversationId = convId.toString(), targetDeviceId = null),
+            ) {
+                singleTools.getValue(TOOL_SEND_TO_DEVICE).execute(buildJsonObject { put("message", "继续整理") })
+            }
+            val receipt = wireJson.parseToJsonElement(spoken.filterIsInstance<UIMessagePart.Text>().single().text).jsonObject
+            assertEquals("true", receipt["awaitingReply"]?.jsonPrimitive?.content)
+            assertTrue(receipt.getValue("message").jsonPrimitive.content.contains("自动推送到当前通话"))
+        } finally {
+            registry.deactivate(convId.toString())
+        }
+
         // Multiple paired devices + omitted deviceId -> friendly device list error without uploading
         val multiPeerGateway = FakeCrossDeviceToolGateway(
             remoteDevices = listOf(

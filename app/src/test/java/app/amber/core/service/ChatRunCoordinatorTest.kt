@@ -224,6 +224,58 @@ class ChatRunCoordinatorTest : DurableRuntimeTestBase() {
     }
 
     @Test
+    fun receiptQueuedDuringApprovalResumesAfterInlineTurn() = runBlocking {
+        withTimeout(15_000) {
+            val f = fixture(durable = false)
+            val id = Uuid.random()
+            f.repo.insertConversation(Conversation.ofId(id))
+            f.coordinator.sendMessage(id, listOf(UIMessagePart.Text("first")))
+            f.runner.firstLaunched.await()
+            val conversation = f.store.ensureFullConversationLoaded(id)
+            f.store.saveConversation(id, conversation.copy(messageNodes = conversation.messageNodes + pendingTool()))
+            f.runner.firstSettled.complete(Unit)
+            f.runner.publish(0, RunStatus.WAITING_USER)
+            f.store.session(id).getJob()?.join()
+            f.coordinator.continueReceipt(id, "Mac finished")
+            assertEquals(1, f.runner.turns.size)
+            f.coordinator.handleToolApproval(id, "call", true)
+            f.runner.secondLaunched.await()
+            assertFalse(f.runner.turns[1].disableTools)
+            f.runner.publish(1, RunStatus.COMPLETED)
+            f.runner.thirdLaunched.await()
+            assertTrue(f.runner.turns[2].disableTools)
+            assertTrue(f.runner.turns[2].transientInternalUserPrompt.orEmpty().contains("Mac finished"))
+            f.runner.publish(2, RunStatus.COMPLETED)
+            f.store.session(id).getJob()?.join()
+            Unit
+        }
+    }
+
+    @Test
+    fun receiptWaitsForSettlementAndCannotStartAnotherRoundtrip() = runBlocking {
+        withTimeout(15_000) {
+            val fixture = fixture(durable = false)
+            val id = Uuid.random()
+            fixture.repo.insertConversation(Conversation.ofId(id))
+            fixture.coordinator.sendMessage(id, listOf(UIMessagePart.Text("First")))
+            fixture.runner.firstLaunched.await()
+            fixture.coordinator.continueReceipt(id, "Mac 已完成")
+            fixture.runner.publish(0, RunStatus.COMPLETED)
+            fixture.runner.firstSettlementEntered.await()
+            assertEquals(1, fixture.runner.handles.size)
+            fixture.runner.firstSettled.complete(Unit)
+            fixture.runner.secondLaunched.await()
+            val turn = fixture.runner.turns[1]
+            assertTrue(turn.disableTools)
+            assertTrue(turn.crossDeviceRoundtripId == null)
+            assertTrue(turn.transientInternalUserPrompt.orEmpty().contains("Mac 已完成"))
+            fixture.runner.publish(1, RunStatus.COMPLETED)
+            fixture.store.session(id).getJob()?.join()
+            Unit
+        }
+    }
+
+    @Test
     fun `same drain cannot launch queued input before the first handler settles`() = runBlocking {
         withTimeout(15_000) {
             val fixture = fixture(durable = false)

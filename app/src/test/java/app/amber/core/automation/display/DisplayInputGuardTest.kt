@@ -40,6 +40,49 @@ class DisplayInputGuardTest {
     }
 
     @Test
+    fun unsupportedBackTransactionFailsClosedWithoutThrowing() {
+        val legacy = IAmberDisplayService.Stub.asInterface(Binder())
+        val connection = object : BinderDisplayConnection(legacy) {
+            override fun disconnect() = Unit
+        }
+        assertEquals(0, connection.pressBack(1L, 4, "com.example.app"))
+    }
+
+    @Test
+    fun backAtRootReturnsWithoutInjectingEitherKeyEvent() {
+        val top = android.content.ComponentName("com.example.app", "Home")
+        assertNull(isTaskRoot(2, top, null))
+        assertNull(isTaskRoot(2, null, top))
+        assertNull(isTaskRoot(2, null, null))
+        assertEquals(true, isTaskRoot(1, top, null))
+        assertEquals(true, isTaskRoot(2, top, top))
+        assertEquals(false, isTaskRoot(2, top, android.content.ComponentName("com.example.app", "Other")))
+        val backend = FakeDisplayServiceBackend()
+        val service = AmberDisplayUserService(backend, onDestroyProcess = {})
+        val texture = SurfaceTexture(12)
+        val surface = Surface(texture)
+        val pkg = "com.example.app"
+        try {
+            val id = service.createDisplay("back", pkg, 1L, 720, 1280, 320, surface)
+            backend.root = true
+            assertEquals(0, service.pressBack(1L, id, pkg))
+            assertEquals(0, service.launchOnDisplay(1L, id, pkg))
+            assertEquals(0, service.pressBack(1L, id, "com.example.wrong"))
+            assertEquals(AmberDisplayUserService.BACK_AT_ROOT, service.pressBack(1L, id, pkg))
+            assertFalse(service.injectKey(1L, id, pkg, KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_BACK)))
+            backend.root = null
+            assertEquals(0, service.pressBack(1L, id, pkg))
+            assertTrue(backend.injectedEvents.isEmpty())
+            backend.root = false
+            assertEquals(1, service.pressBack(1L, id, pkg))
+            assertEquals(2, backend.injectedEvents.size)
+        } finally {
+            surface.release()
+            texture.release()
+        }
+    }
+
+    @Test
     fun displayIdReadBackMismatchRefusesMotionAndKeyInjection() {
         val backend = FakeDisplayServiceBackend(readBackDisplayIdOverride = { Display.DEFAULT_DISPLAY })
         val service = AmberDisplayUserService(backend, onDestroyProcess = {})
@@ -565,6 +608,8 @@ class DisplayInputGuardTest {
         private val audioMuteSupported: Boolean = false,
         private val onAudioMuteChanged: (String, Boolean) -> Unit = { _, _ -> },
     ) : DisplayServiceBackend {
+        var root: Boolean? = false
+        override fun atTaskRoot(displayId: Int) = root
         val requestedFlags = mutableListOf<Int>()
         val injectedEvents = mutableListOf<InputEvent>()
         val launchedPackages = mutableListOf<String>()

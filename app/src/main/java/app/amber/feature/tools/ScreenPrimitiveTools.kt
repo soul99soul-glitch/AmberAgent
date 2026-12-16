@@ -1,6 +1,8 @@
 package app.amber.feature.tools
 
 import android.content.Context
+import app.amber.core.automation.display.VirtualDisplaySession
+import app.amber.core.automation.display.AmberDisplayUserService
 import android.content.Intent
 import android.net.Uri
 import kotlinx.coroutines.delay
@@ -194,7 +196,20 @@ internal class ScreenPrimitiveTools(
         mandatoryApproval = true,
         execute = { input ->
             operations.trackScreenTool("screen_back", "返回", input) {
-                screenActionResult((this?.live?.session?.controller ?: requireScreenAccessibility()).back())
+                val session = this?.live?.session
+                if (session is VirtualDisplaySession) {
+                    when (session.pressBack()) {
+                        AmberDisplayUserService.BACK_AT_ROOT -> textJson {
+                            put("success", true)
+                            put("atRoot", true)
+                            put("message", "已在应用首页，无需返回。如需结束请调用 screen_stop，或启动其他应用。")
+                        }
+                        1 -> screenActionResult(true)
+                        else -> screenActionResult(false)
+                    }
+                } else {
+                    screenActionResult((session?.controller ?: requireScreenAccessibility()).back())
+                }
             }
         }
     )

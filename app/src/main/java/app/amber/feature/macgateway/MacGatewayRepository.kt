@@ -112,6 +112,8 @@ class MacGatewayRepository(
     todoSyncStateStore: TodoSyncStateStore? = null,
     private val localDeviceNameProvider: () -> String = { AndroidDeviceNameResolver.resolve(context) },
 ) {
+    internal val receipts: CrossDeviceReceipts = root?.receipts ?: CrossDeviceReceipts(nowMs)
+
     data class State(
         val loaded: Boolean = false,
         val generation: Long = 0L,
@@ -707,7 +709,8 @@ class MacGatewayRepository(
     private val wave2ForegroundLock = Any()
     private var wave2ForegroundLoopJob: Job? = null
     private val deviceCallTargetsLock = Any()
-    private val deviceCallTargets = LinkedHashMap<String, Pair<String, String>>()
+    private data class DeviceCallTarget(val conversationId: String, val label: String, val deviceId: String)
+    private val deviceCallTargets = LinkedHashMap<String, DeviceCallTarget>()
     private val deferredComposerMacRepliesLock = Any()
     private val deferredComposerMacReplies = HashMap<String, LinkedHashMap<String, PendingComposerMacReply>>()
     private val deferredComposerMacFlushJobs = HashMap<String, Job>()
@@ -716,6 +719,8 @@ class MacGatewayRepository(
         val source: MacGatewayClient,
         val conversationId: String,
         val deterministicKey: String,
+        val target: String,
+        val failed: Boolean,
         val sourceLabel: String,
         val text: String,
         val attachmentParts: List<UIMessagePart>,
@@ -2014,7 +2019,17 @@ class MacGatewayRepository(
     ): ConversationHandoffItem {
         val activeClient = requireClient(expectedGeneration)
         return try {
-            activeClient.createHandoff(request)
+            activeClient.createHandoff(request).also { created ->
+                if (request.autoReturn && !request.roundtripId.isNullOrBlank() &&
+                    request.sourceConversationId != null && request.targetDeviceId != null
+                ) {
+                    receipts.expect(
+                        created.roundtripId?.trim()?.takeIf { it.isNotEmpty() } ?: request.roundtripId.trim(),
+                        request.sourceConversationId,
+                        request.targetDeviceId,
+                    )
+                }
+            }
         } catch (auth: MacGatewayException.Unauthorized) {
             forget(activeClient, auth)
             throw auth
@@ -2410,7 +2425,8 @@ class MacGatewayRepository(
             conversationId, prepared.effectiveText, eventId = null, requestId = requestId,
             replyTo = replyTo, parts = prepared.localParts,
         ) ?: sink.appendLocalUserMessage(conversationId, prepared.effectiveText, null, requestId)
-        rememberDeviceCallTarget(response.callId, conversationId, mac.deviceName.ifBlank { "Mac" })
+        receipts.expect("device-call:${response.callId}", conversationId, mac.deviceId)
+        rememberDeviceCallTarget(response.callId, conversationId, mac.deviceName.ifBlank { "Mac" }, mac.deviceId)
         val initial = CrossDeviceCallReceipt(
             callId = response.callId, status = response.status, result = response.result, error = response.error,
         )
@@ -2423,9 +2439,9 @@ class MacGatewayRepository(
         }
     }
 
-    private fun rememberDeviceCallTarget(callId: String, conversationId: String, sourceLabel: String) {
+    private fun rememberDeviceCallTarget(callId: String, conversationId: String, sourceLabel: String, target: String) {
         synchronized(deviceCallTargetsLock) {
-            deviceCallTargets[callId] = conversationId to sourceLabel
+            deviceCallTargets[callId] = DeviceCallTarget(conversationId, sourceLabel, target)
             while (deviceCallTargets.size > 64) {
                 val oldest = deviceCallTargets.keys.firstOrNull() ?: break
                 deviceCallTargets.remove(oldest)
@@ -2433,7 +2449,7 @@ class MacGatewayRepository(
         }
     }
 
-    private fun resolveDeviceCallTarget(callId: String): Pair<String, String>? =
+    private fun resolveDeviceCallTarget(callId: String): DeviceCallTarget? =
         synchronized(deviceCallTargetsLock) { deviceCallTargets[callId] }
 
     private suspend fun projectComposerMacReceipt(
@@ -2450,7 +2466,7 @@ class MacGatewayRepository(
             // (tracked via sendComposerMacTask) or a legacy mac-task card; never fall back to SSE
             // originConversationId for internal CrossDeviceTools calls.
             if (tracked == null && legacyCard == null) return
-            val conversationId = tracked?.first ?: legacyCard?.first ?: return
+            val conversationId = tracked?.conversationId ?: legacyCard?.first ?: return
             val result = receipt.result as? JsonObject
             val acceptanceOnly = receipt.status == "accepted" ||
                 ((result?.get("accepted") as? JsonPrimitive)?.booleanOrNull == true &&
@@ -2462,7 +2478,7 @@ class MacGatewayRepository(
 
             val sourceLabel = receipt.targetDeviceName?.trim()?.takeIf { it.isNotEmpty() }
                 ?: receipt.sourceDeviceName?.trim()?.takeIf { it.isNotEmpty() }
-                ?: tracked?.second
+                ?: tracked?.label
                 ?: "Mac"
             val proseText = ((result?.get("detailText") ?: result?.get("text") ?: result?.get("output") ?: result?.get("summary")) as? JsonPrimitive)
                 ?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
@@ -2491,6 +2507,8 @@ class MacGatewayRepository(
                 source = source,
                 conversationId = conversationId,
                 deterministicKey = "device-call:${receipt.callId}",
+                target = receipt.targetDeviceId?.takeIf { it.isNotBlank() } ?: tracked?.deviceId.orEmpty(),
+                failed = terminalFailed,
                 sourceLabel = sourceLabel,
                 text = fallbackBody,
                 attachmentParts = localParts,
@@ -2509,15 +2527,18 @@ class MacGatewayRepository(
             if (!deferred) {
                 // Spec §5.2 & user decision #3: write remote human-readable results directly as a normal
                 // attributed assistant message back into the originating conversation.
-                sink.appendRemoteAssistantReply(
-                    conversationId = pending.conversationId,
-                    deterministicKey = pending.deterministicKey,
-                    sourceLabel = pending.sourceLabel,
-                    text = pending.text,
-                    attachmentParts = pending.attachmentParts,
-                )
+                persistComposerReply(sink, pending)
             }
         }
+
+    private suspend fun persistComposerReply(sink: CloudDialogueTimelineSink, reply: PendingComposerMacReply) {
+        val inserted = sink.appendRemoteAssistantReply(
+            reply.conversationId, reply.deterministicKey, reply.sourceLabel, reply.text, reply.attachmentParts,
+        )
+        if (!inserted) return
+        val id = kotlin.uuid.Uuid.parseOrNull(reply.conversationId) ?: return
+        receipts.inserted(DeviceReceipt(id, reply.deterministicKey, reply.sourceLabel, reply.text, reply.failed), reply.target)
+    }
 
     private fun scheduleDeferredComposerMacFlushLocked(conversationId: String) {
         if (deferredComposerMacFlushJobs[conversationId]?.isActive == true) return
@@ -2547,13 +2568,7 @@ class MacGatewayRepository(
 
                     composerMacReceiptMutex.withLock {
                         if (client === next.source) {
-                            sink.appendRemoteAssistantReply(
-                                conversationId = next.conversationId,
-                                deterministicKey = next.deterministicKey,
-                                sourceLabel = next.sourceLabel,
-                                text = next.text,
-                                attachmentParts = next.attachmentParts,
-                            )
+                            persistComposerReply(sink, next)
                         }
                     }
                     synchronized(deferredComposerMacRepliesLock) {

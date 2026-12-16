@@ -210,8 +210,33 @@ class AmberDisplayUserService internal constructor(
 
     override fun injectKey(generation: Long, displayId: Int, observedPackageName: String?, event: KeyEvent?): Boolean {
         if (event == null) return false
-        return injectInputInternal(generation, displayId, observedPackageName, event)
+        return injectKeyResult(generation, displayId, observedPackageName, event) == 1
     }
+
+    override fun pressBack(generation: Long, displayId: Int, observedPackageName: String?): Int = synchronized(lock) {
+        val time = android.os.SystemClock.uptimeMillis()
+        val down = KeyEvent(time, time, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_BACK, 0)
+        val result = injectKeyResult(generation, displayId, observedPackageName, down)
+        if (result != 1) return result
+        injectKeyResult(generation, displayId, observedPackageName, KeyEvent.changeAction(down, KeyEvent.ACTION_UP))
+    }
+
+    private fun injectKeyResult(generation: Long, displayId: Int, observedPackageName: String?, event: KeyEvent): Int =
+        synchronized(lock) {
+            if (event.keyCode == KeyEvent.KEYCODE_BACK && event.action == KeyEvent.ACTION_DOWN) {
+                val active = activeDisplay ?: return 0
+                if (displayId <= 0 || backend.uid() != SHELL_UID || active.displayId != displayId ||
+                    active.generation != generation || destroyed || !active.launched ||
+                    observedPackageName != active.authorizedPackageName.removeSuffix(PROBE_TARGET_SUFFIX)
+                ) return 0
+                when (backend.atTaskRoot(displayId)) {
+                    true -> return BACK_AT_ROOT
+                    null -> return 0
+                    false -> Unit
+                }
+            }
+            if (injectInputInternal(generation, displayId, observedPackageName, event)) 1 else 0
+        }
 
     private fun injectInputInternal(generation: Long, displayId: Int, observedPackageName: String?, event: InputEvent): Boolean = synchronized(lock) {
         if (destroyed) return false
@@ -392,6 +417,7 @@ class AmberDisplayUserService internal constructor(
 
     companion object {
         private const val TAG = "AmberDisplayUserService"
+        const val BACK_AT_ROOT = 2
         const val SHELL_UID = 2000
         const val MIN_API_LEVEL = 34
         const val DEFAULT_WIDTH = 720
@@ -478,6 +504,12 @@ internal sealed interface CreateDisplayBackendResult {
     data class Failed(val detail: String) : CreateDisplayBackendResult
 }
 
+internal fun isTaskRoot(count: Int, top: ComponentName?, base: ComponentName?): Boolean? = when {
+    count <= 1 -> true
+    top == null || base == null -> null
+    else -> top == base
+}
+
 internal interface DisplayServiceBackend {
     fun uid(): Int
     fun probeCapabilities(): DisplayCapabilities
@@ -492,6 +524,7 @@ internal interface DisplayServiceBackend {
     ): CreateDisplayBackendResult
 
     fun launchPackageOnDisplay(displayId: Int, target: String): Boolean
+    fun atTaskRoot(displayId: Int): Boolean?
     fun removeTasksOnDisplay(displayId: Int) {}
     fun setAndReadBackDisplayId(event: InputEvent, displayId: Int): Int?
     fun injectInputEvent(event: InputEvent): Boolean
@@ -708,6 +741,23 @@ internal class AndroidDisplayServiceBackend(
         }.getOrDefault(false)
     }
 
+    override fun atTaskRoot(displayId: Int): Boolean? = runCatching {
+        val manager = Class.forName("android.app.ActivityTaskManager")
+        val tasks = runCatching {
+            val service = manager.getMethod("getService").invoke(null)
+            Class.forName("android.app.IActivityTaskManager").getMethod(
+                "getTasks", Integer.TYPE, java.lang.Boolean.TYPE, java.lang.Boolean.TYPE, Integer.TYPE,
+            ).invoke(service, 100, false, false, displayId) as List<*>
+        }.getOrElse {
+            val instance = manager.getMethod("getInstance").invoke(null)
+            manager.getMethod("getTasks", Integer.TYPE).invoke(instance, 100) as List<*>
+        }
+        val top = tasks.filterIsInstance<android.app.ActivityManager.RunningTaskInfo>().firstOrNull {
+            it.javaClass.getField("displayId").getInt(it) == displayId
+        } ?: return@runCatching null
+        isTaskRoot(top.numActivities, top.topActivity, top.baseActivity)
+    }.getOrNull()
+
     override fun removeTasksOnDisplay(displayId: Int) {
         if (displayId <= Display.DEFAULT_DISPLAY || uid() != AmberDisplayUserService.SHELL_UID) return
         val atm = runCatching {
@@ -739,7 +789,7 @@ internal class AndroidDisplayServiceBackend(
         for (info in taskInfos) {
             if (info == null) continue
             val infoDisplayId = runCatching { info.javaClass.getField("displayId").getInt(info) }.getOrNull()
-            if (infoDisplayId != null && infoDisplayId != displayId) continue
+            if (infoDisplayId != displayId) continue
             runCatching { info.javaClass.getField("childTaskIds").get(info) as? IntArray }
                 .getOrNull()
                 ?.forEach { childId -> if (childId > 0) taskIds += childId }

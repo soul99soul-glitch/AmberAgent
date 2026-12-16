@@ -490,6 +490,8 @@ class CrossDevicePhase2Test {
             assertEquals("mac-ready", target.deviceId)
 
             val conversationId = Uuid.random().toString()
+            val spoken = mutableListOf<DeviceReceipt>()
+            repo.receipts.voice = { spoken.add(it) }
             repo.sendComposerMacTask(
                 target, conversationId, listOf(UIMessagePart.Text("整理报告")), Uuid.random().toString(), null, generation,
             )
@@ -512,6 +514,9 @@ class CrossDevicePhase2Test {
                 },
             ))
             val (owner, sourceLabel, body) = remoteReplies.single()
+            assertEquals("device-call:call-1", spoken.single().key)
+            assertEquals(conversationId, spoken.single().conversationId.toString())
+            assertEquals(body, spoken.single().body)
             assertEquals(conversationId, owner)
             assertEquals("Mac", sourceLabel)
             assertEquals("报告已整理", body)

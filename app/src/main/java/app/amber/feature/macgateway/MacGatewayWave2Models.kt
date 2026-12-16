@@ -373,6 +373,7 @@ data class ConversationHandoffItem(
     val targetPlatform: String? = null,
     val createdAtMs: Long,
     val expiresAtMs: Long,
+    val status: String? = null,
 ) {
     fun returnDestination(localDeviceId: String?): kotlin.uuid.Uuid? {
         if (!isReturnResult || localDeviceId.isNullOrBlank() || targetDeviceId != localDeviceId) return null

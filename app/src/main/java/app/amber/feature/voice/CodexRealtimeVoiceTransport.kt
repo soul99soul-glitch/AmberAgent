@@ -544,7 +544,8 @@ class CodexRealtimeVoiceTransport(
         channel: CodexRealtimeContextAppendChannel?,
     ) {
         val trimmed = text.trim()
-        if (isStopped || trimmed.isEmpty()) return
+        if (trimmed.isEmpty()) return
+        check(!isStopped) { "Codex Realtime transport stopped" }
         signalingClient.sendSessionContextAppend(trimmed, channel = channel)
     }
 

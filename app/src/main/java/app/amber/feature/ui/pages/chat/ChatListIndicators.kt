@@ -1,5 +1,6 @@
 package app.amber.feature.ui.pages.chat
 
+import app.amber.ai.ui.dialogueSourceLabel
 import app.amber.feature.ui.components.message.isInlineHandoffSourceMarker
 
 import androidx.compose.animation.AnimatedContent
@@ -360,7 +361,8 @@ internal fun hasRenderedAssistantMessageHeader(
     replyDeliveryMode: ReplyDeliveryMode = ReplyDeliveryMode.LIVE_STREAMING,
     regexes: List<AssistantRegex> = emptyList(),
 ): Boolean {
-    if (!showModelName || !hasResolvedModel || lastMessage == null) return false
+    if (lastMessage == null) return false
+    if (lastMessage.dialogueSourceLabel == null && (!showModelName || !hasResolvedModel)) return false
     if (lastMessage.isInlineHandoffSourceMarker()) return false
     return lastMessage.role == MessageRole.ASSISTANT &&
         lastMessage.parts.hasVisibleChatMessageContent(

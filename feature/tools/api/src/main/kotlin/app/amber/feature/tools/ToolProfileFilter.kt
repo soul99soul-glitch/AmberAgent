@@ -70,6 +70,7 @@ object ToolProfileFilter {
 
     private val MINIMAL_TOOLS = setOf(
         "get_time_info",
+        "get_current_location",
         "ask_user",
         "permissions_status",
         "agent_runtime_status",
