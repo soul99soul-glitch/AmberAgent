@@ -282,7 +282,8 @@ export const generateVoiceCallRecapText = async (
         outputModalities: runtime.params.model.outputModalities,
         tools: [],
       }),
-      temperature: runtime.params.temperature,
+      temperature: 0.2,
+      maxTokens: 1400,
       topP: runtime.params.topP,
       customBody: recapCustomBody(runtime.params.customBody),
       tools: [],
@@ -291,6 +292,7 @@ export const generateVoiceCallRecapText = async (
     { signal: abort.signal },
   );
   try {
+    generation.catch((): void => {});
     const chunk: MessageChunk = await Promise.race([generation, deadline]);
     return chunk.choices.length === 0 ? '' : toText(chunk.choices[0].message);
   } finally {

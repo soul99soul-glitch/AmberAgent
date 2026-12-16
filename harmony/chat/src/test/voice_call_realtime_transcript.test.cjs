@@ -187,12 +187,8 @@ const createVoiceControllerFixture = (opts = {}) => {
     buildReconnectTranscriptDigest: (entries) => entries.map((e) => `${e.role}:${e.text}`).join('\n'),
     isRealtimeVoiceEngineMode: (mode) => mode === 'codex_realtime' || mode === 'gemini_live',
     GeminiLiveVoiceTransport: require('../main/ets/voice/gemini_live_protocol.ts').GeminiLiveVoiceTransport,
-    generateVoiceCallRecap: opts.extractVoiceCallRecap ?? ((entries) => ({
-      hasMeaningfulContent: entries.length > 0,
-      bullets: entries.length > 0 ? [`讨论主题：${entries[0].text}`] : [],
-      extractedTodos: [],
-      extractedFacts: [],
-    })),
+    extractVoiceCallRecap: require('../main/ets/voice/voice_call_recap.ts').extractVoiceCallRecap,
+    generateVoiceCallRecap: opts.extractVoiceCallRecap ?? require('../main/ets/voice/voice_call_recap.ts').generateVoiceCallRecap,
   };
 
   // Load real voice_call_record.ts if present so we test exact metadata helpers
@@ -331,7 +327,9 @@ const createVoiceControllerFixture = (opts = {}) => {
     snapshot: () => ({ conversation: currentConv }),
     mutateVoiceTranscript: (_convId, update) => {
       const p = mutateQueue.then(() => {
-        currentConv = update(currentConv);
+        const next = update(currentConv);
+        opts.beforeWrite?.(next);
+        currentConv = next;
         return currentConv;
       });
       mutateQueue = p.catch(() => {});
@@ -399,6 +397,7 @@ const createVoiceControllerFixture = (opts = {}) => {
     publishPending: () => {
       for (const sub of subscribers) sub({ conversation: currentConv, sending: false });
     },
+    projectVoiceCallTimeline: chatDomain.projectVoiceCallTimeline,
     getConversation: () => currentConv,
     flushWrites: async () => { await mutateQueue; },
     emitServerEvent: (ev) => {
@@ -742,6 +741,7 @@ test('Cap 1 & 7 controller: spoken approval submits verdict and hangUp asynchron
       ? { kind: 'approve', answerPayload: '', reason: '用户口头同意', spokenReply: '好的，已同意' }
       : { kind: 'none', answerPayload: '', reason: '', spokenReply: '' },
     extractVoiceCallRecap: () => ({
+      digestStatus: 'ready',
       hasMeaningfulContent: true,
       bullets: ['讨论主题：确认天气查询', '顺口待办：明天发方案'],
       extractedTodos: [{ title: '明天发方案', note: '语音通话' }],
@@ -1499,4 +1499,131 @@ test('cascaded voice still speaks a second receipt if an earlier TTS call resolv
   } finally {
     c.dispose();
   }
+});
+
+test('minutes replace one summary through failure, concurrent retry and regeneration', async () => {
+  let calls = 0;
+  let finish;
+  const states = [];
+  const fx = createVoiceControllerFixture({
+    extraPorts: {
+      generateRecapText: async () => {
+        calls++;
+        if (calls === 1) throw new Error('offline');
+        if (calls === 2) return new Promise(resolve => { finish = resolve; });
+        return '{"title":"更新发布会准备方案","overview":"明天彩排。"}';
+      },
+      onMinutesSaved: conversation => {
+        const last = conversation.messageNodes.at(-1);
+        states.push(last.messages[last.selectIndex].parts[0].metadata.voice_call_digest_status);
+      },
+    },
+  });
+  const card = () => fx.projectVoiceCallTimeline(recorded(fx)).cardsByIndex.values().next().value;
+  try {
+    await fx.controller.startCall('codex_realtime');
+    const text = '今天我们来讨论明天的发布会准备方案';
+    delta(fx, 'user', text, 'minutes');
+    done(fx, 'user', text, 'minutes');
+    await fx.flushWrites();
+    fx.controller.hangUp();
+    await new Promise(resolve => setImmediate(resolve));
+    await fx.flushWrites();
+    assert.deepEqual(states, ['generating', 'failed']);
+    const id = recorded(fx).at(-1).id;
+    assert.deepEqual(Array.from(card().recapBullets), []);
+    const failed = card();
+    const retry = fx.controller.retryMinutes(failed);
+    await fx.controller.retryMinutes(failed);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(calls, 2);
+    assert.equal(card().digestStatus, 'generating');
+    finish('{"title":"讨论发布会准备方案","overview":"确定彩排时间。","key_points":["明天彩排。"]}');
+    await retry;
+    assert.equal(card().title, '讨论发布会准备方案');
+    await fx.controller.retryMinutes(card());
+    assert.equal(card().title, '更新发布会准备方案');
+    assert.deepEqual(states, ['generating', 'failed', 'generating', 'ready', 'generating', 'ready']);
+    assert.equal(recorded(fx).at(-1).id, id);
+    assert.equal(recorded(fx).length, 2);
+    assert.deepEqual(spoken(fx), [['user', text]]);
+  } finally { fx.controller.dispose(); }
+});
+
+test('minutes recover from a rejected final write, retain the last complete result, and unlock retry', async () => {
+  let rejectWrite = true;
+  let offline = false;
+  const notices = [];
+  const original = { title: '讨论冰场开放时间安排', overview: '周五开放。', key_points: ['下午开放。'], action_items: ['通知教练'] };
+  const fx = createVoiceControllerFixture({
+    beforeWrite: next => {
+      const last = next.messageNodes.at(-1);
+      if (rejectWrite && last.messages[last.selectIndex].parts[0].metadata?.voice_call_digest_status === 'ready') {
+        rejectWrite = false;
+        throw new Error('write failed');
+      }
+    },
+    extraPorts: {
+      generateRecapText: async () => {
+        if (offline) throw new Error('offline');
+        return JSON.stringify(original);
+      },
+      onMinutesNotice: message => notices.push(message),
+    },
+  });
+  const card = () => fx.projectVoiceCallTimeline(recorded(fx)).cardsByIndex.values().next().value;
+  const assertRetained = () => {
+    assert.equal(card().digestStatus, 'ready');
+    assert.equal(card().title, original.title);
+    assert.equal(card().overview, original.overview);
+    assert.deepEqual(Array.from(card().recapBullets), original.key_points);
+    assert.deepEqual(Array.from(card().actionItems), original.action_items);
+  };
+  try {
+    await fx.controller.startCall('codex_realtime');
+    const text = '我们商量一下周五下午的冰场开放时间';
+    delta(fx, 'user', text, 'ice');
+    done(fx, 'user', text, 'ice');
+    await fx.flushWrites();
+    fx.controller.hangUp();
+    await new Promise(resolve => setImmediate(resolve));
+    await fx.flushWrites();
+    assert.equal(rejectWrite, false);
+    assert.equal(card().digestStatus, 'failed');
+    await fx.controller.retryMinutes(card());
+    assertRetained();
+    offline = true;
+    await fx.controller.retryMinutes(card());
+    assertRetained();
+    assert.deepEqual(notices, ['整理纪要失败，请稍后重试']);
+    offline = false;
+    rejectWrite = true;
+    await assert.rejects(fx.controller.retryMinutes(card()), /write failed/);
+    assertRetained();
+    await fx.controller.retryMinutes(card());
+    assertRetained();
+    assert.equal(recorded(fx).length, 2);
+  } finally { fx.controller.dispose(); }
+});
+
+test('manual retry with filler-only transcript gives feedback without requesting minutes', async () => {
+  const notices = [];
+  let calls = 0;
+  const fx = createVoiceControllerFixture({ extraPorts: {
+    generateRecapText: async () => { calls++; return ''; },
+    onMinutesNotice: message => notices.push(message),
+  } });
+  try {
+    await fx.controller.startCall('codex_realtime');
+    delta(fx, 'user', '嗯嗯', 'filler');
+    done(fx, 'user', '嗯嗯', 'filler');
+    await fx.flushWrites();
+    fx.controller.hangUp();
+    await new Promise(resolve => setImmediate(resolve));
+    const card = fx.projectVoiceCallTimeline(recorded(fx)).cardsByIndex.values().next().value;
+    assert.equal(card.digestStatus, 'idle');
+    await fx.controller.retryMinutes(card);
+    assert.equal(calls, 0);
+    assert.deepEqual(notices, ['暂无可整理的通话内容']);
+  } finally { fx.controller.dispose(); }
 });

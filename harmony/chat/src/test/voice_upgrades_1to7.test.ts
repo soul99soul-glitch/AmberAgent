@@ -50,7 +50,7 @@ import {
 } from '../main/ets/voice/codex_realtime_protocol.ts';
 
 import {
-  extractVoiceCallRecap,
+  extractVoiceCallRecap, generateVoiceCallRecap,
   deduplicateVoiceTodos,
   deduplicateVoiceFacts,
 } from '../main/ets/voice/voice_call_recap.ts';
@@ -305,7 +305,7 @@ describe('Cap 6: Single-call cross-host routing (local / Mac / cloud)', () => {
 });
 
 describe('Cap 7: Post-hangup recap bullets, spoken todos & long-term facts with dedup', () => {
-  it('extracts 2-4 recap bullets, todos, and facts only for calls with real turns and deduplicates writes', () => {
+  it('extracts 2-4 recap bullets, todos, and facts only for calls with real turns and deduplicates writes', async () => {
     // Empty / filler-only call yields no recap
     const emptyRecap = extractVoiceCallRecap([
       { messageId: 'e1', role: 'user', text: '嗯嗯', createdAt: '2026-12-03T06:00:00Z' },
@@ -323,7 +323,14 @@ describe('Cap 7: Post-hangup recap bullets, spoken todos & long-term facts with 
       { messageId: 'm3', role: 'user' as const, text: '顺便把周五的周报提纲也整理一下', createdAt: '2026-12-03T06:00:12Z' },
     ];
 
-    const recap = extractVoiceCallRecap(entries, 'Amber');
+    const local = extractVoiceCallRecap(entries, 'Amber');
+    assert.deepEqual(local.bullets, []);
+    assert.equal(local.extractedTodos.length, 1);
+    assert.equal(local.extractedFacts.length, 1);
+    const recap = await generateVoiceCallRecap(entries, {
+      generateText: async () => JSON.stringify({ key_points: ['明天上午十点发送客户方案。', '周五的周报提纲也需要整理。'] }),
+    });
+    assert.equal(recap.digestStatus, 'ready');
     assert.equal(recap.hasMeaningfulContent, true);
     assert.ok(recap.bullets.length >= 2 && recap.bullets.length <= 4);
     assert.equal(recap.extractedTodos.length, 1);

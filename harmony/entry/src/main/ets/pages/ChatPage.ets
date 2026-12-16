@@ -37,7 +37,7 @@ import type {
   GenUiEventReceipt, GenUiSubmissionPayload,
 } from '@amber/chat-domain';
 import {
-  currentMessages, makeConversation, newId, seedConversationWithPresets, nodeCurrentMessage,
+  projectVoiceCallTimeline, currentMessages, makeConversation, newId, seedConversationWithPresets, nodeCurrentMessage,
   selectMessageBranch, deleteMessage, editMessage, buildChatTimelineRows, messageSignature, forkConversation, patchConversation,
   runAutoTitle, makeUserMessage, toText, messageCopyText, makeTextGenerationParams, pendingPreviewText, convertSteerToFollowup,
   invalidateCompacts, copyValidCompactsToConversation, ContextCompactionFailedError, recoverInterruptedRecipes,
@@ -2311,6 +2311,16 @@ struct ChatPage {
       currentConversation: (): Conversation | null => this.presentation.conversation,
       agentDisplayName: (): string => this.activeAgentDisplayName(),
       agentSoulMarkdown: (): string => this.agentRuntime.agentSoulMarkdown,
+      onMinutesNotice: (message: string): void => {
+        if (this.pageAlive && this.pageVisible) promptAction.showToast({ message: message });
+      },
+      onMinutesSaved: (saved: Conversation): void => {
+        const selected = this.selectedVoiceCallCard;
+        if (!this.pageAlive || !selected) return;
+        projectVoiceCallTimeline(currentMessages(saved), '', this.activeAgentDisplayName()).cardsByIndex.forEach((card: VoiceCallCardModel): void => {
+          if (card.callId === selected.callId) this.selectedVoiceCallCard = card;
+        });
+      },
       onSyncTimeline: (): void => { if (this.pageAlive) this.timeline.syncDataSource(); },
       userNickname: (): string => this.presentation.userNickname,
       loadCoreMemories: (messages: UIMessage[]): Promise<string[]> =>
@@ -3447,6 +3457,12 @@ struct ChatPage {
     .backgroundColor(BG)
   }
 
+  private retryMinutes(card: VoiceCallCardModel): void {
+    this.voiceCall.retryMinutes(card).catch((): void => {
+      promptAction.showToast({ message: '纪要保存失败' });
+    });
+  }
+
   private openVoiceCallSheet(card: VoiceCallCardModel): void {
     this.selectedVoiceCallCard = card;
     this.voiceCallSheetOpen = true;
@@ -3457,6 +3473,7 @@ struct ChatPage {
     if (this.selectedVoiceCallCard !== null) {
       VoiceCallTranscriptSheet({
         card: this.selectedVoiceCallCard,
+        onRetry: (card: VoiceCallCardModel): void => { this.retryMinutes(card); },
         agentDisplayName: this.activeAgentDisplayName(),
         onClose: (): void => {
           this.voiceCallSheetOpen = false;
@@ -4049,6 +4066,7 @@ struct ChatPage {
                 onLocateReplyTarget: (reply: MessageReplyTo): boolean => this.handleLocateReplyTarget(reply),
                 onToggleUserReaction: (row: MsgRow, emoji: string | null): void => { this.handleToggleMessageReaction(row, emoji); },
                 onReactionAnimationConsumed: (messageId: string): void => { this.cloudDialogue.clearAnimatedReaction(messageId); },
+                onRetryMinutes: (card: VoiceCallCardModel): void => { this.retryMinutes(card); },
                 onOpenVoiceCall: (card: VoiceCallCardModel): void => { this.openVoiceCallSheet(card); },
                 busyCrossDeviceCardId: this.busyCrossDeviceCardId,
                 onCrossDeviceCardAction: (action: CrossDeviceCardAction): void => {

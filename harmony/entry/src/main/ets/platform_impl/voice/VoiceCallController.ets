@@ -21,7 +21,7 @@ import type {
   CodexRealtimeServerEvent, CodexRealtimeInitialItem, SpokenDirectiveKind,
   PendingVoiceInteraction, VoiceInteractionDecision,
   VoiceHostAvailability, VoiceHostRoutePlan,
-  VoiceCallRecapResult, VoiceCallTranscriptEntry,
+  VoiceCallCardModel, VoiceCallRecapResult, VoiceCallTranscriptEntry,
   PendingApprovalItem, ApprovalResolveDecision, ApprovalResolveResponse,
   GeminiLiveServerEvent, GeminiLiveInteractionStatus,
 } from '@amber/chat-domain';
@@ -52,7 +52,7 @@ import {
   resolveVoiceHostRoute, resolveVoiceHostGatewayMeta, voiceHostDisplayName,
   VOICE_RECONNECT_BACKOFF_DELAYS_MS, VoiceReconnectPolicy,
   buildRecentConversationDigestForVoice, buildReconnectTranscriptDigest,
-  generateVoiceCallRecap,
+  extractVoiceCallRecap, generateVoiceCallRecap,
 } from '@amber/chat-domain';
 import type {
   ConversationRunService, ConversationRunSnapshot, ConversationRunHandle,
@@ -96,6 +96,8 @@ export interface VoiceCallHostPorts {
   agentDisplayName: () => string;
   agentSoulMarkdown: () => string;
   remoteDialogueActive?: () => boolean;
+  onMinutesNotice?: (message: string) => void;
+  onMinutesSaved?: (conversation: Conversation) => void;
   onSyncTimeline?: () => void;
   userNickname?: () => string;
   loadCoreMemories?: (messages: UIMessage[]) => Promise<string[]>;
@@ -780,13 +782,8 @@ export class VoiceCallController {
     if (shouldRecordCard && callId.length > 0 && convId.length > 0 && this.ports !== null) {
       hilog.info(DOMAIN, TAG, '%{public}s', formatCallTimelineSummary(totalDuration));
       const ports: VoiceCallHostPorts = this.ports;
-      this.saveVoiceCallSummary(convId, callId, totalDuration, mode, startedAt, endedAt)
-        .then(async (saved: Conversation | null): Promise<void> => {
-          if (hadTranscripts && saved !== null) {
-            getCrossDeviceContinuityRuntime().recordVoiceCallRecapWhisper(totalDuration, convId);
-            await this.runPostCallRecap(ports, saved, callId, totalDuration, mode, startedAt, endedAt);
-          }
-        }).catch((err: Error): void => {
+      this.startMinutes(ports, convId, callId, totalDuration, mode, startedAt, endedAt, false, hadTranscripts)
+        .catch((err: Error): void => {
           hilog.warn(DOMAIN, TAG, 'post-call recap failed: %{public}s', err.message);
         });
     } else {
@@ -2576,35 +2573,62 @@ export class VoiceCallController {
     return message.id;
   }
 
+  private static readonly pendingMinutes: Set<string> = new Set<string>();
+
+  async retryMinutes(card: VoiceCallCardModel): Promise<void> {
+    const ports = this.ports;
+    const conversation = ports?.currentConversation();
+    if (!ports || !conversation || !currentMessages(conversation).some((message: UIMessage): boolean =>
+      readVoiceCallMeta(message)?.callId === card.callId)) return;
+    const entries = buildVoiceCallTranscriptEntriesForCall(currentMessages(conversation), card.callId);
+    if (!extractVoiceCallRecap(entries, '', card.durationSeconds, true).hasMeaningfulContent) {
+      ports.onMinutesNotice?.('暂无可整理的通话内容');
+      return;
+    }
+    await this.startMinutes(ports, conversation.id, card.callId, card.durationSeconds, card.engineMode,
+      card.startedAt, card.endedAt, true);
+  }
+
+  private async startMinutes(
+    ports: VoiceCallHostPorts, convId: string, callId: string, duration: number,
+    mode: VoiceCallEngineMode, start: string, end: string, manual: boolean, whisper: boolean = false,
+  ): Promise<void> {
+    if (VoiceCallController.pendingMinutes.has(callId)) return;
+    VoiceCallController.pendingMinutes.add(callId);
+    try {
+      const saved = await this.saveVoiceCallSummary(ports, convId, callId, duration, mode, start, end, manual);
+      if (saved !== null) {
+        if (whisper) getCrossDeviceContinuityRuntime().recordVoiceCallRecapWhisper(duration, convId);
+        await this.runPostCallRecap(ports, saved, callId, duration, mode, start, end, manual);
+      }
+    } catch (error) {
+      // The first write may have succeeded even if a later callback or the final write failed.
+      const failed: VoiceCallRecapResult = {
+        digestStatus: 'failed', hasMeaningfulContent: true, bullets: [], extractedTodos: [], extractedFacts: [],
+      };
+      await this.saveVoiceCallSummary(ports, convId, callId, duration, mode, start, end, manual, failed);
+      throw error;
+    } finally {
+      VoiceCallController.pendingMinutes.delete(callId);
+    }
+  }
+
   private saveVoiceCallSummary(
+    ports: VoiceCallHostPorts,
     convId: string,
     callId: string,
     durationSeconds: number,
     engineMode: VoiceCallEngineMode,
     startedAt: string,
     endedAt: string,
-    recapBullets: string[] = [],
+    manual: boolean,
+    recap?: VoiceCallRecapResult,
     savedTodosCount: number = 0,
     savedMemoriesCount: number = 0,
   ): Promise<Conversation | null> {
-    if (this.ports === null || convId.length === 0 || callId.length === 0) return Promise.resolve(null);
+    if (convId.length === 0 || callId.length === 0) return Promise.resolve(null);
     const summaryText: string = makeVoiceCallSummaryText(durationSeconds);
-    const summaryMeta = makeVoiceCallSummaryMetadata({
-      callId: callId,
-      durationSeconds: durationSeconds,
-      engineMode: engineMode,
-      startedAt: startedAt,
-      endedAt: endedAt,
-      recapBullets: recapBullets,
-      savedTodosCount: savedTodosCount,
-      savedMemoriesCount: savedMemoriesCount,
-    });
-    const parts: UIMessagePart[] = [{ type: 'text', text: summaryText, metadata: summaryMeta }];
-    const summaryMessage: UIMessage = makeUIMessage('assistant', parts, {
-      createdAt: endedAt,
-      finishedAt: endedAt,
-    });
-    return this.ports.runService.mutateVoiceTranscript(convId, (latest: Conversation): Conversation => {
+    return ports.runService.mutateVoiceTranscript(convId, (latest: Conversation): Conversation => {
       const nodes: MessageNode[] = latest.messageNodes.slice();
       let existingIdx: number = -1;
       for (let i: number = nodes.length - 1; i >= 0; i--) {
@@ -2614,6 +2638,33 @@ export class VoiceCallController {
           break;
         }
       }
+      if (recap && existingIdx < 0) return latest;
+      const previous = existingIdx >= 0 ? readVoiceCallMeta(nodeCurrentMessage(nodes[existingIdx])) : null;
+      const initial = recap ? undefined : extractVoiceCallRecap(
+        buildVoiceCallTranscriptEntriesForCall(currentMessages(latest), callId), '', durationSeconds, manual);
+      const ready = recap?.digestStatus === 'ready';
+      const hasPrevious = !!previous?.overview || (previous?.recapBullets.length ?? 0) > 0;
+      const generating = initial?.hasMeaningfulContent && ports.generateRecapText !== undefined;
+      const summaryMeta = makeVoiceCallSummaryMetadata({
+        callId: callId,
+        durationSeconds: durationSeconds,
+        engineMode: engineMode,
+        startedAt: startedAt,
+        endedAt: endedAt,
+        digestStatus: generating ? 'generating' : ready || hasPrevious ? 'ready' :
+          (initial && !initial.hasMeaningfulContent ? 'idle' : 'failed'),
+        title: ready ? recap?.title : previous?.title,
+        overview: ready ? recap?.overview : previous?.overview,
+        keyPoints: ready ? recap?.bullets : previous?.recapBullets,
+        actionItems: ready ? recap?.actionItems : previous?.actionItems,
+        savedTodosCount: (previous?.savedTodosCount ?? 0) + savedTodosCount,
+        savedMemoriesCount: (previous?.savedMemoriesCount ?? 0) + savedMemoriesCount,
+      });
+      const parts: UIMessagePart[] = [{ type: 'text', text: summaryText, metadata: summaryMeta }];
+      const summaryMessage: UIMessage = makeUIMessage('assistant', parts, {
+        createdAt: endedAt,
+        finishedAt: endedAt,
+      });
       if (existingIdx >= 0) {
         const node: MessageNode = nodes[existingIdx];
         const updatedMsgs: UIMessage[] = node.messages.map((m: UIMessage, idx: number): UIMessage =>
@@ -2624,7 +2675,10 @@ export class VoiceCallController {
       }
       return patchConversation(latest, { messageNodes: nodes, updateAt: nowIso() });
     }).then((saved: Conversation | null): Conversation | null => {
-      if (saved !== null && this.isShowingConversation(convId)) this.ports?.onSyncTimeline?.();
+      if (saved !== null && ports.currentConversation()?.id === convId) {
+        ports.onSyncTimeline?.();
+        ports.onMinutesSaved?.(saved);
+      }
       return saved;
     });
   }
@@ -2637,6 +2691,7 @@ export class VoiceCallController {
     engineMode: VoiceCallEngineMode,
     startedAt: string,
     endedAt: string,
+    manual: boolean,
   ): Promise<void> {
     const convId: string = conversation.id;
     const entries: VoiceCallTranscriptEntry[] =
@@ -2650,8 +2705,9 @@ export class VoiceCallController {
       agentDisplayName: agentName,
       durationSeconds: durationSeconds,
       generateText: generateTextPort,
+      manual: manual,
     });
-    if (!recap.hasMeaningfulContent || recap.bullets.length === 0) return;
+    if (!recap.hasMeaningfulContent) return;
 
     let todosSaved: number = 0;
     let memoriesSaved: number = 0;
@@ -2667,9 +2723,12 @@ export class VoiceCallController {
     }
 
     await this.saveVoiceCallSummary(
-      convId, callId, durationSeconds, engineMode, startedAt, endedAt,
-      recap.bullets, todosSaved, memoriesSaved,
+      ports, convId, callId, durationSeconds, engineMode, startedAt, endedAt,
+      manual, recap, todosSaved, memoriesSaved,
     );
+    if (manual && recap.digestStatus === 'failed' && ports.currentConversation()?.id === convId) {
+      ports.onMinutesNotice?.('整理纪要失败，请稍后重试');
+    }
   }
 
   private clearReconnectState(): void {

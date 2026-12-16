@@ -7,7 +7,7 @@ import {
   formatVoiceCallTranscriptForRecap,
   chunkVoiceCallTranscriptEntries,
   extractVoiceCallRecap,
-  generateVoiceCallRecap,
+  generateVoiceCallRecap, parseVoiceCallRecapLlmOutput,
 } from '../main/ets/voice/voice_call_recap.ts';
 import type { VoiceCallTranscriptEntry } from '../main/ets/voice/voice_call_record.ts';
 import {
@@ -97,7 +97,7 @@ const buildCallEntries = (turns: number, fillerChars: number = 0): VoiceCallTran
   return entries;
 };
 
-describe('Task 1: Full-call voice recap (single-pass, Map-Reduce & uniform head/mid/tail fallback)', () => {
+describe('Task 1: Full-call voice recap (single-pass, Map-Reduce & failure handling)', () => {
   it('feeds entire transcript (<= 12,000 chars) to async auxiliary LLM without truncation and dynamically scales bullets', async () => {
     const shortTarget = resolveVoiceRecapBulletTarget(3, 60);
     assert.deepEqual(shortTarget, { min: 2, max: 4 });
@@ -224,7 +224,7 @@ describe('Task 1: Full-call voice recap (single-pass, Map-Reduce & uniform head/
     assert.ok(!JSON.stringify(extractVoiceCallRecap(entries)).includes('PLACEHOLDER_PRIVATE'));
   });
 
-  it('uses the full-call fallback if a middle segment returns no usable summary', async () => {
+  it('rejects incomplete minutes if a middle segment returns no usable summary', async () => {
     const entries = buildCallEntries(16, 450);
     let calls = 0;
     const recap = await generateVoiceCallRecap(entries, {
@@ -235,7 +235,7 @@ describe('Task 1: Full-call voice recap (single-pass, Map-Reduce & uniform head/
     assert.deepEqual(recap, extractVoiceCallRecap(entries));
   });
 
-  it('falls back cleanly to uniform head/mid/tail sampling when offline or LLM fails', async () => {
+  it('returns no invented minutes when offline or LLM fails', async () => {
     const entries = buildCallEntries(16);
     const fallback = await generateVoiceCallRecap(entries, {
       agentDisplayName: 'Amber',
@@ -245,11 +245,9 @@ describe('Task 1: Full-call voice recap (single-pass, Map-Reduce & uniform head/
       },
     });
     assert.equal(fallback.hasMeaningfulContent, true);
-    assert.ok(fallback.bullets.length >= 4 && fallback.bullets.length <= 8);
-    const joined = fallback.bullets.join('\n');
-    assert.ok(joined.includes('第1轮话题'), 'fallback must cover call head');
-    assert.ok(/第(?:7|8|9|10)轮/.test(joined), 'fallback must cover call middle');
-    assert.ok(joined.includes('第16轮'), 'fallback must cover call tail');
+    assert.equal(fallback.digestStatus, 'failed');
+    assert.deepEqual(fallback.bullets, []);
+    assert.doesNotMatch(JSON.stringify(fallback), /第\d+轮|开场|中段|收尾|讨论主题|Amber：/);
 
     const directFallback = extractVoiceCallRecap(entries, 'Amber', 600);
     assert.deepEqual(directFallback.bullets, fallback.bullets);
@@ -702,4 +700,84 @@ describe('Task 3: Cross-device screen fast-path, deterministic short-circuit & 1
       sharedVoiceCallPromptRegistry.deactivate('conv_voice_visual');
     }
   });
+});
+
+it('reads structured, fenced and embedded minutes, keeping whole points and filtering secrets', () => {
+  const point = '双方商定先完成权限核对，随后逐一验证。'.repeat(7);
+  for (const payload of [
+    { title: '确认权限核对与验证计划', overview: '已确定验证顺序。', key_points: [point, point, ''], action_items: ['核实权限'], memories: ['用户偏好下午开会'] },
+    { topic: '确认权限核对与验证计划', summary: '已确定验证顺序。', keyPoints: ['结论：' + point], actionItems: ['核实权限'], facts: ['用户偏好下午开会'] },
+    { title: '确认权限核对与验证计划', overview: '已确定验证顺序。', summary_points: [point], todos: ['核实权限', '验证码 123456'], facts: ['用户偏好下午开会', '密码 123456'] },
+  ]) {
+    for (const text of [JSON.stringify(payload), '```json\n' + JSON.stringify(payload) + '\n```', '以下是纪要' + JSON.stringify(payload)]) {
+      const result = parseVoiceCallRecapLlmOutput(text);
+      assert.equal(result.title, '确认权限核对与验证计划');
+      assert.equal(result.overview, '已确定验证顺序。');
+      assert.deepEqual(result.bullets, [point]);
+      assert.deepEqual(result.actionItems, ['核实权限']);
+      assert.deepEqual(result.facts, [{ content: '用户偏好下午开会' }]);
+    }
+  }
+});
+
+it('separates Markdown overview, points and commitments', () => {
+  const parsed = parseVoiceCallRecapLlmOutput('# 新版发布安排与分工\n\n本周先做内部验证。\n## 核心要点\n- 开场：发布窗口已确认。\n**待办与后续**\n- 明天通知团队。');
+  assert.equal(parsed.title, '新版发布安排与分工');
+  assert.equal(parsed.overview, '本周先做内部验证。');
+  assert.deepEqual(parsed.bullets, ['发布窗口已确认。']);
+  assert.deepEqual(parsed.actionItems, ['明天通知团队。']);
+});
+
+it('leaves short calls idle and fails closed on missing model, malformed output or deadline', async (t) => {
+  const entries = buildCallEntries(4);
+  const short = [{ ...entries[0], text: '你好呀' }];
+  assert.equal((await generateVoiceCallRecap(short)).digestStatus, 'idle');
+  assert.equal((await generateVoiceCallRecap(short, { manual: true, generateText: async () => '{"summary":"双方简短问候。"}' })).digestStatus, 'ready');
+  for (const generateText of [undefined, async () => '{bad}', async () => '无法整理']) {
+    const result = await generateVoiceCallRecap(entries, { generateText });
+    assert.equal(result.digestStatus, 'failed');
+    assert.deepEqual(result.bullets, []);
+    assert.doesNotMatch(JSON.stringify(result), /聊到：|结论：|讨论：|开场：|中段：|收尾：|赵匡胤：/);
+  }
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const waiting = generateVoiceCallRecap(entries, { generateText: () => new Promise<string>(() => {}) });
+  t.mock.timers.tick(30000);
+  const result = await waiting;
+  assert.equal(result.digestStatus, 'failed');
+  assert.deepEqual(result.bullets, []);
+});
+
+it('prefers fenced JSON, then usable embedded JSON, then Markdown with braces', () => {
+  const fenced = '```json\n{"overview":"优先采用围栏内的摘要。"}\n```';
+  assert.equal(parseVoiceCallRecapLlmOutput('格式 {示例}\n' + fenced).overview, '优先采用围栏内的摘要。');
+  for (const token of ['{name}', '{}', '{"title":"无正文"}', '{']) {
+    const parsed = parseVoiceCallRecapLlmOutput('# 通话纪要\n标题：确认模板与温度设置\n## 其他分区\n模板包含' + token +
+      '。\n- 1.5倍速播放\n1. -5度保存\n2、赵匡胤 ：按期发布。\n- 赵匡胤说赵匡胤：不变。', 8, '赵匡胤');
+    assert.equal(parsed.title, '确认模板与温度设置');
+    assert.equal(parsed.overview, '模板包含' + token + '。');
+    assert.deepEqual(parsed.bullets, ['1.5倍速播放', '-5度保存', '按期发布。', '赵匡胤说赵匡胤：不变。']);
+  }
+  const decimals = parseVoiceCallRecapLlmOutput('# 速率调整\n1.5倍播放\n-5度保存\n- 保留原速选项。');
+  assert.equal(decimals.overview, '1.5倍播放');
+  assert.deepEqual(decimals.bullets, ['保留原速选项。']);
+});
+
+it('handles a late provider rejection after the minutes deadline', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const unhandled: unknown[] = [];
+  const capture = (reason: unknown) => { unhandled.push(reason); };
+  process.on('unhandledRejection', capture);
+  try {
+    let fail!: (error: Error) => void;
+    const result = generateVoiceCallRecap(buildCallEntries(4), {
+      generateText: () => new Promise<string>((_resolve, reject) => { fail = reject; }),
+    });
+    t.mock.timers.tick(30000);
+    assert.equal((await result).digestStatus, 'failed');
+    fail(new Error('late abort'));
+    await new Promise<void>(resolve => setImmediate(resolve));
+    assert.deepEqual(unhandled, []);
+  } finally {
+    process.off('unhandledRejection', capture);
+  }
 });

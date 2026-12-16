@@ -20,7 +20,18 @@ export const VOICE_CALL_SAVED_MEMORIES_COUNT_METADATA_KEY: string = 'voice_call_
 
 export type VoiceCallMessageKind = 'transcript' | 'summary';
 
-export interface VoiceCallMessageMeta {
+// A persisted in-flight request cannot continue after a process restart.
+const minutesSession = Date.now();
+
+interface VoiceMinutes {
+  digestStatus?: 'idle' | 'generating' | 'ready' | 'failed';
+  title?: string;
+  overview?: string;
+  keyPoints?: string[];
+  actionItems?: string[];
+}
+
+export interface VoiceCallMessageMeta extends VoiceMinutes {
   callId: string;
   kind: VoiceCallMessageKind;
   durationSeconds: number;
@@ -32,7 +43,7 @@ export interface VoiceCallMessageMeta {
   savedMemoriesCount: number;
 }
 
-export interface VoiceCallSummaryMetaInput {
+export interface VoiceCallSummaryMetaInput extends VoiceMinutes {
   callId: string;
   durationSeconds: number;
   engineMode: VoiceCallEngineMode;
@@ -50,7 +61,7 @@ export interface VoiceCallTranscriptEntry {
   createdAt: string;
 }
 
-export interface VoiceCallCardModel {
+export interface VoiceCallCardModel extends VoiceMinutes {
   callId: string;
   durationSeconds: number;
   engineMode: VoiceCallEngineMode;
@@ -151,16 +162,14 @@ export const makeVoiceCallSummaryMetadata = (input: VoiceCallSummaryMetaInput): 
   meta[VOICE_CALL_ENGINE_MODE_METADATA_KEY] = input.engineMode;
   if (input.startedAt.trim().length > 0) meta[VOICE_CALL_STARTED_AT_METADATA_KEY] = input.startedAt.trim();
   if (input.endedAt.trim().length > 0) meta[VOICE_CALL_ENDED_AT_METADATA_KEY] = input.endedAt.trim();
-  if (input.recapBullets !== undefined && input.recapBullets.length > 0) {
-    const cleanBullets: string[] = [];
-    for (let i: number = 0; i < input.recapBullets.length; i++) {
-      const b: string = input.recapBullets[i].trim();
-      if (b.length > 0) cleanBullets.push(b);
-    }
-    if (cleanBullets.length > 0) {
-      meta[VOICE_CALL_RECAP_BULLETS_METADATA_KEY] = cleanBullets;
-    }
-  }
+  if (input.digestStatus) meta['voice_call_digest_status'] = input.digestStatus;
+  if (input.digestStatus === 'generating') meta['voice_call_digest_session'] = minutesSession;
+  if (input.title) meta['voice_call_title'] = input.title;
+  if (input.overview) meta['voice_call_overview'] = input.overview;
+  if (input.actionItems?.length) meta['voice_call_action_items'] = input.actionItems;
+  // Keep one canonical array so older clients can read new minutes.
+  const points = (input.keyPoints ?? input.recapBullets ?? []).map((item: string) => item.trim()).filter((item: string) => item.length > 0);
+  if (points.length) meta[VOICE_CALL_RECAP_BULLETS_METADATA_KEY] = points;
   if (input.savedTodosCount !== undefined && input.savedTodosCount > 0) {
     meta[VOICE_CALL_SAVED_TODOS_COUNT_METADATA_KEY] = Math.floor(input.savedTodosCount);
   }
@@ -206,14 +215,30 @@ export const readVoiceCallMeta = (message: UIMessage): VoiceCallMessageMeta | nu
     if (callId.length === 0) continue;
     const rawKind: string = readStringField(part.metadata, VOICE_CALL_KIND_METADATA_KEY);
     if (rawKind !== 'transcript' && rawKind !== 'summary') continue;
+    let points = readStringArrayField(part.metadata, VOICE_CALL_RECAP_BULLETS_METADATA_KEY);
+    for (const key of ['keyPoints', 'summaryPoints', 'bullets']) {
+      if (points.length > 0 || rawKind !== 'summary') break;
+      points = readStringArrayField(part.metadata, key);
+    }
+    const overview = readStringField(part.metadata, 'voice_call_overview');
+    let status = readStringField(part.metadata, 'voice_call_digest_status');
+    if (status === 'generating' && part.metadata['voice_call_digest_session'] !== minutesSession) {
+      status = overview || points.length ? 'ready' : 'failed';
+    }
     return {
+      digestStatus: status === 'generating' || status === 'failed' || status === 'idle' || status === 'ready'
+        ? status : (points.length ? 'ready' : 'idle'),
+      title: readStringField(part.metadata, 'voice_call_title'),
+      overview: overview,
+      actionItems: readStringArrayField(part.metadata, 'voice_call_action_items'),
+      keyPoints: points,
       callId: callId,
       kind: rawKind,
       durationSeconds: readNumberField(part.metadata, VOICE_CALL_DURATION_SEC_METADATA_KEY),
       engineMode: readEngineModeField(part.metadata),
       startedAt: readStringField(part.metadata, VOICE_CALL_STARTED_AT_METADATA_KEY),
       endedAt: readStringField(part.metadata, VOICE_CALL_ENDED_AT_METADATA_KEY),
-      recapBullets: readStringArrayField(part.metadata, VOICE_CALL_RECAP_BULLETS_METADATA_KEY),
+      recapBullets: points,
       savedTodosCount: readNumberField(part.metadata, VOICE_CALL_SAVED_TODOS_COUNT_METADATA_KEY),
       savedMemoriesCount: readNumberField(part.metadata, VOICE_CALL_SAVED_MEMORIES_COUNT_METADATA_KEY),
     };
@@ -416,11 +441,20 @@ export const projectVoiceCallTimeline = (
     const savedMemoriesCount: number = summary !== null ? summary.savedMemoriesCount : 0;
     const lastEntry: VoiceCallTranscriptEntry | null = bucket.entries.length > 0
       ? bucket.entries[bucket.entries.length - 1] : null;
-    const signature: string = `${callId}|${durationSeconds}|${engineMode}|${turnCount}|${bucket.entries.length}|` +
+    const digestStatus = summary?.digestStatus ?? 'idle';
+    const title = digestStatus === 'ready' ? (summary?.title || '通话纪要') : '语音通话';
+    const overview = summary?.overview ?? '';
+    const actions = summary?.actionItems ?? [];
+    const signature: string = digestStatus + '|' + title + '|' + overview + '|' + actions.join('\n') + '|' + `${callId}|${durationSeconds}|${engineMode}|${turnCount}|${bucket.entries.length}|` +
       `${lastEntry !== null ? `${lastEntry.messageId}:${lastEntry.text.length}` : ''}|${previewLines.join('\n')}|` +
       `${recapBullets.join('\n')}|${savedTodosCount}|${savedMemoriesCount}`;
 
     cardsByIndex.set(anchorIndex, {
+      digestStatus: digestStatus,
+      title: title,
+      overview: overview,
+      keyPoints: recapBullets,
+      actionItems: actions,
       callId: callId,
       durationSeconds: durationSeconds,
       engineMode: engineMode,

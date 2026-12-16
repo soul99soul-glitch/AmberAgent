@@ -82,6 +82,7 @@ export struct ChatTimelineMessageItem {
   onLocateReplyTarget: (reply: MessageReplyTo) => boolean = (_r: MessageReplyTo): boolean => false;
   onToggleUserReaction: (row: MsgRow, emoji: string | null) => void = (_row: MsgRow, _e: string | null): void => {};
   onReactionAnimationConsumed: (messageId: string) => void = (_id: string): void => {};
+  onRetryMinutes: (card: VoiceCallCardModel) => void = (_card: VoiceCallCardModel): void => {};
   onOpenVoiceCall: (card: VoiceCallCardModel) => void = (_card: VoiceCallCardModel): void => {};
   @Prop busyCrossDeviceCardId: string = '';
   onCrossDeviceCardAction: (action: CrossDeviceCardAction) => void = (_action: CrossDeviceCardAction): void => {};
@@ -113,6 +114,7 @@ export struct ChatTimelineMessageItem {
     } else if (this.item.kind === 'voice_call' && this.item.voiceCallCard !== null) {
       VoiceCallSummaryCard({
         card: this.item.voiceCallCard,
+        onRetry: this.onRetryMinutes,
         onOpen: (): void => {
           if (this.item.voiceCallCard !== null) {
             this.onOpenVoiceCall(this.item.voiceCallCard);

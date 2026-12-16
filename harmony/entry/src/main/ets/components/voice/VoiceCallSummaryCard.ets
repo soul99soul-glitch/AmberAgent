@@ -1,10 +1,10 @@
 // VoiceCallSummaryCard.ets — 时间线通话纪要与总结卡片
-// 通话结束后展示时长、轮数、可折叠全量通话纪要（短通话 2–4 条 / 长通话 4–8 条）与顺口沉淀标记；点击卡片打开 bindSheet 查看全部原文。
+// 通话结束后展示时长、轮数、通话概览与顺口沉淀标记；点击卡片打开 bindSheet 查看全部原文。
 
 import type { VoiceCallCardModel } from '@amber/chat-domain';
 import { formatCallDuration, voiceCallEngineModeShortBadge } from '@amber/chat-domain';
 import {
-  ACCENT, INK, INK2, INK3, LINE, SURFACE, SURFACE2, accentEdge, accentSoftBg,
+  ACCENT, INK, INK2, INK3, LINE, SURFACE, accentEdge, accentSoftBg,
 } from '../../design/tokens.ets';
 import { FONT_MONO, FONT_SANS, FONT_SANS_SEMIBOLD } from '../../design/fonts.ets';
 import { Icon } from '../ui/Icon.ets';
@@ -14,7 +14,7 @@ export struct VoiceCallSummaryCard {
   @Prop card: VoiceCallCardModel;
   @StorageProp('themeEpoch') themeEpoch: number = 0;
   @StorageProp('accentColor') accentColorStore: string = ACCENT;
-  @State private recapExpanded: boolean = true;
+  onRetry: (card: VoiceCallCardModel) => void = (_card: VoiceCallCardModel): void => {};
   onOpen: () => void = (): void => {};
 
   private metaLine(): string {
@@ -25,13 +25,12 @@ export struct VoiceCallSummaryCard {
     return `${duration} · 无语音转写`;
   }
 
-  private hasRecapBullets(): boolean {
-    return this.card.recapBullets.length > 0;
-  }
-
   private savedHighlightsText(): string {
     const parts: string[] = [];
-    if (this.card.savedTodosCount > 0) {
+    const actions = this.card.actionItems?.length ?? 0;
+    if (actions > 0) {
+      parts.push('待办与后续 · ' + actions);
+    } else if (this.card.savedTodosCount > 0) {
       parts.push(`已记 ${this.card.savedTodosCount} 条待办`);
     }
     if (this.card.savedMemoriesCount > 0) {
@@ -56,12 +55,12 @@ export struct VoiceCallSummaryCard {
 
         Column({ space: 2 }) {
           Row({ space: 6 }) {
-            Text('语音通话')
+            Text(this.card.title || '语音通话')
               .fontSize(14.5)
               .fontWeight(FontWeight.Medium)
               .fontFamily(FONT_SANS_SEMIBOLD)
               .fontColor(INK)
-              .maxLines(1)
+              .layoutWeight(1)
             Text(voiceCallEngineModeShortBadge(this.card.engineMode))
               .fontSize(10.5)
               .fontFamily(FONT_MONO)
@@ -76,7 +75,6 @@ export struct VoiceCallSummaryCard {
             .fontSize(12)
             .fontFamily(FONT_MONO)
             .fontColor(INK3)
-            .maxLines(1)
         }
         .alignItems(HorizontalAlign.Start)
         .layoutWeight(1)
@@ -93,95 +91,35 @@ export struct VoiceCallSummaryCard {
       .width('100%')
       .alignItems(VerticalAlign.Center)
 
-      if (this.hasRecapBullets()) {
-        Column({ space: 6 }) {
-          Row({ space: 6 }) {
-            Text(`通话纪要（${this.card.recapBullets.length} 条）`)
-              .fontSize(12)
-              .fontWeight(FontWeight.Medium)
-              .fontFamily(FONT_SANS_SEMIBOLD)
-              .fontColor(INK2)
-            if (this.savedHighlightsText().length > 0) {
-              Text(this.savedHighlightsText())
-                .fontSize(10.5)
-                .fontFamily(FONT_SANS)
-                .fontColor(this.accentColorStore)
-                .padding({ left: 6, right: 6, top: 1, bottom: 1 })
-                .borderRadius(999)
-                .backgroundColor(accentSoftBg(this.accentColorStore))
-                .maxLines(1)
-            }
-            Blank()
-            Row({ space: 2 }) {
-              Text(this.recapExpanded ? '收起' : '展开')
-                .fontSize(11.5)
-                .fontFamily(FONT_SANS)
-                .fontColor(INK3)
-              Icon({ name: this.recapExpanded ? 'chevron_down' : 'chevron_right', iconSize: 12, color: INK3 })
-            }
-            .padding({ left: 6, right: 2, top: 2, bottom: 2 })
-            .alignItems(VerticalAlign.Center)
-            .onClick((): void => {
-              this.recapExpanded = !this.recapExpanded;
-            })
-            .accessibilityText(this.recapExpanded ? '收起通话纪要' : '展开通话纪要')
-          }
-          .width('100%')
-          .alignItems(VerticalAlign.Center)
-
-          if (this.recapExpanded) {
-            Column({ space: 5 }) {
-              ForEach(this.card.recapBullets, (bullet: string): void => {
-                Row({ space: 6 }) {
-                  Column()
-                    .width(4.5)
-                    .height(4.5)
-                    .borderRadius(999)
-                    .backgroundColor(this.accentColorStore)
-                    .margin({ top: 7 })
-                  Text(bullet)
-                    .fontSize(12.5)
-                    .fontFamily(FONT_SANS)
-                    .fontColor(INK2)
-                    .lineHeight(18)
-                    .maxLines(3)
-                    .textOverflow({ overflow: TextOverflow.Ellipsis })
-                    .layoutWeight(1)
-                }
-                .width('100%')
-                .alignItems(VerticalAlign.Top)
-              }, (bullet: string, index: number): string => `recap-${index}-${bullet}`)
-            }
-            .width('100%')
-            .alignItems(HorizontalAlign.Start)
-          }
+      if (this.card.digestStatus === 'generating') {
+        Row({ space: 7 }) {
+          LoadingProgress().width(15).height(15).color(this.accentColorStore)
+          Text('正在整理纪要…').fontSize(13).fontColor(INK2)
         }
-        .width('100%')
-        .padding({ left: 11, right: 11, top: 8, bottom: 9 })
-        .borderRadius(12)
-        .backgroundColor(SURFACE2)
-        .alignItems(HorizontalAlign.Start)
-      } else if (this.card.previewLines.length > 0) {
-        Column({ space: 4 }) {
-          ForEach(this.card.previewLines, (line: string): void => {
-            Text(line)
-              .fontSize(12.5)
-              .fontFamily(FONT_SANS)
-              .fontColor(INK2)
-              .lineHeight(18)
-              .maxLines(1)
-              .textOverflow({ overflow: TextOverflow.Ellipsis })
-              .width('100%')
-          }, (line: string, index: number): string => `${index}-${line}`)
+      } else if (this.card.digestStatus === 'ready') {
+        if (this.card.overview) {
+          Text(this.card.overview).width('100%').fontSize(14).fontColor(INK).lineHeight(21)
+        } else {
+          ForEach(this.card.recapBullets, (point: string): void => {
+            Text('• ' + point).width('100%').fontSize(13).fontColor(INK2).lineHeight(20)
+          }, (point: string, index: number): string => index + '-' + point)
         }
-        .width('100%')
-        .padding({ left: 11, right: 11, top: 8, bottom: 8 })
-        .borderRadius(12)
-        .backgroundColor(SURFACE2)
-        .alignItems(HorizontalAlign.Start)
+        if (this.savedHighlightsText().length > 0) {
+          Text(this.savedHighlightsText()).fontSize(12).fontColor(this.accentColorStore)
+        }
+      } else if (this.card.entries.length > 0) {
+        Row({ space: 10 }) {
+          if (this.card.digestStatus === 'failed') {
+            Text('纪要暂未生成').fontSize(12).fontColor(INK3)
+          }
+          Button('整理纪要').height(32).fontSize(13).fontColor(this.accentColorStore)
+            .backgroundColor(accentSoftBg(this.accentColorStore))
+            .onClick((): void => { this.onRetry(this.card); })
+        }
       }
     }
     .width('100%')
+    .alignItems(HorizontalAlign.Start)
     .padding({ left: 14, right: 14, top: 12, bottom: 12 })
     .margin({ top: 6, bottom: 6 })
     .borderRadius(18)

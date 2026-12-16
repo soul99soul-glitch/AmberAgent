@@ -282,3 +282,49 @@ it('publishes rich text on the final frame after a hidden cascaded transcript', 
   assert.equal(isVoiceCallTranscriptMessage(last), false);
   assert.match(toText(last), /example.org/);
 });
+
+it('round trips historical and structured call cards, including state-only refreshes', () => {
+  const base = { callId: 'history', durationSeconds: 91, startedAt: '', endedAt: '', engineMode: 'cascaded' as const };
+  const project = (metadata: ReturnType<typeof makeVoiceCallSummaryMetadata>) => {
+    const message = makeUIMessage('assistant', [{ type: 'text', text: '通话', metadata }]);
+    const saved = parseUIMessage(serializeUIMessage(message), () => '2026-12-16T09:00:00Z');
+    return projectVoiceCallTimeline([saved!]).cardsByIndex.get(0)!;
+  };
+  const idle = project(makeVoiceCallSummaryMetadata(base));
+  assert.equal(idle.digestStatus, 'idle');
+  assert.equal(idle.title, '语音通话');
+  const points = ['这是一条需要完整展示的旧版要点。'.repeat(10)];
+  for (const key of ['voice_call_recap_bullets', 'summaryPoints', 'bullets']) {
+    const legacy = project({ ...makeVoiceCallSummaryMetadata(base), [key]: points });
+    assert.equal(legacy.digestStatus, 'ready');
+    assert.equal(legacy.title, '通话纪要');
+    assert.deepEqual(legacy.keyPoints, points);
+    assert.equal(legacy.overview, '');
+  }
+  const ready = project(makeVoiceCallSummaryMetadata({ ...base, title: '确定下一版发布时间', overview: '周五发布。', keyPoints: points, actionItems: ['通知团队'], digestStatus: 'ready' }));
+  assert.equal(ready.title, '确定下一版发布时间');
+  assert.equal(ready.overview, '周五发布。');
+  assert.deepEqual(ready.actionItems, ['通知团队']);
+  assert.deepEqual(ready.recapBullets, points);
+  const pending = project(makeVoiceCallSummaryMetadata({ ...base, digestStatus: 'generating' }));
+  const interrupted = makeVoiceCallSummaryMetadata({ ...base, digestStatus: 'generating' });
+  interrupted['voice_call_digest_session'] = 0;
+  assert.equal(project(interrupted).digestStatus, 'failed');
+  assert.equal(pending.digestStatus, 'generating');
+  const failed = project(makeVoiceCallSummaryMetadata({ ...base, digestStatus: 'failed' }));
+  assert.equal(new Set([idle, pending, failed, ready].map(card => card.signature)).size, 4);
+});
+
+it('recovers the last usable minutes after a process restart during regeneration', () => {
+  const metadata = makeVoiceCallSummaryMetadata({
+    callId: 'restart', durationSeconds: 60, startedAt: '', endedAt: '', engineMode: 'cascaded',
+    digestStatus: 'generating', title: '确认合作方案与进度', overview: '按计划推进。', actionItems: ['周五回访'],
+  });
+  metadata['voice_call_digest_session'] = 0;
+  const message = makeUIMessage('assistant', [{ type: 'text', text: '通话', metadata }]);
+  const card = projectVoiceCallTimeline([message]).cardsByIndex.get(0)!;
+  assert.equal(card.digestStatus, 'ready');
+  assert.equal(card.title, '确认合作方案与进度');
+  assert.equal(card.overview, '按计划推进。');
+  assert.deepEqual(card.actionItems, ['周五回访']);
+});
