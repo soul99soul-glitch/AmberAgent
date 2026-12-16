@@ -533,7 +533,9 @@ test('delegate_to writes quick and recovered results once as attributed replies 
         registerPendingRoundtripRecoveryHandler() {},
       };
       if (name === './SpecialistBotRuntime.ets') return {};
-      if (name === './AtomicJsonFile.ets') return { KeyedAsyncMutex: class {} };
+      if (name === './AtomicJsonFile.ets') return { KeyedAsyncMutex: class { async withLock(_k, fn) { return await fn(); } } };
+      if (name === './voice/VoiceCallTools.ets') return { activeVoiceCallFor: () => null };
+      if (name === './ImageCompress.ets') return { compressRemoteScreenBase64IfLarge: async (base64, mimeType) => ({ base64, mimeType }) };
       throw new Error(`Unexpected runtime import: ${name}`);
     }, clock);
     return runtime;

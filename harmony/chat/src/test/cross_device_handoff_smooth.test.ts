@@ -432,6 +432,7 @@ test('2026-12-06 §2-§4: 工具收敛、send_to_device 设备解析、协议字
         ok: true,
         roundtripId: 'rt_abcdef0123456789abcdef0123456789',
         handoffId: 'hnd_99',
+        message: '对端正在处理，回执会自动推送到当前通话。',
         targetDeviceId: req.deviceId,
         targetDeviceName: req.deviceName,
         awaitingReply: true,
@@ -490,6 +491,7 @@ test('2026-12-06 §2-§4: 工具收敛、send_to_device 设备解析、协议字
   assert.equal(ok1Json.ok, true);
   assert.equal(ok1Json.roundtripId, 'rt_abcdef0123456789abcdef0123456789');
   assert.equal(ok1Json.awaitingReply, true);
+  assert.match(ok1Json.message, /自动推送到当前通话/);
   assert.equal(captured[0].includeContext, false);
   assert.deepEqual(captured[0].attachmentIds, []);
 

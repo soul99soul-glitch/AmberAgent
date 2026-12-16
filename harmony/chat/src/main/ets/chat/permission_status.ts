@@ -371,7 +371,7 @@ export const AGENT_PERMISSION_CAPABILITIES: AgentPermissionCapability[] = [
     ],
     runtimeGrantMode: 'Any',
     risk: 'Sensitive',
-    toolNames: ['location_current', 'weather_read'],
+    toolNames: ['get_current_location', 'location_current', 'weather_read'],
   }),
   makeAgentPermissionCapability({
     id: 'audio_record',

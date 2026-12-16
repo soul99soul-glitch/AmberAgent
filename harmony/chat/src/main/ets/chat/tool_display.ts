@@ -124,6 +124,7 @@ const TOOL_STATIC_LABELS: Record<string, string> = {
   'alarm_cancel': '取消系统闹钟',
   'contacts_pick': '选择联系人',
   'photos_pick': '选择照片',
+  'get_current_location': '获取当前位置',
   'weather_read': '读取天气',
   'mcp_describe_tool': '查看 MCP 工具说明',
   'wm_get': '读取网页节点',

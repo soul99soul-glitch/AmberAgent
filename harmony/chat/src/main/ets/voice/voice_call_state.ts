@@ -179,6 +179,9 @@ export const classifySpokenDirective = (text: string): SpokenDirectiveKind => {
 
 // ===== Dynamic Voice Call Spoken Prompt =====
 
+export const VOICE_DEVICE_DELEGATION = '向 iPhone、小米、OPPO、鸿蒙或 Mac 发指令、查询在线设备或查看最新跨端回执时，统一委派主脑 delegate_to_main_brain。对端执行中不代表已完成，异步回执会自动推送到当前通话，无需轮询。' +
+  '查询用户当前位置、附近地点、导航或打车时也调用 delegate_to_main_brain，先用 get_current_location 获取位置，再配合地图或出行工具。粗略位置不能当作精确上车点。';
+
 export const VOICE_CALL_SPOKEN_STYLE_PROMPT: string = [
   '【语音通话模式（仅本通电话生效）】',
   '你正在与用户进行实时语音通话。请遵守以下口语交流规则：',

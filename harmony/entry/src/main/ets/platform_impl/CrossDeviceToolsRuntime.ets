@@ -1,6 +1,9 @@
 // CrossDeviceToolsRuntime.ets — 跨设备统一 Agent 工具集（§3）的鸿蒙平台执行适配器
 // 严格遵循 ArkTS strict mode：无 any/unknown、无未声明类型对象字面量、无对象解构。
 
+import { activeVoiceCallFor } from './voice/VoiceCallTools.ets';
+import { AWAITING_RETURNS_KEY, RECEIPT_TTL_MS, receiptReport, updateAwaitingReturn } from '@amber/chat-domain';
+import type { DeviceReceipt } from '@amber/chat-domain';
 import { util } from '@kit.ArkTS';
 import { fileIo } from '@kit.CoreFileKit';
 import type { common } from '@kit.AbilityKit';
@@ -148,7 +151,18 @@ import {
 import { mimeByName, readUriBytes } from './chat/ChatAttachmentIO.ets';
 import { compressRemoteScreenBase64IfLarge, type CompressedScreenImageResult } from './ImageCompress.ets';
 
+const receiptMutex = new KeyedAsyncMutex();
+
+// Wakeup synthesis waits for idle and runs runAssistantReply without a tool loop.
+const deliverReceipt = (receipt: DeviceReceipt, awaitingReply: boolean): void => {
+  if (activeVoiceCallFor(receipt.conversationId)?.enqueueReceipt(receipt)) return;
+  if (awaitingReply) {
+    resolveConversationRunService().enqueueSubAgentWakeup(receipt.conversationId, receiptReport(receipt));
+  }
+};
+
 export interface DeviceCallOwner {
+  expiresAt?: number;
   conversationId: string;
   deviceId: string;
   deviceName: string;
@@ -245,10 +259,16 @@ const downloadCardAttachmentsBestEffort = async (
 };
 
 export const persistCloudDeviceCallReceipt = async (
-  response: CrossDeviceCallResponse, connection: MacGatewayConnection, kv: KeyValueStore,
+  response: CrossDeviceCallResponse, connection: MacGatewayConnection, kv: KeyValueStore, notify: boolean = true,
 ): Promise<void> => {
   if (response.status === 'pending') return;
   const key: string = deviceCallOwnerKey(connection, response.callId);
+  await receiptMutex.withLock(key, (): Promise<void> => persistOwnedCallReceipt(response, connection, kv, key, notify));
+};
+
+const persistOwnedCallReceipt = async (
+  response: CrossDeviceCallResponse, connection: MacGatewayConnection, kv: KeyValueStore, key: string, notify: boolean,
+): Promise<void> => {
   const raw: string | null = await kv.get(key);
   if (raw === null) return;
   const owner: DeviceCallOwner = JSON.parse(raw) as DeviceCallOwner;
@@ -274,7 +294,7 @@ export const persistCloudDeviceCallReceipt = async (
   const localAttachments: CrossDeviceCardAttachment[] = screenResult !== null
     ? []
     : await downloadCardAttachmentsBestEffort(result.attachments, connection, owner.conversationId);
-  await resolveConversationRunService().mutateStoredConversation(owner.conversationId,
+  const saved = await resolveConversationRunService().mutateStoredConversation(owner.conversationId,
     (latest: Conversation): Conversation | null => {
       const orchestration: UIMessagePartCrossDeviceCard | null = owner.orchestrationCardId
         ? findCrossDeviceCardInConversation(latest, owner.orchestrationCardId) : null;
@@ -324,6 +344,13 @@ export const persistCloudDeviceCallReceipt = async (
       });
     });
   await kv.delete(key);
+  if (saved !== null && notify) {
+    deliverReceipt({
+      conversationId: owner.conversationId, messageId: `xdev-call-${response.callId}`,
+      source: owner.deviceName, status: response.status === 'failed' ? 'failed' : 'completed',
+      summary: result.summary,
+    }, (owner.expiresAt ?? 0) > Date.now());
+  }
 };
 
 const submitCloudMacTask = async (
@@ -350,7 +377,8 @@ const submitCloudMacTask = async (
     waitSeconds: 0,
     conversationId,
   });
-  const owner: DeviceCallOwner = { conversationId, deviceId: device.deviceId, deviceName: device.deviceName,
+  const owner: DeviceCallOwner = {
+    expiresAt: Date.now() + RECEIPT_TTL_MS, conversationId, deviceId: device.deviceId, deviceName: device.deviceName,
     tool: 'mac_run_task' };
   if (recordInput !== undefined) await recordInput(response.callId);
   const result: OrchestrationFinalResult = describeDeviceCallResult(response, owner);
@@ -1468,6 +1496,13 @@ export const applyIncomingReturnResultHandoff = async (
     },
   );
   if (saved === null && !alreadyExists && !conversationHasMessageId(destination, replyId)) return false;
+  if (saved !== null && !alreadyExists) {
+    const awaiting = await receiptMutex.withLock(AWAITING_RETURNS_KEY, (): Promise<boolean> =>
+      updateAwaitingReturn(kv, 'consume', dedupKey, destId, item.sourceDeviceId));
+    deliverReceipt({
+      conversationId: destId, messageId: replyId, source: sourceName, status: 'completed', summary: detailText,
+    }, awaiting);
+  }
   await dismissIncomingHandoff(item, kv);
   return true;
 };
@@ -1593,7 +1628,7 @@ export const createEntryCrossDeviceTools = (ctx: CrossDeviceToolsContext): Agent
         if (resp.callId.length > 0 && resp.status === 'pending') {
           const device: DeviceCapabilitiesSnapshot | undefined = knownDevices.find(
             (item: DeviceCapabilitiesSnapshot): boolean => item.deviceId === deviceId);
-          const owner: DeviceCallOwner = {
+          const owner: DeviceCallOwner = { expiresAt: Date.now() + RECEIPT_TTL_MS,
             conversationId: ctx.conversationId,
             deviceId,
             deviceName: device?.deviceName ?? getCachedOnlineDevices().find(
@@ -1607,7 +1642,8 @@ export const createEntryCrossDeviceTools = (ctx: CrossDeviceToolsContext): Agent
         if (resp.status === 'pending' && resp.callId.length > 0) {
           const checked: CrossDeviceCallResponse = await client.getDeviceCall(resp.callId).catch(
             (): CrossDeviceCallResponse => resp);
-          await persistCloudDeviceCallReceipt(checked, conn, kvStore());
+          // Caller returns `checked` directly to the active tool loop; do not fire a duplicate async receipt wakeup.
+          await persistCloudDeviceCallReceipt(checked, conn, kvStore(), false);
           resp = checked;
         }
         return resp;
@@ -1685,7 +1721,7 @@ export const createEntryCrossDeviceTools = (ctx: CrossDeviceToolsContext): Agent
       if (res.status === 'pending' && res.callId !== undefined) {
         const conn: MacGatewayConnection | null = await resolveCloudConn();
         if (conn === null) throw new Error('云端连接已切换');
-        const owner: DeviceCallOwner = {
+        const owner: DeviceCallOwner = { expiresAt: Date.now() + RECEIPT_TTL_MS,
           conversationId: ctx.conversationId, deviceId: res.deviceId, deviceName: res.deviceName, tool: 'screen.record',
         };
         const pending: CrossDeviceCallResponse = { callId: res.callId, status: 'pending', result: null, error: null };
@@ -1940,13 +1976,18 @@ export const createEntryCrossDeviceTools = (ctx: CrossDeviceToolsContext): Agent
         handoffReq.continuity = continuity;
       }
       const sent: ConversationHandoffItem = await sendConversationHandoff(handoffReq, kvStore(), conn);
+      const trackedRoundtripId: string = normalizeRoundtripId(sent.roundtripId) ?? roundtripId;
+      await receiptMutex.withLock(AWAITING_RETURNS_KEY, (): Promise<boolean> =>
+        updateAwaitingReturn(kvStore(), 'track', trackedRoundtripId, conv.id, req.deviceId));
       return {
         ok: true,
-        roundtripId: sent.roundtripId ?? roundtripId,
+        roundtripId: trackedRoundtripId,
         handoffId: sent.id,
         targetDeviceId: req.deviceId,
         targetDeviceName: req.deviceName,
         awaitingReply: true,
+        message: activeVoiceCallFor(conv.id) !== null
+          ? '对端正在处理，回执会自动推送到当前通话。' : '对端正在处理，回执会自动返回当前对话。',
       };
     },
 

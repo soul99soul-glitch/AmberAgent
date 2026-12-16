@@ -51,7 +51,7 @@ const partSignature = (part: UIMessagePart): string => {
 };
 
 export const messageSignature = (message: UIMessage): string =>
-  `${message.role}|${message.finishedAt ?? ''}|${bounded(message.translation ?? '')}|` +
+  `${message.role}|${message.modelId ?? ''}|${message.finishedAt ?? ''}|${bounded(message.translation ?? '')}|` +
   `${jsonSignature(message.annotations)}|${jsonSignature(message.usage)}|` +
   `${jsonSignature(message.originRef)}|${jsonSignature(message.replyTo)}|${jsonSignature(message.reactions)}|` +
   message.parts.map((part: UIMessagePart): string => partSignature(part)).join('|');

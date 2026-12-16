@@ -11,7 +11,7 @@ import { DEFAULT_GEMINI_LIVE_MODEL, DEFAULT_GEMINI_LIVE_VOICE } from './voice_se
 import { DEFAULT_PROMPT_RENDERER_VERSION } from '../chat/soul_prompt_v2.ts';
 import { resolveVoiceSoulMarkdownReadOnly } from '../chat/agent_soul_defaults.ts';
 import { SEND_TO_CHAT_DESCRIPTION } from './voice_chat_delivery.ts';
-import { VOICE_CALL_SPOKEN_STYLE_PROMPT } from './voice_call_state.ts';
+import { VOICE_CALL_SPOKEN_STYLE_PROMPT, VOICE_DEVICE_DELEGATION } from './voice_call_state.ts';
 import type {
   BuildCodexRealtimeInstructionsOptions,
   CodexRealtimeInitialItem,
@@ -410,7 +410,7 @@ export const buildGeminiLiveInstructions = (
   if (nickname.length > 0) {
     blocks.push(`用户平时希望你称呼他/她为「${nickname}」，在自然开场或回应时可以顺口使用。`);
   }
-  blocks.push(VOICE_CALL_SPOKEN_STYLE_PROMPT);
+  blocks.push(VOICE_CALL_SPOKEN_STYLE_PROMPT, VOICE_DEVICE_DELEGATION);
   blocks.push(allowSendToChat ? '已有完整资料时直接调用 send_to_chat，等回执后再口播。'
     : '当前通道无法本地直发，必须通过 delegate_to_main_brain 委派主脑发送资料。');
   blocks.push([

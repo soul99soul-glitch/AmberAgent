@@ -307,6 +307,8 @@ function buildTimingGateEntryHarness({ runChatTurnImpl }) {
         KeyedAsyncMutex: class { async withLock(_k, fn) { return await fn(); } },
       };
       if (id === './chat/ChatAttachmentIO.ets') return { mimeByName: () => 'text/plain', readUriBytes: () => new Uint8Array() };
+      if (id === './voice/VoiceCallTools.ets') return { activeVoiceCallFor: () => null };
+      if (id === './ImageCompress.ets') return { compressRemoteScreenBase64IfLarge: async (base64, mimeType) => ({ base64, mimeType }) };
       throw new Error(`Unexpected require in CrossDeviceToolsRuntime: ${id}`);
     },
     toolsMod,

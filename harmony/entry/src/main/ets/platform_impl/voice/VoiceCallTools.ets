@@ -39,6 +39,10 @@ export const releaseVoiceCall = (controller: VoiceCallController): void => {
 export const voiceCallOwnedByAnotherPage = (controller: VoiceCallController): boolean =>
   activeCall !== null && activeCall !== controller;
 
+export const activeVoiceCallFor = (conversationId: string): VoiceCallController | null =>
+  activeCall !== null && activeCall.isCallActive() && activeCall.callConversationId() === conversationId
+    ? activeCall : null;
+
 const appIsForeground = (): boolean => AppStorage.get<boolean>('appBackgrounded') === false;
 
 const existingCallStatus = (conversationId: string): string | null => {

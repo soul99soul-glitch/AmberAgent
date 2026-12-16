@@ -1,7 +1,7 @@
 // Builds platform capabilities for a captured run; live catalog refresh remains in ConversationRunTools.
 import type { ChatRuntime } from './ChatRuntimeContracts.ets';
-import type { McpSettingsPort, AgentTool, AgentToolActivityStore, Assistant, ChatStreamProvider, Conversation, LocalToolOption, McpToolActivityPort, PendingUserMessage, TerminalApprovalGuard, TextGenerationParams, UIMessage, UIMessagePart, UIMessagePartImage, JsonObject, JevWebCandidate, MessageChunk, WebMountGoalCandidate, WebMountGoalDecision, WebMountGoalHostPorts, WebMountGoalRequest, WebMountObservation, AutoApprovalReview, ConversationRepository, KeyValueStore, CompactStore, SkillWorkspacePort, SessionAccessGrantStore, McpManager, SkillManager, PosixWorkspaceManager, RecipeStore, PluginStore, ModelSlotPort, WeatherPort, ToolSearchReranker, ChatEpisodeLedger, LocalMessageReactionResult } from '@amber/chat-domain';
-import { asChatStreamProvider, createClipboardTool, createConversationContextTools, createConversationHistoryTools, createConversationQueueTools, createEpisodeRecallTool, createHealthSummaryTool, createPersonalContextTools, createWeatherReadTool, createDeviceScheduleTools, createMcpManagementTools, createMcpServerTools, createMemoryTools, createRunPlanUpdateTool, createSearchTools, createSkillTools, createTerminalApprovalGuard, createProviderManagementTools, PROVIDERS_KEY, createModelSlotTool, createMcpDescribeTool, currentMessages, filterToolProfile, makeCompactPolicy, makeTextGenerationParams, patchAssistant, createWebMountGoalAdapter, createWebMountGoalTool, makeSystemMessage, makeUserMessage, toText, createMessageReactionTool, applyLocalAgentReactionToConversation, extractRelayHopFromMessages } from '@amber/chat-domain';
+import type { McpSettingsPort, AgentTool, AgentToolActivityStore, Assistant, ChatStreamProvider, Conversation, LocalToolOption, McpToolActivityPort, PendingUserMessage, TerminalApprovalGuard, TextGenerationParams, UIMessage, UIMessagePart, UIMessagePartImage, JsonObject, JevWebCandidate, MessageChunk, WebMountGoalCandidate, WebMountGoalDecision, WebMountGoalHostPorts, WebMountGoalRequest, WebMountObservation, AutoApprovalReview, ConversationRepository, KeyValueStore, CompactStore, SkillWorkspacePort, SessionAccessGrantStore, McpManager, SkillManager, PosixWorkspaceManager, RecipeStore, PluginStore, ModelSlotPort, LocationWeatherPort, ToolSearchReranker, ChatEpisodeLedger, LocalMessageReactionResult } from '@amber/chat-domain';
+import { asChatStreamProvider, createClipboardTool, createConversationContextTools, createConversationHistoryTools, createConversationQueueTools, createEpisodeRecallTool, createHealthSummaryTool, createPersonalContextTools, createCurrentLocationTool, createWeatherReadTool, createDeviceScheduleTools, createMcpManagementTools, createMcpServerTools, createMemoryTools, createRunPlanUpdateTool, createSearchTools, createSkillTools, createTerminalApprovalGuard, createProviderManagementTools, PROVIDERS_KEY, createModelSlotTool, createMcpDescribeTool, currentMessages, filterToolProfile, makeCompactPolicy, makeTextGenerationParams, patchAssistant, createWebMountGoalAdapter, createWebMountGoalTool, makeSystemMessage, makeUserMessage, toText, createMessageReactionTool, applyLocalAgentReactionToConversation, extractRelayHopFromMessages } from '@amber/chat-domain';
 import { loadEpisodeLedger } from '../platform_impl/chat/ChatEpisodeStore.ets';
 import { projectEpisodeLedger, DEFAULT_AGENT_SOUL_NAME } from '@amber/chat-domain';
 import type { NoteAuthorDescriptor } from '@amber/chat-domain';
@@ -53,7 +53,7 @@ export interface ConversationToolCompositionPorts {
     mutateAssistant: (assistantId: string, mutator: (current: Assistant) => Assistant) => Promise<Assistant | null>;
     getChatCouncilTools: () => Promise<AgentTool[]>;
     createEntryModelSlotPort: (assistantId: string) => ModelSlotPort;
-    createEntryWeatherPort: (geocoderLocale: string) => WeatherPort;
+    createEntryWeatherPort: (geocoderLocale: string) => LocationWeatherPort;
     createWebMountParityTools: (deps: WebMountParityToolsDeps) => AgentTool[];
     createFeishuDocsTools: (assistantEnabled?: boolean) => AgentTool[];
     createImageGenTool: (deps: ImageGenToolDeps) => AgentTool;
@@ -280,6 +280,7 @@ export const createConversationToolComposition = (ports: ConversationToolComposi
             return siteAllowsUrl(sites, url) ? null
                 : 'This search site is not registered in WebMount settings. The link can be opened manually.';
         };
+        const weatherPort = ports.createEntryWeatherPort(systemLanguage());
         const profiledTools: AgentTool[] = guardConversationBrowserTools(filterToolProfile([
             ...councilTools,
             ...createAssistantLocalPrimitives({ assistant: rt.assistant, conversationId: ctx.conversationId,
@@ -419,7 +420,8 @@ export const createConversationToolComposition = (ports: ConversationToolComposi
                 includeImages: rt.modelSupportsImageInput && rt.resolvedChoice.provider.type === 'claude',
                 writeWorkspaceBytes: async (path: string, bytes: Uint8Array, mime: string): Promise<string> => (await ports.getWorkspaceManager().writeBytes(path, bytes, mime)).path,
             }),
-            createWeatherReadTool(ports.createEntryWeatherPort(systemLanguage()), { language: systemLanguage().startsWith('zh') ? 'zh' : 'en' }),
+            createCurrentLocationTool(weatherPort),
+            createWeatherReadTool(weatherPort, { language: systemLanguage().startsWith('zh') ? 'zh' : 'en' }),
             ...createDeviceScheduleTools(createEntryDeviceSchedulePort()),
             ports.getAgentPromptConfigTool(),
             ...(seed.searchSettings.enableWebSearch ? createSearchTools(seed.searchSettings, { browserFallback }) : []),

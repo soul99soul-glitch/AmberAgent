@@ -536,3 +536,25 @@ export const createWeatherReadTool = (port: WeatherPort, options?: WeatherToolOp
     },
   });
 };
+
+export interface LocationWeatherPort extends WeatherPort {
+  currentLocation(refresh: boolean, includeAddress: boolean, signal?: AbortSignalLike): Promise<JsonObject>;
+}
+
+export const createCurrentLocationTool = (port: LocationWeatherPort): AgentTool => makeAgentTool({
+  name: 'get_current_location',
+  description: '读取本机前台当前位置，供附近地点、导航或出行查询使用。鸿蒙仅提供粗略位置，不能作为精确上车点。',
+  needsApproval: false,
+  parameters: () => makeInputSchemaObj({
+    precision: { type: 'string', enum: ['approximate', 'precise'], default: 'approximate' },
+    include_address: { type: 'boolean', default: true },
+    refresh: { type: 'boolean', default: false },
+  }),
+  execute: async (input: JsonValue, signal?: AbortSignalLike): Promise<UIMessagePart[]> => {
+    const args: JsonObject = asObject(input) ?? {};
+    // A precise request bypasses coarse cache but cannot elevate the app's system grant.
+    const refresh = args['refresh'] === true || args['precision'] === 'precise';
+    const result = await port.currentLocation(refresh, args['include_address'] !== false, signal);
+    return [textPart(JSON.stringify(result))];
+  },
+});

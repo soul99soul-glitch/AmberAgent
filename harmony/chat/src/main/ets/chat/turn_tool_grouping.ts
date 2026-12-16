@@ -3,6 +3,7 @@
 // - 聚合常规只读工具与思考状态为头部唯一单行 TurnProgressSummary
 // - 严格豁免：待审批（pending）、ask_user、媒体/MiniApp/文档产物、未恢复失败工具
 
+import { assistantSourceLabel } from './cloud_dialogue_contract.ts';
 import type { JsonObject, JsonValue } from './json.ts';
 import type { UIMessage, UIMessagePart, UIMessagePartTool, UIMessagePartReasoning } from './message.ts';
 import { toolInputAsJson } from './message.ts';
@@ -400,11 +401,13 @@ export const projectAssistantTurns = (
     }
 
     // 收集同一连续助手回合（遇到 user/system 或跨过 episode 分割边界即切段）
+    const source = assistantSourceLabel(msg);
     const turnMsgs: UIMessage[] = [];
     let isStreamingTurn: boolean = false;
     let personaHeadline: string = '';
     while (i < messages.length && messages[i].role === 'assistant' && readInterjectionKind(messages[i]) !== 'ack') {
       const cur: UIMessage = messages[i];
+      if (assistantSourceLabel(cur) !== source) break;
       turnMsgs.push(cur);
       if (streamingTailIds.has(cur.id)) {
         isStreamingTurn = true;

@@ -341,7 +341,10 @@ async function serviceFixture(initialIds = ['A', 'B'], options = {}) {
       dispatcher: options.autoReviewFactory ? new domain.AgentToolDispatcher({ autoApprovalReview: options.autoReviewFactory(context, domain, kv) }) : undefined,
       autoApproveTools: options.autoReviewFactory !== undefined, autoApproveHighRiskTools: options.autoReviewFactory !== undefined,
       consumeSteerMessages: () => context.consumeSteer(),
-      makeProviderForStep: () => providerFor(context.conversationId) }) },
+      makeProviderForStep: tools => {
+        options.stepTools?.push(tools.map(tool => tool.name));
+        return providerFor(context.conversationId);
+      } }) },
     '@kit.PerformanceAnalysisKit': { hilog: {} },
     './AgentRuntimePrefs.ets': {},
     './SpecialistBotRuntime.ets': { recordSpecialistBotReply() {} },
@@ -1093,4 +1096,46 @@ test('Gemini direct delivery during run preparation never replaces history or ap
   const final = await f.memory.getById('A');
   assert.equal(f.textOf(final), '资料|资料|新问题|新回复');
   assert.equal(d.currentMessages(final).filter(d.isVoiceChatDelivery).length, 1);
+});
+
+test('device receipt waits behind active generation and continues without outbound tools', { timeout: 5000 }, async () => {
+  const stepTools = [];
+  const f = await serviceFixture(['A'], { stepTools });
+  const provider = f.providerFor('A');
+  f.toolsByConversation.set('A', [f.domain.makeAgentTool({ name: 'send_to_device', description: '发送',
+    execute: async () => { throw new Error('unexpected dispatch'); } })]);
+  const turnHandle = f.service.send('A', f.domain.makeUserMessage('交给小米').parts);
+  const first = await provider.next(0);
+  f.service.enqueueSubAgentWakeup('A', '小米已回传结果。同步完成');
+  await turn();
+  assert.equal(provider.requests.length, 1);
+  first.emit('正在处理');
+  first.finish();
+  await turnHandle.done;
+  const followup = await provider.next(1);
+  assert.deepEqual(stepTools, [['send_to_device']]);
+  assert.match(f.domain.toText(followup.messages.at(-1)), /小米已回传结果。同步完成/);
+  followup.emit('已同步');
+  followup.finish();
+  await f.service.waitForSubAgentWakeup('A');
+  assert.equal(provider.requests.length, 2);
+});
+
+test('text, cascaded voice and realtime delegation pass the same peer tools to the provider', { timeout: 5000 }, async () => {
+  const names = ['device_list', 'send_to_device', 'device_call', 'get_current_location'];
+  const stepTools = [];
+  const f = await serviceFixture(['A'], { stepTools });
+  f.toolsByConversation.set('A', names.map(name => f.domain.makeAgentTool({ name, description: name,
+    execute: async () => [] })));
+  const send = { kind: 'send', parts: f.domain.makeUserMessage('查看设备').parts, dispatchMessageId: '' };
+  const commands = [send, { ...send, cascadedVoiceCallId: 'voice' },
+    { kind: 'voice_delegation', prompt: '查看设备', delegationItemId: 'delegation' }];
+  for (const [index, command] of commands.entries()) {
+    const run = f.service.start('A', command);
+    const request = await f.providerFor('A').next(index);
+    assert.deepEqual(stepTools[index], names);
+    request.emit('收到');
+    request.finish();
+    await run.done;
+  }
 });

@@ -1190,18 +1190,20 @@ export const resolveAssistantMessageSource = (message: UIMessage): CloudExecutio
   return 'local';
 };
 
-export const formatAssistantSenderLabel = (displayName: string, message: UIMessage): string => {
-  const trimmed: string = displayName.trim();
-  const base: string = trimmed.length > 0 ? trimmed : 'Amber';
+export const assistantSourceLabel = (message: UIMessage): string => {
   const rawModelId: string = (message.modelId ?? '').trim();
   if (rawModelId.startsWith('device:')) {
     const devLabel: string = rawModelId.substring('device:'.length).trim();
-    if (devLabel.length > 0) return `${base}·${devLabel}`;
+    if (devLabel.length > 0) return devLabel;
   }
   const source: CloudExecutionTarget = resolveAssistantMessageSource(message);
-  if (source === 'cloud') return `${base}·云端`;
-  if (source === 'mac') return `${base}·Mac`;
-  return base;
+  return source === 'cloud' ? '云端' : source === 'mac' ? 'Mac' : '';
+};
+
+export const formatAssistantSenderLabel = (displayName: string, message: UIMessage): string => {
+  const base = displayName.trim() || 'Amber';
+  const source = assistantSourceLabel(message);
+  return source ? `${base}·${source}` : base;
 };
 
 export const resolveCloudComposerPlaceholder = (

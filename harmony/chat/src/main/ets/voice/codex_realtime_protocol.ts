@@ -9,7 +9,7 @@ import type { PromptRendererVersion } from '../chat/soul_prompt_v2.ts';
 import { DEFAULT_PROMPT_RENDERER_VERSION } from '../chat/soul_prompt_v2.ts';
 import { resolveVoiceSoulMarkdownReadOnly } from '../chat/agent_soul_defaults.ts';
 import { stripAssistantBubbleSplitMarkers } from '../chat/assistant_bubble_split.ts';
-import { VOICE_CALL_SPOKEN_STYLE_PROMPT } from './voice_call_state.ts';
+import { VOICE_CALL_SPOKEN_STYLE_PROMPT, VOICE_DEVICE_DELEGATION } from './voice_call_state.ts';
 import { isVoiceCallSummaryMessage } from './voice_call_record.ts';
 import { formatVoiceMemoriesForPrompt, VOICE_DEFAULT_MEMORY_BUDGET_CHARS } from './voice_reconnect.ts';
 
@@ -748,6 +748,7 @@ export const buildCodexRealtimeInstructions = (
   const sections: string[] = [
     intro,
     VOICE_CALL_SPOKEN_STYLE_PROMPT,
+    VOICE_DEVICE_DELEGATION + '本通道用 client 委派实现该操作。',
     [
       '【双轨交付与主脑委派规则】',
       '- 日常闲聊、快速问答、追问澄清请直接自然口语回答。',

@@ -194,6 +194,7 @@ function loadPhase2EntryHarness(rcpFetchImpl, pushGetTokenImpl, ports = {}) {
       compressRemoteScreenBase64IfLarge: async (base64, mimeType) => ({ base64, mimeType }),
     };
     if (id === './AtomicJsonFile.ets') return atomicModule.exports;
+    if (id === './voice/VoiceCallTools.ets') return { activeVoiceCallFor: () => null };
     if (id === './ChatKvStoreProvider.ets') return {
       resolveChatKvStore: ports.getChatKvStore, resolveChatRepository: ports.getChatRepository,
       resolveConversationRunService: ports.getConversationRunService,
@@ -517,7 +518,7 @@ test('dual pairing composer writes Mac terminal receipt as plain attributed assi
       });
     }
     throw new Error(`Unexpected endpoint ${path}`);
-  }, undefined, { getConversationRunService: () => ({ mutateStoredConversation: mutateConversation }) });
+  }, undefined, { getConversationRunService: () => ({ mutateStoredConversation: mutateConversation, enqueueSubAgentWakeup() {} }) });
   appStorageMap.set('abilityContext', { filesDir: '/tmp/test-files' });
   const session = new sessionExports.ChatCloudDialogueSession();
   session.enabled = true;
@@ -935,6 +936,7 @@ test('2026-12-06 unified roundtrip entry: send_to_device default vs includeConte
       enqueueCrossDeviceRoundtripReply: async (conversationId, roundtripId, sourceDeviceName, anchorMessageId) => {
         enqueuedRoundtrips.push({ conversationId, roundtripId, sourceDeviceName, anchorMessageId });
       },
+      enqueueSubAgentWakeup() {},
     }),
   });
 

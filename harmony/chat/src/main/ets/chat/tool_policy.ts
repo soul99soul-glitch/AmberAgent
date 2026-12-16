@@ -223,7 +223,7 @@ export const toolCategory = (name: string): string => {
     'device_media_search', 'device_media_latest', 'device_media_read'].includes(name)) return 'cross_device';
   if (name.startsWith('sms_') || name.startsWith('contacts_') || name.startsWith('calendar_')
     || name.startsWith('reminder_') || name.startsWith('alarm_') || name.startsWith('photos_')
-    || name === 'weather_read' || name === 'health_summary' || name === 'health_summary_read'
+    || name === 'get_current_location' || name === 'weather_read' || name === 'health_summary' || name === 'health_summary_read'
     || name === 'health_detail_read' || name === 'voice_call' || name === 'clipboard_tool'
     || ['reminders_list', 'alarms_list', 'notification_schedule', 'notification_cancel'].includes(name)
     || name.startsWith('call_') || name.startsWith('apps_') || name.startsWith('app_')
@@ -357,7 +357,7 @@ export const toolRiskProfile = (name: string): RiskProfile => {
   if (name === 'theme_pack_import') return { risk: 'high', explicit: true };
   if (name === 'voice_call' || name === 'send_to_chat') return { risk: 'normal', explicit: true };
   if (name === 'health_summary' || name === 'health_summary_read' || name === 'health_detail_read'
-    || name === 'weather_read' || name === 'cross_device_list'
+    || name === 'get_current_location' || name === 'weather_read' || name === 'cross_device_list'
     || name === 'device_list' || name === 'relay_receive_item'
     || name === 'device_status' || name === 'device_media_search' || name === 'device_media_latest'
     || name === 'device_media_read' || name === 'soul_preview') {
@@ -492,7 +492,7 @@ export const requiresFailClosedAutoApproval = (
 export const toolConcurrencySafe = (name: string): boolean => {
   if (name === 'python_execute') return false;
   // System pickers / location dialog are single-instance UI: never run in parallel or speculatively.
-  if (['contacts_pick', 'photos_pick', 'weather_read'].includes(name)) return false;
+  if (['contacts_pick', 'photos_pick', 'get_current_location', 'weather_read'].includes(name)) return false;
   // wm_visual_snapshot renumbers data-wm-ref; both share the per-conversation browser lock, so
   //   same-turn parallel calls would fail with "browser busy" instead of queueing.
   if (['wm_get', 'wm_visual_snapshot'].includes(name)) return false;

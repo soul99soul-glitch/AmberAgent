@@ -121,7 +121,8 @@ test('H-01 entry: sendStoredConversationHandoff blocks unauthorized calls with 0
       updatePendingRoundtripReply: async () => null,
     };
     if (name === './SpecialistBotRuntime.ets') return { hydrateMainConversationId: async () => '' };
-    if (name === './AtomicJsonFile.ets') return { KeyedAsyncMutex: class {} };
+    if (name === './AtomicJsonFile.ets') return { KeyedAsyncMutex: class { async withLock(_k, fn) { return await fn(); } } };
+    if (name === './voice/VoiceCallTools.ets') return { activeVoiceCallFor: () => null };
     if (name === './MacGatewayClient.ets') {
       return {
         MacGatewayClient: { of: () => fakeClient },

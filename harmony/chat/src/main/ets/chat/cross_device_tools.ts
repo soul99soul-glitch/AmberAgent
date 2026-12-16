@@ -998,6 +998,7 @@ export const createCrossDeviceTools = (
           targetDeviceId: outcome.targetDeviceId || resolved.deviceId,
           targetDeviceName: outcome.targetDeviceName || resolved.deviceName,
           awaitingReply: true,
+          message: outcome.message ?? '对端正在处理，回执会自动返回当前对话。',
         })];
       } catch (e) {
         const err: Error = e instanceof Error ? e : new Error(String(e));

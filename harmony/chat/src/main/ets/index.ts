@@ -266,8 +266,8 @@ export { createTimeTool } from './chat/builtin_time_tool.ts';
 export { createHealthSummaryTool } from './chat/builtin_local_tools.ts';
 export { createPersonalContextTools, createContactsPickTool, createPhotosPickTool } from './chat/personal_context_tools.ts';
 export type { PersonalContextPort, PersonalContextDeps, PickResult, PickStatus, PickedContact, PickedPhoto } from './chat/personal_context_tools.ts';
-export { createWeatherReadTool } from './chat/weather_tool.ts';
-export type { WeatherPort, WeatherHttpResult, DeviceLocationResult, WeatherLanguage, WeatherToolOptions } from './chat/weather_tool.ts';
+export { createCurrentLocationTool, createWeatherReadTool } from './chat/weather_tool.ts';
+export type { LocationWeatherPort, WeatherPort, WeatherHttpResult, DeviceLocationResult, WeatherLanguage, WeatherToolOptions } from './chat/weather_tool.ts';
 export {
   createDeviceScheduleTools, DeviceScheduleError, DEVICE_SCHEDULE_TOOL_NAMES, ALARM_WEEKDAY_ORDER,
   parseIsoDateTime, formatIsoDateTime, encodeReminderEventDescription, decodeReminderEventDescription,
@@ -2421,3 +2421,5 @@ export type {
   GenUiMcpDisplayMode, GenUiMcpHostContext, GenUiMcpPendingMessageConfirmation,
   GenUiMcpOutboundNotification, GenUiMcpBridgeCallbacks,
 } from './chat/genui_mcp_apps.ts';
+export { VoiceReceiptQueue, receiptReport, RECEIPT_TTL_MS, AWAITING_RETURNS_KEY, updateAwaitingReturn } from './chat/cross_device_receipts.ts';
+export type { DeviceReceipt } from './chat/cross_device_receipts.ts';

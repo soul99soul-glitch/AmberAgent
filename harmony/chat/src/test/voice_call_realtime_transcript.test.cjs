@@ -59,6 +59,7 @@ const createVoiceControllerFixture = (opts = {}) => {
   let submittedVerdicts = [];
 
   const chatDomain = {
+    VoiceReceiptQueue: require("../main/ets/chat/cross_device_receipts.ts").VoiceReceiptQueue,
     VoiceBargeInPatience: require('../main/ets/voice/voice_call_state.ts').VoiceBargeInPatience,
     joinTranscriptSegments: require('../main/ets/voice/gemini_transcribe_protocol.ts').joinTranscriptSegments,
     isVoiceChatDelivery: require('../main/ets/voice/voice_chat_delivery.ts').isVoiceChatDelivery,
@@ -1388,4 +1389,114 @@ test('a late system final after local silence cannot interrupt the answer to the
     assert.equal(c.phase, 'hearing');
     assert.equal(c.asr.endpointDelayMs(1050), 2400);
   } finally { c.dispose(); }
+});
+
+test('cross-device receipts wait for idle, stay in their conversation and speak once per call', async () => {
+  const fx = createVoiceControllerFixture(), c = fx.controller;
+  const receipt = { conversationId: 'conv_1', messageId: 'xdev-return-rt1', source: '小米',
+    status: 'failed', summary: '未能连接' };
+  try {
+    await c.startCall('codex_realtime');
+    assert.equal(c.enqueueReceipt({ ...receipt, conversationId: 'other' }), false);
+    c.phase = 'speaking';
+    assert.equal(c.enqueueReceipt(receipt), true);
+    assert.equal(fx.sessionContextAppends.length, 0);
+    c.phase = 'listening';
+    c.drainReceipts();
+    c.enqueueReceipt(receipt);
+    assert.deepEqual(fx.sessionContextAppends.map(item => item.channel), ['speakable']);
+    assert.match(fx.sessionContextAppends[0].payload, /小米处理失败。未能连接/);
+    c.hangUp();
+    await c.startCall('cascaded');
+    const spoken = [];
+    c.tts.speakMessage = async (_, text) => spoken.push(text);
+    c.enqueueReceipt(receipt);
+    c.enqueueReceipt(receipt);
+    assert.deepEqual(spoken, ['小米处理失败。未能连接']);
+  } finally {
+    c.dispose();
+  }
+});
+
+test('Gemini Live only requests a spoken receipt after pending PCM playback drains', async () => {
+  const fx = createVoiceControllerFixture(), c = fx.controller;
+  try {
+    await c.startCall('codex_realtime');
+    c.engineMode = 'gemini_live';
+    const sends = [];
+    c.geminiLiveTransport.sendContextAppend = async (text, speakable) => sends.push({ text, speakable });
+    c.pcmAudio.hasPendingPlayback = () => true;
+    c.enqueueReceipt({ conversationId: 'conv_1', messageId: 'xdev-call-2', source: 'Mac',
+      status: 'completed', summary: '已导出' });
+    assert.equal(sends.length, 0);
+    c.pcmAudio.hasPendingPlayback = () => false;
+    c.drainReceipts();
+    assert.equal(sends.length, 1);
+    assert.equal(sends[0].speakable, true);
+    assert.match(sends[0].text, /Mac已回传结果。已导出/);
+  } finally {
+    c.dispose();
+  }
+});
+
+test('unsent realtime receipt survives reconnect and replay only once in the same call', async () => {
+  const fx = createVoiceControllerFixture({ reconnectDelaysMs: [10] }), c = fx.controller;
+  const receipt = { conversationId: 'conv_1', messageId: 'xdev-call-1', source: 'Mac',
+    status: 'completed', summary: '导出完成' };
+  try {
+    await c.startCall('codex_realtime');
+    const id = c.activeCallId();
+    const send = c.signalingClient.sendSessionContextAppend;
+    c.signalingClient.sendSessionContextAppend = async () => { throw new Error('disconnected'); };
+    c.enqueueReceipt(receipt);
+    fx.triggerSidebandClose('network blip');
+    await new Promise(resolve => setTimeout(resolve, 70));
+    assert.equal(c.activeCallId(), id);
+    assert.equal(c.phase, 'listening');
+    c.signalingClient.sendSessionContextAppend = send;
+    c.drainReceipts();
+    await Promise.resolve();
+    c.enqueueReceipt(receipt);
+    assert.equal(fx.sessionContextAppends.filter(item => item.payload.includes('导出完成')).length, 1);
+  } finally {
+    c.dispose();
+  }
+});
+
+test('hung realtime send across reconnect does not deadlock subsequent receipt delivery', async () => {
+  const fx = createVoiceControllerFixture({ reconnectDelaysMs: [10] }), c = fx.controller;
+  const receipt = { conversationId: 'conv_1', messageId: 'xdev-call-hung', source: 'Mac',
+    status: 'completed', summary: '挂起后重连补发' };
+  try {
+    await c.startCall('codex_realtime');
+    const send = c.signalingClient.sendSessionContextAppend;
+    let resolveHung;
+    c.signalingClient.sendSessionContextAppend = () => new Promise(resolve => { resolveHung = resolve; });
+    c.enqueueReceipt(receipt);
+    fx.triggerSidebandClose('hung socket');
+    await new Promise(resolve => setTimeout(resolve, 70));
+    assert.equal(c.phase, 'listening');
+    c.signalingClient.sendSessionContextAppend = send;
+    c.drainReceipts();
+    resolveHung?.();
+    await Promise.resolve();
+    assert.equal(fx.sessionContextAppends.filter(item => item.payload.includes('挂起后重连补发')).length, 1);
+  } finally {
+    c.dispose();
+  }
+});
+
+test('cascaded voice still speaks a second receipt if an earlier TTS call resolves without onStart', async () => {
+  const fx = createVoiceControllerFixture(), c = fx.controller;
+  try {
+    await c.startCall('cascaded');
+    const spoken = [];
+    c.tts.speakMessage = async (_, text) => { spoken.push(text); };
+    c.enqueueReceipt({ conversationId: 'conv_1', messageId: 'xdev-c1', source: '小米', status: 'completed', summary: '第一条' });
+    await Promise.resolve();
+    c.enqueueReceipt({ conversationId: 'conv_1', messageId: 'xdev-c2', source: '小米', status: 'completed', summary: '第二条' });
+    assert.deepEqual(spoken, ['小米已回传结果。第一条', '小米已回传结果。第二条']);
+  } finally {
+    c.dispose();
+  }
 });

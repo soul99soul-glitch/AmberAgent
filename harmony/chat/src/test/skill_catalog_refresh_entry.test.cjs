@@ -126,6 +126,7 @@ test('skill management refreshes the real run catalog and discovery while preser
     });
     const loop = await load('ConversationRunTools.ets').buildConversationToolLoop(ctx, composition);
     const byName = (tools, name) => tools.find(tool => tool.name === name);
+    assert.equal(byName(loop.tools, 'get_current_location').needsApproval, false);
     assert.equal(byName(loop.tools, 'use_skill'), undefined);
     await byName(loop.tools, 'skill_enable').execute({ name: 'demo' });
     let refreshed = await loop.refreshTools();
