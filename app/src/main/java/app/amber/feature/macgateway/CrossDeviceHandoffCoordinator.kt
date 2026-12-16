@@ -92,6 +92,26 @@ class CrossDeviceHandoffCoordinator(
     private val deferredFlushLock = Any()
     private val deferredGraceJobs = HashMap<Uuid, Job>()
     private val deferredFlushJobs = HashMap<Uuid, Job>()
+    internal val approvalBridge = CrossDeviceDeviceApprovalBridge(
+        appScope = appScope,
+        transport = MacGatewayLocalApprovalTransport(macGatewayRepository),
+        localDeviceNameProvider = localDeviceNameProvider,
+        onApplyRemoteDecision = { conversationId, toolCallId, approved, reason, answer ->
+            runCatching {
+                chatServiceProvider().handleToolApproval(
+                    conversationId = conversationId,
+                    toolCallId = toolCallId,
+                    approved = approved,
+                    reason = reason,
+                    answer = answer,
+                    fromRemoteCloud = true,
+                )
+            }.onFailure { error ->
+                if (error is CancellationException) throw error
+                Log.w(TAG, "Failed to apply remote approval decision (${error.javaClass.simpleName})")
+            }
+        },
+    )
 
     internal fun isConversationBusyForReturnResult(conversationId: Uuid): Boolean =
         conversationStore.sessionOrNull(conversationId)?.isGenerating == true ||
@@ -133,6 +153,21 @@ class CrossDeviceHandoffCoordinator(
         roundtripOwner ?: conversationStore.findCrossDeviceCard("handoff:continued:$handoffId")?.first
     }
 
+    private fun bindChatServiceHandlers(service: ChatService) {
+        service.bindCrossDeviceRoundtripReturnHandler(::launchDeliverReturnResult)
+        service.bindCrossDeviceApprovalSyncHandlers(
+            onPaused = { conversationId, runId, pendingTools, roundtrip ->
+                approvalBridge.reportPendingApprovals(conversationId, runId, pendingTools, roundtrip)
+            },
+            onLocalSettled = { conversationId, toolCallId, approved, answer, reason ->
+                approvalBridge.notifyLocalDecision(conversationId, toolCallId, approved, answer, reason)
+            },
+            onCancelled = { conversationId ->
+                approvalBridge.notifyConversationCancelled(conversationId)
+            },
+        )
+    }
+
     private suspend fun bindAndTriggerRoundtripReply(conversationId: Uuid, roundtripId: String) {
         triggerRoundtripReplyOverride?.let {
             it(conversationId, roundtripId)
@@ -141,7 +176,7 @@ class CrossDeviceHandoffCoordinator(
         withContext(Dispatchers.Main.immediate) {
             if (!macGatewayRepository.foregroundState.value) return@withContext
             val service = chatServiceProvider()
-            service.bindCrossDeviceRoundtripReturnHandler(::launchDeliverReturnResult)
+            bindChatServiceHandlers(service)
             service.triggerCrossDeviceRoundtripReply(conversationId, roundtripId)
         }
     }
@@ -162,7 +197,19 @@ class CrossDeviceHandoffCoordinator(
         ensureTimingGateObserverStarted()
         if (triggerRoundtripReplyOverride == null) {
             runCatching {
-                chatServiceProvider().bindCrossDeviceRoundtripReturnHandler(::launchDeliverReturnResult)
+                bindChatServiceHandlers(chatServiceProvider())
+            }
+        }
+
+        // Apply remote approval decisions (e.g. from iPhone) back to paused local Android turns.
+        appScope.launch {
+            macGatewayRepository.resolvedApprovalEvents.collect { resolved ->
+                runCatching {
+                    approvalBridge.applyRemoteApprovalResolution(resolved)
+                }.onFailure { error ->
+                    if (error is CancellationException) throw error
+                    Log.w(TAG, "Failed to process remote approval event (${error.javaClass.simpleName})")
+                }
             }
         }
 
@@ -226,10 +273,11 @@ class CrossDeviceHandoffCoordinator(
             }
         }
 
-        // Also retry any unexpired pending returns when the cloud event stream reconnects.
+        // Also retry any unexpired pending returns and republish still-pending local approvals on Cloud reconnect.
         appScope.launch {
             macGatewayRepository.slot(GatewayEndpointRole.CLOUD).eventStreamStatus.collect { status ->
                 if (!status.isConnected) return@collect
+                approvalBridge.republishPendingApprovals()
                 val pendingReturns = withContext(Dispatchers.IO) {
                     CrossDeviceRoundtripReplyStore.pendingReturns(context, nowMs())
                 }

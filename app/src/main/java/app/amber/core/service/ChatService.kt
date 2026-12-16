@@ -291,6 +291,27 @@ class ChatService(
         runCoordinator.onRoundtripReplyReadyToReturn = handler
     }
 
+    fun bindCrossDeviceApprovalSyncHandlers(
+        onPaused: (
+            conversationId: Uuid,
+            runId: String?,
+            pendingTools: List<UIMessagePart.Tool>,
+            roundtrip: app.amber.feature.macgateway.PendingRoundtripReply?,
+        ) -> Unit,
+        onLocalSettled: (
+            conversationId: Uuid,
+            toolCallId: String,
+            approved: Boolean,
+            answer: String?,
+            reason: String,
+        ) -> Unit,
+        onCancelled: (conversationId: Uuid) -> Unit,
+    ) {
+        runCoordinator.onPendingApprovalsPaused = onPaused
+        runCoordinator.onLocalApprovalSettled = onLocalSettled
+        runCoordinator.onConversationApprovalsCancelled = onCancelled
+    }
+
     fun submitVoiceDelegation(
         conversationId: Uuid,
         prompt: String,
@@ -343,7 +364,17 @@ class ChatService(
         answer: String? = null,
         onResult: ((Boolean) -> Unit)? = null,
         matchesPending: (UIMessagePart.Tool) -> Boolean = { true },
-    ) = runCoordinator.handleToolApproval(conversationId, toolCallId, approved, reason, answer, onResult, matchesPending)
+        fromRemoteCloud: Boolean = false,
+    ) = runCoordinator.handleToolApproval(
+        conversationId = conversationId,
+        toolCallId = toolCallId,
+        approved = approved,
+        reason = reason,
+        answer = answer,
+        onResult = onResult,
+        matchesPending = matchesPending,
+        fromRemoteCloud = fromRemoteCloud,
+    )
 
     suspend fun handleNotificationApproval(
         conversationId: Uuid,

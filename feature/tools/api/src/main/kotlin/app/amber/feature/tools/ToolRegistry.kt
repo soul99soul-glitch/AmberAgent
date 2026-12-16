@@ -461,7 +461,7 @@ fun Tool.invocationPolicy(input: JsonElement?): ToolInvocationPolicy {
             }
         }
 
-        "cron_task_list", "proactive_checkin_status", "agent_task_list", "agent_task_read", "agent_runtime_status", "tool_policy_explain", "tool_search", "tools_list", "provider_config_status", "jev_status", "agent_soul_get", "bot_list", "todo_list", "health_summary_read", "health_detail_read" -> {
+        "cron_task_list", "proactive_checkin_status", "agent_task_list", "agent_task_read", "agent_runtime_status", "tool_policy_explain", "tool_search", "tools_list", "provider_config_status", "jev_status", "agent_soul_get", "bot_list", "todo_list", "health_summary", "health_summary_read", "health_detail_read" -> {
             mutates = false
             risk = ToolRisk.Normal
             riskExplicit = true
@@ -844,8 +844,19 @@ private fun Tool.riskProfile(): RiskProfile = when {
     name == "subagent_start" -> RiskProfile(ToolRisk.Normal, explicit = true)
     name in setOf("bot_create", "bot_list", "bot_send_message", "todo_add", "todo_complete", "todo_list", "leave_note") -> RiskProfile(ToolRisk.Normal, explicit = true)
     name.startsWith("cron_task_") || name.startsWith("proactive_checkin_") -> RiskProfile(ToolRisk.Normal, explicit = true)
+    // Q1 parity with iOS explicit L0/L1 risk tiers:
+    // - Device SMS/call-log reads are Sensitive read-only (L0, runtime permission still enforced; taint-tracked on sms_*).
+    // - Reversible local workspace/calendar/reminder writes & simple app_open are explicit Normal (L1: auto in dailyAuto, ask in cautious).
+    // - Destructive deletes & outbound actions (sms_send, call_phone, contacts_write, calendar_delete, reminder_delete) remain High / L2.
+    name in setOf("sms_list", "sms_read", "call_log_list") -> RiskProfile(ToolRisk.Sensitive, explicit = true)
+    name in setOf(
+        "file_write", "file_edit", "file_move",
+        "calendar_create", "calendar_update",
+        "reminder_create", "reminder_update",
+        "app_open",
+    ) -> RiskProfile(ToolRisk.Normal, explicit = true)
     name.startsWith("external_file_") && (name.contains("_write") || name.contains("_delete")) -> RiskProfile(ToolRisk.High, explicit = true)
-    name.startsWith("sms_") || name.startsWith("call_") || name.startsWith("contacts_write") -> RiskProfile(ToolRisk.High, explicit = true)
+    name == "sms_send" || name == "call_phone" || name.startsWith("contacts_write") -> RiskProfile(ToolRisk.High, explicit = true)
     name.startsWith("screen_") || name == "vlm_task" -> RiskProfile(ToolRisk.Sensitive, explicit = true)
     name.startsWith("terminal_") -> RiskProfile(ToolRisk.Sensitive, explicit = true)
     // Profile and key management write the credentials behind every remote shell.

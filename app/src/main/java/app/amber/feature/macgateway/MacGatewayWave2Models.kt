@@ -147,6 +147,31 @@ data class PendingApprovalsResponse(
 )
 
 @Serializable
+data class DeviceApprovalReportRequest(
+    val id: String = "",
+    val kind: String = CrossDeviceWave2Contract.APPROVAL_KIND_TOOL,
+    val conversationId: String? = null,
+    val workItemId: String? = null,
+    val toolCallId: String = "",
+    val toolName: String = "",
+    val detail: String = "",
+    val riskLevel: String = "L2",
+    val highRisk: Boolean = false,
+    val requiresLocalApproval: Boolean = false,
+    val targetSummary: String? = null,
+    val diffPreview: String? = null,
+    val question: String? = null,
+    val options: List<String>? = null,
+)
+
+@Serializable
+data class DeviceApprovalReportResponse(
+    val id: String = "",
+    val status: String = "",
+    val createdAtMs: Long = 0L,
+)
+
+@Serializable
 data class ApprovalResolveRequest(
     val decision: String,
     val answer: String? = null,

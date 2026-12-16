@@ -1065,6 +1065,19 @@ class MacGatewayClient(
             requireFixedPeer = true,
         )
 
+    /** `POST /v2/devices/self/approvals` — report a local pending approval/ask_user to Cloud for cross-device visibility and remote resolution. */
+    suspend fun reportDeviceApproval(
+        request: DeviceApprovalReportRequest,
+    ): DeviceApprovalReportResponse =
+        sendAndDecode(
+            method = "POST",
+            segments = listOf("v2", "devices", "self", "approvals"),
+            requireFixedPeer = true,
+            rawJsonBodyProvider = {
+                MacGatewayWireJson.encodeToString(DeviceApprovalReportRequest.serializer(), request)
+            },
+        )
+
     /** `POST /v2/approvals/{id}/resolve` — idempotently approve, deny, or answer a cross-device approval. */
     suspend fun resolvePendingApproval(
         id: String,
@@ -1102,7 +1115,7 @@ class MacGatewayClient(
                     "X-Amber-Biometric-Verified" to "true",
                 )
             } else {
-                emptyMap()
+                mapOf("X-Amber-Surface" to "app")
             },
             rawJsonBodyProvider = {
                 MacGatewayWireJson.encodeToString(ApprovalResolveRequest.serializer(), sanitized)

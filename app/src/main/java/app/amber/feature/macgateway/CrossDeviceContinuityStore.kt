@@ -158,7 +158,7 @@ object CrossDeviceContinuityBuilder {
         Regex("""\bxox[baprs]-[A-Za-z0-9-]{12,}\b"""),
     )
 
-    private fun redactCredentials(raw: String): String {
+    internal fun redactCredentials(raw: String): String {
         var text = raw
         for (pattern in CREDENTIAL_REDACTION_PATTERNS) {
             text = pattern.replace(text, "[已脱敏]")

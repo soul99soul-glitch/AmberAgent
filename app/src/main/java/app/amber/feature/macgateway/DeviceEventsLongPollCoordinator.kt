@@ -73,6 +73,7 @@ class DeviceEventsLongPollCoordinator(
     private val lock = Any()
     private var transport: DeviceEventsTransport? = null
     private var foreground: Boolean = false
+    private var backgroundKeepOpen: Boolean = false
     private var generation: Long = 0L
     private var lastSeq: Long = 0L
     private var pollJob: Job? = null
@@ -114,9 +115,16 @@ class DeviceEventsLongPollCoordinator(
         reconcileLocked(triggerCatchUp = isForeground)
     }
 
+    /** Keeps device-event polling active in background while local approvals await remote decisions. */
+    fun setBackgroundKeepOpen(keepOpen: Boolean) = synchronized(lock) {
+        if (backgroundKeepOpen == keepOpen) return@synchronized
+        backgroundKeepOpen = keepOpen
+        reconcileLocked(triggerCatchUp = keepOpen)
+    }
+
     private fun reconcileLocked(triggerCatchUp: Boolean) {
         val activeTransport = transport
-        if (activeTransport == null || !foreground) {
+        if (activeTransport == null || (!foreground && !backgroundKeepOpen)) {
             generation++
             pollJob?.cancel()
             pollJob = null
@@ -228,7 +236,7 @@ class DeviceEventsLongPollCoordinator(
     }
 
     private fun isCurrent(expectedGen: Long): Boolean = synchronized(lock) {
-        generation == expectedGen && foreground && transport != null
+        generation == expectedGen && (foreground || backgroundKeepOpen) && transport != null
     }
 
     private fun updateStatus(expectedGen: Long, transform: (DeviceEventsPollStatus) -> DeviceEventsPollStatus) {

@@ -213,6 +213,20 @@ class ChatRunCoordinator(
 ) {
     internal var localScreenTasks: LocalAsyncTaskCoordinator? = null
     internal var onRoundtripReplyReadyToReturn: ((PendingRoundtripReply) -> Unit)? = null
+    internal var onPendingApprovalsPaused: ((
+        conversationId: Uuid,
+        runId: String?,
+        pendingTools: List<UIMessagePart.Tool>,
+        roundtrip: PendingRoundtripReply?,
+    ) -> Unit)? = null
+    internal var onLocalApprovalSettled: ((
+        conversationId: Uuid,
+        toolCallId: String,
+        approved: Boolean,
+        answer: String?,
+        reason: String,
+    ) -> Unit)? = null
+    internal var onConversationApprovalsCancelled: ((conversationId: Uuid) -> Unit)? = null
     private val autoGreetLock = Any()
     private val pendingAutoGreets = mutableMapOf<Uuid, HandoffAutoGreetRequest>()
     private val activeAutoGreets = mutableMapOf<Uuid, String>()
@@ -1254,6 +1268,30 @@ class ChatRunCoordinator(
             if (status.isPause) {
                 pauseRecorded = true
                 pausedForUserConversations.update { it + conversationId }
+                if (status == RunStatus.WAITING_USER) {
+                    val pendingTools = conversationStore.getConversationFlowOrNull(conversationId)
+                        ?.value
+                        ?.currentMessages
+                        ?.asSequence()
+                        ?.flatMap { it.getTools().asSequence() }
+                        ?.filter { it.isPending }
+                        ?.toList()
+                        .orEmpty()
+                    if (pendingTools.isNotEmpty()) {
+                        val effectiveRoundtrip = roundtrip ?: withContext(Dispatchers.IO) {
+                            CrossDeviceRoundtripReplyStore.findActiveReplyingForConversation(
+                                context,
+                                conversationId.toString(),
+                            )
+                        }
+                        onPendingApprovalsPaused?.invoke(
+                            conversationId,
+                            activeRunId?.value,
+                            pendingTools,
+                            effectiveRoundtrip,
+                        )
+                    }
+                }
             } else {
                 _lastRunOutcomes.update { it + (conversationId to status) }
             }
@@ -1521,6 +1559,7 @@ class ChatRunCoordinator(
         answer: String? = null,
         onResult: ((Boolean) -> Unit)? = null,
         matchesPending: (UIMessagePart.Tool) -> Boolean = { true },
+        fromRemoteCloud: Boolean = false,
     ) {
         val session = getOrCreateSession(conversationId)
         val writeContext = restoreWriteContext()
@@ -1539,6 +1578,9 @@ class ChatRunCoordinator(
                     errorStore.addError(error, conversationId, title = context.getString(R.string.error_title_tool_approval))
                     false
                 }
+                if (applied && !fromRemoteCloud) {
+                    onLocalApprovalSettled?.invoke(conversationId, toolCallId, approved, answer, reason)
+                }
                 onResult?.invoke(applied)
                 return@launch
             }
@@ -1553,6 +1595,7 @@ class ChatRunCoordinator(
                     conversationId, toolCallId, approved, reason, answer,
                     matchesPending = matchesPending,
                     onDecisionPersisted = decisionPersisted,
+                    fromRemoteCloud = fromRemoteCloud,
                 )
             }
             onResult?.invoke(applied)
@@ -1582,7 +1625,7 @@ class ChatRunCoordinator(
         val screenTasks = localScreenTasks
         val owner = screenTasks?.pendingApprovalOwner(conversationId, toolCallId)
         if (owner != null) {
-            return@restore screenTasks.applyManagedDecision(owner) {
+            val applied = screenTasks.applyManagedDecision(owner) {
                 if (binding.isExpired() || (binding.runId != null && binding.runId != owner.runId)) {
                     return@applyManagedDecision ApprovalDecisionResult(shouldResume = false, applied = false)
                 }
@@ -1592,6 +1635,10 @@ class ChatRunCoordinator(
                         (!approved || !app.amber.feature.runtime.AgentLiveStatusNotifier.requiresInAppApprovalOnly(tool))
                 }
             }
+            if (applied) {
+                onLocalApprovalSettled?.invoke(conversationId, toolCallId, approved, answer, reason)
+            }
+            return@restore applied
         }
         val session = getOrCreateSession(conversationId)
         session.dispatchToolApproval(
@@ -1630,12 +1677,16 @@ class ChatRunCoordinator(
         answer: String?,
         matchesPending: (UIMessagePart.Tool) -> Boolean = { true },
         onDecisionPersisted: () -> Unit = {},
+        fromRemoteCloud: Boolean = false,
     ) {
         val result = approvalActions.applyToolApprovalDecision(
             conversationId, toolCallId, approved, reason, answer, matchesPending = matchesPending,
         )
         if (!result.applied) return
         onDecisionPersisted()
+        if (!fromRemoteCloud) {
+            onLocalApprovalSettled?.invoke(conversationId, toolCallId, approved, answer, reason)
+        }
         if (result.shouldResume) continueGenerationInline(conversationId)
         _generationDoneFlow.emit(conversationId)
     }
@@ -1975,7 +2026,10 @@ class ChatRunCoordinator(
             Log.i(TAG, "stopGeneration: nothing to cancel conversation=$conversationId runId=$targetRunId")
             return
         }
-        if (cancelled) app.amber.feature.tools.SharedScreenDisplays.finish(targetRunId, "run_cancelled")
+        if (cancelled) {
+            app.amber.feature.tools.SharedScreenDisplays.finish(targetRunId, "run_cancelled")
+            onConversationApprovalsCancelled?.invoke(conversationId)
+        }
         if (cancelledPersistedWaitingRun) {
             // There is no flow completion left to stop the foreground
             // keep-alive after a persisted WAITING_USER pause is cancelled.

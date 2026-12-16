@@ -189,6 +189,7 @@ class CrossDeviceEventStreamCoordinator(
     private val lock = Any()
     private var transport: CrossDeviceEventStreamTransport? = null
     private var foreground: Boolean = false
+    private var backgroundKeepOpen: Boolean = false
     private var generation: Long = 0L
     private var lastEventSeq: Long = 0L
     private var streamJob: Job? = null
@@ -230,6 +231,13 @@ class CrossDeviceEventStreamCoordinator(
         reconcileLocked()
     }
 
+    /** Keeps SSE open in background while local pending approvals await remote Cloud decisions. */
+    fun setBackgroundKeepOpen(keepOpen: Boolean) = synchronized(lock) {
+        if (backgroundKeepOpen == keepOpen) return@synchronized
+        backgroundKeepOpen = keepOpen
+        reconcileLocked()
+    }
+
     fun updateCursor(seq: Long) = synchronized(lock) {
         if (seq > lastEventSeq) {
             lastEventSeq = seq
@@ -244,7 +252,7 @@ class CrossDeviceEventStreamCoordinator(
 
     private fun reconcileLocked() {
         val activeTransport = transport
-        if (activeTransport == null || !foreground) {
+        if (activeTransport == null || (!foreground && !backgroundKeepOpen)) {
             generation++
             streamJob?.cancel()
             streamJob = null
@@ -276,11 +284,17 @@ class CrossDeviceEventStreamCoordinator(
                     disconnectedSinceMs = current.disconnectedSinceMs ?: nowMs(),
                 )
             }
-            val cursor = synchronized(lock) { lastEventSeq }
+            val (cursor, deviceState) = synchronized(lock) {
+                lastEventSeq to if (foreground) {
+                    CrossDeviceWave2Contract.FOREGROUND_ACTIVE
+                } else {
+                    CrossDeviceWave2Contract.FOREGROUND_BACKGROUND
+                }
+            }
             try {
                 activeTransport.streamEvents(
                     afterSeq = cursor,
-                    deviceState = CrossDeviceWave2Contract.FOREGROUND_ACTIVE,
+                    deviceState = deviceState,
                     onConnected = {
                         if (!isCurrent(expectedGen)) return@streamEvents
                         attempt = 0
@@ -354,7 +368,7 @@ class CrossDeviceEventStreamCoordinator(
     }
 
     private fun isCurrent(expectedGen: Long): Boolean = synchronized(lock) {
-        generation == expectedGen && foreground && transport != null
+        generation == expectedGen && (foreground || backgroundKeepOpen) && transport != null
     }
 
     private fun updateStatus(expectedGen: Long, transform: (CrossDeviceStreamStatus) -> CrossDeviceStreamStatus) {

@@ -42,7 +42,7 @@ class ReminderTools(
         name = "reminder_create",
         description = "创建一个本机提醒并立即写入持久存储及 Android 闹钟。",
         needsApproval = true,
-        allowsAutoApproval = false,
+        allowsAutoApproval = true,
         parameters = {
             obj(
                 "title" to accessStringProp("提醒标题。"),
@@ -80,7 +80,7 @@ class ReminderTools(
         name = "reminder_update",
         description = "更新本机提醒；省略的字段保持不变，并同步重排 Android 闹钟。",
         needsApproval = true,
-        allowsAutoApproval = false,
+        allowsAutoApproval = true,
         parameters = {
             obj(
                 "reminder_id" to accessStringProp("reminder_list 返回的提醒 ID。"),

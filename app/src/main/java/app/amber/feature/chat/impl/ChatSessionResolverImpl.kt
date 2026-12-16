@@ -232,6 +232,7 @@ class ChatSessionResolverImpl(
         // so both enforce exactly the same boundary.
         // v1: default codifies no new restriction; narrowing arrives via
         // sub-agent payloads.
+        val isCrossDeviceRoundtrip = input.crossDeviceRoundtripId != null
         val disableTools = input.disableTools || input.toolChoice == app.amber.feature.chat.api.ToolChoicePolicy.NONE
         val executionPolicy = app.amber.feature.runtime.ExecutionPolicy.permissive()
         val toolsStartedAt = if (perfEnabled) System.nanoTime() else 0L
@@ -260,6 +261,7 @@ class ChatSessionResolverImpl(
                 autoApprovedToolNames = hooks.autoApprovedToolNames,
                 events = events,
                 executionPolicy = executionPolicy,
+                crossDeviceRoundtrip = isCrossDeviceRoundtrip,
             ).let { resolved ->
                 if (excluded.isEmpty()) resolved else resolved.filterNot { it.name in excluded }
             }
@@ -287,8 +289,14 @@ class ChatSessionResolverImpl(
                     app.amber.core.settings.MAX_AGENT_TOOL_LOOP_STEPS,
                 )
             },
-            autoApproveTools = settings.agentRuntime.autoApproveAllToolCalls ||
-                conversation.autoApproveToolCalls,
+            // Authenticated cross-device tasks dispatched from the user's paired device run with
+            // at least the Q1 dailyAuto floor (L0 + L1 auto-approved when untainted), while L2/L3
+            // high-risk, destructive, and Q2 taint-gated sinks still stop for approval.
+            autoApproveTools = resolveAutoApproveToolsForTurn(
+                settingsAutoApproveAll = settings.agentRuntime.autoApproveAllToolCalls,
+                conversationAutoApprove = conversation.autoApproveToolCalls,
+                crossDeviceRoundtrip = isCrossDeviceRoundtrip,
+            ),
             autoApproveHighRiskTools = settings.agentRuntime.autoApproveHighRiskToolCalls,
             smartRiskReviewEnabled = settings.agentRuntime.smartRiskReviewEnabled,
             autoApprovedToolNames = emptySet(),
@@ -303,11 +311,17 @@ class ChatSessionResolverImpl(
             specialistBotPrompt = specialistPrompt,
             transientInternalUserPrompt = input.transientInternalUserPrompt,
             extraSystemPrompt = input.extraSystemPrompt,
-            crossDeviceRoundtrip = input.crossDeviceRoundtripId != null,
+            crossDeviceRoundtrip = isCrossDeviceRoundtrip,
         )
     }
 
 }
+
+internal fun resolveAutoApproveToolsForTurn(
+    settingsAutoApproveAll: Boolean,
+    conversationAutoApprove: Boolean,
+    crossDeviceRoundtrip: Boolean,
+): Boolean = settingsAutoApproveAll || conversationAutoApprove || crossDeviceRoundtrip
 
 internal fun SpecialistBotStore.resolveTurnBot(
     conversationId: Uuid,

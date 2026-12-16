@@ -12,7 +12,7 @@ import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import kotlinx.serialization.json.JsonPrimitive
 
-/** Read-only, approval-gated Health Connect summary tool. */
+/** Read-only Health Connect summary tool (L0, aligned with health_summary_read). */
 fun createHealthSummaryTool(reader: HealthSummaryReader): Tool = Tool(
     name = "health_summary",
     description = "读取用户已授权的 Health Connect 健康摘要（日/周步数、心率、睡眠和体重）；不写入健康数据。",
@@ -21,8 +21,8 @@ fun createHealthSummaryTool(reader: HealthSummaryReader): Tool = Tool(
             "days" to integerProp("回看天数，1 到 30，默认 7。"),
         )
     },
-    needsApproval = true,
-    allowsAutoApproval = false,
+    needsApproval = false,
+    allowsAutoApproval = true,
     execute = { input ->
         val days = input.jsonObject["days"]?.jsonPrimitive?.intOrNull ?: HealthSummaryReader.DEFAULT_DAYS
         val result = reader.readSummary(days = days)

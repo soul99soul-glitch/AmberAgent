@@ -122,6 +122,7 @@ class RunToolCatalogFactory(
         events: app.amber.core.agent.runtime.AgentEventWriter? = null,
         executionPolicy: app.amber.feature.runtime.ExecutionPolicy =
             app.amber.feature.runtime.ExecutionPolicy.permissive(),
+        crossDeviceRoundtrip: Boolean = false,
     ): List<Tool> = createRunTools(
         settings,
         conversationId,
@@ -141,6 +142,7 @@ class RunToolCatalogFactory(
             events = events,
             autoApprovedToolNames = autoApprovedToolNames,
             executionPolicy = executionPolicy,
+            crossDeviceRoundtrip = crossDeviceRoundtrip,
         ),
         // P1-7: the same run policy the recipe context carries is handed to
         // the subagent tools, so children start under the parent's sandbox.
@@ -163,6 +165,7 @@ class RunToolCatalogFactory(
         autoApprovedToolNames: Set<String>,
         executionPolicy: app.amber.feature.runtime.ExecutionPolicy =
             app.amber.feature.runtime.ExecutionPolicy.permissive(),
+        crossDeviceRoundtrip: Boolean = false,
     ): app.amber.feature.recipe.RecipeRunContext? {
         if (toolDispatcher == null || recipeRegistry == null) return null
         if (capabilityFlags?.isEnabled(app.amber.core.settings.Capability.RecipeRuntime) != true) {
@@ -184,7 +187,8 @@ class RunToolCatalogFactory(
             ledger = if (durablePath) toolEffectLedger else null,
             events = events.takeIf { durablePath },
             autoApproveTools = settings.agentRuntime.autoApproveAllToolCalls ||
-                conversation.autoApproveToolCalls,
+                conversation.autoApproveToolCalls ||
+                crossDeviceRoundtrip,
             autoApproveHighRiskTools = settings.agentRuntime.autoApproveHighRiskToolCalls,
             autoApprovedToolNames = autoApprovedToolNames,
             capabilityPermissions = recipeCapabilityState,

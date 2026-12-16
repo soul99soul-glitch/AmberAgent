@@ -475,6 +475,9 @@ class MacGatewayRepository(
     private val _approvalsSupported = MutableStateFlow(true)
     val approvalsSupported: StateFlow<Boolean> = _approvalsSupported.asStateFlow()
 
+    @Volatile
+    private var deviceApprovalReportingSupported = true
+
     private val _crossDeviceApprovals: MutableStateFlow<List<CrossDeviceApprovalEntry>> =
         root?._crossDeviceApprovals ?: MutableStateFlow(emptyList())
     val crossDeviceApprovals: StateFlow<List<CrossDeviceApprovalEntry>> = _crossDeviceApprovals.asStateFlow()
@@ -1049,6 +1052,7 @@ class MacGatewayRepository(
                     deviceContextReporter?.resetConnectionSession()
                     _pendingApprovals.value = emptyList()
                     _approvalsSupported.value = true
+                    deviceApprovalReportingSupported = true
                     approvalClockOffsetMs = 0L
                     _latestHandoffs.value = emptyList()
                     _handoffSupported.value = true
@@ -1748,6 +1752,88 @@ class MacGatewayRepository(
         rebuildAggregatedWave2Inboxes()
     }
 
+    /** Returns the paired Cloud device ID of this Android device, or null if not paired to Cloud. */
+    fun localCloudDeviceId(): String? =
+        slot(GatewayEndpointRole.CLOUD)._state.value.connection?.deviceId?.takeIf { it.isNotBlank() }
+
+    /** Keeps SSE and DeviceEvents streams active in background while local pending approvals await remote decisions. */
+    fun setPendingLocalApprovalsActive(active: Boolean) {
+        val cloud = slot(GatewayEndpointRole.CLOUD)
+        cloud.eventStreamCoordinator?.setBackgroundKeepOpen(active)
+        cloud.deviceEventsCoordinator?.setBackgroundKeepOpen(active)
+    }
+
+    /**
+     * Reports a local Android pending approval / ask_user prompt to Cloud (`POST /v2/devices/self/approvals`)
+     * so paired devices (e.g. iPhone) immediately see it and can act on it.
+     * Degrades silently on HTTP 404/501 or offline Cloud connections.
+     */
+    suspend fun reportLocalDeviceApproval(
+        request: DeviceApprovalReportRequest,
+    ): DeviceApprovalReportResponse? {
+        val cloud = slot(GatewayEndpointRole.CLOUD)
+        if (cloud !== this) return cloud.reportLocalDeviceApproval(request)
+        ready.await()
+        if (!deviceApprovalReportingSupported) return null
+        val source = pairingMutex.withLock { client ?: return null }
+        return try {
+            source.reportDeviceApproval(request)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (auth: MacGatewayException.Unauthorized) {
+            forget(source, auth)
+            null
+        } catch (error: Exception) {
+            if (error is MacGatewayException.NotFound ||
+                (error is MacGatewayException.Server && error.statusCode == 501)
+            ) {
+                deviceApprovalReportingSupported = false
+            }
+            null
+        }
+    }
+
+    /**
+     * Mirrors a local Android approval decision (`approve` / `deny` / `answer`) back to Cloud
+     * (`POST /v2/approvals/{id}/resolve`) so paired devices clear their pending approval card immediately.
+     */
+    suspend fun syncLocalDeviceApprovalResolved(
+        id: String,
+        decision: String,
+        answer: String? = null,
+        reason: String? = null,
+    ): Boolean {
+        val cloud = slot(GatewayEndpointRole.CLOUD)
+        if (cloud !== this) return cloud.syncLocalDeviceApprovalResolved(id, decision, answer, reason)
+        ready.await()
+        if (!deviceApprovalReportingSupported) return false
+        val (source, deviceId) = pairingMutex.withLock {
+            val activeClient = client ?: return false
+            val selfId = _state.value.connection?.deviceId ?: return false
+            activeClient to selfId
+        }
+        return try {
+            source.resolvePendingApproval(
+                id = id,
+                request = ApprovalResolveRequest(
+                    decision = decision,
+                    answer = answer,
+                    reason = reason,
+                    actorDeviceId = deviceId,
+                ),
+                trustedForeground = false,
+            )
+            true
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (auth: MacGatewayException.Unauthorized) {
+            forget(source, auth)
+            false
+        } catch (_: Exception) {
+            false
+        }
+    }
+
     suspend fun setDeviceContextSnapshotEnabled(enabled: Boolean) {
         val cloud = slot(GatewayEndpointRole.CLOUD)
         cloud.ready.await()
@@ -2099,6 +2185,10 @@ class MacGatewayRepository(
             val now = slot.nowMs() + slot.approvalClockOffsetMs
             slot._pendingApprovals.value
                 .filterNot { it.isExpiredAt(now) }
+                .filterNot {
+                    val src = it.sourceDeviceId?.trim()
+                    !src.isNullOrEmpty() && src.equals(connection.deviceId, ignoreCase = true)
+                }
                 .map { CrossDeviceApprovalEntry(slot.endpointRole, connection.name, it, slot._connectionGeneration.value) }
         }.sortedByDescending { it.item.createdAtMs }
 
@@ -2518,10 +2608,17 @@ class MacGatewayRepository(
                 }
             }
 
-            CrossDeviceEventType.APPROVAL_RESOLVED -> {
-                val resolved = runCatching {
+            CrossDeviceEventType.APPROVAL_RESOLVED,
+            CrossDeviceEventType.APPROVAL_STATUS_SYNCED,
+            -> {
+                val parsed = runCatching {
                     MacGatewayJson.decodeFromJsonElement(ApprovalResolvedEventPayload.serializer(), envelope.payload)
                 }.getOrNull() ?: return
+                val resolved = if (envelope.type == CrossDeviceEventType.APPROVAL_STATUS_SYNCED) {
+                    parsed.copy(statusOnly = true)
+                } else {
+                    parsed
+                }
                 if (resolved.id.isNotBlank()) {
                     pairingMutex.withLock {
                         if (client !== sourceClient) return
@@ -3977,6 +4074,7 @@ class MacGatewayRepository(
                     deviceContextReporter?.resetConnectionSession()
                     _pendingApprovals.value = emptyList()
                     _approvalsSupported.value = true
+                    deviceApprovalReportingSupported = true
                     approvalClockOffsetMs = 0L
                     _latestHandoffs.value = emptyList()
                     _handoffSupported.value = true

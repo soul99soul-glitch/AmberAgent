@@ -48,7 +48,7 @@ fun createCalendarCreateTool(context: Context, deps: SystemAccessDeps): Tool = T
         )
     },
     needsApproval = true,
-    allowsAutoApproval = false,
+    allowsAutoApproval = true,
     execute = { input ->
         deps.trackSystemTool("calendar_create", "创建日历事件", "calendar_write", input.safePreview()) {
             val eventId = createCalendarEvent(context, input)
@@ -77,7 +77,7 @@ fun createCalendarUpdateTool(context: Context, deps: SystemAccessDeps): Tool = T
         )
     },
     needsApproval = true,
-    allowsAutoApproval = false,
+    allowsAutoApproval = true,
     execute = { input ->
         deps.trackSystemTool("calendar_update", "更新日历事件", "calendar_write", input.safePreview()) {
             val eventId = input.requiredEventId()

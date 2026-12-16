@@ -20,7 +20,8 @@ class ReminderToolsTest {
 
         assertEquals(setOf("reminder_list", "reminder_create", "reminder_update", "reminder_delete"), tools.keys)
         assertTrue(tools.getValue("reminder_create").needsApproval)
-        assertFalse(tools.getValue("reminder_create").allowsAutoApproval)
+        assertTrue(tools.getValue("reminder_create").allowsAutoApproval)
+        assertFalse(tools.getValue("reminder_delete").allowsAutoApproval)
 
         tools.getValue("reminder_create").execute(buildJsonObject {
             put("title", "喝水")

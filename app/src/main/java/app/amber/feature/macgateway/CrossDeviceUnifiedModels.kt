@@ -244,6 +244,7 @@ object LanAccelScope {
 object CrossDeviceEventType {
     const val APPROVAL_CREATED = "approval.created"
     const val APPROVAL_RESOLVED = "approval.resolved"
+    const val APPROVAL_STATUS_SYNCED = "approval.status_synced"
     const val HANDOFF_CREATED = "handoff.created"
     const val HANDOFF_DELETED = "handoff.deleted"
     const val RELAY_CREATED = "relay.created"
@@ -274,9 +275,21 @@ data class ApprovalResolvedEventPayload(
     val id: String = "",
     val status: String = "",
     val actorDeviceId: String? = null,
+    val ownerDeviceId: String? = null,
     val conversationId: String? = null,
     val toolCallId: String? = null,
-)
+    val statusOnly: Boolean = false,
+    val localSync: Boolean = false,
+    val origin: String? = null,
+    val answer: String? = null,
+    val reason: String? = null,
+) {
+    val isStatusOnlySync: Boolean
+        get() = statusOnly ||
+            localSync ||
+            origin.equals("owner_local_sync", ignoreCase = true) ||
+            origin.equals("status_only", ignoreCase = true)
+}
 
 @Serializable
 data class ResourceIdEventPayload(
