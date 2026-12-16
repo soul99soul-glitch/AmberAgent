@@ -1752,9 +1752,11 @@ class MacGatewayRepository(
         rebuildAggregatedWave2Inboxes()
     }
 
-    /** Returns the paired Cloud device ID of this Android device, or null if not paired to Cloud. */
-    fun localCloudDeviceId(): String? =
-        slot(GatewayEndpointRole.CLOUD)._state.value.connection?.deviceId?.takeIf { it.isNotBlank() }
+    /** Only a paired Cloud executor with a supported approval endpoint can own a report. */
+    fun localApprovalOwnerId(): String? {
+        val cloud = slot(GatewayEndpointRole.CLOUD)
+        return cloud._state.value.connection?.deviceId?.takeIf { cloud.deviceApprovalReportingSupported && it.isNotBlank() }
+    }
 
     /** Keeps SSE and DeviceEvents streams active in background while local pending approvals await remote decisions. */
     fun setPendingLocalApprovalsActive(active: Boolean) {
@@ -1770,12 +1772,15 @@ class MacGatewayRepository(
      */
     suspend fun reportLocalDeviceApproval(
         request: DeviceApprovalReportRequest,
+        ownerId: String,
     ): DeviceApprovalReportResponse? {
         val cloud = slot(GatewayEndpointRole.CLOUD)
-        if (cloud !== this) return cloud.reportLocalDeviceApproval(request)
+        if (cloud !== this) return cloud.reportLocalDeviceApproval(request, ownerId)
         ready.await()
-        if (!deviceApprovalReportingSupported) return null
-        val source = pairingMutex.withLock { client ?: return null }
+        val source = pairingMutex.withLock {
+            if (localApprovalOwnerId() != ownerId) return null
+            client ?: return null
+        }
         return try {
             source.reportDeviceApproval(request)
         } catch (cancelled: CancellationException) {
@@ -1787,7 +1792,7 @@ class MacGatewayRepository(
             if (error is MacGatewayException.NotFound ||
                 (error is MacGatewayException.Server && error.statusCode == 501)
             ) {
-                deviceApprovalReportingSupported = false
+                pairingMutex.withLock { if (client === source) deviceApprovalReportingSupported = false }
             }
             null
         }
@@ -1797,38 +1802,23 @@ class MacGatewayRepository(
      * Mirrors a local Android approval decision (`approve` / `deny` / `answer`) back to Cloud
      * (`POST /v2/approvals/{id}/resolve`) so paired devices clear their pending approval card immediately.
      */
-    suspend fun syncLocalDeviceApprovalResolved(
-        id: String,
-        decision: String,
-        answer: String? = null,
-        reason: String? = null,
-    ): Boolean {
+    suspend fun syncLocalDeviceApprovalResolved(id: String, receipt: ApprovalResolveRequest): Boolean {
         val cloud = slot(GatewayEndpointRole.CLOUD)
-        if (cloud !== this) return cloud.syncLocalDeviceApprovalResolved(id, decision, answer, reason)
+        if (cloud !== this) return cloud.syncLocalDeviceApprovalResolved(id, receipt)
         ready.await()
-        if (!deviceApprovalReportingSupported) return false
-        val (source, deviceId) = pairingMutex.withLock {
-            val activeClient = client ?: return false
-            val selfId = _state.value.connection?.deviceId ?: return false
-            activeClient to selfId
+        val source = pairingMutex.withLock {
+            if (receipt.actorDeviceId == null || receipt.actorDeviceId != localApprovalOwnerId()) return false
+            client ?: return false
         }
         return try {
-            source.resolvePendingApproval(
-                id = id,
-                request = ApprovalResolveRequest(
-                    decision = decision,
-                    answer = answer,
-                    reason = reason,
-                    actorDeviceId = deviceId,
-                ),
-                trustedForeground = false,
-            )
-            true
+            source.resolvePendingApproval(id, receipt, trustedForeground = false).resolved
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (auth: MacGatewayException.Unauthorized) {
             forget(source, auth)
             false
+        } catch (missing: MacGatewayException.NotFound) {
+            missing.code == "approval_not_found"
         } catch (_: Exception) {
             false
         }

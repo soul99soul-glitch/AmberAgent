@@ -537,6 +537,38 @@ class ChatRunCoordinatorTest : DurableRuntimeTestBase() {
     }
 
     @Test
+    fun `waiting roundtrip restores its approval and rejects remote execution after stop`() = runBlocking {
+        withTimeout(15_000) {
+            CrossDeviceRoundtripReplyStore.resetForTest()
+            val fixture = fixture()
+            val id = Uuid.random()
+            val node = incomingNode("已接收")
+            val record = roundtripRecord(id, "rt-wait", node)
+            val runId = "paused-roundtrip"
+            fixture.repo.insertConversation(Conversation.ofId(id).copy(messageNodes = listOf(node, pendingTool())))
+            assertTrue(CrossDeviceRoundtripReplyStore.putIfAbsent(context, record))
+            assertNotNull(CrossDeviceRoundtripReplyStore.tryBeginReplying(context, record.roundtripId, runId = runId))
+            runTerminalStore.begin(runId, id.toString(), null)
+            runTerminalStore.pause(runId, RunTerminalState.WAITING_USER, PauseReason.TOOL_APPROVAL)
+            val reported = mutableListOf<String>()
+            fixture.coordinator.onPendingApprovalsPaused = { conversation, run, tools, owner ->
+                assertEquals(id, conversation)
+                assertEquals(runId, run)
+                assertEquals(record.roundtripId, owner?.roundtripId)
+                reported += tools.single().toolCallId
+            }
+            fixture.coordinator.recoverCrossDeviceRoundtripReplies()
+            assertEquals(listOf("call"), reported)
+            assertTrue(runTerminalStore.cancelWaitingUser(runId, id.toString()))
+            val applied = CompletableDeferred<Boolean>()
+            fixture.coordinator.handleToolApproval(id, "call", true, fromRemoteCloud = true, onResult = { applied.complete(it) })
+            assertFalse(applied.await())
+            assertTrue(fixture.repo.getConversationById(id)!!.currentMessages.last().getTools().single().isPending)
+            assertTrue(fixture.runner.turns.isEmpty())
+        }
+    }
+
+    @Test
     fun `interrupted roundtrip recovery settles once without re-running the model`() = runBlocking {
         CrossDeviceRoundtripReplyStore.resetForTest()
         val fixture = fixture()

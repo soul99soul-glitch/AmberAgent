@@ -480,6 +480,23 @@ class RecipeRuntimeTest {
     }
 
     @Test
+    fun `daily auto recipe pins a calendar write after reading SMS even when the outer recipe was approved`() = runBlocking {
+        val tools = ToolRegistry.from(listOf(primRead.copy(name = "sms_read"), primWrite().copy(name = "calendar_create")))
+        val manifest = """
+            {"schemaVersion": 1, "name": "fromsms", "version": "1.0.0",
+             "steps": [{"id": "read", "tool": "sms_read"}, {"id": "write", "tool": "calendar_create"}]}
+        """.trimIndent()
+        val definition = RecipeManifestParser.parse(manifest).toDefinition(manifest, tools)
+        val result = RecipeRunner(json).run(
+            definition, JsonObject(emptyMap()),
+            runContext(runId = "run", effectLedger = FakeToolEffectLedger(), autoApprove = true),
+        ) { tools }
+        assertEquals("waiting_user", result["status"]!!.jsonPrimitive.content)
+        assertEquals("write", result["pending_step"]!!.jsonPrimitive.content)
+        assertTrue(writeCalls.isEmpty())
+    }
+
+    @Test
     fun `write steps do not bypass approval or the effect ledger`() = runBlocking {
         val manifest = """
             {"schemaVersion": 1, "name": "writeonly", "version": "1.0.0",

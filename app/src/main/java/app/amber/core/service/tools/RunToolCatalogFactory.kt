@@ -189,7 +189,7 @@ class RunToolCatalogFactory(
             autoApproveTools = settings.agentRuntime.autoApproveAllToolCalls ||
                 conversation.autoApproveToolCalls ||
                 crossDeviceRoundtrip,
-            autoApproveHighRiskTools = settings.agentRuntime.autoApproveHighRiskToolCalls,
+            autoApproveHighRiskTools = !crossDeviceRoundtrip && settings.agentRuntime.autoApproveHighRiskToolCalls,
             autoApprovedToolNames = autoApprovedToolNames,
             capabilityPermissions = recipeCapabilityState,
             approvalHistory = capabilityPermissionStore?.takeIf { recipeCapabilityState != null },

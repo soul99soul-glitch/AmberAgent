@@ -931,6 +931,17 @@ class ChatRunCoordinator(
         }
     }
 
+    private fun reportRoundtripApprovals(conversationId: Uuid, runId: String, record: PendingRoundtripReply) {
+        if (record.runId != null && record.runId != runId) return
+        val pending = conversationStore.getConversationFlowOrNull(conversationId)?.value
+            ?.lastLocalDialogueNode()?.currentMessage?.getTools().orEmpty()
+            .filter { tool ->
+                val owner = tool.metadata?.get("run_id")
+                tool.isPending && (owner == null || owner == kotlinx.serialization.json.JsonPrimitive(runId))
+            }
+        if (pending.isNotEmpty()) onPendingApprovalsPaused?.invoke(conversationId, runId, pending, record)
+    }
+
     internal suspend fun recoverCrossDeviceRoundtripReplies() {
         coldStartRecoveryGate?.awaitReady()
         val records = withContext(Dispatchers.IO) { CrossDeviceRoundtripReplyStore.load(context) }
@@ -940,6 +951,12 @@ class ChatRunCoordinator(
             if (conversationStore.sessionOrNull(conversationId)?.getJob()?.isCompleted == false) continue
             val terminal = if (record.runId != null) runTerminalStore?.get(record.runId)
                 else runTerminalStore?.activeForConversation(record.conversationId)
+            if (terminal?.state == RunTerminalState.WAITING_USER && terminal.runId == record.runId) {
+                ensureFullConversationLoaded(conversationId)
+                pausedForUserConversations.update { it + conversationId }
+                reportRoundtripApprovals(conversationId, terminal.runId, record)
+                continue
+            }
             val status = when {
                 terminal?.state?.isTerminal == true -> RunStatus.valueOf(terminal.state.name)
                 terminal != null && terminal.state != RunTerminalState.RUNNING -> continue
@@ -1268,29 +1285,8 @@ class ChatRunCoordinator(
             if (status.isPause) {
                 pauseRecorded = true
                 pausedForUserConversations.update { it + conversationId }
-                if (status == RunStatus.WAITING_USER) {
-                    val pendingTools = conversationStore.getConversationFlowOrNull(conversationId)
-                        ?.value
-                        ?.currentMessages
-                        ?.asSequence()
-                        ?.flatMap { it.getTools().asSequence() }
-                        ?.filter { it.isPending }
-                        ?.toList()
-                        .orEmpty()
-                    if (pendingTools.isNotEmpty()) {
-                        val effectiveRoundtrip = roundtrip ?: withContext(Dispatchers.IO) {
-                            CrossDeviceRoundtripReplyStore.findActiveReplyingForConversation(
-                                context,
-                                conversationId.toString(),
-                            )
-                        }
-                        onPendingApprovalsPaused?.invoke(
-                            conversationId,
-                            activeRunId?.value,
-                            pendingTools,
-                            effectiveRoundtrip,
-                        )
-                    }
+                if (status == RunStatus.WAITING_USER && roundtrip != null) {
+                    reportRoundtripApprovals(conversationId, handle.runId.value, roundtrip)
                 }
             } else {
                 _lastRunOutcomes.update { it + (conversationId to status) }
@@ -1567,6 +1563,10 @@ class ChatRunCoordinator(
             val screenTasks = localScreenTasks
             val owner = screenTasks?.pendingApprovalOwner(conversationId, toolCallId)
             if (owner != null) {
+                if (fromRemoteCloud) {
+                    onResult?.invoke(false)
+                    return@launch
+                }
                 val applied = try {
                     screenTasks.applyManagedDecision(owner) {
                         approvalActions.applyToolApprovalDecision(conversationId, toolCallId, approved, reason, answer,
@@ -1578,7 +1578,7 @@ class ChatRunCoordinator(
                     errorStore.addError(error, conversationId, title = context.getString(R.string.error_title_tool_approval))
                     false
                 }
-                if (applied && !fromRemoteCloud) {
+                if (applied) {
                     onLocalApprovalSettled?.invoke(conversationId, toolCallId, approved, answer, reason)
                 }
                 onResult?.invoke(applied)
@@ -1591,6 +1591,18 @@ class ChatRunCoordinator(
                     errorStore.addError(error, conversationId, title = context.getString(R.string.error_title_tool_approval))
                 },
             ) { decisionPersisted ->
+                if (fromRemoteCloud) {
+                    val record = CrossDeviceRoundtripReplyStore.findActiveReplyingForConversation(
+                        context, conversationId.toString(),
+                    ) ?: return@dispatchToolApproval
+                    if (conversationId !in pausedForUserConversations.value) return@dispatchToolApproval
+                    if (record.runId != null && !isExpectedWaitingUserRun(
+                            runTerminalStore?.activeForConversation(record.conversationId),
+                            conversationId,
+                            app.amber.core.agent.runtime.AgentRunId(record.runId),
+                        )
+                    ) return@dispatchToolApproval
+                }
                 applyToolApprovalDecision(
                     conversationId, toolCallId, approved, reason, answer,
                     matchesPending = matchesPending,
@@ -1719,7 +1731,7 @@ class ChatRunCoordinator(
         val previousJob = session.getJob()
         previousJob?.join()
         // Respect Stop: changing a setting must not revive a cancelled run.
-        if (previousJob?.isCancelled == true) return
+        if (previousJob?.isCancelled == true || isRoundtripWaitingForApproval(conversationId)) return
         val expectedRunId = approvalActions.pendingRunForCurrentApprovalSettings(
             conversationId = conversationId,
             autoApproveHighRiskTools = runtimeSetting.autoApproveHighRiskToolCalls,

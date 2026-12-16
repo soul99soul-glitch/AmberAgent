@@ -856,7 +856,7 @@ private fun Tool.riskProfile(): RiskProfile = when {
         "app_open",
     ) -> RiskProfile(ToolRisk.Normal, explicit = true)
     name.startsWith("external_file_") && (name.contains("_write") || name.contains("_delete")) -> RiskProfile(ToolRisk.High, explicit = true)
-    name == "sms_send" || name == "call_phone" || name.startsWith("contacts_write") -> RiskProfile(ToolRisk.High, explicit = true)
+    name.startsWith("sms_") || name.startsWith("call_") || name.startsWith("contacts_write") -> RiskProfile(ToolRisk.High, explicit = true)
     name.startsWith("screen_") || name == "vlm_task" -> RiskProfile(ToolRisk.Sensitive, explicit = true)
     name.startsWith("terminal_") -> RiskProfile(ToolRisk.Sensitive, explicit = true)
     // Profile and key management write the credentials behind every remote shell.

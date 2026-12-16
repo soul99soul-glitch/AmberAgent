@@ -170,7 +170,7 @@ class MacGatewayClientEventStreamTransport(
 
 /**
  * Manages the foreground real-time SSE connection (`GET /v2/events/stream`) per Contract §2.2:
- * - Closes immediately on background and reconnects immediately on foreground.
+ * - Closes on background unless waiting for a paired device approval.
  * - Uses exponential backoff `1s -> 2s -> 4s -> 8s -> 15s` (±20% jitter).
  * - Silently degrades to `UNSUPPORTED` on HTTP 404/501 so callers fall back to 10s inbox polling.
  */
@@ -228,6 +228,12 @@ class CrossDeviceEventStreamCoordinator(
     fun setForeground(isForeground: Boolean) = synchronized(lock) {
         if (foreground == isForeground) return@synchronized
         foreground = isForeground
+        // deviceState is a connection parameter. A kept stream must not advertise stale foreground presence.
+        if (backgroundKeepOpen && streamJob != null) {
+            generation++
+            streamJob?.cancel()
+            streamJob = null
+        }
         reconcileLocked()
     }
 

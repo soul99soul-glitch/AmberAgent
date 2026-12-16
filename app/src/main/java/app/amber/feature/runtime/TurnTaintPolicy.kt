@@ -111,6 +111,10 @@ object TurnTaintPolicy {
         "calendar_create",
         "calendar_update",
         "calendar_delete",
+        "file_write",
+        "file_edit",
+        "file_move",
+        "reminder_delete",
         "external_file_write",
         "external_file_delete",
         "icloud_write",
@@ -152,7 +156,8 @@ object TurnTaintPolicy {
     }
 
     fun requiresIndividualApproval(tool: UIMessagePart.Tool): Boolean {
-        val trace = tool.metadata?.get("permission_trace") as? JsonObject
+        val trace = (tool.pendingRecipeApprovalStep()?.get("permission_trace")
+            ?: tool.metadata?.get("permission_trace")) as? JsonObject
         return trace?.get("source") == JsonPrimitive(SOURCE_TAINT_OUTBOUND_GATE)
     }
 

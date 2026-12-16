@@ -17,6 +17,8 @@ import app.amber.feature.runtime.ToolEffectLedger
 import app.amber.feature.runtime.ToolInvocationContext
 import app.amber.feature.runtime.ToolLedgerContext
 import app.amber.feature.runtime.argsDigest
+import app.amber.feature.runtime.TaintedRecipeTurn
+import app.amber.feature.runtime.TurnTaintPolicy
 import app.amber.feature.tools.ToolEffectClass
 import app.amber.feature.tools.ToolRegistry
 import app.amber.feature.tools.effectClass
@@ -297,7 +299,11 @@ class RecipeRunner(
             },
             approvalState = if (approvalGranted) ToolApprovalState.Approved else ToolApprovalState.Auto,
         )
+        // Include completed steps restored from a checkpoint, and keep the same gate for compensation.
+        val turnTainted = kotlin.coroutines.coroutineContext[TaintedRecipeTurn.Key] != null ||
+            recipe.steps.any { it.id in stepOutputs && TurnTaintPolicy.isUntrustedIngestionTool(it.tool) }
         val decision = context.dispatcher.resolveDecision(
+            turnTainted = turnTainted,
             toolDef = toolDef,
             tool = toolCall,
             autoApproveTools = context.autoApproveTools,
@@ -344,6 +350,7 @@ class RecipeRunner(
         val executed = if (timeoutMs != null) {
             withTimeoutOrNull(timeoutMs) {
                 context.dispatcher.execute(
+                    turnTainted = turnTainted,
                     tool = dispatchCall,
                     toolDef = toolDef,
                     autoApproveTools = context.autoApproveTools,
@@ -363,6 +370,7 @@ class RecipeRunner(
             }
         } else {
             context.dispatcher.execute(
+                turnTainted = turnTainted,
                 tool = dispatchCall,
                 toolDef = toolDef,
                 autoApproveTools = context.autoApproveTools,

@@ -290,14 +290,14 @@ class ChatSessionResolverImpl(
                 )
             },
             // Authenticated cross-device tasks dispatched from the user's paired device run with
-            // at least the Q1 dailyAuto floor (L0 + L1 auto-approved when untainted), while L2/L3
+            // the Q1 dailyAuto policy (L0 + L1 auto-approved when untainted), while L2/L3
             // high-risk, destructive, and Q2 taint-gated sinks still stop for approval.
             autoApproveTools = resolveAutoApproveToolsForTurn(
                 settingsAutoApproveAll = settings.agentRuntime.autoApproveAllToolCalls,
                 conversationAutoApprove = conversation.autoApproveToolCalls,
                 crossDeviceRoundtrip = isCrossDeviceRoundtrip,
             ),
-            autoApproveHighRiskTools = settings.agentRuntime.autoApproveHighRiskToolCalls,
+            autoApproveHighRiskTools = !isCrossDeviceRoundtrip && settings.agentRuntime.autoApproveHighRiskToolCalls,
             smartRiskReviewEnabled = settings.agentRuntime.smartRiskReviewEnabled,
             autoApprovedToolNames = emptySet(),
             invocationContext = ToolInvocationContext.Normal,

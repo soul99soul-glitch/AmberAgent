@@ -5,7 +5,9 @@ import app.amber.ai.ui.UIMessagePart
 import app.amber.core.service.describeToolActivityNaturally
 import app.amber.core.utils.redactCredentialArguments
 import app.amber.feature.runtime.TurnTaintPolicy
-import app.amber.feature.tools.isAccessibilityL3ActionTool
+import app.amber.feature.runtime.AgentLiveStatusNotifier
+import app.amber.feature.runtime.argsDigest
+import app.amber.feature.runtime.pendingRecipeApprovalStep
 import app.amber.feature.ui.components.message.formatApprovalCardSummary
 import kotlin.uuid.Uuid
 import kotlinx.coroutines.CancellationException
@@ -25,36 +27,21 @@ import kotlinx.serialization.json.contentOrNull
  */
 interface CrossDeviceLocalApprovalTransport {
     fun localCloudDeviceId(): String?
-    suspend fun reportLocalDeviceApproval(request: DeviceApprovalReportRequest): DeviceApprovalReportResponse?
-    suspend fun syncLocalDeviceApprovalResolved(
-        id: String,
-        decision: String,
-        answer: String? = null,
-        reason: String? = null,
-    ): Boolean
+    suspend fun reportLocalDeviceApproval(request: DeviceApprovalReportRequest, ownerId: String): DeviceApprovalReportResponse?
+    suspend fun syncLocalDeviceApprovalResolved(id: String, receipt: ApprovalResolveRequest): Boolean
     fun setPendingLocalApprovalsActive(active: Boolean)
 }
 
 class MacGatewayLocalApprovalTransport(
     private val repository: MacGatewayRepository,
 ) : CrossDeviceLocalApprovalTransport {
-    override fun localCloudDeviceId(): String? = repository.localCloudDeviceId()
+    override fun localCloudDeviceId(): String? = repository.localApprovalOwnerId()
 
-    override suspend fun reportLocalDeviceApproval(
-        request: DeviceApprovalReportRequest,
-    ): DeviceApprovalReportResponse? = repository.reportLocalDeviceApproval(request)
+    override suspend fun reportLocalDeviceApproval(request: DeviceApprovalReportRequest, ownerId: String) =
+        repository.reportLocalDeviceApproval(request, ownerId)
 
-    override suspend fun syncLocalDeviceApprovalResolved(
-        id: String,
-        decision: String,
-        answer: String?,
-        reason: String?,
-    ): Boolean = repository.syncLocalDeviceApprovalResolved(
-        id = id,
-        decision = decision,
-        answer = answer,
-        reason = reason,
-    )
+    override suspend fun syncLocalDeviceApprovalResolved(id: String, receipt: ApprovalResolveRequest) =
+        repository.syncLocalDeviceApprovalResolved(id, receipt)
 
     override fun setPendingLocalApprovalsActive(active: Boolean) {
         repository.setPendingLocalApprovalsActive(active)
@@ -81,175 +68,154 @@ class CrossDeviceDeviceApprovalBridge(
         approved: Boolean,
         reason: String,
         answer: String?,
+        matchesPending: (UIMessagePart.Tool) -> Boolean,
+        onResult: (Boolean) -> Unit,
     ) -> Unit,
 ) {
-    private data class TrackedApproval(
-        val id: String,
+    private class TrackedApproval(
         val conversationId: Uuid,
         val toolCallId: String,
-        val toolName: String,
-        val isAskUser: Boolean,
-        val riskLevel: String,
-        val highRisk: Boolean,
+        val digest: String,
+        val owner: String,
         val request: DeviceApprovalReportRequest,
-        val uploadJob: Job,
-    )
+    ) {
+        val id get() = request.id
+        val isAskUser get() = request.kind == CrossDeviceWave2Contract.APPROVAL_KIND_ASK_USER
+        var upload: Job? = null
+        var reported = false
+        var applying = false
+    }
 
     private val lock = Any()
     private val trackedById = LinkedHashMap<String, TrackedApproval>()
-    private val idByConvCall = LinkedHashMap<Pair<Uuid, String>, String>()
+    private val unsynced = mutableMapOf<String, ApprovalResolveRequest>()
 
     internal fun trackedApprovalIds(): Set<String> = synchronized(lock) { trackedById.keys.toSet() }
 
-    /**
-     * Reports all pending tools for a paused Android turn to Cloud.
-     * Idempotent per `(conversationId, toolCallId)`.
-     */
     fun reportPendingApprovals(
         conversationId: Uuid,
         runId: String?,
         pendingTools: List<UIMessagePart.Tool>,
         roundtrip: PendingRoundtripReply? = null,
     ) {
-        if (pendingTools.isEmpty()) return
-        val pending = pendingTools.filter { it.isPending }
-        if (pending.isEmpty()) return
-
+        val owner = transport.localCloudDeviceId() ?: return
+        if (roundtrip != null && (roundtrip.conversationId != conversationId.toString() ||
+                !roundtrip.endpointRole.equals("cloud", ignoreCase = true) ||
+                (roundtrip.pairingDeviceId.isNotBlank() && roundtrip.pairingDeviceId != owner))
+        ) return
         val keyPrefix = roundtrip?.roundtripId?.takeIf { it.isNotBlank() }
-            ?: runId?.takeIf { it.isNotBlank() }
-            ?: conversationId.toString()
+            ?: runId?.takeIf { it.isNotBlank() } ?: conversationId.toString()
         val deviceName = localDeviceNameProvider().trim().ifEmpty { "Android" }
-
-        for (tool in pending) {
-            val request = buildReportRequest(
-                keyPrefix = keyPrefix,
-                localConversationId = conversationId,
-                runId = runId,
-                tool = tool,
-                roundtrip = roundtrip,
-                localDeviceName = deviceName,
-            )
-            val convCallKey = conversationId to tool.toolCallId
-            var newlyTracked = false
+        for (tool in pendingTools.filter { it.isPending }) {
+            val request = buildReportRequest(keyPrefix, conversationId, runId, tool, roundtrip, deviceName)
             synchronized(lock) {
-                if (convCallKey in idByConvCall || request.id in trackedById) {
-                    return@synchronized
-                }
-                val uploadJob = appScope.launch(Dispatchers.IO) {
-                    runCatching {
-                        transport.reportLocalDeviceApproval(request)
-                    }.onFailure { error ->
-                        if (error is CancellationException) throw error
-                        Log.w(TAG, "Failed to report local approval to Cloud (${error.javaClass.simpleName})")
-                    }
-                }
-                trackedById[request.id] = TrackedApproval(
-                    id = request.id,
-                    conversationId = conversationId,
-                    toolCallId = tool.toolCallId,
-                    toolName = tool.toolName,
-                    isAskUser = request.kind == CrossDeviceWave2Contract.APPROVAL_KIND_ASK_USER,
-                    riskLevel = request.riskLevel,
-                    highRisk = request.highRisk,
-                    request = request,
-                    uploadJob = uploadJob,
-                )
-                idByConvCall[convCallKey] = request.id
-                newlyTracked = true
-            }
-            if (newlyTracked) {
-                transport.setPendingLocalApprovalsActive(true)
+                if (request.id in trackedById) return@synchronized
+                val entry = TrackedApproval(conversationId, tool.toolCallId, argsDigest(tool.input), owner, request)
+                trackedById[request.id] = entry
+                uploadLocked(entry)
+                if (trackedById.size == 1) transport.setPendingLocalApprovalsActive(true)
             }
         }
     }
 
-    /** Re-reports any still-pending local approvals after Cloud reconnects (idempotent on server). */
-    fun republishPendingApprovals() {
-        val pendingRequests = synchronized(lock) { trackedById.values.map { it.request } }
-        if (pendingRequests.isEmpty()) return
-        appScope.launch(Dispatchers.IO) {
-            for (req in pendingRequests) {
-                runCatching { transport.reportLocalDeviceApproval(req) }
-                    .onFailure { error -> if (error is CancellationException) throw error }
+    private fun uploadLocked(entry: TrackedApproval) {
+        if (entry.reported || entry.upload?.isActive == true) return
+        entry.upload = appScope.launch(Dispatchers.IO) {
+            val response = try {
+                transport.reportLocalDeviceApproval(entry.request, entry.owner)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                Log.w(TAG, "Cloud approval report failed (${error.javaClass.simpleName})")
+                null
+            }
+            synchronized(lock) {
+                entry.reported = response?.id == entry.id
+                entry.upload = null
+                if (transport.localCloudDeviceId() != entry.owner) removeLocked(entry)
             }
         }
     }
 
-    /** Mirrors a local Android decision to Cloud so paired devices clear their pending card. */
+    /** A successful report is durable. Reposting it would send another push to every peer. */
+    fun republishPendingApprovals() = synchronized(lock) {
+        trackedById.values.forEach(::uploadLocked)
+        val retry = unsynced.toMap()
+        unsynced.clear()
+        retry.forEach { (id, receipt) -> syncReceipt(id, receipt) }
+    }
+
+    fun pairingChanged(owner: String?) = synchronized(lock) {
+        unsynced.values.removeAll { it.actorDeviceId != owner }
+        if (trackedById.values.removeAll { it.owner != owner }) {
+            transport.setPendingLocalApprovalsActive(trackedById.isNotEmpty())
+        }
+    }
+
+    private fun removeLocked(entry: TrackedApproval) {
+        if (trackedById.remove(entry.id, entry) && trackedById.isEmpty()) {
+            transport.setPendingLocalApprovalsActive(false)
+        }
+    }
+
     fun notifyLocalDecision(
         conversationId: Uuid,
         toolCallId: String,
         approved: Boolean,
         answer: String? = null,
         reason: String = "",
-    ) {
-        val removed = synchronized(lock) {
-            val id = idByConvCall.remove(conversationId to toolCallId) ?: return@synchronized null
-            val entry = trackedById.remove(id) ?: return@synchronized null
-            entry to trackedById.isNotEmpty()
-        } ?: return
-        val (tracked, stillHasPending) = removed
-        transport.setPendingLocalApprovalsActive(stillHasPending)
+    ) = synchronized(lock) {
+        val entry = trackedById.values.firstOrNull {
+            it.conversationId == conversationId && it.toolCallId == toolCallId
+        } ?: return@synchronized
+        removeLocked(entry)
         val decision = when {
             !approved -> CrossDeviceWave2Contract.DECISION_DENY
-            tracked.isAskUser || !answer.isNullOrBlank() -> CrossDeviceWave2Contract.DECISION_ANSWER
+            entry.isAskUser -> CrossDeviceWave2Contract.DECISION_ANSWER
             else -> CrossDeviceWave2Contract.DECISION_APPROVE
         }
-        val cleanReason = reason.trim().takeIf { it.isNotEmpty() }
-        val cleanAnswer = answer?.trim()?.takeIf { it.isNotEmpty() }
+        val receipt = ApprovalResolveRequest(
+            decision = decision,
+            actorDeviceId = entry.owner,
+            answer = answer?.trim()?.takeIf { approved && entry.isAskUser && it.isNotEmpty() },
+            reason = reason.trim().takeIf { !approved && it.isNotEmpty() },
+        )
+        syncReceipt(entry.id, receipt, entry.upload)
+    }
+
+    private fun syncReceipt(id: String, receipt: ApprovalResolveRequest, upload: Job? = null) {
         appScope.launch(Dispatchers.IO) {
-            runCatching { tracked.uploadJob.join() }
-            runCatching {
-                transport.syncLocalDeviceApprovalResolved(
-                    id = tracked.id,
-                    decision = decision,
-                    answer = if (approved) cleanAnswer else null,
-                    reason = if (!approved) cleanReason else null,
-                )
-            }.onFailure { error ->
-                if (error is CancellationException) throw error
-                Log.w(TAG, "Failed to sync local approval resolution (${error.javaClass.simpleName})")
+            upload?.join()
+            if (transport.localCloudDeviceId() != receipt.actorDeviceId) return@launch
+            val synced = try {
+                transport.syncLocalDeviceApprovalResolved(id, receipt)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                Log.w(TAG, "Cloud approval sync failed (${error.javaClass.simpleName})")
+                false
+            }
+            if (!synced) synchronized(lock) {
+                if (transport.localCloudDeviceId() == receipt.actorDeviceId) unsynced[id] = receipt
             }
         }
     }
 
-    /** Clears all pending reported approvals for a cancelled/stopped conversation on Cloud. */
-    fun notifyConversationCancelled(conversationId: Uuid) {
-        val removed = synchronized(lock) {
-            val matching = trackedById.values.filter { it.conversationId == conversationId }
-            for (entry in matching) {
-                trackedById.remove(entry.id)
-                idByConvCall.remove(entry.conversationId to entry.toolCallId)
-            }
-            matching to trackedById.isNotEmpty()
-        }
-        val (entries, stillHasPending) = removed
-        if (entries.isEmpty()) return
-        transport.setPendingLocalApprovalsActive(stillHasPending)
-        appScope.launch(Dispatchers.IO) {
-            for (tracked in entries) {
-                runCatching { tracked.uploadJob.join() }
-                runCatching {
-                    transport.syncLocalDeviceApprovalResolved(
-                        id = tracked.id,
-                        decision = CrossDeviceWave2Contract.DECISION_DENY,
-                        answer = null,
-                        reason = "任务已取消",
-                    )
-                }.onFailure { error ->
-                    if (error is CancellationException) throw error
-                }
-            }
+    fun notifyConversationCancelled(conversationId: Uuid) = synchronized(lock) {
+        for (entry in trackedById.values.filter { it.conversationId == conversationId }) {
+            notifyLocalDecision(conversationId, entry.toolCallId, approved = false, reason = "任务已取消")
         }
     }
 
     /**
      * Applies a Cloud `approval.resolved` event to a paused Android tool approval.
      *
-     * Security invariants (H-03 parity with macOS `DesktopCloudMacBridge`):
+     * Security invariants (H-03 parity with macOS `DesktopCloudMacBridge` & live Cloud Track F-1):
      * - Status-only sync echoes (`statusOnly` / `localSync` / `owner_local_sync`) never trigger execution.
      * - Self-echoes (`actorDeviceId == selfDeviceId`) never trigger execution.
-     * - Approving a high-risk (L3) action requires a verifiable independent remote actor device ID.
+     * - Remote grants (including L3 approvals verified by Cloud after paired foreground biometric auth)
+     *   require a non-null independent `actorDeviceId != selfDeviceId` and exact binding to the tracked
+     *   `approvalId`, `ownerDeviceId`, `toolCallId`, `conversationId`, and live pending tool digest.
      */
     fun applyRemoteApprovalResolution(payload: ApprovalResolvedEventPayload): Boolean {
         if (payload.isStatusOnlySync) return false
@@ -269,33 +235,21 @@ class CrossDeviceDeviceApprovalBridge(
         }
 
         val actorId = payload.actorDeviceId?.trim()?.takeIf { it.isNotEmpty() }
-        val selfId = transport.localCloudDeviceId()?.trim()?.takeIf { it.isNotEmpty() }
-        val isSelfEcho = actorId != null && selfId != null && actorId.equals(selfId, ignoreCase = true)
-        if (isSelfEcho) return false
-
-        val tracked = synchronized(lock) { trackedById[approvalId] } ?: return false
-
-        val resolvedAnswer = if (normalizedStatus == CrossDeviceWave2Contract.STATUS_ANSWERED) {
-            payload.answer?.trim()?.takeIf { it.isNotEmpty() }
-        } else {
-            null
+        val selfId = transport.localCloudDeviceId() ?: return false
+        if (actorId.equals(selfId, ignoreCase = true) || (allow && actorId == null)) return false
+        if (payload.ownerDeviceId != null && !payload.ownerDeviceId.equals(selfId, ignoreCase = true)) return false
+        val answered = normalizedStatus == CrossDeviceWave2Contract.STATUS_ANSWERED
+        val resolvedAnswer = if (answered) payload.answer?.trim()?.takeIf { it.isNotEmpty() } ?: return false else null
+        val tracked = synchronized(lock) {
+            val entry = trackedById[approvalId] ?: return false
+            val request = entry.request
+            if (entry.applying || entry.owner != selfId) return false
+            if (payload.toolCallId != null && payload.toolCallId != request.toolCallId) return false
+            if (payload.conversationId != null && payload.conversationId != request.conversationId) return false
+            if (allow && entry.isAskUser != answered) return false
+            entry.applying = true
+            entry
         }
-        if (allow && tracked.isAskUser && resolvedAnswer == null) return false
-        if (allow && !tracked.isAskUser && normalizedStatus == CrossDeviceWave2Contract.STATUS_ANSWERED && resolvedAnswer == null) {
-            return false
-        }
-
-        if (allow && tracked.highRisk) {
-            val verifiedIndependentRemote = actorId != null && selfId != null && !actorId.equals(selfId, ignoreCase = true)
-            if (!verifiedIndependentRemote) return false
-        }
-
-        val stillHasPending = synchronized(lock) {
-            val current = trackedById.remove(approvalId) ?: return false
-            idByConvCall.remove(current.conversationId to current.toolCallId)
-            trackedById.isNotEmpty()
-        }
-        transport.setPendingLocalApprovalsActive(stillHasPending)
 
         val reason = when {
             allow -> ""
@@ -309,6 +263,17 @@ class CrossDeviceDeviceApprovalBridge(
             allow,
             reason,
             resolvedAnswer,
+            { current ->
+                current.isPending && current.toolCallId == tracked.toolCallId && current.toolName == tracked.request.toolName &&
+                    argsDigest(current.input) == tracked.digest &&
+                    transport.localCloudDeviceId() == tracked.owner &&
+                    synchronized(lock) { trackedById[approvalId] === tracked }
+            },
+            { applied ->
+                synchronized(lock) {
+                    if (applied) removeLocked(tracked) else tracked.applying = false
+                }
+            },
         )
         return true
     }
@@ -346,7 +311,8 @@ class CrossDeviceDeviceApprovalBridge(
             val redactedArgs = redactCredentialArguments(tool.toolName, tool.inputAsJson())
             val parsedAsk = if (isAskUser) parseAskUserPayload(redactedArgs as? JsonObject) else null
 
-            val trace = tool.metadata?.get("permission_trace") as? JsonObject
+            val nested = tool.pendingRecipeApprovalStep()
+            val trace = (nested?.get("permission_trace") ?: tool.metadata?.get("permission_trace")) as? JsonObject
             val traceSource = (trace?.get("source") as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
             val policyObj = trace?.get("policy") as? JsonObject
             val policyRiskLevel = (policyObj?.get("risk_level") as? JsonPrimitive)?.contentOrNull?.trim()?.uppercase()
@@ -358,7 +324,7 @@ class CrossDeviceDeviceApprovalBridge(
                     policyRisk == "high" ||
                     traceSource == TurnTaintPolicy.SOURCE_TAINT_OUTBOUND_GATE ||
                     traceSource == "accessibility_l3_guard" ||
-                    isAccessibilityL3ActionTool(tool.toolName)
+                    AgentLiveStatusNotifier.requiresInAppApprovalOnly(tool)
                 )
             val riskLevel = when {
                 isAskUser -> "L1"
@@ -391,7 +357,9 @@ class CrossDeviceDeviceApprovalBridge(
                 ?: runId?.trim()?.takeIf { it.isNotEmpty() }
 
             return DeviceApprovalReportRequest(
-                id = canonicalApprovalId(keyPrefix, tool.toolCallId),
+                // Nested checkpoints reuse the outer toolCallId across different approval steps.
+                id = canonicalApprovalId(keyPrefix, tool.toolCallId) +
+                    if (nested != null) "_${argsDigest(tool.input).take(16)}" else "",
                 kind = kind,
                 conversationId = cloudConversationId,
                 workItemId = workItemId,

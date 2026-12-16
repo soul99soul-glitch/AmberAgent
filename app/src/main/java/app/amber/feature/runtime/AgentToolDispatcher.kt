@@ -41,6 +41,11 @@ internal object ApprovedScreenGoal : kotlin.coroutines.AbstractCoroutineContextE
     object Key : kotlin.coroutines.CoroutineContext.Key<ApprovedScreenGoal>
 }
 
+/** Carries the enclosing turn's taint across the recipe tool callback, outside model arguments. */
+internal object TaintedRecipeTurn : kotlin.coroutines.AbstractCoroutineContextElement(Key) {
+    object Key : kotlin.coroutines.CoroutineContext.Key<TaintedRecipeTurn>
+}
+
 private const val TAG = "AgentToolDispatcher"
 
 /** Ledger/event errorCategory for sandbox denials (distinct from approval_denied). */
@@ -423,6 +428,7 @@ class AgentToolDispatcher(
                 ledgerContext = ledgerContext,
                 decision = decision,
             ) ?: executeWithHooks(
+                turnTainted = turnTainted,
                 tool = tracedTool,
                 toolDef = toolDef,
                 decision = decision,
@@ -506,6 +512,7 @@ class AgentToolDispatcher(
     }
 
     private suspend fun executeWithHooks(
+        turnTainted: Boolean,
         tool: UIMessagePart.Tool,
         toolDef: Tool?,
         decision: PermissionDecision,
@@ -561,6 +568,8 @@ class AgentToolDispatcher(
                         when {
                             resolved.name == "screen_run_goal" && decision.action == PermissionDecisionAction.ALLOW ->
                                 kotlinx.coroutines.withContext(ApprovedScreenGoal) { resolved.execute(executionArgs) }
+                            turnTainted && resolved.name.startsWith("recipe_") ->
+                                kotlinx.coroutines.withContext(TaintedRecipeTurn) { resolved.execute(executionArgs) }
                             outboundAuth != null ->
                                 kotlinx.coroutines.withContext(outboundAuth) { resolved.execute(executionArgs) }
                             else -> resolved.execute(executionArgs)

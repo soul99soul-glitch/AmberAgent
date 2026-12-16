@@ -26,6 +26,9 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -167,6 +170,19 @@ class CrossDeviceApprovalSyncAndAutoPolicyTest {
     }
 
     @Test
+    fun `tainted workspace mutations stay pinned and only known phone reads are downgraded`() {
+        for (name in listOf("file_write", "file_edit", "file_move", "reminder_delete")) {
+            val decision = resolver.resolve(
+                toolDef(name, needsApproval = true), toolCall(name),
+                autoApproveTools = true, autoApproveHighRiskTools = false, turnTainted = true,
+            )
+            assertEquals(name, TurnTaintPolicy.SOURCE_TAINT_OUTBOUND_GATE, decision.source)
+        }
+        val dial = resolver.resolve(toolDef("call_dial"), toolCall("call_dial"), true, false)
+        assertEquals(PermissionDecisionAction.ASK, dial.action)
+    }
+
+    @Test
     fun `problem 1b bridge reports pending approvals to Cloud HTTP endpoint and mirrors local decisions with native app surface header`() = runBlocking {
         val reportedBodies = CopyOnWriteArrayList<String>()
         val resolveCalls = CopyOnWriteArrayList<Triple<String, String?, String>>()
@@ -205,26 +221,10 @@ class CrossDeviceApprovalSyncAndAutoPolicyTest {
             val backgroundKeepOpen = AtomicBoolean(false)
             val transport = object : CrossDeviceLocalApprovalTransport {
                 override fun localCloudDeviceId(): String = "oppo-find-x8"
-                override suspend fun reportLocalDeviceApproval(request: DeviceApprovalReportRequest): DeviceApprovalReportResponse =
+                override suspend fun reportLocalDeviceApproval(request: DeviceApprovalReportRequest, ownerId: String): DeviceApprovalReportResponse =
                     client.reportDeviceApproval(request)
-                override suspend fun syncLocalDeviceApprovalResolved(
-                    id: String,
-                    decision: String,
-                    answer: String?,
-                    reason: String?,
-                ): Boolean {
-                    client.resolvePendingApproval(
-                        id = id,
-                        request = ApprovalResolveRequest(
-                            decision = decision,
-                            answer = answer,
-                            reason = reason,
-                            actorDeviceId = "oppo-find-x8",
-                        ),
-                        trustedForeground = false,
-                    )
-                    return true
-                }
+                override suspend fun syncLocalDeviceApprovalResolved(id: String, receipt: ApprovalResolveRequest) =
+                    client.resolvePendingApproval(id, receipt, trustedForeground = false).resolved
                 override fun setPendingLocalApprovalsActive(active: Boolean) {
                     backgroundKeepOpen.set(active)
                 }
@@ -234,7 +234,7 @@ class CrossDeviceApprovalSyncAndAutoPolicyTest {
                 appScope = scope,
                 transport = transport,
                 localDeviceNameProvider = { "OPPO Find X8" },
-                onApplyRemoteDecision = { _, _, _, _, _ -> },
+                onApplyRemoteDecision = { _, _, _, _, _, _, _ -> },
             )
 
             val localConvId = Uuid.random()
@@ -320,14 +320,9 @@ class CrossDeviceApprovalSyncAndAutoPolicyTest {
             val backgroundActive = AtomicBoolean(false)
             val transport = object : CrossDeviceLocalApprovalTransport {
                 override fun localCloudDeviceId(): String = "oppo-find-x8"
-                override suspend fun reportLocalDeviceApproval(request: DeviceApprovalReportRequest) =
+                override suspend fun reportLocalDeviceApproval(request: DeviceApprovalReportRequest, ownerId: String) =
                     DeviceApprovalReportResponse(id = request.id, status = "pending", createdAtMs = 1_000L)
-                override suspend fun syncLocalDeviceApprovalResolved(
-                    id: String,
-                    decision: String,
-                    answer: String?,
-                    reason: String?,
-                ) = true
+                override suspend fun syncLocalDeviceApprovalResolved(id: String, receipt: ApprovalResolveRequest) = true
                 override fun setPendingLocalApprovalsActive(active: Boolean) {
                     backgroundActive.set(active)
                 }
@@ -337,8 +332,9 @@ class CrossDeviceApprovalSyncAndAutoPolicyTest {
                 appScope = scope,
                 transport = transport,
                 localDeviceNameProvider = { "OPPO Find X8" },
-                onApplyRemoteDecision = { convId, callId, approved, reason, answer ->
+                onApplyRemoteDecision = { convId, callId, approved, reason, answer, _, complete ->
                     appliedDecisions += listOf(convId, callId, approved, reason, answer)
+                    complete(true)
                 },
             )
 
@@ -373,6 +369,21 @@ class CrossDeviceApprovalSyncAndAutoPolicyTest {
                     )
                 },
             )
+            val l3DenyTool = toolCall(
+                name = "sms_send",
+                callId = "call_sms_deny",
+                input = """{"to":"10086","body":"test"}""",
+                approvalState = ToolApprovalState.Pending,
+                metadata = buildJsonObject {
+                    put(
+                        "permission_trace",
+                        buildJsonObject {
+                            put("source", "always_ask")
+                            put("policy", buildJsonObject { put("risk", "high"); put("risk_level", "L3") })
+                        },
+                    )
+                },
+            )
             val askTool = toolCall(
                 name = "ask_user",
                 callId = "call_ask_1",
@@ -380,14 +391,15 @@ class CrossDeviceApprovalSyncAndAutoPolicyTest {
                 approvalState = ToolApprovalState.Pending,
             )
 
-            bridge.reportPendingApprovals(convId, "run-10", listOf(l2Tool, l3Tool, askTool))
+            bridge.reportPendingApprovals(convId, "run-10", listOf(l2Tool, l3Tool, l3DenyTool, askTool))
             val l2Id = CrossDeviceDeviceApprovalBridge.canonicalApprovalId("run-10", "call_term_1")
             val l3Id = CrossDeviceDeviceApprovalBridge.canonicalApprovalId("run-10", "call_screen_1")
+            val l3DenyId = CrossDeviceDeviceApprovalBridge.canonicalApprovalId("run-10", "call_sms_deny")
             val askId = CrossDeviceDeviceApprovalBridge.canonicalApprovalId("run-10", "call_ask_1")
-            assertEquals(setOf(l2Id, l3Id, askId), bridge.trackedApprovalIds())
+            assertEquals(setOf(l2Id, l3Id, l3DenyId, askId), bridge.trackedApprovalIds())
             assertTrue(backgroundActive.get())
 
-            // 1) Status-only sync echo -> ignored
+            // 1) Status-only sync echoes (`statusOnly` / `localSync` / `owner_local_sync`) -> ignored
             assertFalse(
                 bridge.applyRemoteApprovalResolution(
                     ApprovalResolvedEventPayload(
@@ -398,7 +410,27 @@ class CrossDeviceApprovalSyncAndAutoPolicyTest {
                     ),
                 ),
             )
-            // 2) Self-echo -> ignored
+            assertFalse(
+                bridge.applyRemoteApprovalResolution(
+                    ApprovalResolvedEventPayload(
+                        id = l3Id,
+                        status = "approved",
+                        actorDeviceId = "iphone-18-pro",
+                        localSync = true,
+                    ),
+                ),
+            )
+            assertFalse(
+                bridge.applyRemoteApprovalResolution(
+                    ApprovalResolvedEventPayload(
+                        id = l3Id,
+                        status = "approved",
+                        actorDeviceId = "iphone-18-pro",
+                        origin = "owner_local_sync",
+                    ),
+                ),
+            )
+            // 2) Self-echo -> ignored (both L2 and L3)
             assertFalse(
                 bridge.applyRemoteApprovalResolution(
                     ApprovalResolvedEventPayload(
@@ -408,7 +440,16 @@ class CrossDeviceApprovalSyncAndAutoPolicyTest {
                     ),
                 ),
             )
-            // 3) Unverified legacy L3 grant without actorDeviceId -> ignored
+            assertFalse(
+                bridge.applyRemoteApprovalResolution(
+                    ApprovalResolvedEventPayload(
+                        id = l3Id,
+                        status = "approved",
+                        actorDeviceId = "oppo-find-x8",
+                    ),
+                ),
+            )
+            // 3) Unverified legacy L3 grant without actorDeviceId or with mismatched binding -> ignored
             assertFalse(
                 bridge.applyRemoteApprovalResolution(
                     ApprovalResolvedEventPayload(
@@ -418,9 +459,19 @@ class CrossDeviceApprovalSyncAndAutoPolicyTest {
                     ),
                 ),
             )
+            val remote = ApprovalResolvedEventPayload(
+                id = l2Id, status = "approved", actorDeviceId = "iphone-18-pro", ownerDeviceId = "oppo-find-x8",
+            )
+            assertFalse(bridge.applyRemoteApprovalResolution(remote.copy(ownerDeviceId = "another-phone")))
+            assertFalse(bridge.applyRemoteApprovalResolution(remote.copy(toolCallId = "another-call")))
+            assertFalse(bridge.applyRemoteApprovalResolution(remote.copy(conversationId = "another-conv")))
+            assertFalse(bridge.applyRemoteApprovalResolution(remote.copy(actorDeviceId = null)))
+            assertFalse(bridge.applyRemoteApprovalResolution(remote.copy(status = "answered", answer = "yes")))
+            assertFalse(bridge.applyRemoteApprovalResolution(remote.copy(id = l3Id, toolCallId = "wrong_call")))
+            assertFalse(bridge.applyRemoteApprovalResolution(remote.copy(id = askId, status = "approved")))
             assertTrue(appliedDecisions.isEmpty())
 
-            // 4) Verified iPhone approves L2 -> resumes
+            // 4) Verified iPhone approves L2 -> resumes (duplicate replay ignored)
             assertTrue(
                 bridge.applyRemoteApprovalResolution(
                     ApprovalResolvedEventPayload(
@@ -428,22 +479,43 @@ class CrossDeviceApprovalSyncAndAutoPolicyTest {
                         status = "approved",
                         actorDeviceId = "iphone-18-pro",
                         ownerDeviceId = "oppo-find-x8",
+                        toolCallId = "call_term_1",
                         origin = "remote_decision",
                     ),
                 ),
             )
-            // 5) Verified iPhone denies L3 -> aborts cleanly
+            assertFalse(bridge.applyRemoteApprovalResolution(remote))
+            // 5) Verified iPhone Face ID approves L3 (Track F-1 parity with live Cloud & macApp) -> resumes
             assertTrue(
                 bridge.applyRemoteApprovalResolution(
                     ApprovalResolvedEventPayload(
                         id = l3Id,
+                        status = "approved",
+                        actorDeviceId = "iphone-18-pro",
+                        ownerDeviceId = "oppo-find-x8",
+                        toolCallId = "call_screen_1",
+                        conversationId = convId.toString(),
+                        statusOnly = false,
+                        origin = "remote_decision",
+                    ),
+                ),
+            )
+            // 6) Verified iPhone denies L3 -> aborts cleanly
+            assertTrue(
+                bridge.applyRemoteApprovalResolution(
+                    ApprovalResolvedEventPayload(
+                        id = l3DenyId,
                         status = "denied",
                         actorDeviceId = "iphone-18-pro",
+                        ownerDeviceId = "oppo-find-x8",
+                        toolCallId = "call_sms_deny",
                         reason = "暂不执行",
                     ),
                 ),
             )
-            // 6) Verified iPhone answers ask_user -> delivers exact answer
+            // Long-poll carries no answer. Only the owner-specific SSE event may complete the prompt.
+            assertFalse(bridge.applyRemoteApprovalResolution(remote.copy(id = askId, status = "answered")))
+            // 7) Verified iPhone answers ask_user -> delivers exact answer
             assertTrue(
                 bridge.applyRemoteApprovalResolution(
                     ApprovalResolvedEventPayload(
@@ -457,10 +529,113 @@ class CrossDeviceApprovalSyncAndAutoPolicyTest {
 
             assertFalse(backgroundActive.get())
             assertTrue(bridge.trackedApprovalIds().isEmpty())
-            assertEquals(3, appliedDecisions.size)
+            assertEquals(4, appliedDecisions.size)
             assertEquals(listOf(convId, "call_term_1", true, "", null), appliedDecisions[0])
-            assertEquals(listOf(convId, "call_screen_1", false, "暂不执行", null), appliedDecisions[1])
-            assertEquals(listOf(convId, "call_ask_1", true, "", "张三"), appliedDecisions[2])
+            assertEquals(listOf(convId, "call_screen_1", true, "", null), appliedDecisions[1])
+            assertEquals(listOf(convId, "call_sms_deny", false, "暂不执行", null), appliedDecisions[2])
+            assertEquals(listOf(convId, "call_ask_1", true, "", "张三"), appliedDecisions[3])
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun `reconnect retries only missing receipts and cancellation invalidates an in-flight remote decision`() = runBlocking {
+        val job = SupervisorJob()
+        val reports = CopyOnWriteArrayList<String>()
+        val receipts = CopyOnWriteArrayList<ApprovalResolveRequest>()
+        val keepOpen = AtomicBoolean()
+        val transport = object : CrossDeviceLocalApprovalTransport {
+            override fun localCloudDeviceId() = "oppo"
+            override suspend fun reportLocalDeviceApproval(request: DeviceApprovalReportRequest, ownerId: String): DeviceApprovalReportResponse? {
+                reports += request.id
+                if (reports.size == 1) return null
+                return DeviceApprovalReportResponse(request.id, "pending")
+            }
+            override suspend fun syncLocalDeviceApprovalResolved(id: String, receipt: ApprovalResolveRequest): Boolean {
+                receipts += receipt
+                return receipts.size > 1
+            }
+            override fun setPendingLocalApprovalsActive(active: Boolean) { keepOpen.set(active) }
+        }
+        lateinit var matches: (UIMessagePart.Tool) -> Boolean
+        lateinit var complete: (Boolean) -> Unit
+        val bridge = CrossDeviceDeviceApprovalBridge(CoroutineScope(job), transport) { _, _, _, _, _, check, done ->
+            matches = check
+            complete = done
+        }
+        val id = Uuid.random()
+        val tool = toolCall("calendar_delete", approvalState = ToolApprovalState.Pending)
+        val event = ApprovalResolvedEventPayload(
+            id = CrossDeviceDeviceApprovalBridge.canonicalApprovalId("run", tool.toolCallId),
+            status = "approved", actorDeviceId = "iphone", ownerDeviceId = "oppo",
+        )
+        try {
+            val other = PendingRoundtripReply("rt", "h", id.toString(), "anchor", "iphone", "iPhone", "source", pairingDeviceId = "old")
+            bridge.reportPendingApprovals(id, "run", listOf(tool), other)
+            assertFalse(keepOpen.get())
+            bridge.reportPendingApprovals(id, "run", listOf(tool))
+            job.children.toList().joinAll()
+            repeat(2) {
+                bridge.republishPendingApprovals()
+                job.children.toList().joinAll()
+            }
+            assertEquals(listOf(event.id, event.id), reports.toList())
+            assertTrue(bridge.applyRemoteApprovalResolution(event))
+            assertFalse(bridge.applyRemoteApprovalResolution(event))
+            assertTrue(matches(tool))
+            assertFalse(matches(tool.copy(input = """{"event_id":123}""")))
+            assertTrue(keepOpen.get())
+            complete(false)
+            assertTrue(bridge.applyRemoteApprovalResolution(event))
+            bridge.notifyConversationCancelled(id)
+            assertFalse(keepOpen.get())
+            assertFalse(matches(tool))
+            complete(false)
+            assertFalse(bridge.applyRemoteApprovalResolution(event))
+            bridge.notifyLocalDecision(id, tool.toolCallId, approved = true)
+            job.children.toList().joinAll()
+            repeat(2) {
+                bridge.republishPendingApprovals()
+                job.children.toList().joinAll()
+            }
+            assertEquals(listOf("deny", "deny"), receipts.map { it.decision })
+            assertEquals(2, reports.size)
+        } finally {
+            job.cancel()
+        }
+    }
+
+    @Test
+    fun `SSE advertises background only while awaiting an approval and releases the reader on settlement`() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val states = Channel<String>(Channel.UNLIMITED)
+        val stopped = CompletableDeferred<Unit>()
+        val coordinator = CrossDeviceEventStreamCoordinator(scope, onEvent = { _, _ -> })
+        try {
+            coordinator.attach(object : CrossDeviceEventStreamTransport {
+                override suspend fun streamEvents(
+                    afterSeq: Long?, deviceState: String, onConnected: suspend () -> Unit,
+                    onEvent: suspend (CrossDeviceEventEnvelope) -> Unit,
+                ) {
+                    onConnected()
+                    states.send(deviceState)
+                    try {
+                        awaitCancellation()
+                    } finally {
+                        if (deviceState == "background") stopped.complete(Unit)
+                    }
+                }
+            }, isForeground = true)
+            withTimeout(5_000) {
+                assertEquals("active", states.receive())
+                coordinator.setBackgroundKeepOpen(true)
+                coordinator.setForeground(false)
+                assertEquals("background", states.receive())
+                coordinator.setBackgroundKeepOpen(false)
+                stopped.await()
+                assertFalse(coordinator.status.value.isConnected)
+            }
         } finally {
             scope.cancel()
         }
@@ -613,6 +788,65 @@ class CrossDeviceApprovalSyncAndAutoPolicyTest {
             scope.cancel()
             server.stop(0)
             serverExecutor.shutdownNow()
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `local approval receipt treats 404 approval_not_found as terminal while retrying transient 500`() = runBlocking<Unit> {
+        val tempDir = createTempDirectory("amber-receipt-404-test").toFile()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val foreground = MutableStateFlow(false)
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        server.createContext("/v2/approvals/") { ex ->
+            val path = ex.requestURI.path
+            val (code, body) = when {
+                path.contains("gone-id") -> 404 to """{"error":"approval_not_found"}"""
+                path.contains("proxy-404") -> 404 to """{"error":"route_missing"}"""
+                else -> 500 to """{"error":"temporary_failure"}"""
+            }
+            val bytes = body.toByteArray()
+            ex.responseHeaders.add("Content-Type", "application/json")
+            ex.sendResponseHeaders(code, bytes.size.toLong())
+            ex.responseBody.use { it.write(bytes) }
+        }
+        server.start()
+        try {
+            val prefsFile = File(tempDir, "mac_gateway.preferences_pb")
+            val dataStore = PreferenceDataStoreFactory.create(scope = scope) { prefsFile }
+            val secretStore = SecretStore(InMemorySecretBackend(), NoopSecretCipher())
+            GatewayTokenVault(secretStore).write("gw-1", "tok-1")
+            val conn = MacGatewayConnection(
+                gatewayId = "gw-1",
+                deviceId = "oppo-find-x8",
+                name = "Amber Cloud",
+                addrs = listOf("127.0.0.1"),
+                port = server.address.port,
+                fingerprint = "unused",
+                role = GatewayEndpointRole.CLOUD,
+            )
+            dataStore.edit { prefs ->
+                prefs[stringPreferencesKey("connection")] =
+                    MacGatewayJson.encodeToString(MacGatewayConnection.serializer(), conn)
+            }
+            val repo = MacGatewayRepository(
+                context = ContextWrapper(null),
+                appScope = scope,
+                secretStore = secretStore,
+                dataStore = dataStore,
+                foregroundFlow = foreground,
+                clientFactory = { c, token ->
+                    MacGatewayClient(c.addrs, c.port, c.fingerprint, token, scheme = "http", endpointRole = c.role)
+                },
+                backgroundDispatcher = Dispatchers.IO,
+            )
+            val receipt = ApprovalResolveRequest(decision = "deny", actorDeviceId = "oppo-find-x8", reason = "任务已取消")
+            assertTrue(repo.syncLocalDeviceApprovalResolved("gone-id", receipt))
+            assertFalse(repo.syncLocalDeviceApprovalResolved("proxy-404", receipt))
+            assertFalse(repo.syncLocalDeviceApprovalResolved("temp-500", receipt))
+        } finally {
+            scope.cancel()
+            server.stop(0)
             tempDir.deleteRecursively()
         }
     }
