@@ -89,7 +89,7 @@ internal class ScreenAppScopeTools(
     private val processCaptures: ScreenProcessCaptures = ScreenProcessCaptures(context),
     private val onVirtualRunStarted: (String) -> Unit = {},
 ) {
-    private val directGuidance = "Use screen_open_app with display_mode=virtual, then screen_read_ui or screen_screenshot, screen_tap_text, screen_input_text and screen_swipe. Call send_to_chat(path=...) to show screenshots directly in chat or save_to_gallery(path=...) to save them to the system Gallery. Finish with screen_stop. Jev is optional."
+    private val directGuidance = "Use screen_open_app with display_mode=virtual, then screen_read_ui or screen_screenshot, screen_tap_text, screen_input_text and screen_swipe. Call send_to_chat(path=...) if its schema accepts paths to show screenshots directly in chat or save_to_gallery(path=...) to save them to the system Gallery. Finish with screen_stop. Jev is optional."
 
     internal fun hasJevPhoneConfiguration(): Boolean = jevScreenGoalRunner?.hasPhoneConfiguration() == true
 

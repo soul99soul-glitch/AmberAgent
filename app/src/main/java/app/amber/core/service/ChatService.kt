@@ -467,6 +467,13 @@ class ChatService(
     override fun updateConversationState(conversationId: Uuid, update: (Conversation) -> Conversation) =
         conversationStore.updateConversationState(conversationId, update)
 
+    internal fun voiceChatDelivery(conversationId: Uuid) =
+        app.amber.feature.voice.VoiceChatDelivery(conversationId) { node, ownedIds, current ->
+            conversationStore.appendDialogueNode(
+                conversationId, node, beforeAssistantIds = ownedIds, isCurrent = current,
+            ) == DialogueNodeAppendResult.Inserted
+        }
+
     internal suspend fun persistCurrentWindow(conversationId: Uuid) =
         conversationStore.persistCurrentWindow(conversationId)
 

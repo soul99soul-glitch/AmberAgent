@@ -294,7 +294,10 @@ class ConversationRepository(
         }
     }
 
-    suspend fun insertConversation(conversation: Conversation): Boolean =
+    suspend fun insertConversation(
+        conversation: Conversation,
+        isCurrent: () -> Boolean = { true },
+    ): Boolean =
         database.withTransaction {
             val inserted = conversationDAO.insert(
                 conversationToConversationEntity(conversation)
@@ -303,6 +306,7 @@ class ConversationRepository(
             saveMessageNodes(conversation.id.toString(), conversation.messageNodes)
             // FTS 与会话写入同一事务，避免"已入库但搜不到"的崩溃窗口
             messageFtsManager.indexConversationInTransaction(conversation)
+            check(isCurrent()) { "Conversation write expired" }
             true
         }
 
@@ -323,6 +327,7 @@ class ConversationRepository(
         dirtyNodes: List<IndexedMessageNode>,
         ftsNodes: List<MessageNode> = emptyList(),
         ftsDeleteNodeIds: Collection<String> = emptyList(),
+        isCurrent: () -> Boolean = { true },
     ) {
         val conversationId = conversation.id.toString()
         val encoded = withContext(Dispatchers.Default) {
@@ -373,6 +378,7 @@ class ConversationRepository(
                     nodes = ftsNodes,
                 )
             }
+            check(isCurrent()) { "Conversation write expired" }
         }
     }
 
@@ -380,6 +386,8 @@ class ConversationRepository(
         conversation: Conversation,
         firstNodeIndex: Int,
         indexFts: Boolean,
+        removedTailNodeIds: List<String> = emptyList(),
+        isCurrent: () -> Boolean = { true },
     ) {
         val conversationId = conversation.id.toString()
         val startIndex = firstNodeIndex.coerceAtLeast(0)
@@ -404,6 +412,10 @@ class ConversationRepository(
                     endIndex = endIndex,
                 )
             }
+            if (removedTailNodeIds.isNotEmpty()) {
+                for (nodeId in removedTailNodeIds) messageNodeDAO.deleteById(nodeId)
+                messageFtsManager.deleteNodeIdsInTransaction(removedTailNodeIds)
+            }
             saveMessageNodes(
                 conversationId = conversationId,
                 nodes = conversation.messageNodes,
@@ -415,6 +427,7 @@ class ConversationRepository(
                 }
                 messageFtsManager.indexConversationNodesInTransaction(conversation)
             }
+            check(isCurrent()) { "Conversation write expired" }
         }
     }
 

@@ -153,8 +153,8 @@ internal class AndroidGeminiTranscribeAudioCapture : GeminiTranscribeAudioCaptur
  * Implements the frozen contract:
  * - Warm cross-turn WebSocket keep-alive (pauses PCM uplink between turns without closing WS)
  * - 1.5 s (48 KB) handshake pre-roll buffer & 300 ms (9.6 KB) TTS barge-in pre-roll buffer
- * - Hybrid VAD zero-double-commit state machine (server-final 250 ms merge window vs client
- *   800/1400 ms silence -> `audioStreamEnd` + 600 ms fallback)
+ * - Hybrid VAD zero-double-commit state machine (server-final 550 ms merge window vs client
+ *   1050/1750 ms silence -> `audioStreamEnd` + 600 ms fallback)
  * - PTT multi-segment accumulation until release (`commitNow()`)
  * - 9m20s / `goAway` silent connection rollover with `sessionResumption` handle fallback
  * - Exponential backoff reconnect (`1.0s -> 2.5s -> 5.0s`) and automatic fallback to system ASR
@@ -213,6 +213,7 @@ internal class GeminiTranscribeSpeechRecognizer(
     private var accumulatedFinal = ""
     private var currentInterim = ""
     private var awaitingServerFinal = false
+    private var discardLateFinal = false
     private var pendingPttCommit = false
         set(value) {
             if (field == value) return
@@ -227,6 +228,12 @@ internal class GeminiTranscribeSpeechRecognizer(
     private var reconnectJob: Job? = null
     private var rolloverJob: Job? = null
     private var rolloverWatchJob: Job? = null
+    private var endpointFloorMs = 0L
+
+    override fun setEndpointSilenceFloor(ms: Long) {
+        endpointFloorMs = ms.coerceAtLeast(0)
+    }
+
     private var silenceEndpointJob: Job? = null
     private var serverFinalMergeJob: Job? = null
     private var serverFinalFallbackJob: Job? = null
@@ -399,6 +406,7 @@ internal class GeminiTranscribeSpeechRecognizer(
                     agentSpeaking = false
                     allowAutoBargeIn = false
                     val preRollFrames = bargeInPreRoll.drain()
+                    discardLateFinal = false
                     onBargeInTriggered()
                     for (frame in preRollFrames) {
                         sendOrBufferAudioChunk(frame)
@@ -418,6 +426,7 @@ internal class GeminiTranscribeSpeechRecognizer(
         onAudioLevelChanged(inputLevel)
         if (awaitingServerFinal) return
         if (inputLevel >= VOICE_ACTIVITY_LEVEL_THRESHOLD) {
+            discardLateFinal = false
             lastVoiceActivityMs = nowMillis()
             val live = GeminiTranscribeProtocol.joinTranscriptParts(accumulatedFinal, currentInterim)
             if (live.isNotEmpty() && !isPushToTalkMode()) {
@@ -640,8 +649,9 @@ internal class GeminiTranscribeSpeechRecognizer(
         if (stopped || fallbackTriggered) return
 
         // 1. Interim speculative transcript replaces currentInterim (never appends).
-        content.interimInputTranscription?.let { rawInterim ->
+        content.interimInputTranscription?.takeIf { it.isNotBlank() }?.let { rawInterim ->
             if (!agentSpeaking && ((!paused && !awaitingServerFinal) || pendingPttCommit)) {
+                discardLateFinal = false
                 currentInterim = rawInterim.trim()
                 serverFinalMergeJob?.cancel()
                 serverFinalMergeJob = null
@@ -657,7 +667,8 @@ internal class GeminiTranscribeSpeechRecognizer(
 
         // 2. Authoritative finalized segment in VERBATIM mode appends to accumulatedFinal.
         content.inputTranscription?.let { rawFinal ->
-            val canConsumeFinal = !agentSpeaking && (!paused || awaitingServerFinal || pendingPttCommit)
+            val canConsumeFinal = !agentSpeaking && (!paused || awaitingServerFinal || pendingPttCommit) &&
+                (!discardLateFinal || pendingPttCommit)
             val trimmed = rawFinal.trim()
             if (canConsumeFinal && trimmed.isNotEmpty()) {
                 accumulatedFinal = GeminiTranscribeProtocol.joinTranscriptParts(accumulatedFinal, trimmed)
@@ -678,6 +689,7 @@ internal class GeminiTranscribeSpeechRecognizer(
 
         // 3. Turn/generation completion flushes any pending audioStreamEnd commit immediately.
         if (content.turnComplete || content.generationComplete) {
+            discardLateFinal = false
             val token = utteranceToken
             if (pendingPttCommit) {
                 commitUtterance(token, emitEmptyForPtt = true)
@@ -689,10 +701,11 @@ internal class GeminiTranscribeSpeechRecognizer(
 
     private fun scheduleClientSilenceEndpoint(liveText: String) {
         val token = utteranceToken
-        val waitMs = endpointSilenceMsProvider(liveText)
+        val waitMs = maxOf(endpointSilenceMsProvider(liveText), endpointFloorMs)
         silenceEndpointJob?.cancel()
         silenceEndpointJob = scope.launch {
             delay(waitMs)
+            silenceEndpointJob = null
             if (stopped || token != utteranceToken || committedToken == token) return@launch
             if (paused || agentSpeaking || isPushToTalkMode()) return@launch
             val currentText = GeminiTranscribeProtocol.joinTranscriptParts(accumulatedFinal, currentInterim)
@@ -718,7 +731,8 @@ internal class GeminiTranscribeSpeechRecognizer(
     private fun scheduleServerFinalMergeWindow(token: Long) {
         serverFinalMergeJob?.cancel()
         serverFinalMergeJob = scope.launch {
-            delay(serverFinalMergeWindowMs)
+            delay(maxOf(serverFinalMergeWindowMs, endpointFloorMs))
+            serverFinalMergeJob = null
             if (stopped || token != utteranceToken || committedToken == token) return@launch
             if (paused || agentSpeaking || isPushToTalkMode()) return@launch
             if (accumulatedFinal.isNotEmpty()) {
@@ -732,6 +746,9 @@ internal class GeminiTranscribeSpeechRecognizer(
         committedToken = expectedToken
         val finalText = GeminiTranscribeProtocol.joinTranscriptParts(accumulatedFinal, currentInterim)
         val isFinal = !fallback && currentInterim.isBlank() && accumulatedFinal.isNotBlank()
+        // ASR stays open during thinking. Until new speech or the server boundary,
+        // a final following our timeout still belongs to the committed utterance.
+        discardLateFinal = fallback && awaitingServerFinal
         if (pendingPttCommit) handshakePreRoll.clear()
         resetUtteranceState()
         if (finalText.isNotEmpty() || emitEmptyForPtt) {

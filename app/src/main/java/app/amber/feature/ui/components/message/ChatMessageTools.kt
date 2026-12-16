@@ -108,8 +108,9 @@ fun ChainOfThoughtScope.ChatMessageToolStep(
         val capture = processCaptureFile(tool.toolName, tool.output)
         tool.output.filterIsInstance<UIMessagePart.Image>().filterNot { capture != null && it.url.localImageFile() == capture }
     }
-    val title = toolDisplayTitle(tool.toolName, arguments, memoryAction)
     val status = toolStatusFromMessagePart(tool = tool, loading = loading, content = content)
+    val title = if (tool.toolName == "send_to_chat") sendToChatTitle(status)
+        else toolDisplayTitle(tool.toolName, arguments, memoryAction)
     val workspace = workspaceColors()
     val tokens = LocalAmberTokens.current
 

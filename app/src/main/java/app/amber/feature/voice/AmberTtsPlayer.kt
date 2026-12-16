@@ -32,14 +32,16 @@ import java.util.Locale
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 
-internal class SystemSpeechResult(val id: String) : UtteranceProgressListener() {
+internal class SystemSpeechResult(val id: String, private val started: () -> Unit = {}) : UtteranceProgressListener() {
     val done = CompletableDeferred<Boolean>()
 
     fun submitted(status: Int?) {
         if (status != TextToSpeech.SUCCESS) done.complete(false)
     }
 
-    override fun onStart(utteranceId: String?) = Unit
+    override fun onStart(utteranceId: String?) {
+        if (utteranceId == id) started()
+    }
     override fun onDone(utteranceId: String?) {
         if (utteranceId == id) done.complete(true)
     }
@@ -105,6 +107,7 @@ class AmberTtsPlayer(
         baseUrl: String,
         messageId: String? = null,
         useCommunicationAudio: Boolean = false,
+        onPlaybackStarted: ((Long) -> Unit)? = null,
         onFinished: ((Boolean) -> Unit)? = null,
     ) {
         val normalized = SpeechTextNormalizer.normalizeForSpeech(text)
@@ -119,6 +122,7 @@ class AmberTtsPlayer(
             baseUrl = baseUrl,
             messageId = messageId,
             useCommunicationAudio = useCommunicationAudio,
+            onPlaybackStarted = onPlaybackStarted,
             onDrained = onFinished,
         )
         appendStreamingDelta(normalized)
@@ -131,6 +135,7 @@ class AmberTtsPlayer(
         baseUrl: String,
         messageId: String? = null,
         useCommunicationAudio: Boolean = false,
+        onPlaybackStarted: ((Long) -> Unit)? = null,
         onDrained: ((Boolean) -> Unit)? = null,
     ) {
         stopInternal(clearNotices = true)
@@ -147,6 +152,18 @@ class AmberTtsPlayer(
             outputLevel = 0f,
         )
 
+        var notified = false
+        val started: () -> Unit = {
+            if (onPlaybackStarted != null) {
+                val at = android.os.SystemClock.elapsedRealtime()
+                mainHandler.post {
+                    if (!notified && sessionSeq.get() == mySession) {
+                        notified = true
+                        onPlaybackStarted(at)
+                    }
+                }
+            }
+        }
         var playedAll = false
         activeJob = scope.launch {
             val useCloud = profile.provider != TtsProviderKind.SYSTEM && !apiKey.isNullOrBlank()
@@ -194,12 +211,12 @@ class AmberTtsPlayer(
                     playedAny = true
                     val chunk = result.getOrNull()
                     if (chunk != null) {
-                        val played = playAudioChunk(chunk, useCommunicationAudio, mySession)
+                        val played = playAudioChunk(chunk, useCommunicationAudio, mySession, started)
                         if (!played && sessionSeq.get() == mySession) {
                             _state.value = _state.value.copy(
                                 fallbackNotice = "云端音频播放异常，已无感降级到系统语音。",
                             )
-                            if (!speakWithSystemTts(sentence, profile.clampedSpeed.toFloat(), mySession)) failed = true
+                            if (!speakWithSystemTts(sentence, profile.clampedSpeed.toFloat(), mySession, started)) failed = true
                         }
                     } else {
                         val failure = result.exceptionOrNull()
@@ -208,7 +225,7 @@ class AmberTtsPlayer(
                                 fallbackNotice = "${failure.message ?: "云端语音异常"}，已自动切换系统语音。",
                             )
                         }
-                        if (!speakWithSystemTts(sentence, profile.clampedSpeed.toFloat(), mySession)) failed = true
+                        if (!speakWithSystemTts(sentence, profile.clampedSpeed.toFloat(), mySession, started)) failed = true
                     }
                 }
                 playedAll = playedAny && !failed
@@ -315,6 +332,7 @@ class AmberTtsPlayer(
         chunk: CloudTtsAudioChunk,
         useCommunicationAudio: Boolean,
         mySession: Long,
+        started: () -> Unit,
     ): Boolean = withContext(Dispatchers.IO) {
         val tempFile = File.createTempFile("amber_tts_", ".${chunk.formatHint}", appContext.cacheDir)
         try {
@@ -346,6 +364,7 @@ class AmberTtsPlayer(
                 return@withContext false
             }
             player.start()
+            started()
 
             val meterJob = launch {
                 var phase = 0f
@@ -383,12 +402,13 @@ class AmberTtsPlayer(
         text: String,
         rate: Float,
         mySession: Long,
+        started: () -> Unit,
     ): Boolean {
         val engine = ensureSystemTts()
         if (engine == null) _state.value = _state.value.copy(lastError = "系统语音引擎不可用")
         if (sessionSeq.get() != mySession) return false
 
-        val utterance = SystemSpeechResult("amber-tts-${utteranceSeq.incrementAndGet()}")
+        val utterance = SystemSpeechResult("amber-tts-${utteranceSeq.incrementAndGet()}", started)
         val done = utterance.done
         withContext(Dispatchers.Main) {
             if (engine == null || sessionSeq.get() != mySession) {

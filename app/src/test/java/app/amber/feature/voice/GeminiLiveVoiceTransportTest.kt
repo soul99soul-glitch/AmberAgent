@@ -160,6 +160,7 @@ class GeminiLiveVoiceTransportTest {
             genCfg["speechConfig"]!!.jsonObject["voiceConfig"]!!.jsonObject["prebuiltVoiceConfig"]!!.jsonObject["voiceName"]!!.jsonPrimitive.content,
         )
         val decl = standardSetup["tools"]!!.jsonArray[0].jsonObject["functionDeclarations"]!!.jsonArray[0].jsonObject
+        assertEquals(1, standardSetup["tools"]!!.jsonArray[0].jsonObject["functionDeclarations"]!!.jsonArray.size)
         assertEquals("delegate_to_main_brain", decl["name"]!!.jsonPrimitive.content)
         assertEquals("NON_BLOCKING", decl["behavior"]!!.jsonPrimitive.content)
         assertNotNull(standardSetup["contextWindowCompression"])
@@ -209,6 +210,8 @@ class GeminiLiveVoiceTransportTest {
             var awaitingApproval = false
             val delegationGate = CompletableDeferred<CodexRealtimeDelegationOutcome>()
             val delegationPrompts = mutableListOf<String>()
+            var sends = 0
+            val pendingSend = CompletableDeferred<Unit>()
 
             val executor = object : CodexRealtimeDelegationExecutor {
                 override suspend fun executeDelegation(prompt: String, onStatus: (String?) -> Unit): String = ""
@@ -235,6 +238,12 @@ class GeminiLiveVoiceTransportTest {
                 initialItems = listOf(CodexRealtimeInitialItem(CodexRealtimeInitialItem.Role.USER, "前文")),
                 scope = scope,
                 isAwaitingApproval = { awaitingApproval },
+                sendToChat = { args, active ->
+                    val body = args?.get("content")?.jsonPrimitive?.content
+                    if (body == "取消") pendingSend.await() else assertEquals("资料", body)
+                    if (active()) sends++
+                    voiceChatReceipt("sent", kotlin.uuid.Uuid.random())
+                },
             )
 
             val userDeltas = mutableListOf<String>()
@@ -258,6 +267,31 @@ class GeminiLiveVoiceTransportTest {
             assertTrue(audio.started)
             assertTrue(connector.sockets[0].sent[0].contains("initialHistoryInClientContent"))
             assertTrue(connector.sockets[0].sent[1].contains("\"turnComplete\":true"))
+
+            val socket = connector.sockets.first()
+            val declarations = json.parseToJsonElement(socket.sent[0]).jsonObject["setup"]!!.jsonObject["tools"]!!
+                .jsonArray[0].jsonObject["functionDeclarations"]!!.jsonArray
+            val send = declarations.single { it.jsonObject["name"]?.jsonPrimitive?.content == "send_to_chat" }.jsonObject
+            assertEquals("content", send["parameters"]!!.jsonObject["required"]!!.jsonArray.single().jsonPrimitive.content)
+            socket.deliver("""{"toolCall":{"functionCalls":[{"id":"direct","name":"send_to_chat","args":{"content":"资料"}}]}}""")
+            yield()
+            val response = json.parseToJsonElement(socket.sent.last()).jsonObject["toolResponse"]!!
+                .jsonObject["functionResponses"]!!.jsonArray.single().jsonObject
+            assertEquals("direct", response["id"]!!.jsonPrimitive.content)
+            assertEquals("true", response["response"]!!.jsonObject["visible"]!!.jsonPrimitive.content)
+            assertNull(response["scheduling"])
+            socket.deliver("""{"toolCall":{"functionCalls":[{"id":"direct","name":"send_to_chat","args":{"content":"资料"}}]}}""")
+            yield()
+            assertEquals(1, sends)
+            socket.deliver("""{"toolCall":{"functionCalls":[{"id":"pending","name":"send_to_chat","args":{"content":"取消"}}]}}""")
+            yield()
+            socket.deliver("""{"toolCallCancellation":{"ids":["pending"]}}""")
+            yield()
+            pendingSend.complete(Unit)
+            yield()
+            assertEquals(1, sends)
+            assertTrue(socket.sent.none { it.contains("pending") })
+            assertTrue(delegationPrompts.isEmpty())
 
             // 1. Capture mic frame -> sent via realtimeInput.audio
             audio.onCapturedPcmFrame?.invoke(byteArrayOf(10, 20, 30, 40), 0.3f)

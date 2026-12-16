@@ -155,17 +155,17 @@ class VoiceModeUpgradeCapabilitiesTest {
             - 缓存命中率 98%
         """.trimIndent()
 
-        val result = VoiceDualTrackFormatter.formatForSpeech(raw, hasMediaDelivery = false)
+        val result = VoiceDualTrackFormatter.formatForSpeech(raw, hasTimelineReply = true)
         assertTrue(result.hasRichVisualContent)
         assertFalse(result.spokenText.contains("###"))
         assertFalse(result.spokenText.contains("```"))
         assertFalse(result.spokenText.contains("https://"))
-        assertTrue(result.spokenText.contains("详情我发对话里了"))
+        assertTrue(result.spokenText.contains("完整代码我发在对话里了"))
         assertTrue(result.spokenText.length <= 150)
 
         val mediaResult = VoiceDualTrackFormatter.formatForSpeech("截图已经整理好了。", hasMediaDelivery = true)
         assertTrue(mediaResult.hasRichVisualContent)
-        assertTrue(mediaResult.spokenText.contains("图和详情我发对话里了"))
+        assertEquals("截图已经整理好了。", mediaResult.spokenText)
 
         val plainResult = VoiceDualTrackFormatter.formatForSpeech("明天北京晴天，最高温度 22 度。")
         assertFalse(plainResult.hasRichVisualContent)

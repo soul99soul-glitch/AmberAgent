@@ -56,6 +56,7 @@ import app.amber.feature.tools.ConversationContextTools
 import app.amber.feature.tools.ConversationHistoryTools
 import app.amber.feature.tools.ModelCouncilTools
 import app.amber.feature.tools.SSH_PROFILE_WRITE_TOOL_NAMES
+import app.amber.feature.tools.TOOL_SEND_TO_CHAT
 import app.amber.feature.tools.SubAgentTools
 import app.amber.feature.tools.ToolProfileFilter
 import app.amber.feature.tools.ToolRegistry
@@ -123,6 +124,7 @@ class RunToolCatalogFactory(
         executionPolicy: app.amber.feature.runtime.ExecutionPolicy =
             app.amber.feature.runtime.ExecutionPolicy.permissive(),
         crossDeviceRoundtrip: Boolean = false,
+        isVoiceTask: Boolean = false,
     ): List<Tool> = createRunTools(
         settings,
         conversationId,
@@ -133,6 +135,7 @@ class RunToolCatalogFactory(
         ) == true,
         conversationProvider = conversationProvider,
         conversationQueueTools = conversationQueueTools,
+        isVoiceTask = isVoiceTask,
         recipeContext = buildRecipeRunContext(
             conversationId = conversationId,
             runId = runId,
@@ -211,6 +214,7 @@ class RunToolCatalogFactory(
         casAuditEnabled: Boolean = false,
         conversationProvider: (() -> Conversation)? = null,
         conversationQueueTools: List<Tool> = emptyList(),
+        isVoiceTask: Boolean = false,
         recipeContext: app.amber.feature.recipe.RecipeRunContext? = null,
         // P1-7: the parent run's sandbox policy — handed to SubAgentTools so
         // the children a (possibly narrowed) run starts stay under its sandbox.
@@ -264,7 +268,7 @@ class RunToolCatalogFactory(
                     )
                 )
             }
-            addAll(assistantLocalTools)
+            addAll(assistantLocalTools.filterNot { isVoiceTask && it.name == TOOL_SEND_TO_CHAT })
             // Status is read-only and may be used for diagnosis; keep the
             // mutating import tool out of the raw/SubAgent catalog below.
             addAll(themePackTools.filter { it.name == TOOL_THEME_PACK_STATUS })
@@ -351,15 +355,9 @@ class RunToolCatalogFactory(
         // leave the subagent's own catalog too — otherwise a child run could
         // still reach them through its parent list. The read-only listing stays
         // available to subagents.
-        val subAgentExcludedTools = SSH_PROFILE_WRITE_TOOL_NAMES +
-            AGENT_SOUL_UPDATE_TOOL_NAME +
-            REACT_TO_MESSAGE_TOOL_NAME +
-            BOT_COLLABORATION_TOOL_NAMES +
-            PERSONAL_TODO_TOOL_NAMES +
-            LEAVE_NOTE_TOOL_NAME +
-            VOICE_CALL_TOOL_NAME
-        val subAgentCatalogTools = profiledRawTools.filterNot { it.name in subAgentExcludedTools }
-        val subAgentParentTools = baseTools.filterNot { it.name in subAgentExcludedTools }
+        // The parent still needs the voice tool. Only the inherited list loses its call-bound closure.
+        val subAgentCatalogTools = profiledRawTools.forSubAgentRun(inheritedFromVoiceTask = false)
+        val subAgentParentTools = baseTools.forSubAgentRun(inheritedFromVoiceTask = isVoiceTask)
         val subAgentRawTools = if (conversationId != null && settings.agentRuntime.subAgent.enabled) {
             subAgentCatalogTools + SubAgentTools(
                 subAgentManager = subAgentManager,
@@ -527,6 +525,18 @@ class RunToolCatalogFactory(
         }
     }
 
+}
+
+private val subAgentExcludedTools = SSH_PROFILE_WRITE_TOOL_NAMES +
+    AGENT_SOUL_UPDATE_TOOL_NAME +
+    REACT_TO_MESSAGE_TOOL_NAME +
+    BOT_COLLABORATION_TOOL_NAMES +
+    PERSONAL_TODO_TOOL_NAMES +
+    LEAVE_NOTE_TOOL_NAME +
+    VOICE_CALL_TOOL_NAME
+
+internal fun List<Tool>.forSubAgentRun(inheritedFromVoiceTask: Boolean): List<Tool> = filterNot {
+    it.name in subAgentExcludedTools || (inheritedFromVoiceTask && it.name == TOOL_SEND_TO_CHAT)
 }
 
 private fun List<UIMessagePart>.toolOutputPreview(): String =

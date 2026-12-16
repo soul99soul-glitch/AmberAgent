@@ -20,6 +20,12 @@ import app.amber.core.sync.core.SyncRestoreWriteEpoch
 import app.amber.core.sync.core.SyncRestoreWriteGate
 import app.amber.core.sync.core.SyncRestoreWriteRejectedException
 import app.amber.feature.cron.projectLocalProactiveResultToConversation
+import app.amber.feature.voice.VoiceCallRuntimeRegistry
+import app.amber.feature.voice.VoiceChatDelivery
+import app.amber.feature.voice.finishVoiceDelivery
+import app.amber.feature.voice.voiceChatReceipt
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import app.amber.feature.macgateway.GatewayEndpointRole
 import app.amber.feature.macgateway.ConversationStoreCloudDialogueSink
 import app.amber.feature.runtime.DurableRuntimeTestBase
@@ -57,6 +63,94 @@ class ConversationStoreTest : DurableRuntimeTestBase() {
     @After
     fun closeStores() {
         fixtures.forEach { it.close() }
+    }
+
+    @Test
+    fun separateVoiceEchoDoesNotReturnAfterReopeningThePersistedTail() = runBlocking {
+        val fixture = fixture()
+        val body = UIMessage.assistant("资料")
+        val receipt = UIMessagePart.Tool("call", "send_to_chat", """{"content":"资料"}""",
+            output = listOf(UIMessagePart.Text(voiceChatReceipt("sent", body.id).toString())))
+        val step = UIMessage.assistant("").copy(parts = listOf(receipt))
+        val echo = UIMessage.assistant("资料")
+        val original = conversation(100).let {
+            it.copy(messageNodes = it.messageNodes + listOf(body, step, echo).map { msg -> MessageNode.of(msg) })
+        }
+        fixture.repo.insertConversation(original)
+        fixture.store.ensureInitialized(original.id)
+        fixture.store.updateConversationState(original.id) {
+            it.copy(messageNodes = it.messageNodes.finishVoiceDelivery(setOf(step.id, echo.id)))
+        }
+        val window = fixture.store.getConversationFlow(original.id).value
+        assertEquals(step.id, window.currentMessages.last().id)
+        fixture.store.updateConversationState(original.id) { it.copy(title = "语音整理") }
+        assertTrue(fixture.store.checkpointConversation(original.id, window, force = true))
+        val reloaded = fixture.repo.getConversationById(original.id)!!.currentMessages
+        assertEquals(original.currentMessages.dropLast(1).map { it.id }, reloaded.map { it.id })
+        assertEquals(original.currentMessages.dropLast(1), reloaded)
+        assertNull(MessageFtsManager(database).findNodeIdForMessage(original.id.toString(), echo.id.toString()))
+    }
+
+    @Test
+    fun voiceSendExpiringDuringPersistenceRollsBackBeforePublication() = runBlocking {
+        val fixture = fixture()
+        val original = conversation(1).copy(messageNodes = listOf(MessageNode.of(UIMessage.assistant("确认"))))
+        val id = original.id
+        fixture.repo.insertConversation(original)
+        fixture.store.ensureInitialized(id)
+        val flow = fixture.store.getConversationFlow(id)
+        for (before in listOf(emptySet(), setOf(original.currentMessages.last().id))) {
+            val delivery = VoiceChatDelivery(id) { node, _, current ->
+                fixture.store.appendDialogueNode(id, node, beforeAssistantIds = before) {
+                    // Simulate a redial after admission, before the Room transaction commits.
+                    val valid = current()
+                    if (valid) VoiceCallRuntimeRegistry.deactivate(id.toString())
+                    valid
+                } == DialogueNodeAppendResult.Inserted
+            }
+            VoiceCallRuntimeRegistry.activate(id.toString())
+            VoiceCallRuntimeRegistry.bind(delivery)
+            val receipt = delivery.send(Json.parseToJsonElement("""{"content":"旧资料"}""").jsonObject)
+            assertEquals("false", receipt["visible"]!!.jsonPrimitive.content)
+            assertEquals(original.currentMessages, flow.value.currentMessages)
+            assertEquals(original.currentMessages, fixture.repo.getConversationById(id)!!.currentMessages)
+        }
+    }
+
+    @Test
+    fun voiceSendPublishesOnlyAfterRoomCommitAndKeepsAssistantConfirmationLast() = runBlocking {
+        val fixture = fixture()
+        val assistant = UIMessage.assistant("已发送")
+        val original = conversation(1).let { it.copy(messageNodes = it.messageNodes + MessageNode.of(assistant)) }
+        val id = original.id
+        fixture.repo.insertConversation(original)
+        fixture.store.ensureInitialized(id)
+        val flow = fixture.store.getConversationFlow(id)
+        val delivery = VoiceChatDelivery(id) { node, ownedIds, current ->
+            fixture.store.appendDialogueNode(id, node, beforeAssistantIds = ownedIds, isCurrent = current) ==
+                DialogueNodeAppendResult.Inserted
+        }
+        VoiceCallRuntimeRegistry.activate(id.toString())
+        VoiceCallRuntimeRegistry.bind(delivery)
+        try {
+            val args = Json.parseToJsonElement("""{"title":" 标题 ","content":" 正文 "}""").jsonObject
+            val result = delivery.send(args, setOf(assistant.id))
+            assertEquals("true", result["visible"]!!.jsonPrimitive.content)
+            val saved = fixture.repo.getConversationById(id)!!.currentMessages
+            assertEquals(saved, flow.value.currentMessages)
+            assertEquals(assistant.id, saved.last().id)
+            assertEquals(result["message_id"]!!.jsonPrimitive.content, saved[1].id.toString())
+            assertEquals("**标题**\n\n正文", saved[1].toText())
+            database.openHelper.writableDatabase.execSQL(
+                """CREATE TRIGGER reject_voice BEFORE UPDATE ON conversationentity
+                   BEGIN SELECT RAISE(ABORT, 'write failed'); END""",
+            )
+            assertEquals("false", delivery.send(args)["visible"]!!.jsonPrimitive.content)
+            assertEquals(saved, flow.value.currentMessages)
+            assertEquals(saved, fixture.repo.getConversationById(id)!!.currentMessages)
+        } finally {
+            VoiceCallRuntimeRegistry.deactivate(id.toString())
+        }
     }
 
     @Test

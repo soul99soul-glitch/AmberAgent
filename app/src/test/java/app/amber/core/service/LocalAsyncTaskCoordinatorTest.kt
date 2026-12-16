@@ -230,7 +230,8 @@ class LocalAsyncTaskCoordinatorTest : DurableRuntimeTestBase() {
             val target = Uuid.random()
             fixture.repo.insertConversation(Conversation.ofId(target))
             fixture.store.ensureInitialized(target)
-            val pending = UIMessagePart.Tool("relay-approval", "ask_user", "{}",
+            // ask_user requires an answer. This case exercises an ordinary Approved decision.
+            val pending = UIMessagePart.Tool("relay-approval", "web_search", """{"query":"test"}""",
                 approvalState = ToolApprovalState.Pending)
             val finalAnswer = UIMessage.assistant("approved answer")
             var activations = 0
@@ -257,6 +258,30 @@ class LocalAsyncTaskCoordinatorTest : DurableRuntimeTestBase() {
             assertEquals(finalAnswer.id.toString(), first.completion.await()?.assistantMessageId)
             assertNotNull(second.completion.await())
             assertEquals(2, activations)
+        }
+    }
+
+    @Test
+    fun voiceDeliveryReportsLastFailedSendEvenAfterASuccess() = runBlocking {
+        withTimeout(15_000) {
+            val fixture = createFixture()
+            val target = Uuid.random()
+            val visible = UIMessage.assistant("第一份资料")
+            fixture.repo.insertConversation(Conversation.ofId(target).copy(messageNodes = listOf(MessageNode.of(visible))))
+            fixture.store.ensureInitialized(target)
+            fun send(id: String, receipt: String) = UIMessagePart.Tool(
+                id, "send_to_chat", "{}", output = listOf(UIMessagePart.Text(receipt)),
+            )
+            fixture.runner.onTurn("send twice") { session ->
+                val first = send("first", app.amber.feature.voice.voiceChatReceipt("sent", visible.id).toString())
+                val second = send("second", app.amber.feature.voice.voiceChatReceipt("save_failed").toString())
+                emit(GenerationChunk.Messages(session.messages + UIMessage(
+                    role = MessageRole.ASSISTANT, parts = listOf(first, second),
+                )))
+            }
+            val result = checkNotNull(fixture.coordinator.submitVoiceDelegation(target, "send twice", "two")).awaitResult()
+            assertFalse(result.producedVisibleTimelineReply)
+            assertEquals("未能发到对话。", result.text)
         }
     }
 

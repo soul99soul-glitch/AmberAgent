@@ -55,8 +55,8 @@ enum class VoiceAudioRoute(val displayTitle: String) {
  * Semantic endpointing wait durations for continuous speech recognition.
  */
 object VoiceSemanticEndpointingPolicy {
-    const val REGULAR_SILENCE_MS: Long = 800L
-    const val INCOMPLETE_CLAUSE_SILENCE_MS: Long = 1_400L
+    const val REGULAR_SILENCE_MS: Long = 1_050L
+    const val INCOMPLETE_CLAUSE_SILENCE_MS: Long = 1_750L
 
     private val incompleteTrailingMarks = listOf(
         "，", ",", "、", "：", ":", "…", "...", "—", "-", "；", ";",
@@ -89,6 +89,48 @@ object VoiceSemanticEndpointingPolicy {
             }
         }
         return REGULAR_SILENCE_MS
+    }
+}
+
+internal class VoiceBargeInPatience {
+    private var playbackStartMs: Long? = null
+    private var consecutive = 0
+    private var pending: Int? = null
+    val detected get() = pending != null
+    val floorMs get() = when (pending ?: consecutive) {
+        0 -> 0L
+        1 -> 2_400L
+        else -> 3_200L
+    }
+
+    fun beginPlayback() {
+        playbackStartMs = null
+        pending = null
+    }
+
+    fun playbackStarted(nowMs: Long) {
+        if (playbackStartMs == null) playbackStartMs = nowMs
+    }
+
+    fun detect(nowMs: Long) {
+        if (detected) return
+        val rapid = nowMs - (playbackStartMs ?: nowMs) <= 5_000L
+        pending = if (rapid) minOf(2, consecutive + 1) else 0
+    }
+
+    fun confirm(nowMs: Long) {
+        detect(nowMs)
+        consecutive = checkNotNull(pending)
+        pending = null
+        playbackStartMs = null
+    }
+
+    fun discard() { pending = null }
+
+    fun reset(keepPlaybackStart: Boolean = false) {
+        pending = null
+        consecutive = 0
+        if (!keepPlaybackStart) playbackStartMs = null
     }
 }
 
@@ -166,15 +208,16 @@ object VoiceBargeInPolicy {
  * Spoken-style instruction injected into the conversation system prompt while a voice call is active.
  */
 object VoiceCallPromptPolicy {
-    const val writtenDeliveryPrompt = "本轮处于语音通话中。请在文字回复里给出完整、已核实的结果，保留必要的链接、代码和表格。需要递图时用 send_to_chat。语音端会另行提炼口播。"
+    private const val deliveryRule = "需要把查到的资料、链接、代码、图文、表格或长清单留给用户在屏幕上查看，或用户明确要求“放到对话里”时，必须按当前通道规则调用 send_to_chat（或经主脑委派）真实写入主对话流，收到 visible=true 后才简短口播告知已发送；严禁未实际发送就口头声称已放到对话里。"
+    const val writtenDeliveryPrompt = "本轮处于语音通话中。口播部分自然简洁，不念出 Markdown 排版符号与裸网址。$deliveryRule 调用 send_to_chat(content, title?) 时保留完整内容。本轮该工具只接受文字和 Markdown，不接受 path 或 paths，不能把本地文件路径当作附件发出。失败时如实说明。"
 
 
     val spokenStylePrompt: String = """
         【语音通话模式（仅本通电话生效）】
         你正在与用户进行实时语音通话。请遵守以下口语交流与双轨交付规则：
-        1. 像真人打电话一样自然简洁地说话，口播时绝不念出 Markdown 排版符号（如 #、**、列表编号、代码块、裸链接）。
+        1. 口播部分自然简洁，不念出 Markdown 排版符号与裸网址。
         2. 每次先直接给核心结论，控制在 1 到 3 句短话内，留出对方接话和追问的空间。
-        3. 双轨交付：需要给出图片、截图（通过 send_to_chat 发送）、代码、链接、表格或长清单时，完整图文与详情留在对话流和产物架，口头只提炼 1 到 2 句重点，并顺口说「图和详情我发对话里了」或「详情我发对话里了」。
+        3. 双轨交付：$deliveryRule
         4. 看图与查相册：用户口头要求看刚截的图、相册最新照片或刚发的照片时，先使用 media_search 和 view_image 真实查看后再口语回答，绝不凭空臆测。
         5. 区分停顿指令与轻附和：若用户明确说“停”“别说了”“取消”，立即停止当前回复或任务并简短确认；若仅是“嗯”“好的”等短附和，保持自然节奏，不要当成打断或新需求追问。
     """.trimIndent()
@@ -186,6 +229,14 @@ object VoiceCallPromptPolicy {
  */
 object VoiceCallRuntimeRegistry {
     private val activeConversations = ConcurrentHashMap.newKeySet<String>()
+    private val deliveries = ConcurrentHashMap<kotlin.uuid.Uuid, VoiceChatDelivery>()
+
+    internal fun bind(delivery: VoiceChatDelivery) {
+        if (isActive(delivery.conversationId.toString())) deliveries[delivery.conversationId] = delivery
+    }
+
+    internal fun deliveryFor(id: kotlin.uuid.Uuid): VoiceChatDelivery? = deliveries[id]
+
     private val anonymousCount = AtomicInteger(0)
 
     val hasActiveCall: Boolean
@@ -204,6 +255,7 @@ object VoiceCallRuntimeRegistry {
         val key = conversationId?.trim()?.lowercase(Locale.ROOT)?.takeIf { it.isNotEmpty() }
         if (key != null) {
             activeConversations.remove(key)
+            kotlin.uuid.Uuid.parseOrNull(key)?.let { deliveries.remove(it) }
         } else {
             anonymousCount.updateAndGet { current -> (current - 1).coerceAtLeast(0) }
         }
@@ -216,6 +268,7 @@ object VoiceCallRuntimeRegistry {
 
     fun resetForTesting() {
         activeConversations.clear()
+        deliveries.clear()
         anonymousCount.set(0)
     }
 }

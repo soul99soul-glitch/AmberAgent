@@ -11,6 +11,7 @@ import app.amber.ai.provider.providers.openai.supportsResponsesResume
 import app.amber.ai.ui.UIMessage
 import app.amber.ai.ui.UIMessagePart
 import app.amber.ai.ui.finishReasoning
+import app.amber.feature.voice.finishVoiceDelivery
 import app.amber.core.ai.tools.LocalTools
 import app.amber.core.automation.ScreenCaptureManager
 import app.amber.core.context.ConversationContextEngine
@@ -244,6 +245,9 @@ class ChatRunHooksFactory(
                                         }
                                     },
                                 )
+                            }.let { nodes ->
+                                if (managedTask?.isVoiceTask == true) nodes.finishVoiceDelivery(managedTask.streamedMessageIds)
+                                else nodes
                             },
                             updateAt = maxOf(current.updateAt, updatedAt),
                         )

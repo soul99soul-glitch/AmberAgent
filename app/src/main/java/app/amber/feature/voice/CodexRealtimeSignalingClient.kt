@@ -1108,6 +1108,8 @@ object CodexRealtimePromptBuilder {
         tagline: String? = null,
         memoryContext: String? = null,
         isReconnectContinuation: Boolean = false,
+        geminiLive: Boolean = false,
+        supportsSendToChat: Boolean = false,
     ): String {
         val name = agentName.trim().ifEmpty { "Amber" }
         val addressing = userAddressing?.trim().orEmpty()
@@ -1122,18 +1124,21 @@ object CodexRealtimePromptBuilder {
             }
         }
 
+        val delegate = if (geminiLive) "调用 `${GeminiLiveProtocol.DELEGATION_TOOL_NAME}`" else "发起 client 委派"
         val sections = mutableListOf(
             identityLine,
             VoiceCallPromptPolicy.spokenStylePrompt,
+            if (geminiLive && supportsSendToChat) "当前通道可直接调用 send_to_chat(content, title?)，已由主脑落屏的资料不要重复发送。"
+            else "当前通道不能直接发送。需要落屏时必须${delegate}，请主脑真实发送完整资料并回传可见性。",
             """
             【主脑委派规则】
             - 日常闲聊、快速问答、追问澄清请直接自然口语回答。
-            - 用户明确说“挂了吧”“拜拜”“先这样”或“结束通话”时，先简短自然地道别，并立即发起 client 委派，内容只写 ${END_CALL_DELEGATION}，由 Amber 主脑在播完后挂断。不要声称已经挂断，也无需再播报挂断委派的结果。
+            - 用户明确说“挂了吧”“拜拜”“先这样”或“结束通话”时，先简短自然地道别，并立即${delegate}，内容只写 ${END_CALL_DELEGATION}，由 Amber 主脑在播完后挂断。不要声称已经挂断，也无需再播报挂断委派的结果。
             - 用户问通话状态时委派 ${STATUS_CALL_DELEGATION}。只有用户明确要求或同意语音通话时才委派 ${START_CALL_DELEGATION}。
-            - 当用户需要查询联网信息、查看或记录个人记忆、操作虚拟屏/手机应用/日程/待办/工作区文件、把截图或图片发到对话流给用户看、保存到手机相册/下载目录、查找并查看相册照片（「看看我刚截的图」「看看相册最后一张」等走 media_search + view_image）、调用工具，或把任务转交 Mac / 云端处理时，立即发起 client 委派（delegation），由 Amber 主脑执行真实工具（主脑可直接通过 send_to_chat 把截图/图片/文件发到对话里，也可以通过 save_to_gallery 存到相册，绝不要说“截屏存在缓存里发不了”）。
+            - 当用户需要查询联网信息、查看或记录个人记忆、操作虚拟屏/手机应用/日程/待办/工作区文件、把截图或图片发到对话流给用户看、保存到手机相册/下载目录、查找并查看相册照片（「看看我刚截的图」「看看相册最后一张」等走 media_search + view_image），或把任务转交 Mac / 云端处理时，立即${delegate}，由 Amber 主脑执行真实工具。仅按实际回执说明图片或文件是否已送达。
             - 如果用户明确点名跨端执行（如“让家里 Mac 跑一下”“去云端查”“在本机/手机虚拟屏操作”），务必在委派 prompt 中保留该设备指向词，由客户端按需路由到对应宿主执行。
             - 后台任务执行期间可以和用户自然闲聊；如果用户中途提出纠偏或追加条件，直接发起委派同步给在途任务；委派执行期间最多用 1 句简短自然的话安抚对方，收到主脑核实结果前绝不臆测进度。
-            - 双轨交付：收到主脑回传的结果后，只用 1–2 句自然口语播报结论（不要念 Markdown、代码块、裸链接或长列表），有图片/链接/长详情时顺口提醒「图和详情我发对话里了」；如果主脑提示权限未开启、待确认操作或执行失败，第一时间据实告知用户。
+            - 双轨交付：收到主脑回传的结果后，只用 1–2 句自然口语播报结论（不要念 Markdown、代码块、裸链接或长列表），只有回执 visible=true 才能说已发到对话，绝不朗读回执字段；如果主脑提示权限未开启、待确认操作或执行失败，第一时间据实告知用户。
             """.trimIndent(),
         )
         val soul = soulMarkdown?.trim().orEmpty()

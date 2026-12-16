@@ -181,12 +181,13 @@ class ChatSessionResolverImpl(
         }
 
         val specialistBot = specialistBotStore?.resolveTurnBot(conversationId, messages)
+        val voiceDelivery = managedTask?.voiceDelivery?.takeIf { it.isCurrent() }
         val specialistPrompt = listOfNotNull(
             specialistBot?.let {
                 buildSpecialistBotSystemPrompt(it, agentSoulStore?.state?.value?.displayName.orEmpty())
             },
             app.amber.feature.voice.VoiceCallPromptPolicy.writtenDeliveryPrompt
-                .takeIf { app.amber.feature.voice.VoiceCallRuntimeRegistry.isActive(conversationId.toString()) },
+                .takeIf { voiceDelivery != null },
         ).joinToString("\n\n").takeIf { it.isNotBlank() }
         val currentRelayHop = extractRelayHopFromMessages(messages)
         val botTools = botCollaborationCoordinator?.createToolsForConversation(
@@ -241,6 +242,7 @@ class ChatSessionResolverImpl(
         } else {
             val excluded = input.excludedToolNames
             toolCatalogFactory.createKernelRunTools(
+                isVoiceTask = managedTask?.isVoiceTask == true,
                 settings = settings,
                 conversationId = conversationId,
                 runId = runId,
@@ -257,7 +259,7 @@ class ChatSessionResolverImpl(
                         targetMessageId = targetMessageId,
                         emoji = emoji,
                     )
-                } + botTools + todoTools + noteTools,
+                } + botTools + todoTools + noteTools + listOfNotNull(voiceDelivery?.tool(managedTask.streamedMessageIds)),
                 autoApprovedToolNames = hooks.autoApprovedToolNames,
                 events = events,
                 executionPolicy = executionPolicy,

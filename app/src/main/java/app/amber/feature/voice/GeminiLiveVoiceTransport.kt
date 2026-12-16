@@ -44,6 +44,7 @@ import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import okio.ByteString
 import okhttp3.logging.HttpLoggingInterceptor
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
@@ -125,6 +126,7 @@ internal object GeminiLiveProtocol {
         instructions: String,
         resumptionHandle: String? = null,
         hasInitialHistory: Boolean = false,
+        supportsSendToChat: Boolean = false,
     ): String {
         val root = buildJsonObject {
             put("setup", buildJsonObject {
@@ -176,6 +178,15 @@ internal object GeminiLiveProtocol {
                                         })
                                     })
                                     put("required", buildJsonArray { add(JsonPrimitive("prompt")) })
+                                })
+                            })
+                            if (supportsSendToChat) add(buildJsonObject {
+                                put("name", "send_to_chat")
+                                put("description", VOICE_SEND_DESCRIPTION)
+                                put("parameters", buildJsonObject {
+                                    put("type", "OBJECT")
+                                    put("properties", voiceChatProperties("STRING"))
+                                    put("required", buildJsonArray { add(JsonPrimitive("content")) })
                                 })
                             })
                         })
@@ -254,11 +265,14 @@ internal object GeminiLiveProtocol {
                 add(buildJsonObject {
                     put("id", callId)
                     put("name", toolName)
-                    put("response", buildJsonObject {
-                        put("result", resultText)
-                    })
-                    // Gemini 3.8 Live supports scheduling; Extended Thinking rejects scheduling config.
-                    if (!model.supportsThinkingLevel) {
+                    if (toolName == "send_to_chat") {
+                        put("response", json.parseToJsonElement(resultText))
+                    } else {
+                        put("response", buildJsonObject { put("result", resultText) })
+                    }
+                    // Gemini 3.8 Live supports scheduling only for NON_BLOCKING declarations;
+                    // blocking tools (`send_to_chat`) and Extended Thinking reject scheduling config.
+                    if (!model.supportsThinkingLevel && toolName == DELEGATION_TOOL_NAME) {
                         put("scheduling", if (silent) "SILENT" else "WHEN_IDLE")
                     }
                 })
@@ -841,6 +855,7 @@ internal class GeminiLiveVoiceTransport(
     private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate),
     private val shouldSuppressDelegation: () -> Boolean = { false },
     private val isAwaitingApproval: () -> Boolean = { false },
+    private val sendToChat: (suspend (JsonObject?, () -> Boolean) -> JsonObject)? = null,
 ) : RealtimeDelegationTransport {
     override val transportName: String = "gemini-live-websocket"
     override val handlesFullDuplexAudio: Boolean = true
@@ -861,7 +876,8 @@ internal class GeminiLiveVoiceTransport(
     var latestResumptionHandle: String? = initialResumptionHandle
         private set
 
-    private val handledDelegationIds = mutableSetOf<String>()
+    private val handledToolIds = mutableSetOf<String>()
+    private val cancelledToolIds = ConcurrentHashMap.newKeySet<String>()
     private var activeDelegation: CodexRealtimeDelegationCarryOver? = null
     private var delegationDeliveryJob: Job? = null
     private var delegationNeedsClientContent = false
@@ -893,7 +909,8 @@ internal class GeminiLiveVoiceTransport(
         isStopped = false
         started = false
         connectionFailure = null
-        handledDelegationIds.clear()
+        handledToolIds.clear()
+        cancelledToolIds.clear()
 
         audioEngine.onRouteChanged = { route ->
             scope.launch { callbacks?.onAudioRouteChanged?.invoke(route) }
@@ -987,6 +1004,7 @@ internal class GeminiLiveVoiceTransport(
                 instructions = geminiInstructions,
                 resumptionHandle = resumptionHandle,
                 hasInitialHistory = turns.isNotEmpty(),
+                supportsSendToChat = sendToChat != null,
             )
             if (!session.sendText(setupJson)) {
                 throw CodexRealtimeException.Disconnected("Gemini Live 初始化请求发送失败", recoverable = true)
@@ -1085,7 +1103,7 @@ internal class GeminiLiveVoiceTransport(
         activeDelegation?.cancel()
         delegationDeliveryJob?.cancel()
         activeDelegation = carryOver
-        handledDelegationIds.add(carryOver.itemId)
+        handledToolIds.add(carryOver.itemId)
         delegationNeedsClientContent = true
         milestoneThrottler.reset()
         bindDelegationStatusForwarding(carryOver)
@@ -1150,7 +1168,7 @@ internal class GeminiLiveVoiceTransport(
         socket?.close(1000, "hangup")
     }
 
-    private fun handleRawServerMessage(rawJson: String, ready: CompletableDeferred<Unit>) {
+    private suspend fun handleRawServerMessage(rawJson: String, ready: CompletableDeferred<Unit>) {
         if (isStopped || setupReadyDeferred !== ready) return
         val msg = GeminiLiveProtocol.parseServerMessage(rawJson) ?: return
 
@@ -1179,6 +1197,7 @@ internal class GeminiLiveVoiceTransport(
         }
 
         if (msg.cancelledToolIds.isNotEmpty()) {
+            cancelledToolIds.addAll(msg.cancelledToolIds)
             val current = activeDelegation
             if (current != null && current.itemId in msg.cancelledToolIds) {
                 cancelCurrentTurn()
@@ -1192,7 +1211,21 @@ internal class GeminiLiveVoiceTransport(
         if (msg.functionCalls.isNotEmpty()) {
             flushUserTurnIfOpen()
             for (call in msg.functionCalls) {
-                if (call.name == GeminiLiveProtocol.DELEGATION_TOOL_NAME) {
+                if (call.name == "send_to_chat") {
+                    if (!handledToolIds.add(call.id) || call.id in cancelledToolIds) continue
+                    val result = when {
+                        isStopped || setupReadyDeferred !== ready -> return
+                        shouldSuppressDelegation() || isAwaitingApproval() -> voiceChatReceipt("unavailable")
+                        else -> sendToChat?.invoke(call.args) {
+                            !isStopped && call.id !in cancelledToolIds
+                        } ?: voiceChatReceipt("unavailable")
+                    }
+                    if (isStopped || setupReadyDeferred !== ready) return
+                    if (call.id in cancelledToolIds) continue
+                    activeSocket.get()?.sendText(
+                        GeminiLiveProtocol.buildToolResponseFrame(call.id, call.name, result.toString(), model),
+                    )
+                } else if (call.name == GeminiLiveProtocol.DELEGATION_TOOL_NAME) {
                     val prompt = call.stringArg("prompt").orEmpty()
                     handleDelegationCall(call.id, prompt)
                 }
@@ -1288,7 +1321,7 @@ internal class GeminiLiveVoiceTransport(
 
     private fun handleDelegationCall(callId: String, prompt: String) {
         val trimmedPrompt = prompt.trim()
-        if (!handledDelegationIds.add(callId)) return
+        if (!handledToolIds.add(callId)) return
         if (trimmedPrompt.isEmpty()) {
             sendToolResponse(callId, "缺少主脑任务内容，请重新提供 prompt。", silent = true)
             return

@@ -35,7 +35,7 @@ internal object GeminiTranscribeProtocol {
     const val PRE_ROLL_HANDSHAKE_MAX_BYTES = 48_000 // 1.5 s @ 16 kHz PCM16 mono
     const val BARGE_IN_PRE_ROLL_BYTES = 9_600 // 300 ms @ 16 kHz PCM16 mono
     const val SETUP_TIMEOUT_MS = 10_000L
-    const val SERVER_FINAL_MERGE_WINDOW_MS = 250L
+    const val SERVER_FINAL_MERGE_WINDOW_MS = 550L
     const val SERVER_FINAL_FALLBACK_TIMEOUT_MS = 600L
     const val SESSION_ROLLOVER_MS = (9 * 60 + 20) * 1_000L // 9m20s (< 10m server cap)
     const val MAX_PROTOCOL_VOCABULARY = 1_000

@@ -13,6 +13,8 @@ import app.amber.ai.ui.isEmptyInputMessage
 import app.amber.ai.ui.isEphemeralInterjectionMessage
 import app.amber.ai.ui.isVirtualScreenHandoffTrigger
 import app.amber.ai.ui.isVoiceDelegationTrigger
+import app.amber.ai.ui.isVoiceCallTranscript
+import app.amber.feature.voice.voiceChatMessageId
 import app.amber.core.ai.stripAssistantBubbleSplitMarkers
 import app.amber.core.automation.mainChatScreenProjection
 import app.amber.core.automation.isVisibleMainChatMediaDelivery
@@ -169,6 +171,7 @@ internal class ManagedLocalTask(
     val handoffSourceTaskId: String? = null,
     val isVoiceTask: Boolean = false,
 ) {
+    val voiceDelivery = if (isVoiceTask) app.amber.feature.voice.VoiceCallRuntimeRegistry.deliveryFor(conversationId) else null
     val anchorUserNodeId: Uuid = anchorUserNode.id
     val processingStatus: MutableStateFlow<String?> = MutableStateFlow(null)
     val livingStatus: LivingStatusSlot = LivingStatusSlot()
@@ -474,7 +477,7 @@ class LocalAsyncTaskCoordinator(
             .asSequence()
             .map { it.currentMessage }
             .filter { msg ->
-                msg.role == MessageRole.ASSISTANT &&
+                msg.role == MessageRole.ASSISTANT && !msg.isVoiceCallTranscript &&
                     (msg.id in task.streamedMessageIds || msg.virtualScreenRunId == task.taskId)
             }
             .toList()
@@ -492,16 +495,27 @@ class LocalAsyncTaskCoordinator(
         val deliveredMedia = ownedAssistants.flatMap { message ->
             message.getTools().filter { it.isVisibleMainChatMediaDelivery() }
         }
-        val producedVisibleReply = deliveredMedia.isNotEmpty() || (visibleResult != null && (
-            (extractedProse.isNotEmpty() && visibleResult.parts.any { it is UIMessagePart.Text }) ||
-                visibleResult.getTools().any { it.isPending }
-            ))
+        val sends = ownedAssistants.flatMap { it.getTools() }.filter {
+            it.toolName == "send_to_chat" && !it.isVisibleMainChatMediaDelivery()
+        }
+        // A previous success cannot acknowledge the last send if that write failed.
+        val sentId = sends.lastOrNull()?.voiceChatMessageId()
+        val sentToChat = sentId != null && conversation.currentMessages.any {
+            it.id == sentId && !it.isVoiceCallTranscript && it.mainChatScreenProjection(showPending = true) != null
+        }
+        val producedVisibleReply = if (sends.isNotEmpty()) sentToChat else {
+            deliveredMedia.isNotEmpty() || (visibleResult != null && (
+                (extractedProse.isNotEmpty() && visibleResult.parts.any { it is UIMessagePart.Text }) ||
+                    visibleResult.getTools().any { it.isPending }
+                ))
+        }
 
         val toolSummaryFallback = if (extractedProse.isBlank() && lastAssistant != null) {
             lastAssistant.parts
                 .filterIsInstance<UIMessagePart.Tool>()
                 .lastOrNull { it.output.isNotEmpty() }
                 ?.let { tool ->
+                    if (tool.toolName == "send_to_chat") return@let if (sentToChat) "已发到对话。" else "未能发到对话。"
                     val outText = tool.output
                         .filterIsInstance<UIMessagePart.Text>()
                         .joinToString(" ") { it.text }

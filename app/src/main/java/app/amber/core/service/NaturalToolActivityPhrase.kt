@@ -206,7 +206,7 @@ internal fun describeToolActivityNaturally(
         "share_file",
         "share_text",
         -> "正在准备分享内容"
-        "send_to_chat" -> "正在把内容发给你"
+        "send_to_chat" -> "正在发送内容到对话"
         "save_to_gallery" -> "正在保存到相册"
         "save_to_downloads" -> "正在保存到下载目录"
         "relay_send_to_device" -> {

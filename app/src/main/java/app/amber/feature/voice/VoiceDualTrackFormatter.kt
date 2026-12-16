@@ -13,17 +13,14 @@ data class VoiceDualTrackResult(
  * artifact shelf while distilling a crisp 1–2 sentence natural spoken takeaway for voice playback.
  */
 object VoiceDualTrackFormatter {
-    private val fencedCodeRegex = Regex("```[\\s\\S]*?(?:```|\\z)")
     private val inlineCodeRegex = Regex("`([^`]+)`")
     private val markdownImageRegex = Regex("!\\[([^\\]]*)]\\([^)]*\\)")
-    private val markdownLinkRegex = Regex("\\[([^\\]]+)]\\((https?://[^)]+)\\)")
-    private val bareUrlRegex = Regex("https?://[^\\s<>，。！？；、）]+")
-    private val headingPrefixRegex = Regex("(?m)^\\s{0,3}#{1,6}\\s+")
+    private val markdownLinkRegex = Regex("""\[([^\]]+)]\([^)]+\)""")
+    private val bareUrlRegex = Regex("""(?i)(?:https?://|www\.)[^\s<>，。！？；、）]+""")
+    private val headingPrefixRegex = Regex("""(?m)^ {0,3}#{1,6}[ \t]+""")
     private val blockquotePrefixRegex = Regex("(?m)^\\s*>+\\s?")
     private val listBulletRegex = Regex("(?m)^\\s*(?:[-*+•]|\\d+[.)、])\\s+")
-    private val tableDividerRegex = Regex("(?m)^\\s*\\|?[\\s:-]+\\|[\\s|:-]*$")
-    private val tableRowRegex = Regex("(?m)^\\s*\\|.+\\|\\s*$")
-    private val emphasisRegex = Regex("(\\*\\*|__|~~|\\*)")
+    private val emphasisRegex = Regex("(\\*\\*|__|(?<!~)~~(?!~)|\\*)")
     private val sentenceSplitRegex = Regex("(?<=[。！？!?])\\s*|\\n+")
 
     fun formatForSpeech(
@@ -32,14 +29,15 @@ object VoiceDualTrackFormatter {
         maxSentences: Int = 2,
         maxChars: Int = 120,
         hasImageDelivery: Boolean = hasMediaDelivery,
-        hasTimelineReply: Boolean = true,
+        hasTimelineReply: Boolean = false,
+        speakFullProse: Boolean = true,
     ): VoiceDualTrackResult {
-        val withoutMarkers = stripAssistantBubbleSplitMarkers(rawText).trim()
-        val mediaCue = if (hasImageDelivery) "图和详情我发对话里了。" else "文件和详情我发对话里了。"
+        val withoutMarkers = stripAssistantBubbleSplitMarkers(rawText).trim().replace("\r\n", "\n").replace('\r', '\n')
+        val mediaCue = if (hasImageDelivery) "图片已发送。" else "文件已发送。"
         if (withoutMarkers.isEmpty()) {
             return if (hasMediaDelivery) {
                 VoiceDualTrackResult(
-                    spokenText = mediaCue,
+                    spokenText = if (hasTimelineReply) mediaCue else "",
                     hasRichVisualContent = true,
                 )
             } else {
@@ -47,22 +45,17 @@ object VoiceDualTrackFormatter {
             }
         }
 
-        val hasCodeBlock = fencedCodeRegex.containsMatchIn(withoutMarkers)
+        val prose = SpeechTextNormalizer.replaceFencedCodeBlocks(withoutMarkers, cue = " ")
+        val hasCodeBlock = prose != withoutMarkers
+        val withoutTables = SpeechTextNormalizer.replaceMarkdownTables(prose, cue = " ")
         val hasUrl = bareUrlRegex.containsMatchIn(withoutMarkers) || markdownLinkRegex.containsMatchIn(withoutMarkers)
         val hasMarkdownImage = markdownImageRegex.containsMatchIn(withoutMarkers)
-        val hasTable = tableDividerRegex.containsMatchIn(withoutMarkers) || tableRowRegex.findAll(withoutMarkers).count() >= 2
         val listLineCount = listBulletRegex.findAll(withoutMarkers).count()
         val hasLongList = listLineCount >= 3
-        val isLongStructured = withoutMarkers.length > maxChars + 60 &&
-            (headingPrefixRegex.containsMatchIn(withoutMarkers) || listLineCount >= 2)
+        val hasRichContent = hasCodeBlock || hasUrl || hasMarkdownImage ||
+            withoutTables != prose || hasLongList || headingPrefixRegex.containsMatchIn(withoutMarkers)
 
-        val hasRichContent = hasMediaDelivery || hasCodeBlock || hasUrl || hasMarkdownImage ||
-            hasTable || hasLongList || isLongStructured
-
-        var cleaned = withoutMarkers
-            .replace(fencedCodeRegex, " ")
-            .replace(tableDividerRegex, " ")
-            .replace(tableRowRegex, " ")
+        val cleaned = withoutTables
             .replace(markdownImageRegex, " ")
             .replace(markdownLinkRegex, "$1")
             .replace(bareUrlRegex, " ")
@@ -74,6 +67,10 @@ object VoiceDualTrackFormatter {
             .replace(Regex("[ \\t\\r]+"), " ")
             .replace(Regex("\\n{2,}"), "\n")
             .trim()
+
+        if (!hasRichContent && speakFullProse) {
+            return VoiceDualTrackResult(cleaned, hasMediaDelivery)
+        }
 
         val sentences = sentenceSplitRegex
             .split(cleaned)
@@ -97,22 +94,13 @@ object VoiceDualTrackFormatter {
         if (spoken.isEmpty()) {
             spoken = cleaned.replace('\n', ' ').trim().take(maxChars)
         }
-        if (spoken.isEmpty() && hasRichContent) {
-            spoken = when {
-                hasMediaDelivery -> mediaCue
-                hasTimelineReply -> "详情我发对话里了。"
-                else -> ""
-            }
-            return VoiceDualTrackResult(spokenText = spoken, hasRichVisualContent = true)
-        }
-
-        if (hasRichContent && (hasMediaDelivery || hasTimelineReply) && !alreadyMentionsChatDelivery(spoken)) {
+        if (hasRichContent && hasTimelineReply && !alreadyMentionsChatDelivery(spoken)) {
             val cue = when {
-                hasMediaDelivery -> mediaCue
-                hasMarkdownImage -> "图和详情我发对话里了。"
-                else -> "详情我发对话里了。"
+                hasCodeBlock -> "完整代码我发在对话里了。"
+                hasUrl -> "具体链接和详情我发在对话里了。"
+                else -> "完整内容我发在对话里了。"
             }
-            spoken = if (spoken.endsWithPunctuation()) {
+            spoken = if (spoken.isEmpty() || spoken.endsWithPunctuation()) {
                 "$spoken$cue"
             } else {
                 "$spoken，$cue"
@@ -121,7 +109,7 @@ object VoiceDualTrackFormatter {
 
         return VoiceDualTrackResult(
             spokenText = spoken,
-            hasRichVisualContent = hasRichContent,
+            hasRichVisualContent = hasRichContent || hasMediaDelivery,
         )
     }
 

@@ -406,7 +406,7 @@ class MediaBridgeToolsTest {
         assertEquals(ToolEffectClass.NON_IDEMPOTENT_WRITE, registry.metadataFor(TOOL_SEND_TO_CHAT)?.effectClass)
         assertEquals(ToolRisk.Normal, registry.metadataFor(TOOL_SAVE_TO_GALLERY)?.capability?.riskFloor)
 
-        assertEquals("正在把内容发给你", describeToolActivityNaturally(TOOL_SEND_TO_CHAT))
+        assertEquals("正在发送内容到对话", describeToolActivityNaturally(TOOL_SEND_TO_CHAT))
         assertEquals("正在保存到相册", describeToolActivityNaturally(TOOL_SAVE_TO_GALLERY))
         assertEquals("正在保存到下载目录", describeToolActivityNaturally(TOOL_SAVE_TO_DOWNLOADS))
         assertEquals("正在看看这张图", describeToolActivityNaturally(TOOL_VIEW_IMAGE))

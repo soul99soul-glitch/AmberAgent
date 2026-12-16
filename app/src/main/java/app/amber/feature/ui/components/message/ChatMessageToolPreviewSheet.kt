@@ -105,6 +105,10 @@ internal fun ToolCallPreviewSheet(
         onDismissRequest = onDismissRequest,
         content = {
             when {
+                toolName == "send_to_chat" -> Text(
+                    text = sendToChatTitle(status ?: AgentToolStatus.RUNNING),
+                    modifier = Modifier.padding(20.dp),
+                )
                 content == null -> HumanToolDetailContent(
                     toolName = toolName,
                     displayTitle = displayTitle,

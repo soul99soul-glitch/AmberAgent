@@ -12,6 +12,8 @@ import app.amber.ai.provider.providers.openai.OpenAICodexAuthStore
 import app.amber.ai.provider.providers.openai.OpenAICodexOAuthClient
 import app.amber.ai.ui.UIMessage
 import app.amber.ai.ui.voiceCallSummary
+import app.amber.ai.ui.isVoiceCallTranscript
+import app.amber.core.automation.mainChatScreenProjection
 import app.amber.ai.ui.dialogueHostSource
 import app.amber.ai.ui.UIMessagePart
 import app.amber.ai.ui.UIMessageAnnotation
@@ -322,7 +324,7 @@ class CascadedVoiceCallTransport(
                     }
                 }
                 val finalText = finalMessage?.toText().orEmpty()
-                finalMessage?.let { recordTimelineDelivery(it, finalText) }
+
                 val completedTasks = tasks.isNotEmpty() && tasks.size == receipt.workItemIds.size && tasks.none { it.active }
                 val text = if (completedTasks) {
                     tasks.joinToString("\n") { task ->
@@ -336,6 +338,7 @@ class CascadedVoiceCallTransport(
                 } else {
                     finalText
                 }
+                finalMessage?.visibleVoiceReply(text)?.let { recordTimelineDelivery(it, text) }
                 if (text.isNotBlank() || hasMediaDelivery) {
                     isTurnActive = false
                     callbacks?.onStatusChanged(null, false)
@@ -353,6 +356,13 @@ class CascadedVoiceCallTransport(
             }
         }
     }
+}
+
+// Gateway already owns this node. Only its actual projection may authorize a spoken cue.
+internal fun UIMessage.visibleVoiceReply(text: String): UIMessage? {
+    if (isVoiceCallTranscript) return null
+    val projected = mainChatScreenProjection(showPending = true) ?: return null
+    return projected.takeIf { it.toText().trim() == text.trim() }
 }
 
 private fun MacGatewayRepository.resolveVoiceHost(prompt: String, defaultRole: GatewayEndpointRole?): VoiceHostRouteDecision =
@@ -435,7 +445,7 @@ class AmberMainBrainDelegationExecutor(
                         hasTimelineReply = result.producedVisibleTimelineReply,
                     )
                     CodexRealtimeDelegationOutcome(
-                        text = routeDecision.fallbackNotice.orEmpty() + delivery.spokenText
+                        text = "【回执 visible=${result.producedVisibleTimelineReply}】" + routeDecision.fallbackNotice.orEmpty() + delivery.spokenText
                             .ifBlank { "主脑没有返回可口播的内容。" },
                         producedVisibleTimelineReply = result.producedVisibleTimelineReply,
                     )
@@ -486,7 +496,7 @@ class AmberMainBrainDelegationExecutor(
                 hasTimelineReply = cascaded.hasVisibleTimelineReply,
             )
             CodexRealtimeDelegationOutcome(
-                text = dual.spokenText.ifBlank { "宿主没有返回可口播的内容。" },
+                text = "【回执 visible=${cascaded.hasVisibleTimelineReply}】" + dual.spokenText.ifBlank { "宿主没有返回可口播的内容。" },
                 producedVisibleTimelineReply = cascaded.hasVisibleTimelineReply,
             )
         } catch (e: CancellationException) {
@@ -608,7 +618,18 @@ class VoiceCallSessionManager(
     private var pendingAnnouncementJob: Job? = null
     private var visualAnalysisJob: Job? = null
     private var timerJob: Job? = null
-    private var endpointJob: Job? = null
+    private val patience = VoiceBargeInPatience()
+    private val systemEndpoint = SystemSpeechEndpoint(scope) { result ->
+        if (_uiState.value.phase == VoiceCallPhase.HEARING) {
+            if (!result.isFinal) {
+                if (hasSpeechApproval) return@SystemSpeechEndpoint
+                // Close the segment before its delayed system final can submit it twice.
+                speechRecognizer?.pauseListening()
+                speechRecognizer?.resumeListening()
+            }
+            handleCascadedFinalTranscript(result)
+        }
+    }
     private var interruptedBannerJob: Job? = null
     private var fallbackNoticeJob: Job? = null
     private var ttsStateMirrorJob: Job? = null
@@ -616,6 +637,7 @@ class VoiceCallSessionManager(
     private var activeConversationId: Uuid? = null
     private var lastStartParams: StartCallParams? = null
     private var speechStartTimestampMs: Long = 0L
+    private var ignoredBackchannel = false
     private var callGeneration: Long = 0L
     private var currentPendingTool: UIMessagePart.Tool? = null
     private var announcedPendingTool: UIMessagePart.Tool? = null
@@ -634,6 +656,8 @@ class VoiceCallSessionManager(
     private var pendingGeminiResumptionHandle: String? = null
     private val hasPendingApprovalInteraction: Boolean
         get() = currentPendingTool != null || currentCrossDeviceApproval != null
+    private val hasSpeechApproval: Boolean
+        get() = hasPendingApprovalInteraction || pendingToolAtSpeechStart != null || crossDeviceApprovalAtSpeechStart != null
     private var pushToTalkFinalTranscript: String? = null
     private val cascadedTranscriptLines = mutableListOf<VoiceCallTranscriptLine>()
     private val cascadedAssistantBuffer = StringBuilder()
@@ -704,6 +728,9 @@ class VoiceCallSessionManager(
         activeRealtimeSession = realtimeSession
         recoverableRealtimeSession = null
         VoiceCallRuntimeRegistry.activate(conversationId.toString())
+        if (dialogueRole != GatewayEndpointRole.CLOUD) {
+            VoiceCallRuntimeRegistry.bind(chatService.voiceChatDelivery(conversationId))
+        }
 
         _uiState.value = VoiceCallUiState(
             conversationId = conversationId,
@@ -792,12 +819,20 @@ class VoiceCallSessionManager(
             transport.setInputMuted(nextMuted)
         } else {
             if (nextMuted) {
+                systemEndpoint.cancel()
+                ignoredBackchannel = false
+                resetPatience(keepPlaybackStart = _uiState.value.phase == VoiceCallPhase.SPEAKING)
+                _uiState.update {
+                    if (it.phase == VoiceCallPhase.HEARING) it.copy(phase = VoiceCallPhase.LISTENING, liveUserTranscript = "")
+                    else it
+                }
                 speechRecognizer?.pauseListening()
             } else if (_uiState.value.phase == VoiceCallPhase.SPEAKING &&
                 speechRecognizer?.handlesEndpointingInternally == true
             ) {
                 updateCascadedSpeechPlaybackGate()
-            } else if (_uiState.value.phase.acceptsUserSpeech &&
+            } else if (!cascadedApprovalPromptPlaying &&
+                (_uiState.value.phase.acceptsUserSpeech || _uiState.value.phase.canBeInterrupted) &&
                 (_uiState.value.interruptMode != VoiceCallInterruptMode.PUSH_TO_TALK || _uiState.value.isPushToTalkActive)
             ) {
                 speechRecognizer?.resumeListening()
@@ -819,6 +854,8 @@ class VoiceCallSessionManager(
         if (state.isMuted || state.isRealtimeFullDuplex || state.isPushToTalkCommitting ||
             state.interruptMode != VoiceCallInterruptMode.PUSH_TO_TALK
         ) return
+        systemEndpoint.cancel()
+        resetPatience()
         if (state.isPushToTalkActive) {
             _uiState.update { it.copy(isPushToTalkActive = false) }
             val recognizer = speechRecognizer
@@ -840,7 +877,7 @@ class VoiceCallSessionManager(
             val finalized = pushToTalkFinalTranscript
             pushToTalkFinalTranscript = null
             val conversationId = activeConversationId ?: return
-            if (hasPendingApprovalInteraction || pendingToolAtSpeechStart != null || crossDeviceApprovalAtSpeechStart != null) {
+            if (hasSpeechApproval) {
                 if (finalized != null) tryHandleVoicePendingInteraction(conversationId, finalized)
                 speechTargetCaptured = false
                 pendingToolAtSpeechStart = null
@@ -868,18 +905,38 @@ class VoiceCallSessionManager(
         }
     }
 
-    fun interruptAndListen() {
+    private fun resetPatience(keepPlaybackStart: Boolean = false) {
+        patience.reset(keepPlaybackStart)
+        speechStartTimestampMs = 0L
+        speechRecognizer?.setEndpointSilenceFloor(0L)
+    }
+
+    private fun detectSpeech() {
+        patience.detect(android.os.SystemClock.elapsedRealtime())
+        speechRecognizer?.setEndpointSilenceFloor(patience.floorMs)
+    }
+
+    fun interruptAndListen() = interruptAndListen(automatic = false)
+
+    private fun interruptAndListen(automatic: Boolean) {
         val state = _uiState.value
         if (!state.phase.isActive || state.phase.isConnecting) return
+        ignoredBackchannel = false
+        if (automatic) {
+            patience.confirm(android.os.SystemClock.elapsedRealtime())
+            speechRecognizer?.setEndpointSilenceFloor(patience.floorMs)
+        } else {
+            resetPatience()
+        }
         cascadedNoticeGeneration++
         cascadedApprovalPromptPlaying = false
         speechRecognizer?.setAgentSpeaking(speaking = false, allowAutoBargeIn = false)
         ttsPlayer.fadeOutAndStop(VoiceBargeInPolicy.INTERRUPT_FADE_OUT_MS)
-        endpointJob?.cancel()
-        endpointJob = null
+        systemEndpoint.cancel()
         _uiState.update {
             it.copy(
                 phase = VoiceCallPhase.INTERRUPTED,
+                liveUserTranscript = "",
                 liveAgentCaption = "",
                 activeStatusLine = null,
             )
@@ -1028,6 +1085,11 @@ class VoiceCallSessionManager(
                     if (activeTransport === transport) handleCascadedAssistantCompleted()
                 },
                 onAssistantTurnFailed = { message ->
+                    if (_uiState.value.phase == VoiceCallPhase.HEARING) {
+                        showTransientFallbackNotice(message)
+                        return@VoiceCallTransportCallbacks
+                    }
+                    resetPatience()
                     cascadedNoticeGeneration++
                     cascadedApprovalPromptPlaying = false
                     speechRecognizer?.setAgentSpeaking(speaking = false, allowAutoBargeIn = false)
@@ -1046,7 +1108,7 @@ class VoiceCallSessionManager(
                 onStatusChanged = { line, isActing ->
                     _uiState.update { state ->
                         val nextPhase = when {
-                            state.phase == VoiceCallPhase.SPEAKING -> state.phase
+                            state.phase == VoiceCallPhase.SPEAKING || state.phase == VoiceCallPhase.HEARING -> state.phase
                             isActing -> VoiceCallPhase.ACTING
                             line != null && state.phase != VoiceCallPhase.LISTENING && state.phase != VoiceCallPhase.HEARING ->
                                 VoiceCallPhase.THINKING
@@ -1133,6 +1195,8 @@ class VoiceCallSessionManager(
                 onAudioLevelChanged = { level ->
                     if (callGeneration != generation) return@GeminiTranscribeSpeechRecognizer
                     val effectiveLevel = if (_uiState.value.isMuted) 0f else level
+                    // During playback Gemini applies its own AEC and pre-roll gate.
+                    if (_uiState.value.phase != VoiceCallPhase.SPEAKING) handleAutomaticBargeInAudioLevel(effectiveLevel)
                     _audioLevels.update { current ->
                         if (current.inputLevel == effectiveLevel) current else current.copy(inputLevel = effectiveLevel)
                     }
@@ -1145,7 +1209,7 @@ class VoiceCallSessionManager(
                 },
                 onBargeInTriggered = {
                     if (callGeneration == generation && _uiState.value.phase == VoiceCallPhase.SPEAKING) {
-                        interruptAndListen()
+                        detectSpeech()
                     }
                 },
                 scope = scope,
@@ -1161,7 +1225,7 @@ class VoiceCallSessionManager(
                 if (callGeneration == generation) handleCascadedPartialTranscript(partial)
             },
             onFinalResult = { finalText ->
-                if (callGeneration == generation) handleCascadedFinalTranscript(finalText)
+                if (callGeneration == generation) handleSystemSegment(finalText)
             },
             onAudioLevelChanged = { level ->
                 if (callGeneration != generation) return@AndroidSpeechRecognizerService
@@ -1195,7 +1259,6 @@ class VoiceCallSessionManager(
         val state = _uiState.value
         val startPaused = state.isMuted ||
             cascadedApprovalPromptPlaying ||
-            state.phase == VoiceCallPhase.THINKING || state.phase == VoiceCallPhase.ACTING ||
             (state.interruptMode == VoiceCallInterruptMode.PUSH_TO_TALK && !state.isPushToTalkActive)
         _uiState.update {
             it.copy(
@@ -1203,6 +1266,7 @@ class VoiceCallSessionManager(
                 liveUserTranscript = "",
             )
         }
+        fallbackAsr.setEndpointSilenceFloor(patience.floorMs)
         fallbackAsr.startListening(initiallyPaused = startPaused)
     }
 
@@ -1337,7 +1401,10 @@ class VoiceCallSessionManager(
             },
         )
         val recentMessages = chatService.getConversationFlow(conversationId).value.currentMessages
+        val delivery = VoiceCallRuntimeRegistry.deliveryFor(conversationId)
         val instructions = CodexRealtimePromptBuilder.buildInstructions(
+            geminiLive = engineMode == VoiceCallEngineMode.GEMINI_LIVE,
+            supportsSendToChat = delivery != null,
             agentName = agentName,
             soulMarkdown = soulMarkdown,
             userAddressing = userAddressing,
@@ -1380,6 +1447,7 @@ class VoiceCallSessionManager(
                 instructions = instructions,
                 initialItems = initialItems,
                 initialResumptionHandle = geminiResumptionHandle,
+                sendToChat = delivery?.let { sender -> { args, active -> sender.send(args, active = active) } },
                 scope = scope,
                 shouldSuppressDelegation = shouldSuppressDelegationFn,
                 isAwaitingApproval = isAwaitingApprovalFn,
@@ -1752,67 +1820,63 @@ class VoiceCallSessionManager(
         }
     }
 
-    private fun handleCascadedPartialTranscript(partial: String) {
+    private val VoiceCallPhase.canBeInterrupted: Boolean
+        get() = this == VoiceCallPhase.SPEAKING || this == VoiceCallPhase.THINKING || this == VoiceCallPhase.ACTING
+
+    private fun handleSystemSegment(result: CascadedTranscript) {
         val state = _uiState.value
-        if (!state.phase.isActive || state.isMuted || cascadedApprovalPromptPlaying) return
+        if (state.interruptMode == VoiceCallInterruptMode.PUSH_TO_TALK ||
+            (!result.isFinal && hasSpeechApproval) ||
+            VoiceBargeInPolicy.isExplicitStopCommand(result.text) ||
+            ((state.phase.canBeInterrupted || ignoredBackchannel) && VoiceBargeInPolicy.isLightweightBackchannel(result.text))
+        ) {
+            handleCascadedFinalTranscript(result)
+        } else {
+            handleCascadedPartialTranscript(result.text, result.isFinal)
+        }
+    }
+
+    private fun handleCascadedPartialTranscript(partial: String, systemFinal: Boolean? = null) {
+        val state = _uiState.value
+        if (!state.phase.isActive || state.isMuted || cascadedApprovalPromptPlaying || partial.isBlank()) return
         capturePendingSpeechTarget()
         if (state.interruptMode == VoiceCallInterruptMode.PUSH_TO_TALK) pushToTalkFinalTranscript = null
-
-        // While agent is speaking, differentiate explicit stop vs lightweight backchannel.
-        if (state.phase == VoiceCallPhase.SPEAKING) {
+        // A delayed final can arrive after playback has already returned to LISTENING.
+        ignoredBackchannel = (state.phase.canBeInterrupted || ignoredBackchannel) &&
+            VoiceBargeInPolicy.isLightweightBackchannel(partial)
+        if (ignoredBackchannel) return
+        if (state.phase.canBeInterrupted) {
             if (VoiceBargeInPolicy.isExplicitStopCommand(partial)) {
                 interruptAndListen()
                 return
             }
-            if (VoiceBargeInPolicy.isLightweightBackchannel(partial)) {
-                return
-            }
-            if (VoiceBargeInPolicy.shouldTriggerAutomaticBargeIn(state.interruptMode, state.audioRoute) &&
-                partial.length >= 4
-            ) {
-                interruptAndListen()
-            } else {
-                return
-            }
+            if (!VoiceBargeInPolicy.shouldTriggerAutomaticBargeIn(state.interruptMode, state.audioRoute)) return
+            val sustained = patience.detected
+            detectSpeech()
+            if (!sustained && systemFinal == null && partial.length < 4) return
+            interruptAndListen(automatic = true)
         }
-
-        _uiState.update {
-            it.copy(
-                phase = VoiceCallPhase.HEARING,
-                liveUserTranscript = partial,
-            )
-        }
-
-        if (state.interruptMode != VoiceCallInterruptMode.PUSH_TO_TALK &&
+        val text = if (state.interruptMode != VoiceCallInterruptMode.PUSH_TO_TALK &&
             speechRecognizer?.handlesEndpointingInternally != true
         ) {
-            endpointJob?.cancel()
-            val waitMs = VoiceSemanticEndpointingPolicy.recommendedSilenceMs(partial)
-            endpointJob = scope.launch {
-                delay(waitMs)
-                val latest = _uiState.value.liveUserTranscript.trim()
-                // A partial and its final result must never count as two approval turns.
-                if (latest.isNotEmpty() && _uiState.value.phase == VoiceCallPhase.HEARING &&
-                    pendingToolAtSpeechStart == null && crossDeviceApprovalAtSpeechStart == null &&
-                    !hasPendingApprovalInteraction
-                ) {
-                    commitCascadedUserUtterance(latest)
-                }
-            }
-        }
+            systemEndpoint.update(partial, systemFinal, patience.floorMs)
+        } else partial
+        _uiState.update { it.copy(phase = VoiceCallPhase.HEARING, liveUserTranscript = text) }
     }
 
     private fun handleCascadedFinalTranscript(result: CascadedTranscript) {
         val state = _uiState.value
         if (!state.phase.isActive || state.isMuted || cascadedApprovalPromptPlaying) return
         val trimmed = result.text.trim()
+        val wasBackchannel = ignoredBackchannel
+        ignoredBackchannel = false
         val isInternalPttCommit = state.interruptMode == VoiceCallInterruptMode.PUSH_TO_TALK &&
             !state.isPushToTalkActive &&
             speechRecognizer?.handlesEndpointingInternally == true
-        val pending = hasPendingApprovalInteraction || pendingToolAtSpeechStart != null || crossDeviceApprovalAtSpeechStart != null
+        val pending = hasSpeechApproval
         if (trimmed.isEmpty() || (pending && result.decisionText == null)) {
             if (isInternalPttCommit || pending) {
-                endpointJob?.cancel()
+                systemEndpoint.cancel()
                 pushToTalkFinalTranscript = null
                 speechTargetCaptured = false
                 pendingToolAtSpeechStart = null
@@ -1828,8 +1892,7 @@ class VoiceCallSessionManager(
             return
         }
 
-        endpointJob?.cancel()
-        endpointJob = null
+        systemEndpoint.cancel()
         if (state.interruptMode != VoiceCallInterruptMode.PUSH_TO_TALK || isInternalPttCommit) {
             val conversationId = activeConversationId ?: return
             if (result.decisionText != null && tryHandleVoicePendingInteraction(conversationId, trimmed)) {
@@ -1851,10 +1914,15 @@ class VoiceCallSessionManager(
             }
             return
         }
-        if (VoiceBargeInPolicy.isLightweightBackchannel(trimmed) &&
-            (state.phase == VoiceCallPhase.SPEAKING || state.phase == VoiceCallPhase.THINKING || state.phase == VoiceCallPhase.ACTING)
-        ) {
+        if ((state.phase.canBeInterrupted || wasBackchannel) && VoiceBargeInPolicy.isLightweightBackchannel(trimmed)) {
+            patience.discard()
+            speechRecognizer?.setEndpointSilenceFloor(patience.floorMs)
+            if (state.phase == VoiceCallPhase.SPEAKING) updateCascadedSpeechPlaybackGate()
             return
+        }
+        if (state.phase.canBeInterrupted) {
+            if (!VoiceBargeInPolicy.shouldTriggerAutomaticBargeIn(state.interruptMode, state.audioRoute)) return
+            interruptAndListen(automatic = true)
         }
         if (state.interruptMode != VoiceCallInterruptMode.PUSH_TO_TALK || isInternalPttCommit) {
             commitCascadedUserUtterance(trimmed)
@@ -1866,7 +1934,7 @@ class VoiceCallSessionManager(
 
     private fun handleAutomaticBargeInAudioLevel(level: Float) {
         val state = _uiState.value
-        if (state.phase != VoiceCallPhase.SPEAKING || state.isMuted || cascadedApprovalPromptPlaying) {
+        if (!state.phase.canBeInterrupted || state.isMuted || cascadedApprovalPromptPlaying) {
             speechStartTimestampMs = 0L
             return
         }
@@ -1874,13 +1942,13 @@ class VoiceCallSessionManager(
             speechStartTimestampMs = 0L
             return
         }
-        val now = System.currentTimeMillis()
+        val now = android.os.SystemClock.elapsedRealtime()
         if (level >= 0.45f) {
             if (speechStartTimestampMs == 0L) {
                 speechStartTimestampMs = now
             } else if (now - speechStartTimestampMs >= VoiceBargeInPolicy.SUSTAINED_SPEECH_MS) {
                 speechStartTimestampMs = 0L
-                interruptAndListen()
+                detectSpeech()
             }
         } else {
             speechStartTimestampMs = 0L
@@ -1888,13 +1956,9 @@ class VoiceCallSessionManager(
     }
 
     private fun commitCascadedUserUtterance(utterance: String) {
-        endpointJob?.cancel()
-        endpointJob = null
+        systemEndpoint.cancel()
         if (hasPendingApprovalInteraction) return
         val transport = activeTransport ?: return
-        if (speechRecognizer?.handlesEndpointingInternally == true) {
-            speechRecognizer?.pauseListening()
-        }
         recordCascadedTranscript(MessageRole.USER, utterance)
         cascadedAssistantBuffer.clear()
         _uiState.update {
@@ -1914,7 +1978,8 @@ class VoiceCallSessionManager(
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Throwable) {
-                if (activeTransport !== transport) return@launch
+                if (activeTransport !== transport || _uiState.value.phase == VoiceCallPhase.HEARING) return@launch
+                resetPatience()
                 ttsPlayer.stop()
                 _uiState.update {
                     it.copy(
@@ -1937,6 +2002,13 @@ class VoiceCallSessionManager(
         val transport = activeTransport as? CascadedVoiceCallTransport ?: return
         val fullAssistant = cascadedAssistantBuffer.toString()
         cascadedAssistantBuffer.clear()
+        // A previous task may finish while the user is correcting it. Its result
+        // is already on the timeline. Do not reset ASR or steal the new utterance.
+        if (_uiState.value.phase == VoiceCallPhase.HEARING) {
+            cascadedPlaybackTurn?.let(controls::onCascadedPlaybackDrained)
+            controls.onCascadedTurnCompleted()
+            return
+        }
         val spoken = VoiceDualTrackFormatter.formatForSpeech(
             rawText = fullAssistant,
             hasMediaDelivery = transport.hasMediaDelivery,
@@ -1951,6 +2023,7 @@ class VoiceCallSessionManager(
                 if (turn != null) controls.onCascadedPlaybackDrained(turn)
             }
         } else {
+            resetPatience()
             _uiState.update { it.copy(phase = VoiceCallPhase.LISTENING, liveAgentCaption = "") }
             if (!_uiState.value.isMuted && _uiState.value.interruptMode != VoiceCallInterruptMode.PUSH_TO_TALK) {
                 speechRecognizer?.resumeListening()
@@ -1974,7 +2047,10 @@ class VoiceCallSessionManager(
     }
 
     private fun cleanupResources(cancelMainBrainTurn: Boolean = true) {
+        activeConversationId?.let { VoiceCallRuntimeRegistry.deactivate(it.toString()) }
         controls.reset()
+        ignoredBackchannel = false
+        resetPatience()
         connectJob?.cancel()
         connectJob = null
         reconnectJob?.cancel()
@@ -1987,8 +2063,7 @@ class VoiceCallSessionManager(
         visualAnalysisJob = null
         timerJob?.cancel()
         timerJob = null
-        endpointJob?.cancel()
-        endpointJob = null
+        systemEndpoint.cancel()
         interruptedBannerJob?.cancel()
         interruptedBannerJob = null
         fallbackNoticeJob?.cancel()
@@ -2035,7 +2110,6 @@ class VoiceCallSessionManager(
         cascadedRouteController = null
 
         activeConversationId?.let {
-            VoiceCallRuntimeRegistry.deactivate(it.toString())
             chatService.removeConversationReference(it)
         }
         activeConversationId = null
@@ -2389,6 +2463,8 @@ class VoiceCallSessionManager(
         val apiKey = voiceSettingsStore.resolvedTtsApiKey(profile, providers)
         val baseUrl = voiceSettingsStore.resolvedTtsBaseUrl(profile, providers)
         val notice = ++cascadedNoticeGeneration
+        patience.beginPlayback()
+        speechRecognizer?.setEndpointSilenceFloor(patience.floorMs)
         cascadedApprovalPromptPlaying = hasPendingApprovalInteraction
         updateCascadedSpeechPlaybackGate()
         if (cascadedApprovalPromptPlaying) {
@@ -2405,11 +2481,15 @@ class VoiceCallSessionManager(
             apiKey = apiKey,
             baseUrl = baseUrl,
             useCommunicationAudio = true,
+            onPlaybackStarted = { at ->
+                if (cascadedNoticeGeneration == notice) patience.playbackStarted(at)
+            },
             onFinished = { played ->
                 if (cascadedNoticeGeneration != notice) return@speak onFinished(false)
                 cascadedApprovalPromptPlaying = false
                 speechRecognizer?.setAgentSpeaking(speaking = false, allowAutoBargeIn = false)
                 if (_uiState.value.phase == VoiceCallPhase.SPEAKING) {
+                    resetPatience()
                     _uiState.update { it.copy(phase = VoiceCallPhase.LISTENING, liveAgentCaption = "") }
                     if (!_uiState.value.isMuted && _uiState.value.interruptMode != VoiceCallInterruptMode.PUSH_TO_TALK) {
                         speechRecognizer?.resumeListening()

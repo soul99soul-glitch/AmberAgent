@@ -117,6 +117,8 @@ class VoiceCallControlsTest {
             ReflectionFixture.set(manager, "cascadedPlaybackTurn", call.controls.beginCascadedTurn())
             ReflectionFixture.set(manager, "cascadedAssistantBuffer", StringBuilder("这里是回复"))
             ReflectionFixture.set(manager, "cascadedTranscriptLines", mutableListOf<VoiceCallTranscriptLine>())
+            val patience = VoiceBargeInPatience().apply { confirm(0) }
+            ReflectionFixture.set(manager, "patience", patience)
             ReflectionFixture.set(manager, "speechRecognizer", recognizer)
             ReflectionFixture.set(manager, "activeTransport", ReflectionFixture.allocate<CascadedVoiceCallTransport>())
             ReflectionFixture.set(manager, "cascadedRouteController", ReflectionFixture.allocate<VoiceAudioRouteController>())
@@ -124,8 +126,61 @@ class VoiceCallControlsTest {
                 isAccessible = true
             }.invoke(manager)
             assertEquals(VoiceCallPhase.LISTENING, state.value.phase)
+            assertEquals(0L, patience.floorMs)
             assertEquals(if (!muted && mode == VoiceCallInterruptMode.AUTO) 1 else 0, resumes)
         }
+    }
+
+    @Test
+    fun backchannelFinalAfterPlaybackDoesNotStartAnotherUtterance() = runTest {
+        val state = MutableStateFlow(VoiceCallUiState(phase = VoiceCallPhase.SPEAKING))
+        val manager = ReflectionFixture.allocate<VoiceCallSessionManager>()
+        ReflectionFixture.set(manager, "_uiState", state)
+        ReflectionFixture.set(manager, "patience", VoiceBargeInPatience())
+        ReflectionFixture.set(manager, "systemEndpoint", SystemSpeechEndpoint(this) { error("unexpected new turn") })
+        val partial = VoiceCallSessionManager::class.java.getDeclaredMethod(
+            "handleCascadedPartialTranscript", String::class.java, Boolean::class.javaObjectType,
+        ).apply { isAccessible = true }
+        partial.invoke(manager, "好的", null)
+        state.value = state.value.copy(phase = VoiceCallPhase.LISTENING)
+        partial.invoke(manager, "好的。", null)
+        VoiceCallSessionManager::class.java.getDeclaredMethod("handleSystemSegment", CascadedTranscript::class.java).apply {
+            isAccessible = true
+        }.invoke(manager, CascadedTranscript("好的。", true))
+        assertEquals(VoiceCallPhase.LISTENING, state.value.phase)
+        assertEquals("", state.value.liveUserTranscript)
+    }
+
+    @Test
+    fun systemNoMatchReleasesHearingWithoutApprovingThePendingTool() = runTest {
+        val state = MutableStateFlow(VoiceCallUiState(phase = VoiceCallPhase.HEARING, liveUserTranscript = "好"))
+        val manager = ReflectionFixture.allocate<VoiceCallSessionManager>()
+        ReflectionFixture.set(manager, "_uiState", state)
+        ReflectionFixture.set(manager, "systemEndpoint", SystemSpeechEndpoint(this) { error("stale timer") })
+        ReflectionFixture.set(manager, "pendingToolAtSpeechStart", UIMessagePart.Tool("pending", "web_search", "{}"))
+        VoiceCallSessionManager::class.java.getDeclaredMethod("handleSystemSegment", CascadedTranscript::class.java).apply {
+            isAccessible = true
+        }.invoke(manager, CascadedTranscript.system(null, "好"))
+        assertEquals(VoiceCallPhase.LISTENING, state.value.phase)
+        assertEquals("", state.value.liveUserTranscript)
+    }
+
+    @Test
+    fun previousTaskCompletionDoesNotReplaceSpeechDuringBargeIn() = runTest {
+        val call = Fixture(this)
+        call.start()
+        val hearing = call.ui.copy(phase = VoiceCallPhase.HEARING, liveUserTranscript = "还有一件事")
+        val state = MutableStateFlow(hearing)
+        val manager = ReflectionFixture.allocate<VoiceCallSessionManager>()
+        ReflectionFixture.set(manager, "_uiState", state)
+        ReflectionFixture.set(manager, "controls", call.controls)
+        ReflectionFixture.set(manager, "cascadedPlaybackTurn", call.controls.beginCascadedTurn())
+        ReflectionFixture.set(manager, "cascadedAssistantBuffer", StringBuilder("上一轮结果"))
+        ReflectionFixture.set(manager, "activeTransport", ReflectionFixture.allocate<CascadedVoiceCallTransport>())
+        VoiceCallSessionManager::class.java.getDeclaredMethod("handleCascadedAssistantCompleted").apply {
+            isAccessible = true
+        }.invoke(manager)
+        assertEquals(hearing, state.value)
     }
 
     @Test

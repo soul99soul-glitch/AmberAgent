@@ -92,7 +92,9 @@ class VoiceMilestoneThrottler(
 
     fun offer(rawStatus: String?, isUserOrAssistantBusySpeaking: Boolean = false): String? {
         if (isUserOrAssistantBusySpeaking) return null
-        val cleaned = rawStatus?.trim()?.take(60).orEmpty()
+        val cleaned = VoiceDualTrackFormatter.formatForSpeech(
+            rawStatus.orEmpty(), maxChars = 60, speakFullProse = false,
+        ).spokenText
         if (cleaned.length < 3) return null
         if (isNoisyBoilerplate(cleaned)) return null
 

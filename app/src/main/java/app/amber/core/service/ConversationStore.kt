@@ -6,6 +6,7 @@ import app.amber.core.files.FilesManager
 import app.amber.core.model.AMBER_AGENT_ID
 import app.amber.core.model.Conversation
 import app.amber.core.model.MessageNode
+import app.amber.feature.voice.insertDelivery
 import app.amber.core.repository.ConversationRepository
 import app.amber.core.repository.IndexedMessageNode
 import app.amber.core.settings.prefs.SettingsAggregator
@@ -707,6 +708,8 @@ class ConversationStore(
         conversationId: Uuid,
         node: MessageNode,
         titleHint: String? = null,
+        beforeAssistantIds: Set<Uuid> = emptySet(),
+        isCurrent: () -> Boolean = { true },
     ): DialogueNodeAppendResult {
         val mainStart = reopenedMainStarts[conversationId]
         if (conversationId in deletedConversationIds) return DialogueNodeAppendResult.Rejected
@@ -727,15 +730,15 @@ class ConversationStore(
             val title = current.title.ifBlank {
                 titleHint?.lineSequence()?.map(String::trim)?.firstOrNull { it.isNotEmpty() }?.take(48).orEmpty()
             }
-            val updated = current.copy(title = title, messageNodes = current.messageNodes + node, updateAt = Instant.now())
-            val written = persistConversationWindowInternal(conversationId, updated, indexFts = true, titleOverride = title)
+            val updated = current.copy(title = title, messageNodes = current.messageNodes.insertDelivery(node, beforeAssistantIds), updateAt = Instant.now())
+            val written = persistConversationWindowInternal(conversationId, updated, indexFts = true, titleOverride = title, isCurrent = isCurrent)
             if (!written || conversationId in deletedConversationIds || isSuperseded(updated)) {
                 return@withConversationWrite DialogueNodeAppendResult.Rejected
             }
             updateConversationState(conversationId) { latest ->
                 if (latest === current) updated else latest.copy(
                     title = latest.title.ifBlank { title },
-                    messageNodes = if (latest.messageNodes.any { it.id == node.id }) latest.messageNodes else latest.messageNodes + node,
+                    messageNodes = if (latest.messageNodes.any { it.id == node.id }) latest.messageNodes else latest.messageNodes.insertDelivery(node, beforeAssistantIds),
                     updateAt = maxOf(latest.updateAt, updated.updateAt),
                 )
             }
@@ -1124,9 +1127,11 @@ class ConversationStore(
         snapshot: Conversation?,
         indexFts: Boolean,
         titleOverride: String? = null,
+        isCurrent: () -> Boolean = { true },
     ): Boolean {
         val mutex = persistMutexes.computeIfAbsent(conversationId) { Mutex() }
         return mutex.withLock {
+            if (!isCurrent()) return@withLock false
             val conversation = snapshot ?: sessionOrNull(conversationId)?.state?.value ?: return@withLock false
             if (conversationId in deletedConversationIds || isSuperseded(conversation)) return@withLock false
             val exists = conversationRepo.existsConversationById(conversation.id)
@@ -1134,7 +1139,7 @@ class ConversationStore(
                 return@withLock false
             }
             if (!exists) {
-                val inserted = conversationRepo.insertConversation(conversation)
+                val inserted = conversationRepo.insertConversation(conversation, isCurrent)
                 if (inserted) {
                     persistedWindows[conversationId] = PersistedWindowSnapshot(
                         firstNodeIndex = 0,
@@ -1205,6 +1210,7 @@ class ConversationStore(
                         dirtyNodes = dirtyNodes,
                         ftsNodes = ftsNodes,
                         ftsDeleteNodeIds = ftsDeleteNodeIds,
+                        isCurrent = isCurrent,
                     )
                     persistedWindows[conversationId] = PersistedWindowSnapshot(
                         firstNodeIndex = startIndex,
@@ -1229,10 +1235,21 @@ class ConversationStore(
                 }
                 incrementalPersistCount.incrementAndGet()
             } else {
+                // A terminal projection can retract a standalone voice echo.
+                // Only the current window owns its previously persisted tail.
+                val removedTail = if (conversation.messageNodes === current.messageNodes &&
+                    prev?.firstNodeIndex == startIndex &&
+                    newNodes.size < prev.nodes.size
+                ) {
+                    val retained = newNodes.mapTo(hashSetOf()) { it.id }
+                    prev.nodes.drop(newNodes.size).filterNot { it.id in retained }.map { it.id.toString() }
+                } else emptyList()
                 conversationRepo.upsertConversationWindow(
                     conversation = checkpoint,
+                    removedTailNodeIds = removedTail,
                     firstNodeIndex = startIndex,
                     indexFts = indexFts,
+                    isCurrent = isCurrent,
                 )
                 persistedWindows[conversationId] = PersistedWindowSnapshot(
                     firstNodeIndex = startIndex,

@@ -31,6 +31,12 @@ class AndroidSpeechRecognizerService(
     private var paused = false
     private var lastPartialText = ""
 
+    private var endpointFloorMs = 0L
+
+    override fun setEndpointSilenceFloor(ms: Long) {
+        endpointFloorMs = ms.coerceAtLeast(0)
+    }
+
     private val restartRecognition = Runnable { startRecognitionInternal() }
 
     override fun startListening(initiallyPaused: Boolean) {
@@ -88,8 +94,8 @@ class AndroidSpeechRecognizerService(
             putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
             putExtra(RecognizerIntent.EXTRA_LANGUAGE, Locale.getDefault().toLanguageTag())
             putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
-            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1_500L)
-            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 1_200L)
+            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, maxOf(endpointFloorMs, VoiceSemanticEndpointingPolicy.REGULAR_SILENCE_MS))
+            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, maxOf(endpointFloorMs, VoiceSemanticEndpointingPolicy.REGULAR_SILENCE_MS))
         }
         runCatching { recognizer?.startListening(intent) }
             .onFailure { err ->

@@ -11,7 +11,7 @@ import app.amber.ai.core.Tool
 fun createMediaSearchTool(context: Context, deps: SystemAccessDeps): Tool = Tool(
     name = "media_search",
     description = "Search Android MediaStore images, videos, or audio after the matching media permission is granted. " +
-        "Returned content:// URIs can be passed directly to view_image (to inspect visually), send_to_chat (to display in chat), ocr_image, or share_file.",
+        "Returned content:// URIs can be passed directly to view_image (to inspect visually), send_to_chat (if it accepts paths, to display in chat), ocr_image, or share_file.",
     parameters = {
         obj(
             "type" to enumProp("Media type.", listOf("images", "video", "audio", "all")),

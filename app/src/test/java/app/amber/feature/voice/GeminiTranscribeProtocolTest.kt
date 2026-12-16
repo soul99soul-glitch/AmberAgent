@@ -237,6 +237,7 @@ class GeminiTranscribeProtocolTest {
             webSocketConnector = connector,
             audioCapture = audio,
             isPushToTalkMode = { false },
+            sessionRolloverMs = 0, // Rollover is exercised separately. Keep this virtual clock finite on failure.
             onPartialResult = { partials += it },
             onFinalResult = { result ->
                 finals += result.text
@@ -250,7 +251,7 @@ class GeminiTranscribeProtocolTest {
         recognizer.startListening(initiallyPaused = false)
         scope.runCurrent()
 
-        // Path 1: interim replaces (never appends), then server finalizes -> 250 ms merge window commits ONCE.
+        // Path 1: interim replaces (never appends), then server finalizes -> 550 ms merge window commits ONCE.
         connector.sockets[0].deliver("""{"serverContent":{"interimInputTranscription":{"text":"今天"}}}""")
         scope.runCurrent()
         connector.sockets[0].deliver("""{"serverContent":{"interimInputTranscription":{"text":"今天天气"}}}""")
@@ -259,13 +260,13 @@ class GeminiTranscribeProtocolTest {
 
         connector.sockets[0].deliver("""{"serverContent":{"inputTranscription":{"text":"今天天气怎么样"}}}""")
         scope.runCurrent()
-        assertTrue("Should wait 250 ms merge window before committing", finals.isEmpty())
+        assertTrue("Should wait 550 ms merge window before committing", finals.isEmpty())
 
-        scope.advanceTimeBy(250L)
+        scope.advanceTimeBy(550L)
         scope.runCurrent()
         assertEquals(listOf("今天天气怎么样"), finals)
 
-        // Path 2a: client 800 ms silence triggers audioStreamEnd -> server final arrives within 600 ms -> single commit.
+        // Path 2a: client 1050 ms silence triggers audioStreamEnd -> server final arrives within 600 ms -> single commit.
         connector.sockets[0].deliver("""{"serverContent":{"interimInputTranscription":{"text":"帮我定个闹钟"}}}""")
         scope.runCurrent()
         scope.advanceTimeBy(750L)
@@ -274,7 +275,7 @@ class GeminiTranscribeProtocolTest {
         scope.advanceTimeBy(50L)
         scope.runCurrent()
         assertFalse(connector.sockets[0].sent.any { it.contains("audioStreamEnd") })
-        scope.advanceTimeBy(750L)
+        scope.advanceTimeBy(1000L)
         scope.runCurrent()
         assertTrue(connector.sockets[0].sent.any { it.contains("audioStreamEnd") })
         assertEquals(1, finals.size)
@@ -291,11 +292,11 @@ class GeminiTranscribeProtocolTest {
         // Path 2b: client silence triggers audioStreamEnd -> 600 ms timeout commits interim once -> late server final ignored.
         connector.sockets[0].deliver("""{"serverContent":{"interimInputTranscription":{"text":"我想问一下"}}}""")
         scope.runCurrent()
-        // Incomplete clause waits 1400 ms (not 800 ms)
+        // Incomplete clause waits 1750 ms (not 1050 ms)
         scope.advanceTimeBy(900L)
         scope.runCurrent()
         assertEquals(2, finals.size)
-        scope.advanceTimeBy(500L) // reaches 1400 ms -> sends audioStreamEnd
+        scope.advanceTimeBy(850L) // reaches 1750 ms -> sends audioStreamEnd
         scope.runCurrent()
         scope.advanceTimeBy(600L) // 600 ms fallback commits ONCE
         scope.runCurrent()
@@ -303,13 +304,44 @@ class GeminiTranscribeProtocolTest {
         assertEquals("我想问一下", finals[2])
         assertEquals(listOf("今天天气怎么样", "帮我定个闹钟。"), decisions)
 
+        // Thinking remains interruptible: there is no pause between fallback and this late final.
+        val beforeLatePacket = partials.size
+        connector.sockets[0].deliver("""{"serverContent":{"inputTranscription":{"text":"我想问一下。"},"turnComplete":true}}""")
+        scope.runCurrent()
+        scope.advanceTimeBy(550L)
+        scope.runCurrent()
+        assertEquals(beforeLatePacket, partials.size)
+        assertEquals(3, finals.size)
+
+        // Both server merging and client fallback honor the new floor.
+        recognizer.setEndpointSilenceFloor(2_400L)
+        connector.sockets[0].deliver("""{"serverContent":{"inputTranscription":{"text":"第一段"}}}""")
+        scope.runCurrent()
+        scope.advanceTimeBy(2_399L)
+        scope.runCurrent()
+        assertEquals(3, finals.size)
+        scope.advanceTimeBy(1L)
+        scope.runCurrent()
+        assertEquals("第一段", finals.last())
+        recognizer.setEndpointSilenceFloor(3_200L)
+        connector.sockets[0].deliver("""{"serverContent":{"interimInputTranscription":{"text":"不会被覆盖"}}}""")
+        connector.sockets[0].deliver("""{"serverContent":{"interimInputTranscription":{"text":" "}}}""")
+        scope.runCurrent()
+        scope.advanceTimeBy(3_799L)
+        scope.runCurrent()
+        assertEquals(4, finals.size)
+        scope.advanceTimeBy(1L)
+        scope.runCurrent()
+        assertEquals("不会被覆盖", finals.last())
+        recognizer.setEndpointSilenceFloor(0L)
+
         // Warm keep-alive: pauseListening does NOT close WS
         recognizer.pauseListening()
         scope.runCurrent()
         connector.sockets[0].deliver("""{"serverContent":{"inputTranscription":{"text":"我想问一下"}}}""")
-        scope.advanceTimeBy(250L)
+        scope.advanceTimeBy(550L)
         scope.runCurrent()
-        assertEquals(3, finals.size)
+        assertEquals(5, finals.size)
         assertFalse(connector.sockets[0].closed)
 
         recognizer.stopAndRelease()
@@ -563,7 +595,7 @@ class GeminiTranscribeProtocolTest {
         connector.sockets[0].deliver("""{"goAway":{"timeLeft":"30s"}}""")
         scope.runCurrent()
         assertEquals(1, connector.sockets.size)
-        scope.advanceTimeBy(250L)
+        scope.advanceTimeBy(550L)
         audio.emitFrame(ByteArray(GeminiTranscribeProtocol.CHUNK_BYTES), 0f)
         scope.runCurrent()
 

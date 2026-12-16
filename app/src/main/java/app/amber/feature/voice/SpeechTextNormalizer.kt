@@ -105,7 +105,7 @@ object SpeechTextNormalizer {
         return collapseWhitespace(text).trim()
     }
 
-    private fun replaceFencedCodeBlocks(text: String): String {
+    internal fun replaceFencedCodeBlocks(text: String, cue: String = CODE_BLOCK_SPOKEN_CUE): String {
         val lines = text.split("\r\n", "\n", "\r")
         val output = ArrayList<String>(lines.size)
         var inFence = false
@@ -120,7 +120,7 @@ object SpeechTextNormalizer {
                     inFence = true
                     activeFenceChar = fence.first
                     activeFenceCount = fence.second
-                    output.add(CODE_BLOCK_SPOKEN_CUE)
+                    output.add(cue)
                 } else {
                     output.add(line)
                 }
@@ -146,7 +146,7 @@ object SpeechTextNormalizer {
         return trimmed.substring(count).isBlank()
     }
 
-    private fun replaceMarkdownTables(text: String): String {
+    internal fun replaceMarkdownTables(text: String, cue: String = TABLE_SPOKEN_CUE): String {
         val lines = text.split("\r\n", "\n", "\r")
         val output = ArrayList<String>(lines.size)
         var index = 0
@@ -155,7 +155,7 @@ object SpeechTextNormalizer {
                 isTableRow(lines[index]) &&
                 isTableSeparatorRow(lines[index + 1])
             ) {
-                output.add(TABLE_SPOKEN_CUE)
+                output.add(cue)
                 index += 2
                 while (index < lines.size && isTableRow(lines[index])) {
                     index++

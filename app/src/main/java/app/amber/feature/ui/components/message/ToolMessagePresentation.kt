@@ -1,5 +1,8 @@
 package app.amber.feature.ui.components.message
 
+import app.amber.feature.voice.voiceChatMessageId
+import app.amber.core.automation.isVisibleMainChatMediaDelivery
+
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.res.stringResource
@@ -303,6 +306,12 @@ private fun toolHasFailure(content: JsonElement?, output: List<UIMessagePart>): 
     }
 }
 
+internal fun sendToChatTitle(status: AgentToolStatus): String = when (status) {
+    AgentToolStatus.RUNNING -> "正在发送内容到对话"
+    AgentToolStatus.SUCCEEDED -> "已发到对话"
+    else -> "未能发到对话"
+}
+
 internal fun toolStatusFromMessagePart(
     tool: UIMessagePart.Tool,
     loading: Boolean,
@@ -339,6 +348,8 @@ internal fun toolStatusFromMessagePart(
         tool.approvalState is ToolApprovalState.Denied -> AgentToolStatus.CANCELLED
         !tool.isExecuted && loading -> AgentToolStatus.RUNNING
         !tool.isExecuted -> AgentToolStatus.RUNNING
+        tool.toolName == "send_to_chat" && !tool.isVisibleMainChatMediaDelivery() ->
+            if (tool.voiceChatMessageId() != null) AgentToolStatus.SUCCEEDED else AgentToolStatus.FAILED
         reportedStatus in setOf("queued", "running") -> AgentToolStatus.RUNNING
         reportedStatus == "cancelled" -> AgentToolStatus.CANCELLED
         reportedStatus == "timed_out" -> AgentToolStatus.TIMED_OUT
