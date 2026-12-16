@@ -38,11 +38,12 @@ import app.amber.feature.prompts.AgentSoulState
 import app.amber.feature.prompts.AgentSoulStore
 import app.amber.feature.todo.PersonalTodoStore
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
@@ -2603,75 +2604,100 @@ class VoiceCallSessionManager(
         )
     }
 
+    // All scheduling and ownership changes run on the manager's main scope.
+    private val digestJobs = MutableStateFlow(emptySet<String>())
+    internal val activeDigests = digestJobs.asStateFlow()
+
+    internal fun retryDigest(conversationId: Uuid, summary: UIMessageAnnotation.VoiceCallSummary, agentName: String) {
+        schedulePostCallDigest(conversationId, summary.callId, summary.durationSeconds, agentName, emptyList(), summary)
+    }
+
     private fun schedulePostCallDigest(
         conversationId: Uuid,
         realtimeCallId: String?,
         durationSeconds: Int,
         agentName: String,
         cascadedLines: List<VoiceCallTranscriptLine>,
+        retry: UIMessageAnnotation.VoiceCallSummary? = null,
     ) {
-        // Keep conversation loaded while post-call digest runs asynchronously off the hang-up path.
-        scope.launch(Dispatchers.Default) {
-            chatService.addConversationReference(conversationId)
-            try {
-                val lines = if (!realtimeCallId.isNullOrBlank()) {
-                    collectVoiceCallTranscriptLines(chatService.loadFullConversation(conversationId).messageNodes, realtimeCallId)
-                } else {
-                    cascadedLines
+        val callId = realtimeCallId ?: "cascaded_${Uuid.random()}"
+        scope.launch {
+            if (callId in digestJobs.value) return@launch
+            fun update(summary: UIMessageAnnotation.VoiceCallSummary, insert: Boolean = false) {
+                chatService.updateConversationState(conversationId) { conv ->
+                    if (insert || conv.currentMessages.any { it.voiceCallSummary?.callId == callId }) {
+                        conv.withVoiceCallSummary(summary, moveToEnd = false)
+                    } else conv
                 }
-                val digest = VoiceCallPostCallSummarizer.summarize(
-                    conversationId = conversationId,
-                    lines = lines,
-                    agentName = agentName,
+                persistVoiceTimeline(conversationId)
+            }
+            val original = retry ?: chatService.getConversationFlow(conversationId).value.currentMessages
+                .lastOrNull { it.voiceCallSummary?.callId == callId }?.voiceCallSummary
+                ?: UIMessageAnnotation.VoiceCallSummary(
+                    callId = callId,
                     durationSeconds = durationSeconds,
-                    llmClient = digestLlmClient,
-                )
-                if (digest.isEmpty) return@launch
-
-                val (savedTodos, savedMemories) = VoiceCallPostCallSettler.persistExtractedItems(
-                    digest = digest,
-                    conversationId = conversationId.toString(),
-                    todoStore = todoStore,
-                    memoryRepository = memoryRepository,
-                    memoryWriteEnabled = {
-                        val settings = settingsStore.settingsFlow.value
-                        !settings.init && settings.agentRuntime.enableLongTermMemory
+                    turnCount = countVoiceCallTurns(cascadedLines),
+                    previewLines = buildVoiceCallPreviewLines(cascadedLines, agentName),
+                    cascadedTranscript = cascadedLines.map {
+                        UIMessageAnnotation.VoiceCallSummary.TranscriptLine(it.messageId, it.role, it.text, it.createdAt)
                     },
                 )
+            val manual = retry != null
+            fun failed() {
+                val failure = original.digestProgressUpdate("failed")
+                if (failure != null) update(failure)
+                else android.widget.Toast.makeText(appContext, "重新整理失败，已保留原纪要", android.widget.Toast.LENGTH_SHORT).show()
+            }
+            chatService.addConversationReference(conversationId)
+            try {
+                digestJobs.value += callId
+                if (manual) original.digestProgressUpdate("generating")?.let { update(it) }
+                val lines = if (realtimeCallId == null) cascadedLines else {
+                    loadVoiceCallTranscript(original) { chatService.loadFullConversation(conversationId) }
+                }
+                val client = digestLlmClient?.takeIf { it.isAvailable() }
+                val status = VoiceCallPostCallSummarizer.initialStatus(lines, manual, client != null)
+                if (!manual && original.digestStatus != status) {
+                    update(original.copy(digestStatus = status), insert = realtimeCallId == null)
+                }
+                if (status == "idle") return@launch
 
-                val summaryCallId = realtimeCallId ?: "cascaded_${Uuid.random()}"
-                withContext(Dispatchers.Main.immediate) {
-                    chatService.updateConversationState(conversationId) { conv ->
-                        val existing = conv.messageNodes
-                            .asReversed()
-                            .firstOrNull { it.currentMessage.voiceCallSummary?.callId == summaryCallId }
-                            ?.currentMessage
-                            ?.voiceCallSummary
-                        val updatedSummary = (existing ?: UIMessageAnnotation.VoiceCallSummary(
-                            callId = summaryCallId,
-                            durationSeconds = durationSeconds,
-                            turnCount = countVoiceCallTurns(lines),
-                            previewLines = buildVoiceCallPreviewLines(lines, agentDisplayName = agentName),
-                            cascadedTranscript = cascadedLines.map {
-                                UIMessageAnnotation.VoiceCallSummary.TranscriptLine(it.messageId, it.role, it.text, it.createdAt)
-                            },
-                        )).copy(
-                            keyPoints = digest.keyPoints,
-                            extractedTodos = savedTodos,
-                            extractedMemories = savedMemories,
-                        )
-                        conv.withVoiceCallSummary(updatedSummary, moveToEnd = false)
-                    }
-                    persistVoiceTimeline(conversationId)
+                val digest = withContext(Dispatchers.Default) {
+                    VoiceCallPostCallSummarizer.summarize(
+                        conversationId, lines, agentName, durationSeconds, client, manual = manual,
+                    )
+                }
+                if (digest.digestStatus != "ready" && original.status == "ready") {
+                    failed()
+                    return@launch
+                }
+                val (todos, memories) = withContext(Dispatchers.IO) {
+                    VoiceCallPostCallSettler.persistExtractedItems(
+                        digest, conversationId.toString(), todoStore, memoryRepository,
+                        memoryWriteEnabled = {
+                            val settings = settingsStore.settingsFlow.value
+                            !settings.init && settings.agentRuntime.enableLongTermMemory
+                        },
+                    )
+                }
+                if (digest.digestStatus == "ready") {
+                    update(original.withDigest(digest, todos, memories))
+                } else {
+                    update(original.copy(
+                        digestStatus = "failed",
+                        extractedTodos = (original.extractedTodos + todos).distinct(),
+                        extractedMemories = (original.extractedMemories + memories).distinct(),
+                    ))
                 }
             } catch (e: CancellationException) {
+                withContext(NonCancellable) { failed() }
                 throw e
-            } catch (_: Throwable) {
-                // Fail silently on post-call digest so hang-up UX is never disrupted.
+            } catch (e: Exception) {
+                failed()
+                if (original.status != "ready") chatService.addError(e, conversationId, "通话纪要整理失败")
             } finally {
-                withContext(NonCancellable + Dispatchers.Main.immediate) {
-                    chatService.removeConversationReference(conversationId)
-                }
+                digestJobs.value -= callId
+                chatService.removeConversationReference(conversationId)
             }
         }
     }
@@ -2694,6 +2720,7 @@ class VoiceCallSessionManager(
             totalDurationSeconds = state.durationSeconds,
             conversationNodes = chatService.getConversationFlow(session.conversationId).value.messageNodes,
             agentDisplayName = state.agentName,
+            digestAvailable = if (recoverable) null else digestLlmClient?.isAvailable() == true,
         ) ?: return
         chatService.updateConversationState(session.conversationId) { it.withVoiceCallSummary(summary) }
         persistVoiceTimeline(session.conversationId)
@@ -2769,10 +2796,10 @@ class VoiceCallSessionManager(
 
     private fun persistVoiceTimeline(conversationId: Uuid) {
         // The call may release its last reference while the Room write is queued.
-        chatService.addConversationReference(conversationId)
-        scope.launch {
+        scope.launch(start = CoroutineStart.UNDISPATCHED) {
+            chatService.addConversationReference(conversationId)
             try {
-                withContext(Dispatchers.IO) { chatService.persistCurrentWindow(conversationId) }
+                withContext(NonCancellable + Dispatchers.IO) { chatService.persistCurrentWindow(conversationId) }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -2821,3 +2848,21 @@ internal fun Conversation.withVoiceCallSummary(
         }
     })
 }
+
+// A refresh keeps the last successful minutes durable until a replacement is ready.
+internal fun UIMessageAnnotation.VoiceCallSummary.digestProgressUpdate(next: String) =
+    if (status == "ready") null else copy(digestStatus = next)
+
+internal fun UIMessageAnnotation.VoiceCallSummary.withDigest(
+    digest: VoiceCallPostCallDigestResult,
+    savedTodos: List<String>,
+    savedMemories: List<String>,
+) = copy(
+    digestStatus = digest.digestStatus,
+    title = digest.title,
+    overview = digest.overview,
+    keyPoints = digest.keyPoints,
+    actionItems = digest.todos,
+    extractedTodos = (extractedTodos + savedTodos).distinct(),
+    extractedMemories = (extractedMemories + savedMemories).distinct(),
+)

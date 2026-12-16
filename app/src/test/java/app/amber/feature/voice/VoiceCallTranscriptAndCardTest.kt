@@ -31,6 +31,21 @@ import kotlin.uuid.Uuid
 class VoiceCallTranscriptAndCardTest {
 
     @Test
+    fun `final checkpoint exposes idle generating or failed without waiting for the model`() {
+        val store = FakeTimelineStore()
+        val session = RealtimeVoiceCallTranscriptSession(Uuid.random())
+        fun checkpoint(available: Boolean) = session.buildSummaryAnnotation(5, store.nodes, "Amber", available)!!
+        assertEquals("idle", checkpoint(true).digestStatus)
+        session.onUserTurnCompleted("你好", store::appendTranscript, store::updateTranscript)
+        assertEquals("idle", checkpoint(true).digestStatus)
+        session.onUserTurnCompleted("请帮我安排周五去杭州的高铁行程", store::appendTranscript, store::updateTranscript)
+        assertEquals("generating", checkpoint(true).digestStatus)
+        assertEquals("failed", checkpoint(false).digestStatus)
+        assertTrue(checkpoint(false).keyPoints.isEmpty())
+        assertEquals(2, checkpoint(false).turnCount)
+    }
+
+    @Test
     fun `same speaking turn deltas merge into a single persisted user transcript message`() {
         val convId = Uuid.random()
         val store = FakeTimelineStore()

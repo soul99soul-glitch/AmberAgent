@@ -55,6 +55,10 @@ import app.amber.core.settings.Settings
 import app.amber.core.context.CompactLifecycleState
 import app.amber.core.model.Conversation
 import app.amber.core.service.PendingUserMessage
+import org.koin.compose.koinInject
+import app.amber.feature.voice.LocalActiveVoiceDigests
+import app.amber.feature.voice.LocalRetryVoiceDigest
+import app.amber.feature.voice.VoiceCallSessionManager
 import app.amber.feature.voice.LocalOpenVoiceCallDetail
 import app.amber.feature.voice.VoiceCallTranscriptLine
 import app.amber.feature.voice.VoiceCallTranscriptSheet
@@ -491,7 +495,14 @@ internal fun ChatPageTimelineHost(
                 val onEnsureTimelineLoadedStable: suspend () -> Conversation = remember(vm) {
                     { vm.ensureTimelineLoaded() }
                 }
+                val manager = koinInject<VoiceCallSessionManager>()
+                val activeDigests by manager.activeDigests.collectAsStateWithLifecycle()
+                val retryDigest: (UIMessageAnnotation.VoiceCallSummary) -> Unit = remember(manager, conversationId, agentDisplayName) {
+                    { manager.retryDigest(conversationId, it, agentDisplayName) }
+                }
                 CompositionLocalProvider(
+                    LocalActiveVoiceDigests provides activeDigests,
+                    LocalRetryVoiceDigest provides retryDigest,
                     LocalOpenVoiceCallDetail provides onOpenVoiceCallDetailStable,
                     app.amber.feature.ui.components.message.LocalGenUiEventSubmitter provides onGenUiEventSubmitStable,
                 ) {
@@ -553,6 +564,8 @@ internal fun ChatPageTimelineHost(
                     VoiceCallTranscriptSheet(
                         summary = summary,
                         transcriptLines = lines,
+                        activeDigests = activeDigests,
+                        onRetry = { retryDigest(summary) },
                         agentDisplayName = agentDisplayName,
                         onDismiss = { selectedCall = null },
                     )

@@ -490,7 +490,12 @@ class VoiceModeUpgradeCapabilitiesTest {
             VoiceCallTranscriptLine(Uuid.random(), MessageRole.ASSISTANT, "记住了，优先帮你留意靠窗座位。", now),
         )
 
-        val digest = VoiceCallPostCallExtractor.extract(lines, agentName = "Amber")
+        val digest = VoiceCallPostCallSummarizer.summarize(
+            Uuid.random(), lines, llmClient = VoiceCallDigestLlmClient { _, _, _ ->
+                """{"key_points":["周六上午有三班高铁可选。","报销单需要明天发给财务。"]}"""
+            },
+        )
+        assertEquals("ready", digest.digestStatus)
         assertTrue(digest.keyPoints.size in 2..4)
         assertTrue(digest.todos.any { it.contains("给财务发报销单") })
         assertTrue(digest.memories.any { it.contains("以后叫我老陈") })

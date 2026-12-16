@@ -225,15 +225,19 @@ internal class RealtimeVoiceCallTranscriptSession(
         totalDurationSeconds: Int,
         conversationNodes: List<MessageNode>,
         agentDisplayName: String,
+        digestAvailable: Boolean? = null,
     ): UIMessageAnnotation.VoiceCallSummary? {
         val safeDuration = maxOf(accumulatedDurationSeconds, totalDurationSeconds.coerceAtLeast(0))
         val lines = collectVoiceCallTranscriptLines(conversationNodes, callId)
-        if (!VoiceCallPostCallExtractor.hasGenuineConversation(lines)) {
+        if (digestAvailable == null && !VoiceCallPostCallExtractor.hasGenuineConversation(lines)) {
             return null
         }
         return UIMessageAnnotation.VoiceCallSummary(
             callId = callId,
             durationSeconds = safeDuration,
+            digestStatus = digestAvailable?.let {
+                VoiceCallPostCallSummarizer.initialStatus(lines, manual = false, available = it)
+            },
             turnCount = countVoiceCallTurns(lines),
             previewLines = buildVoiceCallPreviewLines(lines, agentDisplayName = agentDisplayName),
         )

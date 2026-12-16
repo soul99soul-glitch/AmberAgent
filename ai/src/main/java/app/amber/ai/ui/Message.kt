@@ -890,10 +890,16 @@ sealed class UIMessageAnnotation {
         val durationSeconds: Int = 0,
         val turnCount: Int = 0,
         val previewLines: List<String> = emptyList(),
+        @OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
+        @kotlinx.serialization.json.JsonNames("summaryPoints", "bullets")
         val keyPoints: List<String> = emptyList(),
         val extractedTodos: List<String> = emptyList(),
         val extractedMemories: List<String> = emptyList(),
         val cascadedTranscript: List<TranscriptLine> = emptyList(),
+        val title: String? = null,
+        val overview: String? = null,
+        val actionItems: List<String>? = null,
+        val digestStatus: String? = null,
     ) : UIMessageAnnotation() {
         @Serializable
         data class TranscriptLine(

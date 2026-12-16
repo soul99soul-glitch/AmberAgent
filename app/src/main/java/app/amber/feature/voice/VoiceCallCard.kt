@@ -1,5 +1,8 @@
 package app.amber.feature.voice
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.widget.Toast
 import androidx.compose.animation.animateContentSize
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
@@ -11,7 +14,6 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -29,40 +31,94 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.compositionLocalOf
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import app.amber.ai.core.MessageRole
 import app.amber.ai.ui.UIMessageAnnotation
 import app.amber.feature.ui.theme.LocalAmberTokens
-import com.composables.icons.lucide.ChevronDown
 import com.composables.icons.lucide.ChevronRight
-import com.composables.icons.lucide.ChevronUp
 import com.composables.icons.lucide.Lucide
 import com.composables.icons.lucide.Phone
-import kotlinx.datetime.LocalDateTime
 import java.util.Locale
+import kotlinx.datetime.LocalDateTime
 
 internal val LocalOpenVoiceCallDetail = compositionLocalOf<(UIMessageAnnotation.VoiceCallSummary) -> Unit> { {} }
 
-/**
- * Upgraded timeline call summary card shown once a voice call ends.
- * Displays call duration, turn count, and up to 2 truncated lines of original spoken transcript.
- * Tapping opens [VoiceCallTranscriptSheet] with the complete chronological dialogue.
- */
+internal val LocalActiveVoiceDigests = compositionLocalOf<Set<String>> { emptySet() }
+
+internal val UIMessageAnnotation.VoiceCallSummary.hasTranscript: Boolean
+    get() = turnCount > 0 || previewLines.isNotEmpty() || cascadedTranscript.isNotEmpty()
+
+internal val LocalRetryVoiceDigest = compositionLocalOf<(UIMessageAnnotation.VoiceCallSummary) -> Unit> { {} }
+
+internal val UIMessageAnnotation.VoiceCallSummary.status: String
+    get() = digestStatus ?: if (keyPoints.isEmpty()) "idle" else "ready"
+
+internal val UIMessageAnnotation.VoiceCallSummary.heading: String
+    get() = if (status == "ready") title?.takeIf { it.isNotBlank() } ?: "通话纪要" else "语音通话"
+
+private val UIMessageAnnotation.VoiceCallSummary.actions get() = actionItems ?: extractedTodos
+
+internal fun UIMessageAnnotation.VoiceCallSummary.markdown() = buildString {
+    appendLine("# $heading")
+    overview?.takeIf { it.isNotBlank() }?.let { appendLine("\n$it") }
+    if (keyPoints.isNotEmpty()) {
+        appendLine("\n## 核心要点")
+        keyPoints.forEach { appendLine("- $it") }
+    }
+    if (actions.isNotEmpty()) {
+        appendLine("\n## 待办与后续")
+        actions.forEach { appendLine("- $it") }
+    }
+}.trimEnd()
+
+@Composable
+private fun DigestControls(
+    summary: UIMessageAnnotation.VoiceCallSummary,
+    running: Boolean,
+    hasTranscript: Boolean,
+    detail: Boolean = false,
+    onRetry: () -> Unit,
+) {
+    val context = LocalContext.current
+    val ready = summary.status == "ready"
+    if (!ready && !hasTranscript && !running) return
+    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        if (ready && detail) {
+            TextButton(onClick = {
+                context.getSystemService(ClipboardManager::class.java)
+                    ?.setPrimaryClip(ClipData.newPlainText(summary.heading, summary.markdown()))
+                Toast.makeText(context, "纪要已复制", Toast.LENGTH_SHORT).show()
+            }) { Text("复制纪要") }
+        }
+        if (running) {
+            CircularProgressIndicator(Modifier.size(14.dp), strokeWidth = 2.dp)
+            if (detail) {
+                TextButton(enabled = false, onClick = onRetry) { Text("正在整理…") }
+            } else {
+                Text("正在整理纪要…", style = MaterialTheme.typography.bodySmall)
+            }
+        } else if (hasTranscript) {
+            // A generating record without a live job was interrupted by process death.
+            if (summary.status == "failed" || summary.status == "generating") {
+                Text("纪要暂未生成", style = MaterialTheme.typography.bodySmall)
+            }
+            TextButton(onClick = onRetry) { Text(if (ready) "重新整理" else "整理纪要") }
+        }
+    }
+}
+
 @Composable
 fun VoiceCallSummaryCard(
     summary: UIMessageAnnotation.VoiceCallSummary,
@@ -72,10 +128,8 @@ fun VoiceCallSummaryCard(
     val tokens = LocalAmberTokens.current
     val durationSeconds = summary.durationSeconds
     val turnCount = summary.turnCount
-    val keyPoints = summary.keyPoints.take(MAX_VOICE_CALL_DIGEST_KEY_POINTS)
-    val previewLines = summary.previewLines.take(2)
-    val hasDigest = keyPoints.isNotEmpty() || summary.extractedTodos.isNotEmpty() || summary.extractedMemories.isNotEmpty()
-    var digestExpanded by remember(summary.callId) { mutableStateOf(false) }
+    val retry = LocalRetryVoiceDigest.current
+    val running = summary.callId in LocalActiveVoiceDigests.current
     val metaText = buildString {
         append(VoiceCallSummaryFormatter.formatDuration(durationSeconds))
         if (turnCount > 0) {
@@ -126,46 +180,15 @@ fun VoiceCallSummaryCard(
                     verticalArrangement = Arrangement.spacedBy(2.dp),
                 ) {
                     Text(
-                        text = if (hasDigest) "语音通话纪要" else "语音通话",
+                        text = summary.heading,
                         style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
                         color = tokens.ink,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
                     )
                     Text(
                         text = metaText,
                         style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
                         color = tokens.ink3,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
                     )
-                }
-                if (keyPoints.size > 2) {
-                    Surface(
-                        modifier = Modifier
-                            .clip(CircleShape)
-                            .clickable(role = Role.Button) { digestExpanded = !digestExpanded },
-                        shape = CircleShape,
-                        color = tokens.accent.copy(alpha = 0.10f),
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(2.dp),
-                        ) {
-                            Text(
-                                text = if (digestExpanded) "收起" else "展开",
-                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Medium),
-                                color = tokens.accent,
-                            )
-                            Icon(
-                                imageVector = if (digestExpanded) Lucide.ChevronUp else Lucide.ChevronDown,
-                                contentDescription = if (digestExpanded) "收起纪要" else "展开纪要",
-                                tint = tokens.accent,
-                                modifier = Modifier.size(12.dp),
-                            )
-                        }
-                    }
                 }
                 Icon(
                     imageVector = Lucide.ChevronRight,
@@ -175,59 +198,21 @@ fun VoiceCallSummaryCard(
                 )
             }
 
-            if (hasDigest) {
-                HorizontalDivider(
-                    thickness = 0.5.dp,
-                    color = tokens.floatingOutline.copy(alpha = 0.65f),
-                )
-                val visiblePoints = if (digestExpanded) keyPoints else keyPoints.take(2)
-                Column(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalArrangement = Arrangement.spacedBy(4.dp),
-                ) {
-                    visiblePoints.forEach { point ->
-                        Text(
-                            text = "• $point",
-                            style = MaterialTheme.typography.bodySmall.copy(lineHeight = 18.sp),
-                            color = tokens.ink2,
-                            maxLines = if (digestExpanded) 2 else 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
+            if (summary.status == "ready") {
+                if (!summary.overview.isNullOrBlank()) {
+                    Text(summary.overview.orEmpty(), style = MaterialTheme.typography.bodyMedium, color = tokens.ink2)
+                } else {
+                    summary.keyPoints.forEach { Text("• $it", style = MaterialTheme.typography.bodyMedium, color = tokens.ink2) }
+                }
+                if (summary.actions.isNotEmpty() || summary.extractedMemories.isNotEmpty()) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        if (summary.actions.isNotEmpty()) VoiceDigestMetaBadge("待办 ${summary.actions.size}")
+                        if (summary.extractedMemories.isNotEmpty()) VoiceDigestMetaBadge("记忆 +${summary.extractedMemories.size}")
                     }
                 }
-                if (summary.extractedTodos.isNotEmpty() || summary.extractedMemories.isNotEmpty()) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        if (summary.extractedTodos.isNotEmpty()) {
-                            VoiceDigestMetaBadge(text = "待办 +${summary.extractedTodos.size}")
-                        }
-                        if (summary.extractedMemories.isNotEmpty()) {
-                            VoiceDigestMetaBadge(text = "记忆 +${summary.extractedMemories.size}")
-                        }
-                    }
-                }
-            } else if (previewLines.isNotEmpty()) {
-                HorizontalDivider(
-                    thickness = 0.5.dp,
-                    color = tokens.floatingOutline.copy(alpha = 0.65f),
-                )
-                Column(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalArrangement = Arrangement.spacedBy(4.dp),
-                ) {
-                    previewLines.forEach { line ->
-                        Text(
-                            text = line,
-                            style = MaterialTheme.typography.bodySmall.copy(lineHeight = 18.sp),
-                            color = tokens.ink2,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                }
+            }
+            if (running || summary.status != "ready") {
+                DigestControls(summary, running, summary.hasTranscript) { retry(summary) }
             }
         }
     }
@@ -258,12 +243,17 @@ fun VoiceCallTranscriptSheet(
     summary: UIMessageAnnotation.VoiceCallSummary,
     transcriptLines: List<VoiceCallTranscriptLine>?,
     agentDisplayName: String,
+    activeDigests: Set<String>,
     onDismiss: () -> Unit,
+    onRetry: () -> Unit,
 ) {
     val tokens = LocalAmberTokens.current
+    val running = summary.callId in activeDigests
+    val hasTranscript = transcriptLines?.isNotEmpty() ?: summary.hasTranscript
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val resolvedAgentName = agentDisplayName.trim().ifEmpty { "Amber" }
     val metaText = buildString {
+        transcriptLines?.firstOrNull()?.createdAt?.let { append("${it.date} ${formatTranscriptTime(it)} · ") }
         append("时长 ")
         append(VoiceCallSummaryFormatter.formatDuration(summary.durationSeconds))
         if (summary.turnCount > 0) {
@@ -310,7 +300,7 @@ fun VoiceCallTranscriptSheet(
                 }
                 Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                     Text(
-                        text = "语音通话记录",
+                        text = summary.heading,
                         style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
                         color = tokens.ink,
                     )
@@ -327,131 +317,93 @@ fun VoiceCallTranscriptSheet(
                 color = tokens.floatingOutline.copy(alpha = 0.7f),
             )
 
-            if (summary.keyPoints.isNotEmpty()) {
-                Surface(
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(14.dp),
-                    color = tokens.surface,
-                    border = BorderStroke(0.5.dp, tokens.floatingOutline.copy(alpha = 0.7f)),
-                ) {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 12.dp, vertical = 10.dp),
-                        verticalArrangement = Arrangement.spacedBy(5.dp),
-                    ) {
-                        Text(
-                            text = "通话要点",
-                            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
-                            color = tokens.accent,
-                        )
-                        summary.keyPoints.take(MAX_VOICE_CALL_DIGEST_KEY_POINTS).forEach { point ->
-                            Text(
-                                text = "• $point",
-                                style = MaterialTheme.typography.bodySmall.copy(lineHeight = 19.sp),
-                                color = tokens.ink2,
-                            )
-                        }
-                        if (summary.extractedTodos.isNotEmpty()) {
-                            Text(
-                                text = "已记入待办：${summary.extractedTodos.joinToString("；")}",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = tokens.ink3,
-                            )
-                        }
-                        if (summary.extractedMemories.isNotEmpty()) {
-                            Text(
-                                text = "已沉淀记忆：${summary.extractedMemories.joinToString("；")}",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = tokens.ink3,
-                            )
-                        }
-                    }
-                }
-            }
-
-            when {
-                transcriptLines == null -> {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(vertical = 32.dp),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        CircularProgressIndicator(
-                            color = tokens.accent,
-                            strokeWidth = 2.dp,
-                            modifier = Modifier.size(22.dp),
-                        )
-                    }
-                }
-                transcriptLines.isEmpty() -> {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(vertical = 28.dp),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Text(
-                            text = "本次通话暂无文字转写记录",
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = tokens.ink3,
-                        )
-                    }
-                }
-                else -> {
-                    SelectionContainer {
-                        LazyColumn(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .heightIn(max = 480.dp),
-                            contentPadding = PaddingValues(vertical = 4.dp),
-                            verticalArrangement = Arrangement.spacedBy(10.dp),
-                        ) {
-                            itemsIndexed(
-                                items = transcriptLines,
-                                key = { _, item -> item.messageId.toString() },
-                            ) { index, line ->
-                                val isUser = line.role == MessageRole.USER
-                                Surface(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    shape = RoundedCornerShape(14.dp),
-                                    color = if (isUser) {
-                                        tokens.accent.copy(alpha = 0.08f)
-                                    } else {
-                                        tokens.surface
-                                    },
-                                    border = BorderStroke(
-                                        0.5.dp,
-                                        if (isUser) {
-                                            tokens.accent.copy(alpha = 0.22f)
-                                        } else {
-                                            tokens.floatingOutline.copy(alpha = 0.7f)
-                                        },
-                                    ),
-                                ) {
-                                    Column(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .padding(horizontal = 12.dp, vertical = 10.dp),
-                                        verticalArrangement = Arrangement.spacedBy(4.dp),
-                                    ) {
-                                        Row(
-                                            modifier = Modifier.fillMaxWidth(),
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.SpaceBetween,
-                                        ) {
-                                            Text(
-                                                text = if (isUser) "我" else resolvedAgentName,
-                                                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
-                                                color = if (isUser) tokens.accent else tokens.ink2,
-                                            )
-                                            Text(
-                                                text = formatTranscriptTime(line.createdAt),
-                                                style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
-                                                color = tokens.ink3,
-                                            )
+            LazyColumn(
+                modifier = Modifier.fillMaxWidth().weight(1f, fill = false),
+                contentPadding = PaddingValues(vertical = 4.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                if (summary.status == "ready" || hasTranscript || running) {
+                    item {
+                        Surface(shape = RoundedCornerShape(14.dp), color = tokens.surface) {
+                            Column(Modifier.fillMaxWidth().padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                if (summary.status == "ready") {
+                                    SelectionContainer {
+                                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                            summary.overview?.takeIf { it.isNotBlank() }?.let {
+                                                Text(it, style = MaterialTheme.typography.bodyMedium)
+                                            }
+                                            if (summary.keyPoints.isNotEmpty()) {
+                                                Text("核心要点", style = MaterialTheme.typography.labelLarge, color = tokens.accent)
+                                                summary.keyPoints.forEach { Text("• $it", style = MaterialTheme.typography.bodyMedium) }
+                                            }
+                                            if (summary.actions.isNotEmpty()) {
+                                                Text("待办与后续", style = MaterialTheme.typography.labelLarge, color = tokens.accent)
+                                                summary.actions.forEach { Text("• $it", style = MaterialTheme.typography.bodyMedium) }
+                                            }
                                         }
+                                    }
+                                }
+                                DigestControls(summary, running, hasTranscript, detail = true, onRetry = onRetry)
+                            }
+                        }
+                    }
+                }
+                item { Text("通话原文", style = MaterialTheme.typography.labelLarge, color = tokens.ink2) }
+                when {
+                    transcriptLines == null -> item {
+                        Box(Modifier.fillMaxWidth().padding(24.dp), contentAlignment = Alignment.Center) {
+                            CircularProgressIndicator(Modifier.size(22.dp), strokeWidth = 2.dp)
+                        }
+                    }
+                    transcriptLines.isEmpty() -> item {
+                        Text("本次通话暂无文字转写记录", color = tokens.ink3)
+                    }
+                    else -> {
+                        itemsIndexed(
+                            items = transcriptLines,
+                            key = { _, item -> item.messageId.toString() },
+                        ) { index, line ->
+                            val isUser = line.role == MessageRole.USER
+                            Surface(
+                                modifier = Modifier.fillMaxWidth(),
+                                shape = RoundedCornerShape(14.dp),
+                                color = if (isUser) {
+                                    tokens.accent.copy(alpha = 0.08f)
+                                } else {
+                                    tokens.surface
+                                },
+                                border = BorderStroke(
+                                    0.5.dp,
+                                    if (isUser) {
+                                        tokens.accent.copy(alpha = 0.22f)
+                                    } else {
+                                        tokens.floatingOutline.copy(alpha = 0.7f)
+                                    },
+                                ),
+                            ) {
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                                ) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                    ) {
+                                        Text(
+                                            text = if (isUser) "我" else resolvedAgentName,
+                                            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                                            color = if (isUser) tokens.accent else tokens.ink2,
+                                        )
+                                        Text(
+                                            text = formatTranscriptTime(line.createdAt),
+                                            style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
+                                            color = tokens.ink3,
+                                        )
+                                    }
+                                    SelectionContainer {
                                         Text(
                                             text = line.text,
                                             style = MaterialTheme.typography.bodyMedium.copy(lineHeight = 21.sp),
@@ -459,9 +411,9 @@ fun VoiceCallTranscriptSheet(
                                         )
                                     }
                                 }
-                                if (index == transcriptLines.lastIndex) {
-                                    Spacer(Modifier.size(4.dp))
-                                }
+                            }
+                            if (index == transcriptLines.lastIndex) {
+                                Spacer(Modifier.size(4.dp))
                             }
                         }
                     }
