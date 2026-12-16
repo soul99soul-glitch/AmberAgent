@@ -8,13 +8,16 @@ import app.amber.feature.tools.Capability
 import app.amber.feature.tools.ToolInvocationPolicy
 import app.amber.feature.tools.ToolRisk
 import app.amber.feature.tools.capability
+import app.amber.feature.tools.isPrivateNetworkAddress
 import app.amber.feature.tools.isPrivateNetworkTarget
+import java.net.InetAddress
 import java.net.URI
 import java.util.Locale
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 
 /**
  * Deterministic per-turn anti-exfiltration taint policy (Q2).
@@ -112,16 +115,29 @@ object TurnTaintPolicy {
         "icloud_write",
     )
 
-    private val SENSITIVE_AUTH_HEADER_TOKENS = listOf(
+    private val WEB_URL_TOOLS = setOf("scrape_web", "webview_open", "webview_open_link", "wm_open")
+
+    private val SENSITIVE_HEADER_TOKENS = listOf(
         "auth",
         "token",
         "secret",
         "cookie",
-        "api-key",
         "apikey",
+        "accesskey",
+        "subscriptionkey",
+        "password",
+        "signature",
+        "methodoverride",
+        "httpmethod",
         "credential",
         "bearer",
         "session",
+    )
+
+    private val CREDENTIAL_QUERY_KEYS = setOf(
+        "auth", "authorization", "key", "apikey", "accesskey", "token", "accesstoken", "refreshtoken",
+        "authtoken", "idtoken", "password", "secret", "clientsecret", "session", "sessionid",
+        "cookie", "signature", "sig", "xamzsignature", "xgoogsignature",
     )
 
     private val HIGH_RISK_WRITE_CAPABILITIES = setOf(
@@ -222,6 +238,12 @@ object TurnTaintPolicy {
             return policy.mutates || policy.risk == ToolRisk.High
         }
         if (policy.risk == ToolRisk.High) return true
+        if (normalized in WEB_URL_TOOLS) {
+            val args = tool.inputAsJson() as? JsonObject
+            val url = (args?.get("url") as? JsonPrimitive)?.contentOrNull
+            // webview_open_link can also resolve an index locally at execution.
+            if (!url.isNullOrBlank() && requiresWebUrlApproval(url)) return true
+        }
         val cap = toolDef.capability()
         if (cap != null && cap in HIGH_RISK_WRITE_CAPABILITIES && (policy.mutates || policy.risk != ToolRisk.Normal)) {
             return true
@@ -254,24 +276,42 @@ object TurnTaintPolicy {
         if (headers != null && headers !is JsonNull) {
             val headerObj = headers as? JsonObject ?: return true
             val hasSensitiveHeader = headerObj.entries.any { (key, value) ->
-                isSensitiveAuthHeader(key) &&
-                    value !is JsonNull &&
-                    !(value is JsonPrimitive && value.contentOrNull.isNullOrBlank())
+                if (value !is JsonPrimitive) return@any true
+                val content = value.contentOrNull?.trim()
+                if (content.isNullOrEmpty()) return@any false
+                SENSITIVE_HEADER_TOKENS.any(normalizeKey(key)::contains) ||
+                    content.startsWith("Bearer ", ignoreCase = true) ||
+                    content.startsWith("Basic ", ignoreCase = true)
             }
             if (hasSensitiveHeader) return true
         }
         val url = (args["url"] as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
         if (url.isEmpty()) return true
         val uri = runCatching { URI(url) }.getOrNull() ?: return true
-        val scheme = uri.scheme?.lowercase(Locale.ROOT)
-        if (scheme != "http" && scheme != "https") return true
+        // The executor uses URI, so require an unambiguous authority there too.
         if (uri.host.isNullOrBlank() || !uri.userInfo.isNullOrEmpty()) return true
-        return url.isPrivateNetworkTarget()
+        return requiresWebUrlApproval(url)
     }
 
-    private fun isSensitiveAuthHeader(headerName: String): Boolean {
-        val normalized = headerName.trim().lowercase(Locale.ROOT)
-        if (normalized.isEmpty()) return false
-        return SENSITIVE_AUTH_HEADER_TOKENS.any(normalized::contains)
+    private fun normalizeKey(key: String) = key.lowercase(Locale.ROOT).filter(Char::isLetterOrDigit)
+
+    internal fun requiresWebUrlApproval(url: String): Boolean {
+        val parsed = url.trim().toHttpUrlOrNull() ?: return true
+        if (parsed.username.isNotEmpty() || parsed.password.isNotEmpty()) return true
+        for (index in 0 until parsed.querySize) {
+            if (normalizeKey(parsed.queryParameterName(index)) in CREDENTIAL_QUERY_KEYS &&
+                !parsed.queryParameterValue(index).isNullOrBlank()
+            ) return true
+        }
+        val host = parsed.host.trimEnd('.')
+        // Only parse validated IPv6 literals here. Hostname DNS belongs to the executor.
+        if (':' in host) {
+            return runCatching { InetAddress.getByName(host).isPrivateNetworkAddress() }.getOrDefault(true)
+        }
+        if ('.' !in host || "https://$host".isPrivateNetworkTarget()) return true
+        // Browsers can interpret abbreviated, octal or hex numbers as IPv4 addresses.
+        val parts = host.split('.')
+        return parts.all { it.all(Char::isDigit) || it.startsWith("0x") } &&
+            (parts.size != 4 || parts.any { it.toIntOrNull()?.toString() != it })
     }
 }

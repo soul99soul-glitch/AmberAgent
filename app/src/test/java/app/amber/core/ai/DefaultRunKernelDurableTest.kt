@@ -188,6 +188,29 @@ class DefaultRunKernelDurableTest : DurableRuntimeTestBase() {
     }
 
     @Test
+    fun `after searching the kernel reads public pages but parks credentialed requests`() = runBlocking {
+        val executed = mutableListOf<String>()
+        val tools = listOf("search_web", "scrape_web", "http_request").map { name ->
+            Tool(name = name, description = name, execute = {
+                executed += name
+                listOf(UIMessagePart.Text("result"))
+            })
+        }
+        val engine = ScriptedRoundEngine(listOf(
+            { toolCallAssistant("search", "search_web", """{"query":"news"}""") },
+            { toolCallAssistant("read", "scrape_web", """{"url":"https://news.example.org/"}""") },
+            { toolCallAssistant("private", "http_request", """{"url":"https://api.example.org/?access_token=test"}""") },
+        ))
+        val chunks = durableKernel(engine, durableFlags()).run(
+            session(listOf(UIMessage.user("查一下最新报道")), tools, runId = "run_web_approval"),
+        ).toList()
+        assertEquals(listOf("search_web", "scrape_web"), executed)
+        val pending = (chunks.last() as GenerationChunk.Messages).messages.last().getTools().single()
+        assertEquals("http_request", pending.toolName)
+        assertTrue(pending.isPending)
+    }
+
+    @Test
     fun `tainted turns do not prefetch outbound requests before approval`() = runBlocking {
         val executions = AtomicInteger(0)
         val outbound = Tool(name = "http_request", description = "GET", execute = {

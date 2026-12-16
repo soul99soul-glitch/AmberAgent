@@ -12,6 +12,7 @@ import kotlinx.serialization.json.put
 import app.amber.ai.core.InputSchema
 import app.amber.ai.core.Tool
 import app.amber.ai.ui.UIMessagePart
+import app.amber.feature.runtime.TurnTaintPolicy
 import app.amber.feature.webview.WebViewLoadStatus
 import app.amber.feature.webview.WebViewOperationState
 import app.amber.feature.webview.WebViewOperationStore
@@ -400,12 +401,17 @@ fun createWebViewOpenLinkTool(store: WebViewOperationStore): Tool = Tool(
     },
     execute = { input ->
         val state = store.state.value
-        val url = input.jsonObject["url"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
+        val explicitUrl = input.jsonObject["url"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotBlank() }
+        val url = explicitUrl
             ?: input.jsonObject["index"]?.jsonPrimitive?.contentOrNull?.toIntOrNull()
-                ?.let { index -> state.links.getOrNull(index)?.url }
+                ?.let { index -> state.links.getOrNull(index)?.url?.trim() }
             ?: error("url or valid index is required")
         require(url.startsWith("http://") || url.startsWith("https://")) {
             "Only http and https URLs can be opened in WebView"
+        }
+        // An index alone hides the destination from the permission resolver.
+        require(explicitUrl != null || !TurnTaintPolicy.requiresWebUrlApproval(url)) {
+            "Pass this link's explicit URL for approval instead of its index"
         }
         val loadId = store.open(url)
         val payload = buildJsonObject {
