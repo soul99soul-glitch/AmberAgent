@@ -8,9 +8,13 @@ import app.amber.feature.tools.Capability
 import app.amber.feature.tools.ToolInvocationPolicy
 import app.amber.feature.tools.ToolRisk
 import app.amber.feature.tools.capability
+import app.amber.feature.tools.isPrivateNetworkTarget
+import java.net.URI
 import java.util.Locale
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.contentOrNull
 
 /**
  * Deterministic per-turn anti-exfiltration taint policy (Q2).
@@ -55,11 +59,6 @@ object TurnTaintPolicy {
         "zhihu_",
     )
 
-    private val LOCAL_WEB_ADAPTER_READ_TOOLS = setOf(
-        "feishu_docs_snapshot",
-        "feishu_docs_network_summary",
-    )
-
     private val UNTRUSTED_INGESTION_KEYWORDS = listOf(
         "mail",
         "email",
@@ -71,13 +70,6 @@ object TurnTaintPolicy {
     )
 
     private val OUTBOUND_EXFIL_TOOLS = setOf(
-        "http_request",
-        "search_web",
-        "scrape_web",
-        "webview_open",
-        "webview_search_open",
-        "webview_open_link",
-        "wm_open",
         "wm_run_goal",
         "wm_fetch_replay",
         "wm_signed_fetch",
@@ -118,6 +110,18 @@ object TurnTaintPolicy {
         "external_file_write",
         "external_file_delete",
         "icloud_write",
+    )
+
+    private val SENSITIVE_AUTH_HEADER_TOKENS = listOf(
+        "auth",
+        "token",
+        "secret",
+        "cookie",
+        "api-key",
+        "apikey",
+        "credential",
+        "bearer",
+        "session",
     )
 
     private val HIGH_RISK_WRITE_CAPABILITIES = setOf(
@@ -209,11 +213,14 @@ object TurnTaintPolicy {
         policy: ToolInvocationPolicy,
     ): Boolean {
         val normalized = tool.toolName.trim().lowercase(Locale.ROOT)
+        if (normalized == "http_request") {
+            return isHttpRequestTaintSink(tool, policy)
+        }
         if (normalized in OUTBOUND_EXFIL_TOOLS) return true
         if (normalized.startsWith("mcp__")) return true
-        if (WEB_ADAPTER_PREFIXES.any(normalized::startsWith) &&
-            normalized !in LOCAL_WEB_ADAPTER_READ_TOOLS
-        ) return true
+        if (WEB_ADAPTER_PREFIXES.any(normalized::startsWith)) {
+            return policy.mutates || policy.risk == ToolRisk.High
+        }
         if (policy.risk == ToolRisk.High) return true
         val cap = toolDef.capability()
         if (cap != null && cap in HIGH_RISK_WRITE_CAPABILITIES && (policy.mutates || policy.risk != ToolRisk.Normal)) {
@@ -224,5 +231,47 @@ object TurnTaintPolicy {
             if (tokens.any { it in OUTBOUND_VERB_TOKENS }) return true
         }
         return false
+    }
+
+    private fun isHttpRequestTaintSink(
+        tool: UIMessagePart.Tool,
+        policy: ToolInvocationPolicy,
+    ): Boolean {
+        if (policy.mutates || policy.risk == ToolRisk.High) return true
+        val args = tool.inputAsJson() as? JsonObject ?: return true
+        val method = (args["method"] as? JsonPrimitive)?.contentOrNull
+            ?.trim()
+            ?.uppercase(Locale.ROOT)
+            ?.ifEmpty { null }
+            ?: "GET"
+        if (method != "GET" && method != "HEAD") return true
+        val body = args["body"]
+        if (body != null && body !is JsonNull) {
+            val emptyPrimitive = body is JsonPrimitive && body.contentOrNull.isNullOrBlank()
+            if (!emptyPrimitive) return true
+        }
+        val headers = args["headers"]
+        if (headers != null && headers !is JsonNull) {
+            val headerObj = headers as? JsonObject ?: return true
+            val hasSensitiveHeader = headerObj.entries.any { (key, value) ->
+                isSensitiveAuthHeader(key) &&
+                    value !is JsonNull &&
+                    !(value is JsonPrimitive && value.contentOrNull.isNullOrBlank())
+            }
+            if (hasSensitiveHeader) return true
+        }
+        val url = (args["url"] as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
+        if (url.isEmpty()) return true
+        val uri = runCatching { URI(url) }.getOrNull() ?: return true
+        val scheme = uri.scheme?.lowercase(Locale.ROOT)
+        if (scheme != "http" && scheme != "https") return true
+        if (uri.host.isNullOrBlank() || !uri.userInfo.isNullOrEmpty()) return true
+        return url.isPrivateNetworkTarget()
+    }
+
+    private fun isSensitiveAuthHeader(headerName: String): Boolean {
+        val normalized = headerName.trim().lowercase(Locale.ROOT)
+        if (normalized.isEmpty()) return false
+        return SENSITIVE_AUTH_HEADER_TOKENS.any(normalized::contains)
     }
 }
