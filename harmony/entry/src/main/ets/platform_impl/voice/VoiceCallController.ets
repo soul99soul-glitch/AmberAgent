@@ -2607,7 +2607,7 @@ export class VoiceCallController {
         digestStatus: 'failed', hasMeaningfulContent: true, bullets: [], extractedTodos: [], extractedFacts: [],
       };
       await this.saveVoiceCallSummary(ports, convId, callId, duration, mode, start, end, manual, failed);
-      throw error;
+      throw error instanceof Error ? error : new Error(String(error));
     } finally {
       VoiceCallController.pendingMinutes.delete(callId);
     }
