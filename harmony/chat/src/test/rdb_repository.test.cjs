@@ -223,3 +223,25 @@ if (process.argv.includes('--probe')) {
     process.exit(0);
   }, error => { process.stderr.write(error.stack); process.exit(1); });
 }
+
+if (!process.argv.includes('--probe')) test('a stale call rolls back after the last RDB row and before commit', async () => {
+  const domain = await import('../main/ets/index.ts');
+  const { exports } = loadAdapter('ChatRdbRepository.ets', {
+    RdbPredicates: Predicates, ConflictResolution: { ON_CONFLICT_REPLACE: 1 },
+  }, domain);
+  const repository = exports.createChatRdbRepository();
+  const events = [];
+  let active = true;
+  repository.store = {
+    beginTransaction() { events.push('begin'); }, commit() { events.push('commit'); }, rollBack() { events.push('rollback'); },
+    async delete() {}, async insert(table) {
+      events.push(table);
+      if (table === 'message_node') active = false;
+    },
+  };
+  const conv = domain.makeConversation('A', [domain.toMessageNode(domain.makeAssistantMessage('资料'))]);
+  await assert.rejects(repository.save(conv, () => { if (!active) throw new Error('stale'); }), /stale/);
+  assert.deepEqual(events, ['begin', 'conversation', 'message_node', 'rollback']);
+  await repository.save(conv);
+  assert.equal(events.at(-1), 'commit');
+});

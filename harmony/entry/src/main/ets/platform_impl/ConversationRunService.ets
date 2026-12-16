@@ -12,7 +12,7 @@ import type {
   GenerativeUiSetting, GenUiEventReceipt,
 } from '@amber/chat-domain';
 import {
-  newId, nowIso, currentMessages, nodeRole, makeUIMessage, makeUserMessage, toText,
+  mergeVoiceChatDeliveries, withoutVoiceChatEcho, newId, nowIso, currentMessages, nodeRole, makeUIMessage, makeUserMessage, toText,
   patchConversation, applyStopGeneration, streamContentLength, shouldCheckpoint,
   checkpointConversationTail, checkpointRegenerateConversation,
   extractRelayHopFromParts, preserveExistingReactionsOnConversation, preserveLocalProactiveResults, preserveCrossDeviceCardWrites,
@@ -270,6 +270,7 @@ interface ActiveRun {
   activeToolName: string;
   steerListeners: Array<() => void>;
   interjectionNodeIds: Set<string>;
+  voiceDeliveries: MessageNode[];
   release: () => void;
   unsubscribeActivity: (() => void) | null;
 }
@@ -923,7 +924,7 @@ export class ConversationRunService {
       visualNodeId: '', branchBase: null,
       resumeMode: command.kind !== 'send' && command.kind !== 'wakeup' && command.kind !== 'voice_delegation'
         && command.kind !== 'handoff_open' && command.kind !== 'cross_device_roundtrip', writeError: null, inputCommitted: false, cancelQueue: null,
-      startedAt: Date.now(), stageKind: 'thinking', activeToolName: '', steerListeners: [], interjectionNodeIds: new Set<string>(),
+      startedAt: Date.now(), stageKind: 'thinking', activeToolName: '', steerListeners: [], interjectionNodeIds: new Set<string>(), voiceDeliveries: [],
       release: release, unsubscribeActivity: null,
     };
     // E13:preparing 即以零进度登记活动;真实增长在 captureRaw 测量,终态在 finally 注销
@@ -1006,6 +1007,7 @@ export class ConversationRunService {
           });
         }
       }
+      merged = mergeVoiceChatDeliveries(merged, record.historyCount, record.voiceDeliveries);
       const effective: Conversation = latest === null ? merged : patchConversation(merged, {
         title: latest.title, chatSuggestions: latest.chatSuggestions, isPinned: latest.isPinned,
       });
@@ -1038,6 +1040,25 @@ export class ConversationRunService {
     // must not retain a private tail after an idle session has been released.
     return this.mutateStoredConversation(context.conversationId, update);
   }
+  // A tool must finish before the run can finish. Serialize with checkpoints without awaiting active.done.
+  appendVoiceDelivery(conversationId: string, node: MessageNode, isCurrent: () => boolean,
+    runId?: string): Promise<Conversation | null> {
+    const valid = (): boolean => {
+      const record = this.sessions.get(conversationId)?.record;
+      return isCurrent() && (runId === undefined || (record?.id === runId && !record.controller.signal.aborted));
+    };
+    return this.mutateStoredConversation(conversationId, (latest: Conversation): Conversation | null => {
+      const record = this.sessions.get(conversationId)?.record;
+      if (!valid()) return null;
+      // Before seed hydration, every existing node is history, including direct Gemini deliveries.
+      const start = record?.context ? record.historyCount : latest.messageNodes.length;
+      const deliveries = (record?.voiceDeliveries ?? []).concat(node);
+      return patchConversation(mergeVoiceChatDeliveries(latest, start, deliveries), { updateAt: nowIso() });
+    }, node, (): void => {
+      if (!valid()) throw new Error('通话或会话运行已结束');
+    });
+  }
+
   // Engine checkpoints replace the message list. Order independent voice transcript writes after them.
   mutateVoiceTranscript(conversationId: string,
     update: (latest: Conversation) => Conversation | null): Promise<Conversation | null> {
@@ -1063,7 +1084,8 @@ export class ConversationRunService {
     if (saved === null) throw new Error('会话不存在或已删除');
   }
   mutateStoredConversation(conversationId: string,
-    update: (latest: Conversation) => Conversation | null | Promise<Conversation | null>): Promise<Conversation | null> {
+    update: (latest: Conversation) => Conversation | null | Promise<Conversation | null>,
+    voiceDelivery?: MessageNode, beforeCommit?: () => void): Promise<Conversation | null> {
     const release: () => void = beginConversationRun(conversationId);
     const session: ConversationSession = this.session(conversationId);
     return this.write(session, async (): Promise<Conversation | null> => {
@@ -1072,8 +1094,17 @@ export class ConversationRunService {
       const updated: Conversation | null = await update(latest);
       if (updated === null) return null;
       if (updated.id !== conversationId) throw new Error('字段变更保存目标不匹配');
-      await this.storage.repository.save(updated);
+      await this.storage.repository.save(updated, beforeCommit);
       if (session.record !== null) {
+        if (voiceDelivery !== undefined && session.record.context !== null) {
+          session.record.voiceDeliveries.push(voiceDelivery);
+          const visual = session.state.visualConversation;
+          if (visual !== null) {
+            session.state.visualConversation = patchConversation(visual, {
+              messageNodes: visual.messageNodes.concat(voiceDelivery),
+            });
+          }
+        }
         if (session.state.visualConversation !== null) {
           session.state.visualConversation = preserveExistingReactionsOnConversation(
             session.state.visualConversation, updated);
@@ -1133,6 +1164,14 @@ export class ConversationRunService {
       session.state.streamingTail = targetIndex < 0 ? [] : messages.slice(targetIndex + 1);
     } else session.state.streamingTail = messages.slice(record.historyCount + (record.context?.isHiddenTrigger !== true
       && record.regenerateNodeId.length === 0 ? 1 : 0));
+    if (record.voiceDeliveries.length > 0) {
+      const visible: UIMessage[] = [];
+      for (const msg of session.state.streamingTail) {
+        const clean = withoutVoiceChatEcho(msg, record.voiceDeliveries);
+        if (clean !== null) visible.push(clean);
+      }
+      session.state.streamingTail = visible;
+    }
     this.emit(session);
   }
   private async refreshCompacts(session: ConversationSession, record: ActiveRun): Promise<void> {
@@ -1238,14 +1277,14 @@ export class ConversationRunService {
       await this.queueOperation(session, (): Promise<void> => this.acknowledgeStoredSteers(session, loaded));
       const seed: PreparedConversationSeed = await this.execution.prepareSeed(loaded);
       if (record.controller.signal.aborted) throw new Error('会话运行已取消');
-      // Auxiliary field mutations may have completed while provider/seed hydration awaited.
+      const replying: PendingRoundtripReply | null = command.kind === 'verdict' || command.kind === 'resume' || command.kind === 'send'
+        ? await findReplyingRoundtripForConversation(session.id, this.storage.kv) : null;
+      // Take the history boundary after the last preparation await, together with its context.
       const hydrated: Conversation = session.latest ?? loaded;
       const context: DetachedConversationContext = new DetachedConversationContext(
         this, record.id, hydrated, seed, record.controller.signal, null,
         command.kind === 'wakeup',
         command.kind === 'voice_delegation' || command.kind === 'handoff_open' || command.kind === 'cross_device_roundtrip');
-      const replying: PendingRoundtripReply | null = command.kind === 'verdict' || command.kind === 'resume' || command.kind === 'send'
-        ? await findReplyingRoundtripForConversation(session.id, this.storage.kv) : null;
       if (command.kind === 'verdict' || command.kind === 'resume') {
         if (replying !== null) {
           activeRoundtripId = replying.roundtripId;

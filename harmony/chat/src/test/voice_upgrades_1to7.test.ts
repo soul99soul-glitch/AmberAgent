@@ -168,7 +168,7 @@ describe('Cap 2: Dual-track spoken summary vs rich screen content', () => {
       '详见 [官方文档](https://developer.huawei.com/consumer/cn/doc/guide)',
     ].join('\n');
 
-    const summary = buildVoiceDualTrackSummary(rich);
+    const summary = buildVoiceDualTrackSummary(rich, undefined, { producedVisibleTimelineReply: true });
     assert.equal(summary.hasRichScreenContent, true);
     assert.equal(summary.hasCodeOrTable, true);
     assert.equal(summary.hasLinks, true);
@@ -364,4 +364,95 @@ describe('Cap 7: Post-hangup recap bullets, spoken todos & long-term facts with 
     assert.equal(card!.savedTodosCount, 1);
     assert.equal(card!.savedMemoriesCount, 1);
   });
+});
+
+it('reads all prose including conversational tildes, but keeps background briefs short and cues truthful', () => {
+  const prose = '好呀~~~我们可以慢慢聊。'.repeat(16) + '这句也要读完。';
+  const spoken = buildVoiceDualTrackSummary(prose);
+  assert.equal(spoken.hasRichScreenContent, false);
+  assert.ok(spoken.spokenSummary.endsWith('这句也要读完。'));
+  const brief = buildVoiceDualTrackSummary(prose, 130, { speakFullProse: false, producedVisibleTimelineReply: true });
+  assert.ok(brief.spokenSummary.length <= 130);
+  assert.doesNotMatch(brief.spokenSummary, /对话里/);
+  for (const raw of ['~~~ts\nlet v = 1\n~~~', 'www.example.org', 'https://example.org', '[说明](notes.md)',
+    '甲 | 乙\n--- | ---\n1 | 2', '## 标题', '- 甲\n+ 乙\n* 丙', '1. 甲\n2. 乙\n3. 丙']) {
+    const hidden = buildVoiceDualTrackSummary(raw, 130, { producedVisibleTimelineReply: false });
+    assert.equal(hidden.hasRichScreenContent, true, raw);
+    assert.doesNotMatch(hidden.spokenSummary, /发在对话|https?:|www\.|notes.md/);
+    assert.match(buildVoiceDualTrackSummary(raw, 130, { producedVisibleTimelineReply: true }).spokenSummary, /对话里/);
+  }
+  assert.equal(buildVoiceDualTrackSummary('- 甲\n- 乙').hasRichScreenContent, false);
+  assert.equal(buildVoiceDualTrackSummary('我发给你了。\n# 标题', 130,
+    { producedVisibleTimelineReply: true }).spokenSummary, '我发给你了。');
+});
+
+it('applies a floor at detection, counts only confirmed rapid interruptions and resets after late speech', async () => {
+  const { VoiceBargeInPatience, recommendedEndpointSilenceMs } = await import('../main/ets/voice/voice_call_state.ts');
+  assert.equal(recommendedEndpointSilenceMs('说完了'), 1050);
+  assert.equal(recommendedEndpointSilenceMs('不过'), 1750);
+  const p = new VoiceBargeInPatience();
+  p.playbackStartedAt = 100;
+  p.detect(200);
+  assert.equal(p.floorMs(), 2400);
+  p.discardDetection();
+  assert.equal(p.floorMs(), 0);
+  p.detect(5100);
+  p.confirm(5300);
+  assert.equal(p.floorMs(), 2400);
+  p.confirm(13000, true);
+  assert.equal(p.floorMs(), 3200);
+  p.playbackStartedAt = 14000;
+  p.confirm(19001);
+  assert.equal(p.floorMs(), 0);
+  p.confirm(20000, true);
+  assert.equal(p.floorMs(), 2400);
+  p.reset();
+  assert.equal(p.floorMs(), 0);
+});
+
+it('uses the send_to_chat receipt rather than display_title or JSON in the capsule and detail', async () => {
+  const { toolDisplayTitle, humanToolActivityPhrase, toolSandboxInputPreview, toolActivityOutputTail, buildToolHumanDetail } =
+    await import('../main/ets/index.ts');
+  const tool = makeToolPart('id', 'send_to_chat', '{"content":"private","display_title":"已发送"}');
+  tool.approvalState = { type: 'auto' };
+  assert.equal(toolDisplayTitle(tool), '正在发送内容到对话');
+  for (const visible of [false, true]) {
+    const receipt = { ok: true, visible, message_id: 'secret-id' };
+    tool.output = [{ type: 'text', text: JSON.stringify(receipt), metadata: null }];
+    const title = toolDisplayTitle(tool);
+    assert.equal(title, visible ? '已发到对话' : '未能发到对话');
+    assert.equal(humanToolActivityPhrase(tool), title);
+    assert.equal(toolSandboxInputPreview(tool), '');
+    assert.equal(toolActivityOutputTail(tool, receipt), '');
+    assert.equal(tool.output[0].type, 'text');
+    assert.doesNotMatch(JSON.stringify(buildToolHumanDetail(tool.toolName, JSON.parse(tool.input), receipt,
+      tool.output[0].text, title)), /private|secret-id/);
+  }
+});
+
+it('holds unstable Markdown leads but streams conversational tildes exactly once', () => {
+  const lead = (text: string) => buildVoiceDualTrackSummary(text, undefined, { streaming: true }).spokenSummary;
+  for (const tildes of ['~', '~~', '~~~']) {
+    const first = '好呀' + tildes + '我们慢慢聊。';
+    assert.ok(lead(first));
+    assert.ok(buildVoiceDualTrackSummary(first + '接着说。').spokenSummary.startsWith(lead(first)));
+  }
+  for (const [partial, full] of [['好呀~~看[这里！', '好呀~~看[这里！](notes.md)'], ['*这句要强调。', '*这句要强调。*']]) {
+    assert.ok(buildVoiceDualTrackSummary(full).spokenSummary.startsWith(lead(partial)), partial);
+  }
+});
+
+it('drops only an exact post-tool echo when a preamble shares the assistant message', async () => {
+  const { withoutVoiceChatEcho, toText } = await import('../main/ets/index.ts');
+  const tool = makeToolPart('send', 'send_to_chat', '{"content":"资料"}');
+  const delivery = toMessageNode(makeUIMessage('assistant', [
+    { type: 'text', text: '**标题**\n\n资料', metadata: { voice_chat_delivery: true, voice_chat_title: '标题' } },
+  ]));
+  const msg = makeUIMessage('assistant', [{ type: 'text', text: '我来查。', metadata: null }, tool,
+    { type: 'text', text: '资料', metadata: null }]);
+  const clean = withoutVoiceChatEcho(msg, [delivery])!;
+  assert.equal(toText(clean).trim(), '我来查。');
+  assert.deepEqual(clean.parts, msg.parts.slice(0, 2));
+  const more = makeUIMessage('assistant', msg.parts.concat({ type: 'text', text: '还有补充。', metadata: null }));
+  assert.equal(withoutVoiceChatEcho(more, [delivery]), more);
 });

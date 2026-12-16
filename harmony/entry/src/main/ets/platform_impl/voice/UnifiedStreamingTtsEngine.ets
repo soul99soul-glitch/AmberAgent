@@ -189,7 +189,7 @@ export class UnifiedStreamingTtsEngine {
   }
 
   isPlayingSpeech(): boolean {
-    return this.draining;
+    return this.draining && this.notifiedStart;
   }
 
   activeMessageId(): string {
@@ -364,6 +364,13 @@ export class UnifiedStreamingTtsEngine {
     }
   }
 
+  private notifyPlaybackStarted(): void {
+    if (this.notifiedStart) return;
+    this.notifiedStart = true;
+    this.callbacks.onStart?.();
+    this.emitState();
+  }
+
   private async drainLoop(gen: number): Promise<void> {
     this.draining = true;
     this.emitState();
@@ -372,11 +379,6 @@ export class UnifiedStreamingTtsEngine {
         this.kickPrefetch(gen);
         const item: QueuedTtsChunk = this.queue.shift()!;
         if (item.sessionGen !== gen) break;
-
-        if (!this.notifiedStart) {
-          this.notifiedStart = true;
-          this.callbacks.onStart?.();
-        }
 
         const resolved: ResolvedTtsCredentials | null = this.activeCredentials;
         if (resolved !== null && resolved.profile.provider !== 'system') {
@@ -454,7 +456,9 @@ export class UnifiedStreamingTtsEngine {
     };
     const engine: textToSpeech.TextToSpeechEngine = await textToSpeech.createEngine(initParams);
     const listener: textToSpeech.SpeakListener = {
-      onStart: (_requestId: string, _response: textToSpeech.StartResponse): void => {},
+      onStart: (requestId: string, _response: textToSpeech.StartResponse): void => {
+        if (requestId === this.activeSystemRequestId && this.systemDoneResolve !== null) this.notifyPlaybackStarted();
+      },
       onComplete: (requestId: string, _response: textToSpeech.CompleteResponse): void => {
         if (requestId === this.activeSystemRequestId && this.systemDoneResolve !== null) {
           const resolve = this.systemDoneResolve;
@@ -533,6 +537,8 @@ export class UnifiedStreamingTtsEngine {
         player.play().catch((err: BusinessError): void => {
           this.failAvPlayback(new Error(err.message));
         });
+      } else if (state === 'playing' && this.avDoneResolve !== null) {
+        this.notifyPlaybackStarted();
       } else if (state === 'completed' || state === 'stopped') {
         this.finishAvPlayback();
       } else if (state === 'error') {

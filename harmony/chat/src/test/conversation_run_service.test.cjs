@@ -256,7 +256,7 @@ async function serviceFixture(initialIds = ['A', 'B'], options = {}) {
     message.role === 'user' && message.parts.some(part => part.type === 'text' && part.text === text)).length;
   const writeEvents = [], writing = new Map(), maximum = new Map();
   let saveGate = null, saveFault = null;
-  const repository = { ...memory, save: async conversation => {
+  const repository = { ...memory, save: async (conversation, beforeCommit) => {
     const value = clone(conversation), id = value.id;
     const active = (writing.get(id) ?? 0) + 1; writing.set(id, active);
     maximum.set(id, Math.max(maximum.get(id) ?? 0, active));
@@ -264,7 +264,7 @@ async function serviceFixture(initialIds = ['A', 'B'], options = {}) {
     try {
       if (saveGate?.matches(value)) { const gate = saveGate; saveGate = null; gate.entered.resolve(); await gate.release.promise; }
       if (saveFault?.matches(value)) { const fault = saveFault; saveFault = null; throw new Error(fault.message); }
-      await memory.save(value); writeEvents.push({ event: 'committed', id, text: textOf(value) });
+      await memory.save(value, beforeCommit); writeEvents.push({ event: 'committed', id, text: textOf(value) });
     } catch (error) { writeEvents.push({ event: 'rejected', id, text: textOf(value) }); throw error; }
     finally { writing.set(id, active - 1); }
   } };
@@ -353,7 +353,13 @@ async function serviceFixture(initialIds = ['A', 'B'], options = {}) {
     repository, kv, compactStore: { getCompacts: async () => [], deleteByConversation: async () => {} },
     loadAssistants: async () => [assistantFor('default')],
   }, {
-    prepareSeed: imports['./ConversationRunDependencies.ets'].prepareConversationSeed,
+    prepareSeed: async conversation => {
+      if (options.seedGate) {
+        options.seedGate.entered.resolve();
+        await options.seedGate.release.promise;
+      }
+      return imports['./ConversationRunDependencies.ets'].prepareConversationSeed(conversation);
+    },
     buildTurnDeps: imports['./ConversationRunDependencies.ets'].buildConversationTurnDeps,
     buildToolLoop: imports['./ConversationRunTools.ets'].buildConversationToolLoop,
     completeAuxiliary: () => {},
@@ -1009,4 +1015,82 @@ test('audit failure keeps queue and KV in sync while main-key rejection still ro
     assert.equal(f.service.pending('A').length, 0);
     assert.deepEqual(await d.loadPendingQueue(f.kv, 'A'), []);
   }
+});
+
+test('send_to_chat waits for disk, survives checkpoints before confirmation and suppresses only exact echoes', {timeout: 5000}, async () => {
+  for (const reply of ['已发到对话。', '完整资料']) {
+    const f = await serviceFixture(['A']), d = f.domain;
+    const off = f.service.subscribe('A', () => {});
+    const node = d.toMessageNode(d.makeUIMessage('assistant', [{ type: 'text', text: '完整资料',
+      metadata: { voice_chat_delivery: true } }], { finishedAt: d.nowIso() }));
+    const gate = { matches: conv => d.currentMessages(conv).some(d.isVoiceChatDelivery), entered: deferred(), release: deferred() };
+    f.setSaveGate(gate);
+    f.toolsByConversation.set('A', [d.makeAgentTool({ name: 'send_to_chat', description: 'send',
+      execute: async () => {
+        await f.service.appendVoiceDelivery('A', node, () => true, run.runId);
+        return [{ type: 'text', text: '{"ok":true,"visible":true}', metadata: null }];
+      } })]);
+    const run = f.service.send('A', d.makeUserMessage('查询').parts);
+    const first = await f.providerFor('A').next(0);
+    first.emitParts([{ type: 'tool', toolCallId: 'send', toolName: 'send_to_chat', input: '{"content":"完整资料"}',
+      output: [], approvalState: { type: 'auto' }, metadata: null }]);
+    first.finish();
+    await Promise.race([gate.entered.promise, run.done.then(() => assert.fail('tool did not write'))]);
+    assert.equal(f.providerFor('A').requests.length, 1);
+    assert.equal(d.currentMessages(f.service.snapshot('A').visualConversation).some(d.isVoiceChatDelivery), false);
+    gate.release.resolve();
+    const second = await Promise.race([f.providerFor("A").next(1), run.done.then(() => assert.fail("no next"))]);
+    assert.equal(d.currentMessages(f.service.snapshot('A').visualConversation).some(d.isVoiceChatDelivery), true);
+    second.emit(reply);
+    second.finish();
+    await run.done;
+    const messages = d.currentMessages(await f.memory.getById('A'));
+    assert.deepEqual(messages.map(m => d.toText(m).trim()).filter(Boolean),
+      reply === '完整资料' ? ['查询', '完整资料'] : ['查询', '完整资料', reply]);
+    assert.equal(messages.filter(d.isVoiceChatDelivery).length, 1);
+    assert.ok(messages.some(m => m.parts.some(p => p.type === 'tool' && p.output.length)));
+    off();
+  }
+});
+
+test('a call ending during send_to_chat storage cannot commit or publish its delivery', async () => {
+  const f = await serviceFixture(['A']), d = f.domain;
+  const node = d.toMessageNode(d.makeUIMessage('assistant', [{ type: 'text', text: '旧通话',
+    metadata: { voice_chat_delivery: true } }]));
+  const gate = { matches: conv => d.currentMessages(conv).some(d.isVoiceChatDelivery), entered: deferred(), release: deferred() };
+  f.setSaveGate(gate);
+  const published = [];
+  const off = f.service.subscribe('A', snap => {
+    if (snap.conversation && d.currentMessages(snap.conversation).some(d.isVoiceChatDelivery)) published.push(snap);
+  });
+  let active = true;
+  const pending = f.service.appendVoiceDelivery('A', node, () => active);
+  await gate.entered.promise;
+  active = false;
+  gate.release.resolve();
+  await assert.rejects(pending, /通话/);
+  assert.deepEqual(d.currentMessages(await f.memory.getById('A')), []);
+  assert.equal(published.length, 0);
+  off();
+});
+
+test('Gemini direct delivery during run preparation never replaces history or appears twice', async () => {
+  const seedGate = { entered: deferred(), release: deferred() };
+  const f = await serviceFixture(['A'], { seedGate }), d = f.domain;
+  const earlier = d.toMessageNode(d.makeAssistantMessage('资料'));
+  await f.memory.save(d.makeConversation('A', [earlier]));
+  const node = d.toMessageNode(d.makeUIMessage('assistant', [{ type: 'text', text: '资料',
+    metadata: { voice_chat_delivery: true } }]));
+  const run = f.service.send('A', d.makeUserMessage('新问题').parts);
+  await seedGate.entered.promise;
+  const saved = await f.service.appendVoiceDelivery('A', node, () => true);
+  seedGate.release.resolve();
+  const request = await f.providerFor('A').next(0);
+  request.emit('新回复');
+  request.finish();
+  await run.done;
+  assert.deepEqual(saved.messageNodes.map(n => n.id), [earlier.id, node.id]);
+  const final = await f.memory.getById('A');
+  assert.equal(f.textOf(final), '资料|资料|新问题|新回复');
+  assert.equal(d.currentMessages(final).filter(d.isVoiceChatDelivery).length, 1);
 });

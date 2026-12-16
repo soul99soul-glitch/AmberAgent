@@ -34,7 +34,7 @@ export const GEMINI_TRANSCRIBE_INPUT_MIME: string = 'audio/pcm;rate=16000';
 export const GEMINI_TRANSCRIBE_BYTES_PER_MS: number = 32; // 16000 Hz * 2 bytes/sample / 1000 ms
 
 export const GEMINI_TRANSCRIBE_SETUP_TIMEOUT_MS: number = 10000;
-export const GEMINI_TRANSCRIBE_SERVER_FINAL_MERGE_MS: number = 250;
+export const GEMINI_TRANSCRIBE_SERVER_FINAL_MERGE_MS: number = 550;
 export const GEMINI_TRANSCRIBE_FINALIZE_FALLBACK_MS: number = 600;
 export const GEMINI_TRANSCRIBE_ROLLOVER_INTERVAL_MS: number = 9 * 60 * 1000 + 20 * 1000; // 9m20s
 export const GEMINI_TRANSCRIBE_RECONNECT_DELAYS_MS: number[] = [1000, 2500, 5000];
@@ -671,6 +671,7 @@ export class GeminiTranscribeSessionController {
   private resumptionHandle: string = '';
 
   private pushToTalk: boolean = false;
+  private endpointSilenceFloorMs: number = 0;
   private listeningPaused: boolean = false;
   private agentSpeaking: boolean = false;
   private allowAutoBargeIn: boolean = false;
@@ -771,6 +772,7 @@ export class GeminiTranscribeSessionController {
       ? sanitizeCustomVocabularyTerms(options.customVocabulary, GEMINI_TRANSCRIBE_CUSTOM_VOCAB_DEFAULT_LIMIT)
       : [];
     this.resumptionHandle = '';
+    this.endpointSilenceFloorMs = 0;
     this.pushToTalk = options.pushToTalk === true;
     this.listeningPaused = options.initiallyPaused === true;
     this.agentSpeaking = false;
@@ -785,11 +787,18 @@ export class GeminiTranscribeSessionController {
     this.openSocket(this.sessionEpoch, '', false);
   }
 
+  setEndpointSilenceFloor(ms: number): void {
+    if (this.endpointSilenceFloorMs === ms) return;
+    this.endpointSilenceFloorMs = ms;
+    if (this.cancelClientSilenceTimer !== null) this.armClientSilenceTimer();
+    if (this.cancelServerFinalMergeTimer !== null) this.armServerFinalMergeTimer();
+  }
+
   setPushToTalkMode(enabled: boolean): void {
     this.pushToTalk = enabled;
     if (enabled) {
-      this.clearClientSilenceTimer();
-      this.clearServerFinalMergeTimer();
+      this.endpointSilenceFloorMs = 0;
+      this.resetUtteranceState(true);
     }
   }
 
@@ -913,7 +922,7 @@ export class GeminiTranscribeSessionController {
     const hasSpeech: boolean = rms >= this.speechRmsThreshold;
     this.isUserSpeakingLocally = hasSpeech;
     if (hasSpeech && !this.pushToTalk) {
-      // User kept speaking: cancel short 250ms merge timer & postpone client silence finalization
+      // User kept speaking: cancel short merge timer & postpone client silence finalization
       if (this.cancelServerFinalMergeTimer !== null) {
         this.clearServerFinalMergeTimer();
         this.armClientSilenceTimer();
@@ -1382,7 +1391,7 @@ export class GeminiTranscribeSessionController {
     const trimmed: string = text.trim();
     if (trimmed.length === 0) return;
     this.interimText = trimmed;
-    // User is actively speaking: cancel any pending 250ms merge timer so we don't split the sentence
+    // User is actively speaking: cancel any pending merge timer so we don't split the sentence
     this.clearServerFinalMergeTimer();
     this.callbacks.onPartialTranscript(this.currentDisplayText());
     if (!this.pushToTalk && !this.awaitingServerFinal) {
@@ -1411,7 +1420,7 @@ export class GeminiTranscribeSessionController {
       return;
     }
 
-    // Hands-free Path 1 (server finalized first): start 250ms short merge window
+    // Hands-free Path 1 (server finalized first): start short merge window
     this.clearClientSilenceTimer();
     this.armServerFinalMergeTimer();
   }
@@ -1430,7 +1439,7 @@ export class GeminiTranscribeSessionController {
     this.clearClientSilenceTimer();
     const display: string = this.currentDisplayText();
     if (display.length === 0 || this.pushToTalk || this.awaitingServerFinal) return;
-    const silenceMs: number = recommendedEndpointSilenceMs(display);
+    const silenceMs: number = Math.max(recommendedEndpointSilenceMs(display), this.endpointSilenceFloorMs);
     const epoch: number = this.sessionEpoch;
     const token: number = this.utteranceToken;
     this.cancelClientSilenceTimer = this.scheduleTimerFn((): void => {
@@ -1463,7 +1472,7 @@ export class GeminiTranscribeSessionController {
       if (!this.active || this.sessionEpoch !== epoch || this.utteranceToken !== token) return;
       if (this.pushToTalk || this.awaitingServerFinal) return;
       if (this.isUserSpeakingLocally && !this.listeningPaused) {
-        // User resumed talking right across the 250ms merge boundary -> defer with silence timer
+        // User resumed talking right across the merge boundary -> defer with silence timer
         this.armClientSilenceTimer();
         return;
       }
@@ -1475,7 +1484,7 @@ export class GeminiTranscribeSessionController {
       if (text.length > 0) {
         this.commitCurrentUtteranceOnce(text, false);
       }
-    }, this.serverFinalMergeMs);
+    }, Math.max(this.serverFinalMergeMs, this.endpointSilenceFloorMs));
   }
 
   private enterAwaitingServerFinal(): void {

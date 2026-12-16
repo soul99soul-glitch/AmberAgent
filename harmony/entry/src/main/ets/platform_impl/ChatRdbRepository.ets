@@ -134,13 +134,14 @@ class ChatRdbRepository implements ConversationRepository {
   }
 
   private async writeConversation(
-    store: relationalStore.RdbStore, conv: Conversation,
+    store: relationalStore.RdbStore, conv: Conversation, beforeCommit?: () => void,
   ): Promise<void> {
     const stored: Conversation = (await externalizeConversation(conv, getChatBlobPort())).conversation;
     let committed: boolean = false;
     store.beginTransaction();
     try {
       await this.writeConversationBody(store, stored);
+      beforeCommit?.();
       store.commit();
       committed = true;
     } finally {
@@ -309,7 +310,7 @@ class ChatRdbRepository implements ConversationRepository {
     }
   }
 
-  async save(conv: Conversation): Promise<void> {
+  async save(conv: Conversation, beforeCommit?: () => void): Promise<void> {
     // 捕获调用时的删除代际:若入队后发生删除/授权恢复，代际不符即判迟到旧写
     const gen: number = this.deletedGen.get(conv.id) ?? 0;
     return this.enqueueMutation(conv.id, async (): Promise<void> => {
@@ -325,7 +326,7 @@ class ChatRdbRepository implements ConversationRepository {
           // R04:拒绝写入不可持久化的降级内存，避免退出即丢且无可见警告
           throw new Error(DEGRADED_WRITE_MSG);
         }
-        await this.writeConversation(store, conv);
+        await this.writeConversation(store, conv, beforeCommit);
       });
     });
   }

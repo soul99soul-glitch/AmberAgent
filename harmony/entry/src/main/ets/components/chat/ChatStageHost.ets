@@ -21,7 +21,7 @@ import type {
   UIMessagePartTool,
 } from '@amber/chat-domain';
 import {
-  DEFAULT_SPECIALIST_BOT_EMOJI, toolInputAsJson, toolInputDisplayTitle, toolStaticLabel,
+  DEFAULT_SPECIALIST_BOT_EMOJI, toolDisplayTitle, toolInputAsJson, toolInputDisplayTitle, toolStaticLabel,
 } from '@amber/chat-domain';
 import {
   ACCENT, BG, ERROR, HOME_GLASS_EDGE, HOME_GLASS_SHADOW, INK, INK2, INK3, INK4, LINE, LINE2,
@@ -140,6 +140,7 @@ export struct ChatStageHost {
   }
 
   private toolStepDisplayTitle(part: UIMessagePartTool): string {
+    if (part.toolName === 'send_to_chat') return toolDisplayTitle(part);
     try {
       const inputObj = toolInputAsJson(part);
       const dt: string | null = toolInputDisplayTitle(inputObj);

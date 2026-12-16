@@ -168,6 +168,7 @@ const stringField = (obj: JsonObject, key: string): string | null => {
 
 /** 工具名(+ 输入)→ 静态中文标签;无映射 → null。不读 display_title。 */
 export const toolStaticLabel = (toolName: string, input?: JsonObject): string | null => {
+  if (toolName === 'send_to_chat') return '正在发送内容到对话';
   if (toolName === 'voice_call') {
     const action: string | null = input !== undefined ? stringField(input, 'action') : null;
     if (action === 'start') return '发起语音通话';
@@ -879,6 +880,7 @@ export const buildToolHumanDetail = (
   preferredTitle?: string | null,
 ): ToolHumanDetail => {
   const title: string = humanToolTitle(toolName, input, preferredTitle);
+  if (toolName === 'send_to_chat') return { title, inputLines: [], outputLines: [], outputSummary: title };
   const approval: ToolApprovalSummary | null = buildToolApprovalSummary(toolName, input);
   const inputLines: ToolApprovalLine[] = [];
   if (approval !== null && approval.lines.length > 0) {

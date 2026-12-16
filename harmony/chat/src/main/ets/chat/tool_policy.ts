@@ -355,7 +355,7 @@ const L2_WEBMOUNT_EXTERNAL_TOOLS: string[] = [
 
 export const toolRiskProfile = (name: string): RiskProfile => {
   if (name === 'theme_pack_import') return { risk: 'high', explicit: true };
-  if (name === 'voice_call') return { risk: 'normal', explicit: true };
+  if (name === 'voice_call' || name === 'send_to_chat') return { risk: 'normal', explicit: true };
   if (name === 'health_summary' || name === 'health_summary_read' || name === 'health_detail_read'
     || name === 'weather_read' || name === 'cross_device_list'
     || name === 'device_list' || name === 'relay_receive_item'
@@ -689,7 +689,7 @@ export const toolInvocationPolicy = (tool: AgentTool, input: JsonValue | null): 
     autoApprovable = true;
     concurrencySafe = true;
   } else if (name === 'bot_create' || name === 'bot_send_message' || name === 'react_to_message'
-    || name === 'todo_add' || name === 'todo_complete' || name === 'leave_note') {
+    || name === 'todo_add' || name === 'todo_complete' || name === 'leave_note' || name === 'send_to_chat') {
     mutates = true;
     risk = 'normal';
     riskExplicit = true;
@@ -984,7 +984,7 @@ export const withDisplayTitleHint = (
   toolName: string,
 ): InputSchemaObj | null => {
   if (schema === null) return null;
-  if (toolName === 'subagent_start' || toolName === 'voice_call') return schema;
+  if (toolName === 'subagent_start' || toolName === 'voice_call' || toolName === 'send_to_chat') return schema;
   const properties: JsonObject = { ...schema.properties };
   properties['display_title'] = {
     type: 'string',

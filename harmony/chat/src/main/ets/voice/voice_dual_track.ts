@@ -23,9 +23,9 @@ export interface VoiceDualTrackSummary {
 
 const FENCED_CODE_RE: RegExp = /^\s*(?:`{3,}|~{3,})/m;
 const MARKDOWN_IMAGE_RE: RegExp = /!\[[^\]]*\]\([^)]+\)/g;
-const MARKDOWN_LINK_RE: RegExp = /\[([^\]]+)\]\((https?:\/\/[^)]+)\)/g;
-const RAW_URL_RE: RegExp = /https?:\/\/[^\s)<>，。！？；、]+/gi;
-const TABLE_SEP_RE: RegExp = /^\|?[\s:-]+\|[\s|:-]+$/m;
+const MARKDOWN_LINK_RE: RegExp = /\[([^\]]+)\]\(([^)]+)\)/g;
+const RAW_URL_RE: RegExp = /(?:https?:\/\/|www\.)[^\s)<>，。！？；、]+/gi;
+const TABLE_SEP_RE: RegExp = /^[^\n]*\|[^\n]*\r?\n[ \t|:]*-+[-: \t]*\|[-|: \t]*$/m;
 const LIST_LINE_RE: RegExp = /^\s*(?:[-*+•]|\d+[.)、])\s+/;
 
 const countListLines = (text: string): number => {
@@ -91,23 +91,23 @@ const clipToCharLimit = (text: string, maxChars: number): string => {
 
 const alreadyMentionsScreenRecord = (text: string): boolean => {
   return text.indexOf('对话里') >= 0
+    || text.indexOf('发到对话') >= 0
     || text.indexOf('聊天记录') >= 0
     || text.indexOf('文字记录') >= 0
     || text.indexOf('发在屏幕') >= 0
     || text.indexOf('发给你了') >= 0;
 };
 
-const chooseScreenCue = (hasImages: boolean, hasLinks: boolean, hasCodeOrTable: boolean): string => {
-  if (hasImages && hasLinks) return '相关图文和链接我已经发在对话里了。';
-  if (hasImages) return '图片和详情我已经发在对话里了。';
-  if (hasCodeOrTable) return '完整内容我已经发在对话里了。';
-  if (hasLinks) return '详细内容和链接我已经发在对话里了。';
-  return '完整详情我已经发在对话里了。';
-};
+export interface VoiceSummaryOptions {
+  speakFullProse?: boolean;
+  streaming?: boolean;
+  producedVisibleTimelineReply?: boolean;
+}
 
 export const buildVoiceDualTrackSummary = (
   rawText: string,
   maxChars: number = VOICE_DUAL_TRACK_DEFAULT_MAX_CHARS,
+  options: VoiceSummaryOptions = {},
 ): VoiceDualTrackSummary => {
   const limit: number = Math.max(1, Math.floor(maxChars));
   const trimmed: string = rawText.trim();
@@ -130,23 +130,19 @@ export const buildVoiceDualTrackSummary = (
   const hasLinks: boolean = MARKDOWN_LINK_RE.test(trimmed) || RAW_URL_RE.test(trimmed);
   MARKDOWN_LINK_RE.lastIndex = 0;
   RAW_URL_RE.lastIndex = 0;
-  const hasLongList: boolean = countListLines(trimmed) >= 4;
-
+  const hasLongList: boolean = countListLines(trimmed) >= 3;
+  const hasHeading: boolean = /^ {0,3}#{1,6}\s+/m.test(trimmed);
+  const hasRichScreenContent: boolean = hasCodeOrTable || hasLinks || hasImages || hasLongList || hasHeading;
   const plain: string = stripRichBlocksForSummary(trimmed);
-  const plainChars: number = Array.from(plain).length;
-  const isLongProse: boolean = plainChars > limit;
-  const hasRichScreenContent: boolean = hasCodeOrTable || hasLinks || hasImages || hasLongList || isLongProse;
-
-  if (plain.length === 0) {
-    const cueOnly: string = chooseScreenCue(hasImages, hasLinks, hasCodeOrTable);
-    return {
-      spokenSummary: cueOnly,
-      hasRichScreenContent: true,
-      hasCodeOrTable: hasCodeOrTable,
-      hasLinks: hasLinks,
-      hasImages: hasImages,
-      hasLongList: hasLongList,
-    };
+  if (options.streaming) {
+    // An unfinished link label or emphasis span can change the normalized lead on the next delta.
+    const first = splitIntoSpokenSentences(plain)[0] ?? '';
+    const lead = !hasRichScreenContent && first.length <= limit && !/[\[*_]/.test(first)
+      && /[。！？!?]$/.test(first) ? first : '';
+    return { spokenSummary: lead, hasRichScreenContent, hasCodeOrTable, hasLinks, hasImages, hasLongList };
+  }
+  if (!hasRichScreenContent && options.speakFullProse !== false) {
+    return { spokenSummary: plain, hasRichScreenContent, hasCodeOrTable, hasLinks, hasImages, hasLongList };
   }
 
   const sentences: string[] = splitIntoSpokenSentences(plain);
@@ -169,8 +165,9 @@ export const buildVoiceDualTrackSummary = (
   }
 
   let spoken: string = chosen.join(' ').trim();
-  if (hasRichScreenContent && !alreadyMentionsScreenRecord(spoken)) {
-    const cue: string = chooseScreenCue(hasImages, hasLinks, hasCodeOrTable);
+  if (hasRichScreenContent && options.producedVisibleTimelineReply === true && !alreadyMentionsScreenRecord(spoken)) {
+    const cue: string = hasCode ? '完整代码我发在对话里了。'
+      : (hasLinks ? '具体链接和详情我发在对话里了。' : '完整内容我发在对话里了。');
     const needsSep: boolean = spoken.length > 0
       && !spoken.endsWith('。') && !spoken.endsWith('！') && !spoken.endsWith('？')
       && !spoken.endsWith('.') && !spoken.endsWith('!') && !spoken.endsWith('?');
@@ -178,7 +175,7 @@ export const buildVoiceDualTrackSummary = (
   }
 
   return {
-    spokenSummary: spoken,
+    spokenSummary: spoken || '内容已整理好。',
     hasRichScreenContent: hasRichScreenContent,
     hasCodeOrTable: hasCodeOrTable,
     hasLinks: hasLinks,
@@ -191,8 +188,9 @@ export const formatDelegationOutcomeForRealtime = (
   rawOutcome: string,
   extraNotices: string[] = [],
   maxChars: number = VOICE_DUAL_TRACK_DEFAULT_MAX_CHARS,
+  options: VoiceSummaryOptions = {},
 ): string => {
-  const dual: VoiceDualTrackSummary = buildVoiceDualTrackSummary(rawOutcome, maxChars);
+  const dual: VoiceDualTrackSummary = buildVoiceDualTrackSummary(rawOutcome, maxChars, options);
   const parts: string[] = [];
   if (dual.spokenSummary.length > 0) {
     parts.push(dual.spokenSummary);
@@ -204,5 +202,7 @@ export const formatDelegationOutcomeForRealtime = (
   if (parts.length === 0) {
     return '主脑已完成处理，但没有返回额外文本。';
   }
-  return `【主脑核实结论（请用 1–2 句自然口语直接转述，不要念符号或链接）】\n${parts.join('\n')}`;
+  const style: string = dual.hasRichScreenContent || options.speakFullProse === false
+    ? '请用 1–2 句自然口语直接转述' : '请完整自然转述口语正文';
+  return `【主脑核实结论（${style}，不要念符号或链接）】\n${parts.join('\n')}`;
 };

@@ -14,7 +14,7 @@ interface RecognizerOption {
 }
 
 export interface HarmonySpeechRecognizerCallbacks {
-  onPartialResult: (text: string) => void;
+  onPartialResult: (text: string, closeSegment: () => void) => void;
   onFinalResult: (text: string) => void;
   onError: (message: string) => void;
 }
@@ -60,6 +60,16 @@ export class HarmonySpeechRecognizer {
   private restartTimer: number = -1;
   private seq: number = 0;
   private generation: number = 0;
+
+  private endpointSilenceFloorMs: number = 0;
+
+  setEndpointSilenceFloor(ms: number): void {
+    this.endpointSilenceFloorMs = ms;
+  }
+
+  endpointDelayMs(baseMs: number): number {
+    return Math.max(baseMs, this.endpointSilenceFloorMs);
+  }
 
   async start(callbacks: HarmonySpeechRecognizerCallbacks): Promise<void> {
     if (!canIUse('SystemCapability.AI.SpeechRecognizer')) {
@@ -132,7 +142,14 @@ export class HarmonySpeechRecognizer {
         if (result.isFinal || result.isLast) {
           this.callbacks?.onFinalResult(text);
         } else {
-          this.callbacks?.onPartialResult(text);
+          this.callbacks?.onPartialResult(text, (): void => {
+            // The local silence threshold can beat CoreSpeechKit's final. Retire only
+            // the submitted session, never a new one opened by onComplete.
+            if (!this.listening || sessionId !== this.activeSessionId) return;
+            this.stop();
+            this.wantListening = true;
+            this.scheduleRestart(220);
+          });
         }
       },
       onComplete: (sessionId: string, _eventMessage: string): void => {

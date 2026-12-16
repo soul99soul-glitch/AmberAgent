@@ -50,6 +50,7 @@ test('skill management refreshes the real run catalog and discovery while preser
       getWorkspaceManager: () => ({}), getSessionGrantStore: () => ({}),
       getRecipeStore: async () => ({ listInstalled: async () => [] }), getPluginStore: async () => ({ listInstalled: async () => [] }),
     },
+    './CrossDeviceToolsRuntime.ets': { createEntryCloudHealthTools: () => [] },
     './AgentRuntimePrefs.ets': { systemLanguage: () => 'zh-CN' },
     './ChatKvStoreProvider.ets': {}, './CrossDeviceWave2Runtime.ets': {}, './MacGatewayClient.ets': {},
     './AtomicJsonFile.ets': { sharedKvMutex: { withLock: async (_key, action) => action() } },
@@ -77,7 +78,7 @@ test('skill management refreshes the real run catalog and discovery while preser
     './PersonalTodoRuntime.ets': { createEntryPersonalTodoTools: () => [] },
     './AgentNotesRuntime.ets': { createEntryLeaveNoteTool: () => dummy('leave_note') },
     './SpecialistBotRuntime.ets': { getCachedMainSoulState: () => ({ displayName: '' }) },
-    './voice/VoiceCallTools.ets': { createEntryVoiceCallTool: () => dummy('voice_call') },
+    './voice/VoiceCallTools.ets': { createEntryVoiceCallTool: () => dummy('voice_call'), createVoiceChatTools: () => [] },
     './EntryPluginRuntime.ets': { createEntryPluginAdapter: () => ({ supports: () => false }) },
   };
   const entry = path.resolve(__dirname, '../../../entry/src/main/ets/platform_impl');
@@ -163,6 +164,7 @@ const loadPreparation = domain => {
     if (name === '@kit.CoreFileKit') return { fileIo: {} };
     if (name === '@kit.PerformanceAnalysisKit') return { hilog: { warn: () => {} } };
     if (name === './AgentRuntimePrefs.ets') return { systemLanguage: () => 'zh-CN' };
+    if (name === './GenUiLivePool.ets') return { GENUI_LIVE_ARKWEB_RELEASED: false };
     if (name === './ConversationRunGuard.ets') return {};
     if (name === './chat/ChatEpisodeStore.ets') return { loadEpisodeLedger: async () => domain.createEmptyEpisodeLedger() };
     if (name === './SpecialistBotRuntime.ets') return { getSpecialistBotStore: () => ({ list: async () => [] }) };

@@ -259,3 +259,26 @@ it('counts a spoken delegation acknowledgement and its spoken result as one answ
   ], 'c');
   assert.equal(computeVoiceCallTurnCount(entries), 2);
 });
+
+it('publishes rich text on the final frame after a hidden cascaded transcript', async () => {
+  const live: UIMessage[] = [];
+  const deps: ChatTurnDeps = {
+    assistant: makeAssistant({ streamOutput: true }), inputTransformers: [], outputTransformers: [],
+    cascadedVoiceCallId: 'voice-rich', store: createMemoryConversationStore(), flushIntervalMs: 0,
+    onUpdate: msgs => live.push(msgs[msgs.length - 1]),
+    provider: { streamText: async (_msgs, emit) => {
+      for (const text of ['这是资料。', '\nhttps://example.org']) {
+        emit({ id: 'rich', model: 'voice', usage: null, choices: [{ index: 0,
+          delta: makeUIMessage('assistant', [{ type: 'text', text, metadata: null }]),
+          message: null, finishReason: null }] });
+      }
+    } },
+  };
+  const conv = await runChatTurn(makeConversation('c'), [{ type: 'text', text: '资料',
+    metadata: makeVoiceCallTranscriptMetadata('voice-rich', 'cascaded') }], deps);
+  assert.ok(live.length && live.every(isVoiceCallTranscriptMessage));
+  const last = currentMessages(conv).at(-1)!;
+  assert.ok(last.finishedAt);
+  assert.equal(isVoiceCallTranscriptMessage(last), false);
+  assert.match(toText(last), /example.org/);
+});

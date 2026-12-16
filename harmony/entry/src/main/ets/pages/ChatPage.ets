@@ -2306,6 +2306,7 @@ struct ChatPage {
       submitVerdict: (command: ConversationVerdictCommand): boolean => this.presentation.submitConversationRun(command),
     });
     this.voiceCall.bind({
+      remoteDialogueActive: (): boolean => this.cloudDialogue.isActiveMode(),
       runService: getConversationRunService(),
       currentConversation: (): Conversation | null => this.presentation.conversation,
       agentDisplayName: (): string => this.activeAgentDisplayName(),

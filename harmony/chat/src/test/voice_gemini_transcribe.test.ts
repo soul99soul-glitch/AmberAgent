@@ -318,7 +318,7 @@ describe('Gemini Transcribe Live 1: Wire Protocol, Custom Vocabulary & Parser', 
 });
 
 describe('Gemini Transcribe Live 1: Hybrid VAD, PTT, Barge-In, Rollover & Error Recovery', () => {
-  it('Hybrid VAD Path 1 defers 250ms merge when user continues speaking and commits once when silent', async () => {
+  it('Hybrid VAD Path 1 defers 550ms merge when user continues speaking and commits once when silent', async () => {
     const scheduler = new FakeTimerScheduler();
     const connector = new MockWebSocketConnector();
     const partials: string[] = [];
@@ -341,7 +341,7 @@ describe('Gemini Transcribe Live 1: Hybrid VAD, PTT, Barge-In, Rollover & Error 
     connector.sockets[0].callbacks.onMessage(JSON.stringify({
       serverContent: { inputTranscription: { text: '帮我查一下' } },
     }));
-    // 150ms later (< 250ms), user continues speaking with active PCM energy -> cancels 250ms merge!
+    // 150ms later (< 550ms), user continues speaking with active PCM energy -> cancels 550ms merge!
     scheduler.advance(150);
     ctrl.pushAudioPcm(makePcmChunk(80, 0.3));
     scheduler.advance(150);
@@ -352,7 +352,7 @@ describe('Gemini Transcribe Live 1: Hybrid VAD, PTT, Barge-In, Rollover & Error 
     connector.sockets[0].callbacks.onMessage(JSON.stringify({
       serverContent: { inputTranscription: { text: '明天的天气' } },
     }));
-    scheduler.advance(250);
+    scheduler.advance(550);
     assert.deepEqual(finals, ['帮我查一下明天的天气']);
     assert.equal(fallbacks.length, 0);
   });
@@ -376,7 +376,7 @@ describe('Gemini Transcribe Live 1: Hybrid VAD, PTT, Barge-In, Rollover & Error 
     const sock1 = connector.sockets[0];
     sock1.callbacks.onMessage('{"setupComplete":{}}');
 
-    // Interim arrives with incomplete connector -> 1400ms silence window
+    // Interim arrives with incomplete connector -> 1750ms silence window
     sock1.callbacks.onMessage(JSON.stringify({
       serverContent: { interimInputTranscription: { text: '我想问一下' } },
     }));
@@ -384,11 +384,11 @@ describe('Gemini Transcribe Live 1: Hybrid VAD, PTT, Barge-In, Rollover & Error 
     sock1.callbacks.onMessage(JSON.stringify({
       serverContent: { inputTranscription: { text: '' } },
     }));
-    scheduler.advance(800);
-    assert.equal(finals.length, 0, 'incomplete clause must wait 1400ms, not 800ms');
+    scheduler.advance(1050);
+    assert.equal(finals.length, 0, 'incomplete clause must wait 1750ms, not 1050ms');
 
-    // At 1400ms client sends audioStreamEnd and waits 600ms
-    scheduler.advance(600);
+    // At 1750ms client sends audioStreamEnd and waits 600ms
+    scheduler.advance(700);
     assert.ok(sock1.sent.some((s) => s.includes('"audioStreamEnd":true')));
     assert.equal(finals.length, 0);
 
@@ -637,8 +637,8 @@ describe('Gemini Transcribe Live 1: Hybrid VAD, PTT, Barge-In, Rollover & Error 
       sessionResumptionUpdate: { newHandle: 'resume_h1', resumable: true },
       serverContent: { inputTranscription: { text: '换链前最后一句' } },
     }));
-    // Wait for 250ms merge -> commits transcript FIRST, then triggers rollover!
-    scheduler.advance(250);
+    // Wait for 550ms merge -> commits transcript FIRST, then triggers rollover!
+    scheduler.advance(550);
     await flushMicrotasks();
     assert.deepEqual(finals, ['换链前最后一句']);
     assert.equal(connector.sockets.length, 2, 'must start rollover socket after committing');
@@ -843,4 +843,38 @@ describe('Gemini Transcribe Live 1: Hybrid VAD, PTT, Barge-In, Rollover & Error 
     ring.push(new Uint8Array(6000));
     assert.equal(ring.totalBytes(), GEMINI_TRANSCRIBE_BARGE_IN_PREBUFFER_MAX_BYTES);
   });
+});
+
+it('honors the floor in both timers and retains interim text across empty updates and PTT', async () => {
+  const scheduler = new FakeTimerScheduler();
+  const connector = new MockWebSocketConnector();
+  const finals: string[] = [];
+  const ctrl = new GeminiTranscribeSessionController(
+    { webSocketConnector: connector, scheduleTimer: scheduler.schedule },
+    { onPartialTranscript: () => {}, onFinalTranscript: t => finals.push(t), onFallbackToSystem: assert.fail },
+  );
+  ctrl.start({ credentials: TEST_CREDS });
+  await flushMicrotasks();
+  const socket = connector.sockets[0];
+  const send = (content: object) => socket.callbacks.onMessage(JSON.stringify({ serverContent: content }));
+  socket.callbacks.onMessage('{"setupComplete":{}}');
+  ctrl.setEndpointSilenceFloor(2400);
+  send({ inputTranscription: { text: '第一段' } });
+  scheduler.advance(2399);
+  assert.equal(finals.length, 0);
+  scheduler.advance(1);
+  assert.deepEqual(finals, ['第一段']);
+  send({ interimInputTranscription: { text: '第二段' } });
+  ctrl.setEndpointSilenceFloor(3200);
+  send({ interimInputTranscription: { text: ' ' } });
+  scheduler.advance(3199);
+  assert.ok(!socket.sent.some(s => s.includes('audioStreamEnd')));
+  scheduler.advance(1);
+  assert.ok(socket.sent.some(s => s.includes('audioStreamEnd')));
+  send({ inputTranscription: { text: '第二段' } });
+  send({ inputTranscription: { text: '尚未提交' } });
+  ctrl.setPushToTalkMode(true);
+  scheduler.advance(5000);
+  assert.deepEqual(finals, ['第一段', '第二段']);
+  ctrl.teardown();
 });

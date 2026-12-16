@@ -14,7 +14,7 @@ import {
   toolStaticLabel,
 } from './tool_display.ts';
 import type { ToolActivityStatus } from './tool_activity.ts';
-import { toolActivityStatus, toolOutputJson } from './tool_activity.ts';
+import { toolActivityStatus, toolDisplayTitle, toolOutputJson } from './tool_activity.ts';
 import { collectProcessScreenshots, isProcessScreenshot } from './screen_capture.ts';
 import { readFileCardPayload } from './cross_device_card.ts';
 import {
@@ -256,6 +256,7 @@ const humanToolNameFallback = (toolName: string, inputObj: JsonObject | null): s
 };
 
 export const humanToolActivityPhrase = (part: UIMessagePartTool): string => {
+  if (part.toolName === 'send_to_chat') return toolDisplayTitle(part);
   try {
     const inputObj = toolInputAsJson(part);
     const customTitle: string | null = toolInputDisplayTitle(inputObj);

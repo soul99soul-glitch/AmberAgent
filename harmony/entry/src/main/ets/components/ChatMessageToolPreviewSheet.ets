@@ -245,7 +245,9 @@ export struct ChatMessageToolPreviewSheet {
           if (this.part.toolName === 'photos_pick' && this.getImageUrls().length > 0) {
             this.RenderPhotoThumbs()
           }
-          if (this.packageApprovalView() !== null) {
+          if (this.part.toolName === 'send_to_chat') {
+            Text(this.sheetTitle()).fontSize(BODY).fontColor(INK2).padding({ left: GUTTER, right: GUTTER })
+          } else if (this.packageApprovalView() !== null) {
             this.RenderRecipePreview(this.packageApprovalView()!)
           } else if (isSSHApprovalTool(this.part.toolName)) {
             this.RenderSSHPreview()

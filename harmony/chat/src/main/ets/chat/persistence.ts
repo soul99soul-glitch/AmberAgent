@@ -167,7 +167,8 @@ export interface ConversationSummary {
 }
 
 export interface ConversationRepository {
-  save(conv: Conversation): Promise<void>;                    // upsert + 整体替换 nodes
+  // A guard may throw immediately before commit to roll back a superseded write.
+  save(conv: Conversation, beforeCommit?: () => void): Promise<void>;
   // 批量恢复(备份还原):同一批次内先全部序列化/校验再落库，单事务语义——失败不落
   // 任何覆盖，成功前不改变原数据(R03)。RDB 实现须在单事务内完成。
   restoreConversations(convs: Conversation[]): Promise<void>;
@@ -291,14 +292,14 @@ export const createMemoryConversationRepository = (
   };
 
   return {
-    save(conv: Conversation): Promise<void> {
+    async save(conv: Conversation, beforeCommit?: () => void): Promise<void> {
+      beforeCommit?.();
       convRows.set(conv.id, conversationToRow(conv));
       nodeRowsByConv.set(
         conv.id,
         conv.messageNodes.map((n: MessageNode, i: number): MessageNodeRow =>
           messageNodeToRow(conv.id, n, i, now)),
       );
-      return Promise.resolve();
     },
 
     // 先整体序列化(staging)再落库：任一条序列化失败都不改变现有数据(原子批语义)

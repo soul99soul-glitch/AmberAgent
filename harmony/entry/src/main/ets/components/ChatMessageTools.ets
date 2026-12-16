@@ -171,6 +171,7 @@ export struct ChatMessageTools {
 
   // output 首条文本(预览)
   private firstOutputText(): string {
+    if (this.part.toolName === 'send_to_chat') return '';
     for (const p of this.part.output) {
       if (p.type === 'text') return (p as UIMessagePartText).text;
     }

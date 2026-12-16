@@ -1908,7 +1908,7 @@ export type { CloudTtsResponseMode, CloudTtsHttpRequestSpec } from './voice/clou
 export {
   isVoiceCallPhaseActive, keepsVoiceCallSurfaceVisible, acceptsUserSpeechInPhase,
   isHeadwornAudioRoute, voiceCallPhaseTitle,
-  VOICE_REGULAR_SILENCE_MS, VOICE_INCOMPLETE_CLAUSE_SILENCE_MS, recommendedEndpointSilenceMs,
+  VoiceBargeInPatience, VOICE_REGULAR_SILENCE_MS, VOICE_INCOMPLETE_CLAUSE_SILENCE_MS, recommendedEndpointSilenceMs,
   VOICE_SUSTAINED_SPEECH_MS, VOICE_INTERRUPT_FADE_OUT_MS, VOICE_INTERRUPTED_BANNER_MS,
   VOICE_FALLBACK_NOTICE_AUTO_CLEAR_MS,
   shouldTriggerAutomaticBargeIn, isLightweightBackchannel, isExplicitStopCommand,
@@ -1917,6 +1917,8 @@ export {
   VoiceCallStateMachine, formatCallDuration, formatCallTimelineSummary,
 } from './voice/voice_call_state.ts';
 
+export { SEND_TO_CHAT_DESCRIPTION, isVoiceChatDelivery, mergeVoiceChatDeliveries, withoutVoiceChatEcho }
+  from './voice/voice_chat_delivery.ts';
 export { VoiceCallHangup } from './voice/voice_call_hangup.ts';
 export type {
   VoiceCallPhase, VoiceAudioRoute, SpokenDirectiveKind, VoiceCallStateSnapshot,

@@ -10,6 +10,7 @@ import type { GeminiLiveModelId, GeminiLiveVoice } from './voice_settings.ts';
 import { DEFAULT_GEMINI_LIVE_MODEL, DEFAULT_GEMINI_LIVE_VOICE } from './voice_settings.ts';
 import { DEFAULT_PROMPT_RENDERER_VERSION } from '../chat/soul_prompt_v2.ts';
 import { resolveVoiceSoulMarkdownReadOnly } from '../chat/agent_soul_defaults.ts';
+import { SEND_TO_CHAT_DESCRIPTION } from './voice_chat_delivery.ts';
 import { VOICE_CALL_SPOKEN_STYLE_PROMPT } from './voice_call_state.ts';
 import type {
   BuildCodexRealtimeInstructionsOptions,
@@ -60,6 +61,7 @@ export interface GeminiLiveSetupOptions {
   model: GeminiLiveModelId;
   voice: GeminiLiveVoice;
   instructions: string;
+  allowSendToChat?: boolean;
   resumptionHandle?: string;
   seedHistory?: boolean;
 }
@@ -89,6 +91,7 @@ export interface GeminiLiveConnectOptions {
   model?: GeminiLiveModelId;
   voice?: GeminiLiveVoice;
   instructions: string;
+  allowSendToChat?: boolean;
   initialItems?: CodexRealtimeInitialItem[];
   preferredProviderId?: string;
   resumptionHandle?: string;
@@ -253,8 +256,17 @@ export const buildGeminiLiveSetupMessage = (options: GeminiLiveSetupOptions): st
     'behavior': 'NON_BLOCKING',
     'parameters': parametersObj,
   };
+  const declarations: Record<string, Object>[] = [delegateDecl];
+  if (options.allowSendToChat !== false) {
+    const properties: Record<string, Object> = {
+      content: { type: 'STRING', description: '要发到主对话流的完整内容，支持 Markdown、链接、代码、表格、清单等。' },
+      title: { type: 'STRING', description: '简短标题' },
+    };
+    const parameters: Record<string, Object> = { type: 'OBJECT', properties, required: ['content'] };
+    declarations.push({ name: 'send_to_chat', description: SEND_TO_CHAT_DESCRIPTION, parameters });
+  }
   const toolEntry: Record<string, Object> = {
-    'functionDeclarations': [delegateDecl],
+    'functionDeclarations': declarations,
   };
 
   const slidingWindowObj: Record<string, Object> = {};
@@ -368,7 +380,7 @@ export const buildGeminiLiveToolResponseMessage = (
   const fnResp: Record<string, Object> = {
     'id': callId,
     'name': name,
-    'response': responseBody,
+    'response': name === 'send_to_chat' ? JSON.parse(resultText) as Record<string, Object> : responseBody,
   };
   if (scheduling !== undefined) {
     fnResp['scheduling'] = scheduling;
@@ -388,6 +400,7 @@ export const buildGeminiLiveInstructions = (
   agentDisplayName: string,
   soulMarkdown: string,
   options?: BuildCodexRealtimeInstructionsOptions,
+  allowSendToChat: boolean = true,
 ): string => {
   const name: string = agentDisplayName.trim().length > 0 ? agentDisplayName.trim() : 'Amber';
   const blocks: string[] = [
@@ -398,11 +411,13 @@ export const buildGeminiLiveInstructions = (
     blocks.push(`用户平时希望你称呼他/她为「${nickname}」，在自然开场或回应时可以顺口使用。`);
   }
   blocks.push(VOICE_CALL_SPOKEN_STYLE_PROMPT);
+  blocks.push(allowSendToChat ? '已有完整资料时直接调用 send_to_chat，等回执后再口播。'
+    : '当前通道无法本地直发，必须通过 delegate_to_main_brain 委派主脑发送资料。');
   blocks.push([
     '【主脑非阻塞委派规范】',
     `1. 日常闲聊、简单知识问答、口头翻译与情绪陪伴，直接用简短自然口语回复即可。`,
     `2. 当用户需要查询实时信息、检索个人记忆/日程/待办、操作文件、执行代码、跨设备操作或让你结束/挂断通话时，立即调用非阻塞工具 ${GEMINI_LIVE_DELEGATE_TOOL_NAME}，把完整意图写进 prompt 参数。`,
-    '3. 调用工具后先用一句简短口语告知用户“我这就帮你查/办”，同时继续自然接话陪聊；收到工具返回结果后，用 1–2 句自然口语把核心结论播报给用户。',
+    '3. 委派主脑后先用一句简短口语告知用户“我这就帮你查/办”，同时继续自然接话陪聊；收到工具返回结果后，用 1–2 句自然口语把核心结论播报给用户。',
   ].join('\n'));
 
   const soul: string = resolveVoiceSoulMarkdownReadOnly(
@@ -659,6 +674,10 @@ export class GeminiLiveVoiceTransport {
     return this.connected && this.activeConn !== null;
   }
 
+  isToolCallPending(callId: string): boolean {
+    return this.pendingToolIds.has(callId);
+  }
+
   latestResumptionHandle(): string {
     return this.resumptionHandle;
   }
@@ -813,6 +832,7 @@ export class GeminiLiveVoiceTransport {
       model: options.model ?? DEFAULT_GEMINI_LIVE_MODEL,
       voice: options.voice ?? DEFAULT_GEMINI_LIVE_VOICE,
       instructions: options.instructions,
+      allowSendToChat: options.allowSendToChat,
       resumptionHandle: resumptionHandle.length > 0 ? resumptionHandle : undefined,
       seedHistory: turns.length > 0,
     });
@@ -926,7 +946,7 @@ export class GeminiLiveVoiceTransport {
       throw new GeminiLiveError('not_connected', 'Gemini Live 语音通道尚未连接。');
     }
     // Extended thinking does not support function scheduling field; standard 3.8 Live supports WHEN_IDLE.
-    const scheduling: 'WHEN_IDLE' | undefined = this.model === 'gemini-3.8-live-extended-thinking'
+    const scheduling: 'WHEN_IDLE' | undefined = toolName === 'send_to_chat' || this.model === 'gemini-3.8-live-extended-thinking'
       ? undefined : 'WHEN_IDLE';
     const conn: CodexRealtimeWebSocketConnection = this.activeConn;
     await conn.sendText(buildGeminiLiveToolResponseMessage(callId, toolName, resultText, scheduling));

@@ -59,6 +59,10 @@ const createVoiceControllerFixture = (opts = {}) => {
   let submittedVerdicts = [];
 
   const chatDomain = {
+    VoiceBargeInPatience: require('../main/ets/voice/voice_call_state.ts').VoiceBargeInPatience,
+    joinTranscriptSegments: require('../main/ets/voice/gemini_transcribe_protocol.ts').joinTranscriptSegments,
+    isVoiceChatDelivery: require('../main/ets/voice/voice_chat_delivery.ts').isVoiceChatDelivery,
+    inputStringValue: require('../main/ets/chat/tool_policy.ts').inputStringValue,
     newId: nextId,
     nowIso,
     currentMessages: (conv) => conv.messageNodes.map((n) => n.messages[n.selectIndex]),
@@ -88,11 +92,12 @@ const createVoiceControllerFixture = (opts = {}) => {
     VOICE_FALLBACK_NOTICE_AUTO_CLEAR_MS: 4500,
     isVoiceCallPhaseActive: (p) => ['connecting', 'listening', 'hearing', 'thinking', 'acting', 'speaking', 'interrupted'].includes(p),
     keepsVoiceCallSurfaceVisible: (p) => p !== 'idle' && p !== 'ended',
-    recommendedEndpointSilenceMs: () => opts.endpointMs ?? 800,
+    recommendedEndpointSilenceMs: text => opts.endpointMs ??
+      require('../main/ets/voice/voice_call_state.ts').recommendedEndpointSilenceMs(text),
     buildCustomVocabulary: () => [],
     shouldTriggerAutomaticBargeIn: require('../main/ets/voice/voice_call_state.ts').shouldTriggerAutomaticBargeIn,
     isHeadwornAudioRoute: require('../main/ets/voice/voice_call_state.ts').isHeadwornAudioRoute,
-    classifySpokenDirective: () => 'utterance',
+    classifySpokenDirective: require('../main/ets/voice/voice_call_state.ts').classifySpokenDirective,
     sharedVoiceCallPromptRegistry: { activate: () => {}, deactivate: () => {} },
     DEFAULT_PROMPT_RENDERER_VERSION: 'v1',
     resolveVoiceSoulMarkdownReadOnly: markdown => markdown,
@@ -108,36 +113,7 @@ const createVoiceControllerFixture = (opts = {}) => {
       isPending() { return false; }
       clear() {}
     },
-    VoiceCallStateMachine: class {
-      constructor(mode = 'cascaded') {
-        this.s = {
-          phase: 'idle', engineMode: mode, muted: false, audioRoute: 'speaker',
-          durationSeconds: 0, userTranscript: '', assistantTranscript: '',
-          statusLine: '', errorMessage: '', fallbackNotice: '',
-        };
-      }
-      snapshot() { return { ...this.s }; }
-      beginConnect(mode) { this.s.phase = 'connecting'; this.s.engineMode = mode; this.s.muted = false; this.s.durationSeconds = 0; this.s.userTranscript = ''; this.s.assistantTranscript = ''; return this.snapshot(); }
-      markConnected() { if (this.s.phase === 'connecting') this.s.phase = 'listening'; return this.snapshot(); }
-      setMuted(m) { this.s.muted = m; return this.snapshot(); }
-      setAudioRoute(route) { this.s.audioRoute = route; return this.snapshot(); }
-      tickSecond() { this.s.durationSeconds += 1; return this.snapshot(); }
-      setStatusLine(l) { this.s.statusLine = l; return this.snapshot(); }
-      setFallbackNotice(n) { this.s.fallbackNotice = n; return this.snapshot(); }
-      onUserSpeechPartial(t) { this.s.userTranscript = t.trim(); this.s.phase = 'hearing'; return this.snapshot(); }
-      onUserTurnSubmitted(t, only = false) { this.s.userTranscript = t.trim(); if (!only && this.s.phase !== 'acting') this.s.phase = 'thinking'; return this.snapshot(); }
-      onAssistantActing(l) { this.s.phase = 'acting'; this.s.statusLine = l; return this.snapshot(); }
-      onAssistantSpeakingDelta(d, reset = false) { this.s.assistantTranscript = reset ? d : this.s.assistantTranscript + d; if (this.s.phase !== 'acting') this.s.phase = 'speaking'; return this.snapshot(); }
-      onAssistantSpeakingStarted() { this.s.phase = 'speaking'; return this.snapshot(); }
-      onAssistantTurnCompleted(t) { if (t) this.s.assistantTranscript = t; this.s.phase = 'listening'; return this.snapshot(); }
-      onDelegationAckCompleted() { this.s.assistantTranscript = ''; return this.snapshot(); }
-      settleToListening() { this.s.phase = 'listening'; this.s.statusLine = ''; return this.snapshot(); }
-      onInterrupted(l) { this.s.phase = 'interrupted'; this.s.statusLine = l; return this.snapshot(); }
-      settleInterruptedToListening() { this.s.phase = 'listening'; return this.snapshot(); }
-      onFailed(m) { this.s.phase = 'failed'; this.s.errorMessage = m; return this.snapshot(); }
-      endCall() { this.s.phase = 'ended'; return this.snapshot(); }
-      resetIdle() { this.s.phase = 'idle'; this.s.durationSeconds = 0; this.s.userTranscript = ''; this.s.assistantTranscript = ''; return this.snapshot(); }
-    },
+    VoiceCallStateMachine: require('../main/ets/voice/voice_call_state.ts').VoiceCallStateMachine,
     CodexRealtimeSignalingClient: class {
       async createCall(offerSDP, instructions, initialItems, sessionId) {
         createCallCount++;
@@ -174,7 +150,7 @@ const createVoiceControllerFixture = (opts = {}) => {
       reset() { this.p.clear(); this.r.clear(); }
     },
     formatDelegationOutcomeForRealtime: (raw, extra = []) => [raw, ...extra].filter(Boolean).join('\n'),
-    buildVoiceDualTrackSummary: (raw) => ({ spokenSummary: raw }),
+    buildVoiceDualTrackSummary: require('../main/ets/voice/voice_dual_track.ts').buildVoiceDualTrackSummary,
     classifyInFlightDelegationIntent: opts.classifyInFlightDelegationIntent ?? (() => ({ intent: 'chitchat', steerText: '', reason: '' })),
     classifyDelegationCreatedWhileBusy: opts.classifyDelegationCreatedWhileBusy ?? ((prompt) => ({ intent: 'steer', steerText: prompt, reason: 'steer' })),
     formatMilestoneContextHint: (h) => `milestone:${h}`,
@@ -188,6 +164,7 @@ const createVoiceControllerFixture = (opts = {}) => {
       requestedTarget: null, effectiveTarget: 'local', promptForExecution: prompt, fallbackSpokenNotice: null, changedFromDefault: false,
     })),
     voiceHostDisplayName: (t) => t,
+    resolveVoiceHostGatewayMeta: () => ({ gatewayName: 'Mac', gatewayId: 'gateway' }),
     VOICE_RECONNECT_BACKOFF_DELAYS_MS: opts.reconnectDelaysMs ?? [],
     VoiceReconnectPolicy: class {
       constructor(delays = []) { this.delays = delays; this.attempt = 0; this.cancelled = false; }
@@ -208,7 +185,7 @@ const createVoiceControllerFixture = (opts = {}) => {
     buildRecentConversationDigestForVoice: () => '',
     buildReconnectTranscriptDigest: (entries) => entries.map((e) => `${e.role}:${e.text}`).join('\n'),
     isRealtimeVoiceEngineMode: (mode) => mode === 'codex_realtime' || mode === 'gemini_live',
-    GeminiLiveVoiceTransport: class { closeGracefully() {} latestResumptionHandle() { return ''; } },
+    GeminiLiveVoiceTransport: require('../main/ets/voice/gemini_live_protocol.ts').GeminiLiveVoiceTransport,
     generateVoiceCallRecap: opts.extractVoiceCallRecap ?? ((entries) => ({
       hasMeaningfulContent: entries.length > 0,
       bullets: entries.length > 0 ? [`讨论主题：${entries[0].text}`] : [],
@@ -265,19 +242,22 @@ const createVoiceControllerFixture = (opts = {}) => {
     },
     './HarmonyGeminiTranscribeRecognizer.ets': {
       HarmonyGeminiTranscribeRecognizer: class {
-        async start() { this.running = !opts.geminiFails; return this.running; }
+        async start(_, callbacks) { asrCallbacks = callbacks; this.running = !opts.geminiFails; return this.running; }
         isRunning() { return this.running === true; }
         pauseListening() {}
         resumeListening() { return true; }
         setAgentSpeaking() {}
+        setEndpointSilenceFloor(ms) { this.floor = ms; }
         commitNow() {}
         async teardown() { this.running = false; }
         dispose() {}
       },
     },
     './HarmonySpeechRecognizer.ets': {
-      HarmonySpeechRecognizer: class {
+      HarmonySpeechRecognizer: opts.systemRecognizer ?? class {
         async start(callbacks) { asrCallbacks = callbacks; }
+        setEndpointSilenceFloor(ms) { this.floor = ms; }
+        endpointDelayMs(ms) { return Math.max(ms, this.floor || 0); }
         stop() {}
         dispose() {}
       },
@@ -412,6 +392,7 @@ const createVoiceControllerFixture = (opts = {}) => {
 
   return {
     controller,
+    detectSpeech: () => asrCallbacks.onAutoBargeIn(),
     partialAsr: text => asrCallbacks.onPartialResult(text),
     finalAsr: text => asrCallbacks.onFinalResult(text),
     publishPending: () => {
@@ -1052,4 +1033,359 @@ test('late playback credentials cannot override stop, a newer reading or a dismi
   visible = false;
   pending.pop()(); await closing;
   assert.deepEqual(played, ['新消息']);
+});
+
+test('send_to_chat waits for persistence, rejects wrong owners, remote mode, save failure and obsolete calls', async () => {
+  let remote = false;
+  const fx = createVoiceControllerFixture({ extraPorts: { remoteDialogueActive: () => remote } });
+  const c = fx.controller;
+  try {
+    await c.startCall('cascaded');
+    const epoch = c.callGeneration();
+    const send = (input, id = 'conv_1') => c.sendToChat(id, epoch, input);
+    let release;
+    let node;
+    c.ports.runService.appendVoiceDelivery = async (_, n, current) => {
+      assert.ok(current());
+      node = n;
+      return new Promise(resolve => { release = resolve; });
+    };
+    assert.equal((await send({ content: '  ' })).visible, false);
+    assert.equal((await send({ content: 'x' }, 'wrong')).visible, false);
+    remote = true;
+    assert.equal((await send({ content: 'x' })).visible, false);
+    remote = false;
+    const syncs = fx.getSyncCount();
+    const pending = send({ title: ' 标题 ', content: ' 资料 ' });
+    await new Promise(setImmediate);
+    assert.equal(fx.getSyncCount(), syncs);
+    assert.equal(node.messages[0].parts[0].text, '**标题**\n\n资料');
+    release(fx.getConversation());
+    const result = await pending;
+    assert.equal(result.message_id, node.messages[0].id);
+    assert.ok(result.visible && result.ok);
+    assert.equal(fx.getSyncCount(), syncs + 1);
+    c.ports.runService.appendVoiceDelivery = async () => { throw new Error('disk full'); };
+    const failure = await send({ content: 'x' });
+    assert.equal(failure.visible, false);
+    assert.equal(failure.ok, false);
+    c.hangUp();
+    assert.equal((await send({ content: 'x' })).visible, false);
+    await c.startCall('cascaded');
+    assert.equal((await send({ content: 'x' })).status, 'not_in_call');
+  } finally { c.dispose(); }
+});
+
+test('Gemini Live dispatches one direct send_to_chat per function call, with the real receipt', async () => {
+  const fx = createVoiceControllerFixture();
+  const c = fx.controller;
+  try {
+    await c.startCall('cascaded');
+    const calls = [];
+    c.ports.runService.appendVoiceDelivery = async (_, node) => {
+      calls.push(node.messages[0].id);
+      return fx.getConversation();
+    };
+    c.geminiLiveTransport.sendToolResponse = async (id, result, name) => {
+      calls.push([id, JSON.parse(result).message_id, name]);
+    };
+    const event = { type: 'tool.call', callId: 'gemini', name: 'send_to_chat', rawArgsJson: '{"content":"资料"}' };
+    const transport = c.geminiLiveTransport;
+    transport.callbacks = { onEvent: e => c.handleGeminiLiveEvent(c.callGeneration(), e) };
+    transport.dispatchSocketEvent(transport.transportEpoch, event);
+    transport.dispatchSocketEvent(transport.transportEpoch, event);
+    await new Promise(setImmediate);
+    assert.equal(calls.length, 2);
+    assert.deepEqual(calls[1], ['gemini', calls[0], 'send_to_chat']);
+    assert.equal(fx.delegationRuns.length, 0);
+  } finally { c.dispose(); }
+});
+
+test('remote voice leaves the projected result with the gateway and never announces an unverified link', async () => {
+  const fx = createVoiceControllerFixture({
+    resolveVoiceHostRoute: () => ({ effectiveTarget: 'mac', promptForExecution: '去查' }),
+    extraPorts: { dispatchRemoteHostMessage: async () => '已受理。https://example.org' },
+  });
+  const c = fx.controller;
+  try {
+    await c.startCall('cascaded');
+    let heard;
+    c.tts.speakMessage = async (_, text) => { heard = text; };
+    await c.submitCascadedUtterance(c.callGeneration(), '问题');
+    await fx.flushWrites();
+    assert.equal(heard, '已受理。');
+    assert.deepEqual(spoken(fx), [['user', '问题']]);
+    assert.equal(fx.getConversation().messageNodes.length, 1);
+  } finally { c.dispose(); }
+});
+
+test('system early finals merge across segments, backchannels do not count and hangup clears the timer', async () => {
+  const fx = createVoiceControllerFixture();
+  const c = fx.controller;
+  try {
+    await c.startCall('cascaded');
+    const speak = () => { c.stateMachine.onAssistantSpeakingStarted(); c.syncFromStateMachine(); };
+    speak();
+    fx.finalAsr('好的');
+    assert.equal(c.phase, 'speaking');
+    fx.finalAsr('第一个');
+    assert.equal(c.asr.floor, 2400);
+    assert.equal(c.geminiTranscribeAsr.floor, 2400);
+    fx.partialAsr('补充');
+    fx.finalAsr('补充句');
+    assert.equal(c.pendingPartialText, '第一个补充句');
+    assert.equal(c.endpointTimer._idleTimeout, 2400);
+    speak();
+    fx.finalAsr('又打断');
+    assert.equal(c.asr.floor, 3200);
+    assert.equal(c.endpointTimer._idleTimeout, 3200);
+    c.hangUp();
+    assert.equal(c.endpointTimer, -1);
+    assert.equal(c.asr.floor, 0);
+  } finally { c.dispose(); }
+});
+
+test('Gemini speech detection raises both floors immediately, but noise is cleared at playback completion', async () => {
+  const fx = createVoiceControllerFixture({ asrMode: 'gemini_transcribe_live' });
+  const c = fx.controller;
+  try {
+    await c.startCall('cascaded');
+    let playback;
+    c.tts.speakMessage = async (_, text, callbacks) => { playback = callbacks; };
+    c.speakCascadedResult(c.callGeneration(), '回答');
+    playback.onStart();
+    fx.detectSpeech();
+    assert.equal(c.geminiTranscribeAsr.floor, 2400);
+    assert.equal(c.phase, 'speaking');
+    playback.onComplete();
+    assert.equal(c.phase, 'listening');
+    assert.equal(c.asr.floor, 0);
+    playback.onStart();
+    fx.detectSpeech();
+    fx.partialAsr('嗯');
+    fx.finalAsr('嗯');
+    assert.equal(c.phase, 'speaking');
+    assert.equal(c.geminiTranscribeAsr.floor, 0);
+    fx.detectSpeech();
+    fx.partialAsr('嗯');
+    playback.onComplete();
+    fx.finalAsr('嗯');
+    assert.equal(fx.delegationRuns.length, 0);
+    playback.onStart();
+    fx.detectSpeech();
+    fx.partialAsr('请继续补充');
+    assert.equal(c.geminiTranscribeAsr.floor, 2400);
+    assert.equal(c.phase, 'hearing');
+  } finally { c.dispose(); }
+});
+
+test('TTS starts its interruption window at the first active playback callback, never at synthesis', async () => {
+  let listener, request;
+  let starts = 0;
+  const engine = loadTtsEngine({
+    setListener(value) { listener = value; },
+    speak(_, { requestId }) { request = requestId; },
+  }, { resolveActiveVoiceTtsCredentials: async () => ({ profile: { provider: 'system', speed: 1 } }) });
+  await engine.beginStream({ onStart: () => starts++ });
+  engine.pushStreamDelta('这是一段等待合成的语音。');
+  engine.finishStream();
+  await new Promise(setImmediate);
+  assert.equal(starts, 0);
+  assert.equal(engine.isPlayingSpeech(), false);
+  listener.onStart('stale', {});
+  assert.equal(starts, 0);
+  listener.onStart(request, {});
+  listener.onStart(request, {});
+  assert.equal(starts, 1);
+  assert.equal(engine.isPlayingSpeech(), true);
+  listener.onComplete(request, {});
+  engine.stop();
+});
+
+test('streaming tildes cannot truncate later prose and only visible rich finals earn a cue', async () => {
+  for (const kind of ['prose', 'hidden', 'visible']) {
+    const fx = createVoiceControllerFixture();
+    const c = fx.controller;
+    try {
+      await c.startCall('cascaded');
+      let heard = '';
+      c.tts.pushStreamDelta = text => { heard += text; };
+      const frame = (text, sending) => {
+        const metadata = kind === 'visible' ? null : { voice_call_kind: 'transcript', voice_call_id: 'c' };
+        const msg = { role: 'assistant', parts: [{ type: 'text', text, metadata }] };
+        const conversation = { messageNodes: [{ selectIndex: 0, messages: [msg] }] };
+        c.handleCascadedSnapshot(c.callGeneration(), { sending, conversation, streamingTail: [msg],
+          historyNodeCount: 0, phase: sending ? 'generating' : 'completed', liveActivity: null });
+      };
+      if (kind === 'prose') {
+        frame('好呀~', true);
+        const prose = '好呀~~我们慢慢聊。' + '很长的一段话。'.repeat(25) + '这是最后一句。';
+        frame(prose, true);
+        frame(prose, false);
+        assert.ok(heard.endsWith('这是最后一句。'), heard);
+        assert.equal(heard, '好呀我们慢慢聊。' + '很长的一段话。'.repeat(25) + '这是最后一句。');
+      } else {
+        frame('先说结论。', true);
+        frame('先说结论。\nhttps://example.org', true);
+        assert.doesNotMatch(heard, /对话里|example.org/);
+        frame('先说结论。\nhttps://example.org', false);
+        assert.equal(heard.includes('发在对话里'), kind === 'visible');
+        assert.equal(heard.split('先说结论').length, 2);
+      }
+    } finally { c.dispose(); }
+  }
+});
+
+test('first audio cannot clear an interruption already being transcribed while thinking or acting', async () => {
+  for (const asrMode of ['gemini_transcribe_live', 'system']) {
+    for (const phase of ['thinking', 'acting']) {
+      const fx = createVoiceControllerFixture({ asrMode });
+      const c = fx.controller;
+      try {
+        await c.startCall('cascaded');
+        let playback;
+        c.tts.beginStream = async callbacks => { playback = callbacks; };
+        await c.submitCascadedUtterance(c.callGeneration(), '问题');
+        if (phase === 'acting') {
+          c.stateMachine.onAssistantActing('处理中');
+          c.syncFromStateMachine();
+        }
+        assert.equal(c.phase, phase);
+        fx.partialAsr('补充一句');
+        assert.equal(c.asr.floor, 2400);
+        const timer = c.endpointTimer;
+        let playing = true;
+        c.tts.isPlayingSpeech = () => playing;
+        c.tts.stop = () => { playing = false; };
+        playback.onStart();
+        assert.equal(c.phase, 'hearing');
+        assert.equal(playing, false);
+        assert.equal(c.pendingPartialText, '补充一句');
+        assert.equal(c.endpointTimer, timer);
+        assert.equal(c.asr.floor, 2400);
+        fx.finalAsr('补充一句完整的话');
+        if (asrMode === 'system') {
+          assert.equal(c.endpointTimer._idleTimeout, 2400);
+          assert.equal(c.pendingPartialText, '补充一句完整的话');
+        } else {
+          await new Promise(setImmediate);
+          assert.equal(fx.delegationRuns.at(-1).cmd.parts[0].text, '补充一句完整的话');
+        }
+      } finally { c.dispose(); }
+    }
+  }
+});
+
+test('an interrupted remote dispatch cannot start speaking over the next turn', async () => {
+  for (const asrMode of ['system', 'gemini_transcribe_live']) {
+    let resolve;
+    const fx = createVoiceControllerFixture({
+      asrMode,
+      resolveVoiceHostRoute: () => ({ effectiveTarget: 'mac', promptForExecution: '去查' }),
+      extraPorts: { dispatchRemoteHostMessage: () => new Promise(done => { resolve = done; }) },
+    });
+    const c = fx.controller;
+    try {
+      await c.startCall('cascaded');
+      const heard = [];
+      c.tts.speakMessage = async (_, text) => { heard.push(text); };
+      const pending = c.submitCascadedUtterance(c.callGeneration(), '远端问题');
+      await new Promise(setImmediate);
+      fx.partialAsr('换个问题');
+      assert.equal(c.phase, 'hearing', asrMode);
+      resolve('旧回复。');
+      await pending;
+      assert.deepEqual(heard, [], asrMode);
+      assert.equal(c.phase, 'hearing', asrMode);
+      assert.equal(c.asr.floor, 2400, asrMode);
+      assert.equal(c.geminiTranscribeAsr.floor, 2400, asrMode);
+    } finally { c.dispose(); }
+  }
+});
+
+test('system barge-in preserves an early final prefix when text deltas flip thinking to speaking', async () => {
+  const fx = createVoiceControllerFixture({ asrMode: 'system' });
+  const c = fx.controller;
+  try {
+    await c.startCall('cascaded');
+    await c.submitCascadedUtterance(c.callGeneration(), '问题');
+    assert.equal(c.phase, 'thinking');
+    fx.finalAsr('第一个');
+    assert.equal(c.pendingPartialText, '第一个');
+    assert.equal(c.asr.floor, 2400);
+    // Assistant text delta moves phase to speaking before TTS audio onStart fires.
+    const msg = { role: 'assistant', parts: [{ type: 'text', text: '好的，先说第一句。', metadata: null }] };
+    c.handleCascadedSnapshot(c.callGeneration(), {
+      sending: true, conversation: { messageNodes: [{ selectIndex: 0, messages: [msg] }] },
+      streamingTail: [msg], historyNodeCount: 0, phase: 'generating', liveActivity: null,
+    });
+    assert.equal(c.phase, 'speaking');
+    fx.finalAsr('补充句');
+    assert.equal(c.phase, 'hearing');
+    assert.equal(c.pendingPartialText, '第一个补充句');
+    assert.equal(c.asr.floor, 2400);
+    assert.equal(c.endpointTimer._idleTimeout, 2400);
+  } finally { c.dispose(); }
+});
+
+test('a cancelled Gemini send_to_chat cannot write or respond after its socket cancellation', async () => {
+  const fx = createVoiceControllerFixture(), c = fx.controller;
+  try {
+    await c.startCall('cascaded');
+    const transport = c.geminiLiveTransport;
+    transport.callbacks = { onEvent: event => c.handleGeminiLiveEvent(c.callGeneration(), event) };
+    const events = [];
+    transport.sendToolResponse = async () => events.push('receipt');
+    c.ports.runService.appendVoiceDelivery = async (_, node, current) => {
+      await new Promise(setImmediate);
+      if (!current()) return null;
+      events.push('commit');
+      return fx.getConversation();
+    };
+    transport.dispatchSocketEvent(transport.transportEpoch,
+      { type: 'tool.call', name: 'send_to_chat', callId: 'one', rawArgsJson: '{"content":"资料"}' });
+    transport.dispatchSocketEvent(transport.transportEpoch, { type: 'tool.cancel', ids: ['one'] });
+    await new Promise(setImmediate);
+    assert.deepEqual(events, []);
+  } finally { c.dispose(); }
+});
+
+test('a late system final after local silence cannot interrupt the answer to the same segment', async () => {
+  let listener, sid;
+  const engine = {
+    setListener(value) { listener = value; }, startListening(params) { sid = params.sessionId; }, cancel() {},
+  };
+  const ports = {
+    '@kit.AbilityKit': { abilityAccessCtrl: { createAtManager: () => ({
+      requestPermissionsFromUser: async () => ({ authResults: [0] }),
+    }) } },
+    '@kit.CoreSpeechKit': { speechRecognizer: { createEngine: async () => engine } },
+    '@kit.PerformanceAnalysisKit': { hilog: { warn() {} } },
+  };
+  const file = path.join(VOICE_DIR, 'HarmonySpeechRecognizer.ets');
+  const exports = {};
+  vm.runInNewContext(transpile(fs.readFileSync(file, 'utf8'), file), {
+    exports, require: id => ports[id], canIUse: () => true, AppStorage: { get: () => ({}) }, setTimeout, clearTimeout,
+  });
+  const fx = createVoiceControllerFixture({ systemRecognizer: exports.HarmonySpeechRecognizer, endpointMs: 5 });
+  const c = fx.controller;
+  try {
+    await c.startCall('cascaded');
+    const first = sid;
+    listener.onResult(first, { result: '今天下雨吗', isFinal: false });
+    await new Promise(resolve => setTimeout(resolve, 20));
+    assert.equal(fx.delegationRuns.length, 1);
+    c.stateMachine.onAssistantSpeakingStarted();
+    c.syncFromStateMachine();
+    listener.onResult(first, { result: '今天下雨吗', isFinal: true });
+    assert.equal(c.phase, 'speaking');
+    assert.equal(c.endpointTimer, -1);
+    assert.equal(c.asr.endpointDelayMs(1050), 1050);
+    listener.onComplete(first, '');
+    await new Promise(resolve => setTimeout(resolve, 260));
+    assert.notEqual(sid, first);
+    listener.onResult(sid, { result: '今天下雨吗', isFinal: true });
+    assert.equal(c.phase, 'hearing');
+    assert.equal(c.asr.endpointDelayMs(1050), 2400);
+  } finally { c.dispose(); }
 });

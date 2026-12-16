@@ -464,6 +464,9 @@ export const toolActivityStatus = (
   if (tool.approvalState.type === 'denied') return 'cancelled';
   if (!isToolExecuted(tool) && loading) return 'running';
   if (!isToolExecuted(tool)) return 'running';
+  if (tool.toolName === 'send_to_chat') {
+    return outputJson['ok'] === true && outputJson['visible'] === true ? 'succeeded' : 'failed';
+  }
   if (tool.toolName === 'recipe_import' || tool.toolName.startsWith('recipe__')
     || tool.toolName === 'plugin_test' || tool.toolName === 'plugin_import' || tool.toolName.startsWith('plugin__')) {
     const status: string | null = getStringContent(outputJson, 'status');
@@ -543,6 +546,7 @@ export const toolActivityOutputTail = (
     const stderr: string = getStringContent(outputJson, 'stderr') ?? '';
     return terminalTail((stdout + (stdout && stderr ? '\n' : '') + stderr).trim(), MAX_SANDBOX_OUTPUT_TAIL_CHARS);
   }
+  if (tool.toolName === 'send_to_chat') return '';
   const output: string = getStringContent(outputJson, 'output') ??
     getStringContent(outputJson, 'error') ??
     toolOutputText(tool, MAX_SANDBOX_OUTPUT_TAIL_CHARS);
@@ -551,6 +555,11 @@ export const toolActivityOutputTail = (
 
 // sandboxTitle(:1321-1361 文案逐字)
 export const toolSandboxTitle = (tool: UIMessagePartTool, input?: JsonObject): string => {
+  if (tool.toolName === 'send_to_chat') {
+    const status = toolActivityStatus(tool, false, toolOutputJson(tool));
+    if (status === 'succeeded') return '已发到对话';
+    return status === 'running' || status === 'waiting_for_permission' ? '正在发送内容到对话' : '未能发到对话';
+  }
   const inp: JsonObject = input ?? toolInputAsJson(tool);
   const name: string = tool.toolName;
   if (name === 'search_web') {
@@ -649,6 +658,7 @@ const packageToolTitle = (name: string): string | null => {
 export const toolStaticDisplayTitle = (tool: UIMessagePartTool, input?: JsonObject, customTitle: string | null = null): string => {
   const inp: JsonObject = input ?? toolInputAsJson(tool);
   const name: string = tool.toolName;
+  if (name === 'send_to_chat') return toolSandboxTitle(tool, inp);
   if (customTitle !== null && name !== 'voice_call') return customTitle;
   const label: string | null = toolStaticLabel(name, inp);
   if (label !== null) return label;
@@ -673,6 +683,7 @@ export const toolSandboxInputPreview = (
 ): string => {
   const inp: JsonObject = input ?? toolInputAsJson(tool);
   const name: string = tool.toolName;
+  if (name === 'send_to_chat') return '';
   let picked: string | null = null;
   // Provider names, identities and URLs can also contain supplied credentials.
   if (name === 'provider_list') return '查看已配置的提供商';

@@ -3,7 +3,7 @@ import type { Want } from '@kit.AbilityKit';
 import { notificationManager } from '@kit.NotificationKit';
 import { util } from '@kit.ArkTS';
 import { hilog } from '@kit.PerformanceAnalysisKit';
-import { inputStringValue, loadVoiceSettings, makeAgentTool, makeInputSchemaObj } from '@amber/chat-domain';
+import { SEND_TO_CHAT_DESCRIPTION, inputStringValue, loadVoiceSettings, makeAgentTool, makeInputSchemaObj } from '@amber/chat-domain';
 import type {
   AgentTool, InputSchemaObj, JsonObject, JsonValue, KeyValueStore, UIMessagePart, VoiceCallEngineMode,
 } from '@amber/chat-domain';
@@ -112,6 +112,26 @@ const publishVoiceCallInvite = (kv: KeyValueStore, conversationId: string): Prom
       return 'notification_failed';
     }
   });
+};
+
+export const createVoiceChatTools = (conversationId: string, runId: string): AgentTool[] => {
+  const owner: VoiceCallController | null = activeCall;
+  if (owner === null || !owner.canSendToChat(conversationId)) return [];
+  const epoch: number = owner.callGeneration();
+  return [makeAgentTool({
+    name: 'send_to_chat',
+    description: SEND_TO_CHAT_DESCRIPTION,
+    parameters: (): InputSchemaObj => makeInputSchemaObj({
+      content: { type: 'string', description: '要发到主对话流的完整内容，支持 Markdown、链接、代码、表格、清单等。' },
+      title: { type: 'string', description: '简短标题' },
+    }, ['content']),
+    execute: async (input: JsonValue): Promise<UIMessagePart[]> => {
+      const result: JsonObject = activeCall === owner
+        ? await owner.sendToChat(conversationId, epoch, input, runId)
+        : { ok: false, visible: false, status: 'not_in_call' };
+      return [{ type: 'text', text: JSON.stringify(result), metadata: null }];
+    },
+  })];
 };
 
 export const createEntryVoiceCallTool = (conversationId: string, kv: KeyValueStore): AgentTool => {

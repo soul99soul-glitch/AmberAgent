@@ -39,8 +39,8 @@ export const voiceCallPhaseTitle = (phase: VoiceCallPhase): string => {
 
 // ===== Semantic Endpointing Policy =====
 
-export const VOICE_REGULAR_SILENCE_MS: number = 800;
-export const VOICE_INCOMPLETE_CLAUSE_SILENCE_MS: number = 1400;
+export const VOICE_REGULAR_SILENCE_MS: number = 1050;
+export const VOICE_INCOMPLETE_CLAUSE_SILENCE_MS: number = 1750;
 
 const INCOMPLETE_TRAILING_PUNCTUATION: string[] = [
   '，', ',', '、', '：', ':', '…', '...', '—', '-', '；', ';',
@@ -86,6 +86,44 @@ export const recommendedEndpointSilenceMs = (partialTranscript: string): number 
 };
 
 // ===== Barge-in & Backchannel Guard Policy =====
+
+export const VOICE_RAPID_BARGE_IN_WINDOW_MS: number = 5000;
+export const VOICE_PATIENCE_FIRST_FLOOR_MS: number = 2400;
+export const VOICE_PATIENCE_ESCALATED_FLOOR_MS: number = 3200;
+
+export class VoiceBargeInPatience {
+  playbackStartedAt: number | null = null;
+  private confirmed: number = 0;
+  private pending: number | null = null;
+
+  floorMs(): number {
+    return this.pending ?? this.confirmed;
+  }
+
+  detect(now: number, thinking: boolean = false): void {
+    if (this.pending !== null) return;
+    const rapid: boolean = thinking || this.playbackStartedAt === null
+      || now - this.playbackStartedAt <= VOICE_RAPID_BARGE_IN_WINDOW_MS;
+    this.pending = !rapid ? 0 : (this.confirmed === 0 ? VOICE_PATIENCE_FIRST_FLOOR_MS : VOICE_PATIENCE_ESCALATED_FLOOR_MS);
+  }
+
+  confirm(now: number, thinking: boolean = false): void {
+    this.detect(now, thinking);
+    this.confirmed = this.floorMs();
+    this.pending = null;
+    this.playbackStartedAt = null;
+  }
+
+  discardDetection(): void {
+    this.pending = null;
+  }
+
+  reset(): void {
+    this.pending = null;
+    this.confirmed = 0;
+    this.playbackStartedAt = null;
+  }
+}
 
 export const VOICE_SUSTAINED_SPEECH_MS: number = 220;
 export const VOICE_INTERRUPT_FADE_OUT_MS: number = 50;
@@ -144,9 +182,9 @@ export const classifySpokenDirective = (text: string): SpokenDirectiveKind => {
 export const VOICE_CALL_SPOKEN_STYLE_PROMPT: string = [
   '【语音通话模式（仅本通电话生效）】',
   '你正在与用户进行实时语音通话。请遵守以下口语交流规则：',
-  '1. 像真人打电话一样自然简洁地说话，禁止念出或输出 Markdown 排版符号（如 #、**、列表编号、代码块标记、长链接）。',
+  '1. 口播部分像真人打电话一样自然简洁，不念出 Markdown 排版符号与裸网址。',
   '2. 每次先直接给核心结论，控制在 2–4 句短话内，留出对方接话和追问的呼吸感，不要一口气输出长篇大论。',
-  '3. 如果需要给出代码、链接、长清单或详细工具结果，口头提炼 1–2 句核心重点，并自然说明“完整内容我放到文字记录里了”。',
+  '3. 需要把查到的资料、链接、代码、图文、表格或长清单留给用户在屏幕上查看，或用户明确要求“放到对话里”时，必须按当前通道规则调用 send_to_chat（或经主脑委派）真实写入主对话流，收到 visible=true 后才简短口播告知已发送；严禁未实际发送就口头声称已放到对话里。',
   '4. 区分停顿指令与轻附和：若用户明确说“停”“先别发了”“先取消”，立即中止当前回复或任务并简短确认；若仅是极短附和（如“嗯”“好的”），保持自然节奏，不要把它当成打断或新需求反复追问。',
 ].join('\n');
 

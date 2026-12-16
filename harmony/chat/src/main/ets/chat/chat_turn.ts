@@ -23,7 +23,8 @@ import { currentMessages, toMessageNode } from './conversation.ts';
 import { makeUserMessage } from './message.ts';
 import type { MessageChunk, MessageReplyTo, UIMessage, UIMessagePart } from './message.ts';
 import { isEmptyInputMessage } from './message.ts';
-import { makeUIMessage, finishAssistantMessage } from './message.ts';
+import { makeUIMessage, finishAssistantMessage, toText } from './message.ts';
+import { buildVoiceDualTrackSummary } from '../voice/voice_dual_track.ts';
 import { readVoiceCallMeta, isVoiceCallPureSpokenAssistantMessage, tagVoiceCallTranscriptParts } from '../voice/voice_call_record.ts';
 import { MessageStreamAccumulator } from './stream_accumulator.ts';
 import { StreamSnapshotGate } from './stream_snapshot_gate.ts';
@@ -408,8 +409,14 @@ export const generateAssistantOnce = async (
 
   // 终态:onGenerationFinish transforms(入列在调用方)，并关闭 assistant finishedAt
   const finished: UIMessage[] = await applyOnGenerationFinish(
-    snapshot(lastAccumulator), deps.outputTransformers, ctx,
+    lastAccumulator.snapshot(), deps.outputTransformers, ctx,
   );
+  // Re-evaluate the transformed terminal text. A streaming transcript can become a visible rich reply.
+  const reply = finished[finished.length - 1];
+  if (isSpokenTurn && callId && finished.length > seedMessages.length && isVoiceCallPureSpokenAssistantMessage(reply)
+    && !buildVoiceDualTrackSummary(toText(reply)).hasRichScreenContent) {
+    finished[finished.length - 1] = { ...reply, parts: tagVoiceCallTranscriptParts(reply.parts, callId, 'cascaded') };
+  }
   if (isAborted() || finished.length === 0) return finished;
   const lastIndex: number = finished.length - 1;
   const last: UIMessage = finishAssistantMessage(finished[lastIndex]);

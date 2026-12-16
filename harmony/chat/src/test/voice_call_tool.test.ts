@@ -53,6 +53,8 @@ function fixture() {
   let generation = 0;
   const controller = {
     engineMode: 'codex_realtime', phase: 'speaking',
+    canSendToChat: (id: string) => id === 'chat-a',
+    sendToChat: async (id: string, epoch: number) => ({ visible: id === 'chat-a' && epoch === generation }),
     callConversationId: () => 'chat-a',
     callGeneration: () => generation,
     isShowingConversation: (id: string) => id === 'chat-a',
@@ -164,4 +166,31 @@ test('voice_call is resident in each profile, labeled in Chinese and excluded fr
   assert.equal(toolStaticLabel('voice_call', { action: 'end' }), '结束语音通话');
   assert.equal(toolStaticLabel('voice_call', { action: 'status' }), '查看通话状态');
   assert.match(buildCodexRealtimeInstructions('Amber'), /先简短自然道别.*立即发起 client 委派.*voice_call\(action="end"\)/);
+});
+
+test('send_to_chat is active only for the call owner and retains the epoch across tool rebuilds', async () => {
+  const { platform, controller } = fixture();
+  const tools = (id = 'chat-a'): AgentTool[] => platform.createVoiceChatTools(id, 'run');
+  assert.equal(tools().length, 0);
+  await controller.startCall();
+  assert.equal(tools('chat-b').length, 0);
+  const tool = tools()[0];
+  assert.equal(tool.name, 'send_to_chat');
+  assert.deepEqual(Array.from(tool.parameters()!.required!), ['content']);
+  assert.equal(isResidentTool(tool.name, null), true);
+  assert.equal(filterToolProfile([tool], 'minimal').tools[0], tool);
+  assert.equal(toolInvocationPolicy(tool, {}).speculativeEligible, false);
+  const visible = async (t: AgentTool) => {
+    const [receipt] = await t.execute({ content: '资料' });
+    assert.equal(receipt.type, 'text');
+    return JSON.parse(receipt.text).visible;
+  };
+  assert.equal(await visible(tool), true);
+  controller.requestHangUp(true);
+  assert.equal(tools().length, 0);
+  assert.equal(await visible(tool), false);
+  await controller.startCall();
+  assert.equal(await visible(tool), false);
+  assert.equal(await visible(tools()[0]), true);
+  assert.match(buildCodexRealtimeInstructions('Amber'), /client 委派主脑调用 send_to_chat.*visible=true/);
 });

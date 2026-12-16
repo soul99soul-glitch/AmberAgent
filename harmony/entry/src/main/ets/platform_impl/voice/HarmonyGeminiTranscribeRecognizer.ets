@@ -178,6 +178,10 @@ export class HarmonyGeminiTranscribeRecognizer {
     this.controller?.commitNow();
   }
 
+  setEndpointSilenceFloor(ms: number): void {
+    this.controller?.setEndpointSilenceFloor(ms);
+  }
+
   setPushToTalkMode(enabled: boolean): void {
     this.controller?.setPushToTalkMode(enabled);
   }

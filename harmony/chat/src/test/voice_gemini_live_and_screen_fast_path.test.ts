@@ -285,6 +285,16 @@ describe('Task 2: Gemini Live (gemini-3.8-live) protocol, NON_BLOCKING delegatio
     const tools = setupStandard['setup']['tools'] as Array<{ functionDeclarations: Array<Record<string, unknown>> }>;
     assert.equal(tools[0].functionDeclarations[0]['name'], GEMINI_LIVE_DELEGATE_TOOL_NAME);
     assert.equal(tools[0].functionDeclarations[0]['behavior'], 'NON_BLOCKING');
+    const send = tools[0].functionDeclarations[1];
+    assert.equal(send.name, 'send_to_chat');
+    assert.deepEqual((send.parameters as { required: string[] }).required, ['content']);
+    const remote = buildGeminiLiveSetupMessage({
+      model: 'gemini-3.8-live', voice: 'Aoede', instructions: 'Amber', allowSendToChat: false,
+    });
+    assert.doesNotMatch(remote, /send_to_chat/);
+    const sent = JSON.parse(buildGeminiLiveToolResponseMessage('call', 'send_to_chat',
+      '{"ok":true,"visible":true,"message_id":"m"}'));
+    assert.equal(sent.toolResponse.functionResponses[0].response.visible, true);
     assert.ok(setupStandard['setup']['contextWindowCompression'] !== undefined);
     assert.ok(setupStandard['setup']['sessionResumption'] !== undefined);
 
