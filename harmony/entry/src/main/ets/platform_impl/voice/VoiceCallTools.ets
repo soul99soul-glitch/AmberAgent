@@ -145,10 +145,12 @@ export const createEntryVoiceCallTool = (conversationId: string, kv: KeyValueSto
     const selectedMode: VoiceCallEngineMode | null = await loadVoiceSettings(kv)
       .then((settings): VoiceCallEngineMode => settings.callEngineMode)
       .catch((): null => null);
-    const controller: VoiceCallController | null = activeCall ?? visibleCall;
+    const current: VoiceCallController | null = activeCall?.callConversationId() === conversationId ? activeCall : null;
+    const visible: VoiceCallController | null = activeCall === null && visibleCall?.isShowingConversation(conversationId)
+      ? visibleCall : null;
     return {
-      ok: true, active: activeCall !== null, mode: activeCall?.engineMode ?? selectedMode,
-      state: controller?.phase ?? 'idle', conversation_id: activeCall?.callConversationId() ?? null,
+      ok: true, active: current !== null, mode: current?.engineMode ?? selectedMode,
+      state: current?.phase ?? visible?.phase ?? 'idle', conversation_id: current?.callConversationId() ?? null,
       app_foreground: appIsForeground(), microphone_permission: hasMicrophonePermission() ? 'granted' : 'denied',
     };
   };

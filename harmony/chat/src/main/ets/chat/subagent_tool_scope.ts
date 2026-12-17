@@ -141,23 +141,20 @@ const createScopedToolPolicyExplainTool = (registry: ToolRegistry): AgentTool =>
   });
 };
 
+const FOREGROUND_ONLY_TOOLS: ReadonlySet<string> = new Set<string>([
+  'agent_soul_update', 'voice_call',
+  'bot_create', 'bot_list', 'bot_send_message', 'react_to_message',
+  'todo_add', 'todo_complete', 'todo_list', 'leave_note',
+]);
+
 export const scopedSubAgentTools = (allowedTools: AgentTool[]): AgentTool[] => {
   if (allowedTools.length === 0) return [];
 
-  // SSH 配置写工具、形象人设写工具、专职 Bot 协作工具与气泡表情工具只留给前台对话：子代理一律排除。
   const availableTools: AgentTool[] = allowedTools.filter(
     (tool: AgentTool): boolean =>
       !tool.name.startsWith('subagent_')
       && !isSSHProfileMainSessionOnly(tool.name)
-      && tool.name !== 'agent_soul_update'
-      && tool.name !== 'bot_create'
-      && tool.name !== 'bot_list'
-      && tool.name !== 'bot_send_message'
-      && tool.name !== 'react_to_message'
-      && tool.name !== 'todo_add'
-      && tool.name !== 'todo_complete'
-      && tool.name !== 'todo_list'
-      && tool.name !== 'leave_note');
+      && !FOREGROUND_ONLY_TOOLS.has(tool.name));
   if (availableTools.length === 0) return [];
 
   const requestedTools: Set<string> = new Set<string>();

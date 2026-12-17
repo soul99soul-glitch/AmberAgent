@@ -340,7 +340,7 @@ export const createConversationToolComposition = (ports: ConversationToolComposi
             ports.getPermissionsStatusTool(), ports.createJevStatusTool(), ...seed.agentCronTools,
             createRunPlanUpdateTool(), createHealthSummaryTool(createEntryHealthReadPort()),
             ...createEntryCloudHealthTools(ports.getChatKvStore()),
-            ...(seed.specialistBot == null ? [createEntryVoiceCallTool(ctx.conversationId, ports.getChatKvStore())] : []),
+            createEntryVoiceCallTool(ctx.conversationId, ports.getChatKvStore()),
             ...createVoiceChatTools(ctx.conversationId, ctx.runId),
             ...ports.createEntryCrossDeviceTools({
                 conversationId: ctx.conversationId,

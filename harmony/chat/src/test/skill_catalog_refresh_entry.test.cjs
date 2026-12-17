@@ -6,7 +6,7 @@ const path = require('node:path');
 const vm = require('node:vm');
 const ts = require('typescript');
 
-test('skill management refreshes the real run catalog and discovery while preserving provider snapshots', async () => {
+test('skill management refreshes the real run catalog and discovery while preserving provider snapshots', async t => {
   const domain = await import('../main/ets/index.ts');
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'amber-skill-refresh-'));
   const content = name => `---\nname: ${name}\ndescription: Useful skill\n---\n\nInstructions for ${name}`;
@@ -72,13 +72,14 @@ test('skill management refreshes the real run catalog and discovery while preser
       evaluate: async () => { throw new Error('Off Jev configuration must not evaluate'); },
     }) },
     './McpSettingsStore.ets': { getMcpSettingsStore: () => ({}) }, './MemoryStore.ets': {},
-    './SoulTools.ets': { createSoulTools: () => [] }, './WebMountSession.ets': {}, './WebMountSites.ets': {},
+    './SoulTools.ets': { createSoulTools: () => [dummy('agent_soul_update')] }, './WebMountSession.ets': {}, './WebMountSites.ets': {},
     './chat/ChatEpisodeStore.ets': { loadEpisodeLedger: async () => domain.createEmptyEpisodeLedger() },
     './WebMountTools.ets': {}, './WebMountAdvancedTools.ets': {}, './WebMountParityTools.ets': {}, './JevWebDecision.ets': {},
     './PersonalTodoRuntime.ets': { createEntryPersonalTodoTools: () => [] },
     './AgentNotesRuntime.ets': { createEntryLeaveNoteTool: () => dummy('leave_note') },
     './SpecialistBotRuntime.ets': { getCachedMainSoulState: () => ({ displayName: '' }) },
-    './voice/VoiceCallTools.ets': { createEntryVoiceCallTool: () => dummy('voice_call'), createVoiceChatTools: () => [] },
+    '@kit.AbilityKit': {}, '@kit.NotificationKit': {}, '../ProductIdentity.ets': {}, '../NotificationNotifier.ets': {},
+    '../AtomicJsonFile.ets': {}, './HarmonySpeechRecognizer.ets': {},
     './EntryPluginRuntime.ets': { createEntryPluginAdapter: () => ({ supports: () => false }) },
   };
   const entry = path.resolve(__dirname, '../../../entry/src/main/ets/platform_impl');
@@ -102,6 +103,8 @@ test('skill management refreshes the real run catalog and discovery while preser
     return exports;
   };
   try {
+    const voice = load('voice/VoiceCallTools.ets');
+    deps['./voice/VoiceCallTools.ets'] = voice;
     const rt = { assistant: originalAssistant, allSkills: skills.listSkills(), api: originalApi,
       params: { model: originalModel, temperature: 0.3 }, modelAbilities: ['tool'], modelContextWindowTokens: 16000 };
     const ctx = { conversationId: 'conversation', roundtripId: null, conversation: domain.makeConversation('conversation'),
@@ -149,6 +152,23 @@ test('skill management refreshes the real run catalog and discovery while preser
     assert.equal(provider.api, originalApi);
     assert.equal(provider.params.model, originalModel);
     assert.equal(provider.params.temperature, 0.3);
+    await t.test('specialist catalog can hang up its own call and keeps persona writes out', async () => {
+      const bot = { id: 'health', name: '健康助手', conversationId: 'bot-chat' };
+      const botCtx = { ...ctx, conversationId: bot.conversationId, conversation: domain.makeConversation(bot.conversationId),
+        seed: { ...ctx.seed, specialistBot: bot } };
+      const calls = [];
+      voice.claimVoiceCall({ callConversationId: () => bot.conversationId, callGeneration: () => 1,
+        canSendToChat: () => false, requestHangUp: immediate => { calls.push(immediate); return 'ending'; } });
+      const botLoop = await load('ConversationRunTools.ets').buildConversationToolLoop(botCtx, composition);
+      const call = byName(botLoop.tools, 'voice_call');
+      assert.ok(call);
+      assert.ok(byName(loop.tools, 'agent_soul_update'));
+      assert.equal(byName(botLoop.tools, 'agent_soul_update'), undefined);
+      assert.equal(byName(domain.scopedSubAgentTools(botCtx.baseTools), 'voice_call'), undefined);
+      const [receipt] = await call.execute({ action: 'end' });
+      assert.deepEqual(JSON.parse(receipt.text), { ok: true, status: 'ending' });
+      assert.deepEqual(calls, [false]);
+    });
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }

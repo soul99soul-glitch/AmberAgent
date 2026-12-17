@@ -87,6 +87,10 @@ test('voice_call checks foreground permission, owns one conversation and rejects
   assert.equal((await execute({ action: 'start' })).status, 'already_active');
   assert.equal((await execute({ action: 'start' }, tool('chat-b'))).status, 'busy_in_other_conversation');
   assert.equal((await execute({ action: 'end' }, tool('chat-b'))).status, 'busy_in_other_conversation');
+  assert.deepEqual(await execute({ action: 'status' }, tool('chat-b')), {
+    ok: true, active: false, mode: 'cascaded', state: 'idle', conversation_id: null,
+    app_foreground: true, microphone_permission: 'granted',
+  });
   assert.deepEqual(await execute({ action: 'status' }), {
     ok: true, active: true, mode: 'codex_realtime', state: 'speaking', conversation_id: 'chat-a',
     app_foreground: true, microphone_permission: 'granted',
