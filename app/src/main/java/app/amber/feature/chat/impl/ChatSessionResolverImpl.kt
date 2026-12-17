@@ -19,6 +19,7 @@ import app.amber.core.ai.transformers.TemplateTransformer
 import app.amber.core.ai.transformers.CurrentTimeTransformer
 import app.amber.core.ai.transformers.ThinkTagTransformer
 import app.amber.core.ai.transformers.TimeReminderTransformer
+import app.amber.core.settings.Settings
 import app.amber.core.settings.getCurrentChatModel
 import app.amber.core.settings.prefs.SettingsAggregator
 import app.amber.core.memory.store.MemoryRepository
@@ -87,7 +88,10 @@ class ChatSessionResolverImpl(
             conversationId = conversationId,
             excludingRunId = runId,
         ) == true
-        val settings = settingsStore.settingsFlow.value
+        val voiceBot = if (managedTask?.isVoiceTask == true) {
+            specialistBotStore?.findByConversationId(conversationId.toString())
+        } else null
+        val settings = settingsStore.settingsFlow.value.forVoiceBot(voiceBot)
         val model = settings.getCurrentChatModel()
             ?: throw IllegalStateException("No chat model configured")
         val perfEnabled = BuildConfig.DEBUG && runCatching { Log.isLoggable("AmberChatPerf", Log.DEBUG) }.getOrDefault(false)
@@ -118,6 +122,7 @@ class ChatSessionResolverImpl(
                 }
             },
             runIdHint = runId,
+            allowMemoryExtraction = voiceBot == null,
             anchorNodeId = anchorNodeId,
         )
 
@@ -180,11 +185,13 @@ class ChatSessionResolverImpl(
             if (provisionalAckId == null) selected else selected.filterNot { it.id == provisionalAckId }
         }
 
-        val specialistBot = specialistBotStore?.resolveTurnBot(conversationId, messages)
+        val specialistBot = voiceBot ?: specialistBotStore?.resolveTurnBot(conversationId, messages)
         val voiceDelivery = managedTask?.voiceDelivery?.takeIf { it.isCurrent() }
         val specialistPrompt = listOfNotNull(
             specialistBot?.let {
-                buildSpecialistBotSystemPrompt(it, agentSoulStore?.state?.value?.displayName.orEmpty())
+                buildSpecialistBotSystemPrompt(
+                    it, agentSoulStore?.state?.value?.displayName.orEmpty(), shareMemory = voiceBot == null,
+                )
             },
             app.amber.feature.voice.VoiceCallPromptPolicy.writtenDeliveryPrompt
                 .takeIf { voiceDelivery != null },
@@ -243,6 +250,7 @@ class ChatSessionResolverImpl(
             val excluded = input.excludedToolNames
             toolCatalogFactory.createKernelRunTools(
                 isVoiceTask = managedTask?.isVoiceTask == true,
+                isSpecialistVoice = voiceBot != null,
                 settings = settings,
                 conversationId = conversationId,
                 runId = runId,
@@ -317,6 +325,16 @@ class ChatSessionResolverImpl(
         )
     }
 
+}
+
+internal fun Settings.forVoiceBot(bot: SpecialistBot?): Settings {
+    if (bot == null) return this
+    return copy(agentRuntime = agentRuntime.copy(
+        enableCoreMemory = false,
+        enableShortTermMemory = false,
+        enableLongTermMemory = false,
+        enableRecentChatsReference = false,
+    ))
 }
 
 internal fun resolveAutoApproveToolsForTurn(

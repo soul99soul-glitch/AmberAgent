@@ -50,16 +50,18 @@ internal class VoiceCallControls(
         val microphone = hasMicrophonePermission()
         return when (action) {
             "status" -> buildJsonObject {
+                val ownCall = call.takeIf { it.conversationId == conversationId }
+                val phase = ownCall?.phase ?: VoiceCallPhase.IDLE
                 put("ok", true)
-                put("in_call", call.phase.isActive)
-                put("mode", when (if (call.phase.isActive) call.callEngineMode else selectedMode()) {
+                put("in_call", phase.isActive)
+                put("mode", when (ownCall?.takeIf { it.phase.isActive }?.callEngineMode ?: selectedMode()) {
                     VoiceCallEngineMode.CASCADED -> "standard"
                     VoiceCallEngineMode.CODEX_REALTIME,
                     VoiceCallEngineMode.GEMINI_LIVE,
                     -> "realtime"
                 })
-                put("state", call.phase.name.lowercase())
-                put("conversation_id", call.conversationId?.toString())
+                put("state", phase.name.lowercase())
+                put("conversation_id", ownCall?.conversationId?.toString())
                 put("app_in_foreground", foreground)
                 put("microphone_permission", microphone)
             }

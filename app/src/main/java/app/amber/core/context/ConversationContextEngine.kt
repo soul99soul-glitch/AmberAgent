@@ -159,7 +159,7 @@ class ConversationContextEngine(
         settings: Settings,
         archiveContext: CoroutineContext,
         loadConversation: suspend () -> Conversation,
-        extractMemories: suspend (List<UIMessage>) -> Boolean,
+        extractMemories: (suspend (List<UIMessage>) -> Boolean)?,
         activeTaskAnchors: () -> Set<Uuid> = { emptySet() },
         taskContext: () -> Pair<String, Set<String>> = { "" to emptySet() },
         requestOverheadTokens: Int = 0,

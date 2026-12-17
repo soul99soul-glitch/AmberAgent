@@ -481,6 +481,7 @@ class SpecialistBotStore(
 fun buildSpecialistBotSystemPrompt(
     bot: SpecialistBot,
     mainPersonaName: String = AgentSoulStore.DEFAULT_DISPLAY_NAME,
+    shareMemory: Boolean = true,
 ): String = buildString {
     val safeMainName = mainPersonaName.trim().ifEmpty { AgentSoulStore.DEFAULT_DISPLAY_NAME }
     appendLine("**专职 Bot 身份与职责（Specialist Bot）**")
@@ -492,6 +493,10 @@ fun buildSpecialistBotSystemPrompt(
     appendLine("<specialist_bot_instructions>")
     appendLine(bot.instructions.trim())
     appendLine("</specialist_bot_instructions>")
-    appendLine("- 你默认共享全局核心记忆、当前模型和完整工具能力；底层诚实执行守则始终生效，不虚构未执行的工具结果。")
+    if (shareMemory) {
+        appendLine("- 你默认共享全局核心记忆、当前模型和完整工具能力；底层诚实执行守则始终生效，不虚构未执行的工具结果。")
+    } else {
+        appendLine("- 本次语音只使用当前会话的上下文，不共享全局记忆。底层诚实执行守则始终生效，不虚构未执行的工具结果。")
+    }
     appendLine("- 如需与其他专职 Bot 配合，可调用 `bot_list` 查看成员并用 `bot_send_message` 协作；如需向主化身「$safeMainName」汇报，可调用 `bot_send_message(target=\"main\", ...)`。你无权创建新的专职 Bot。")
 }.trim()

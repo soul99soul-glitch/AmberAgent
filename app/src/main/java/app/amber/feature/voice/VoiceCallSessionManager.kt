@@ -27,6 +27,7 @@ import app.amber.core.model.toMessageNode
 import app.amber.core.service.ChatService
 import app.amber.core.service.VoiceDelegationTaskHandle
 import app.amber.core.settings.prefs.SettingsAggregator
+import app.amber.feature.bot.SpecialistBotStore
 import app.amber.feature.macgateway.dialogueSourceKey
 import app.amber.feature.macgateway.CrossDeviceApprovalEntry
 import app.amber.feature.macgateway.CrossDeviceWave2Contract
@@ -69,6 +70,17 @@ import kotlin.time.Clock
 import kotlin.uuid.Uuid
 
 private const val VOICE_LOG_TAG = "AmberVoiceSession"
+
+internal data class VoiceCallPersona(val soul: AgentSoulState, val allowsGlobalMemory: Boolean)
+
+internal fun SpecialistBotStore.voicePersona(conversationId: Uuid, main: AgentSoulState): VoiceCallPersona {
+    val bot = findByConversationId(conversationId.toString())
+        ?: return VoiceCallPersona(main, allowsGlobalMemory = true)
+    return VoiceCallPersona(
+        AgentSoulState(displayName = bot.name, soulMarkdown = bot.instructions, tagline = bot.tagline, isDefault = false),
+        allowsGlobalMemory = false,
+    )
+}
 
 data class VoiceAudioLevels(
     val inputLevel: Float = 0f,
@@ -563,6 +575,7 @@ class VoiceCallSessionManager(
     private val chatService: ChatService,
     private val macGatewayRepository: MacGatewayRepository,
     private val agentSoulStore: AgentSoulStore,
+    private val specialistBotStore: SpecialistBotStore,
     private val keepAliveController: VoiceCallKeepAliveController = AndroidVoiceCallKeepAliveController(context.applicationContext),
     private val memoryRepository: MemoryRepository? = null,
     private val memoryProfileStore: MemoryProfileStore? = null,
@@ -743,7 +756,8 @@ class VoiceCallSessionManager(
             return
         }
         val voiceSettings = voiceSettingsStore.current
-        val soulState = agentSoulStore.state.value
+        val persona = specialistBotStore.voicePersona(conversationId, agentSoulStore.state.value)
+        val soulState = persona.soul
         val agentName = soulState.displayName.trim().ifEmpty { "Amber" }
 
         val useRealtime = voiceSettings.callEngineMode.isRealtime
@@ -802,10 +816,7 @@ class VoiceCallSessionManager(
                 conversationId = conversationId,
                 dialogueRole = dialogueRole,
                 dialogueGeneration = dialogueGeneration,
-                agentName = agentName,
-                soulMarkdown = soulState.soulMarkdown,
-                userAddressing = soulState.userAddressing,
-                tagline = soulState.tagline,
+                persona = persona,
                 realtimeSession = realtimeSession,
                 generation = generation,
                 isReconnectContinuation = false,
@@ -1317,17 +1328,14 @@ class VoiceCallSessionManager(
         conversationId: Uuid,
         dialogueRole: GatewayEndpointRole?,
         dialogueGeneration: Long?,
-        agentName: String,
-        soulMarkdown: String,
-        userAddressing: String = "",
-        tagline: String = "",
+        persona: VoiceCallPersona,
         realtimeSession: RealtimeVoiceCallTranscriptSession,
         generation: Long = callGeneration,
         isReconnectContinuation: Boolean = false,
     ) {
         connectJob?.cancel()
         connectJob = scope.launch {
-            val memoryContext = resolveMemoryContextQuickly()
+            val memoryContext = resolveMemoryContextQuickly(persona)
             if (callGeneration != generation || !_uiState.value.phase.isActive) return@launch
 
             val transport = try {
@@ -1336,10 +1344,7 @@ class VoiceCallSessionManager(
                     conversationId = conversationId,
                     dialogueRole = dialogueRole,
                     dialogueGeneration = dialogueGeneration,
-                    agentName = agentName,
-                    soulMarkdown = soulMarkdown,
-                    userAddressing = userAddressing,
-                    tagline = tagline,
+                    persona = persona,
                     memoryContext = memoryContext,
                     realtimeSession = realtimeSession,
                     generation = generation,
@@ -1386,10 +1391,7 @@ class VoiceCallSessionManager(
                             conversationId = conversationId,
                             dialogueRole = dialogueRole,
                             dialogueGeneration = dialogueGeneration,
-                            agentName = agentName,
-                            soulMarkdown = soulMarkdown,
-                            userAddressing = userAddressing,
-                            tagline = tagline,
+                            persona = persona,
                             realtimeSession = realtimeSession,
                         )
                     } else {
@@ -1418,10 +1420,7 @@ class VoiceCallSessionManager(
         conversationId: Uuid,
         dialogueRole: GatewayEndpointRole?,
         dialogueGeneration: Long?,
-        agentName: String,
-        soulMarkdown: String,
-        userAddressing: String,
-        tagline: String,
+        persona: VoiceCallPersona,
         memoryContext: String?,
         realtimeSession: RealtimeVoiceCallTranscriptSession,
         generation: Long,
@@ -1447,10 +1446,10 @@ class VoiceCallSessionManager(
         val instructions = CodexRealtimePromptBuilder.buildInstructions(
             geminiLive = engineMode == VoiceCallEngineMode.GEMINI_LIVE,
             supportsSendToChat = delivery != null,
-            agentName = agentName,
-            soulMarkdown = soulMarkdown,
-            userAddressing = userAddressing,
-            tagline = tagline,
+            agentName = persona.soul.displayName,
+            soulMarkdown = persona.soul.soulMarkdown,
+            userAddressing = persona.soul.userAddressing,
+            tagline = persona.soul.tagline,
             memoryContext = memoryContext,
             isReconnectContinuation = isReconnectContinuation,
         )
@@ -1678,10 +1677,7 @@ class VoiceCallSessionManager(
                             conversationId = conversationId,
                             dialogueRole = dialogueRole,
                             dialogueGeneration = dialogueGeneration,
-                            agentName = agentName,
-                            soulMarkdown = soulMarkdown,
-                            userAddressing = userAddressing,
-                            tagline = tagline,
+                            persona = persona,
                             realtimeSession = realtimeSession,
                         )
                     } else {
@@ -1708,10 +1704,7 @@ class VoiceCallSessionManager(
         conversationId: Uuid,
         dialogueRole: GatewayEndpointRole?,
         dialogueGeneration: Long?,
-        agentName: String,
-        soulMarkdown: String,
-        userAddressing: String,
-        tagline: String,
+        persona: VoiceCallPersona,
         realtimeSession: RealtimeVoiceCallTranscriptSession,
     ) {
         if (callGeneration != generation || reconnectJob?.isActive == true) return
@@ -1771,7 +1764,7 @@ class VoiceCallSessionManager(
 
         reconnectJob = scope.launch {
             var lastErrorMessage = initialReason
-            val memoryContext = resolveMemoryContextQuickly()
+            val memoryContext = resolveMemoryContextQuickly(persona)
 
             for ((idx, waitMs) in delays.withIndex()) {
                 val attempt = idx + 1
@@ -1796,10 +1789,7 @@ class VoiceCallSessionManager(
                         conversationId = conversationId,
                         dialogueRole = dialogueRole,
                         dialogueGeneration = dialogueGeneration,
-                        agentName = agentName,
-                        soulMarkdown = soulMarkdown,
-                        userAddressing = userAddressing,
-                        tagline = tagline,
+                        persona = persona,
                         memoryContext = memoryContext,
                         realtimeSession = realtimeSession,
                         generation = generation,
@@ -2558,7 +2548,8 @@ class VoiceCallSessionManager(
         }
     }
 
-    private suspend fun resolveMemoryContextQuickly(): String? {
+    private suspend fun resolveMemoryContextQuickly(persona: VoiceCallPersona): String? {
+        if (!persona.allowsGlobalMemory) return null
         val repo = memoryRepository ?: return null
         fun enabledScopes(): Set<MemoryScope> {
             val settings = settingsStore.settingsFlow.value
@@ -2620,6 +2611,7 @@ class VoiceCallSessionManager(
         cascadedLines: List<VoiceCallTranscriptLine>,
         retry: UIMessageAnnotation.VoiceCallSummary? = null,
     ) {
+        val allowGlobalMemory = specialistBotStore.findByConversationId(conversationId.toString()) == null
         val callId = realtimeCallId ?: "cascaded_${Uuid.random()}"
         scope.launch {
             if (callId in digestJobs.value) return@launch
@@ -2676,7 +2668,7 @@ class VoiceCallSessionManager(
                         digest, conversationId.toString(), todoStore, memoryRepository,
                         memoryWriteEnabled = {
                             val settings = settingsStore.settingsFlow.value
-                            !settings.init && settings.agentRuntime.enableLongTermMemory
+                            allowGlobalMemory && !settings.init && settings.agentRuntime.enableLongTermMemory
                         },
                     )
                 }

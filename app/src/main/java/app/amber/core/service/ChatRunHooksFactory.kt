@@ -94,6 +94,7 @@ class ChatRunHooksFactory(
         cancelGeneration: suspend (conversationId: Uuid, runId: String?) -> Unit,
         runIdHint: String? = null,
         anchorNodeId: Uuid? = null,
+        allowMemoryExtraction: Boolean = true,
     ): app.amber.feature.chat.impl.ChatRunHooks {
         val generationRestoreEpoch = captureRestoreEpoch()
         val durable = chatDurableRuntimeEnabled(capabilityFlags, toolEffectLedger, runTerminalStore, runRecovery)
@@ -467,7 +468,9 @@ class ChatRunHooksFactory(
                                 settings = turnSettings,
                                 archiveContext = restoreWriteContext(generationRestoreEpoch),
                                 loadConversation = { conversationStore.loadFullConversationForGeneration(conversationId) },
-                                extractMemories = { source -> memoryExtractor.extractBeforeArchive(conversationId, source) },
+                                extractMemories = if (allowMemoryExtraction) { source ->
+                                    memoryExtractor.extractBeforeArchive(conversationId, source)
+                                } else null,
                                 activeTaskAnchors = {
                                     localAsyncTaskCoordinator?.otherActiveTaskAnchors(conversationId, budgetOwner).orEmpty()
                                 },
@@ -479,7 +482,7 @@ class ChatRunHooksFactory(
                                 requestOverheadTokens = receipt?.let { it.promptOverheadTokens + it.toolSchemaTokens } ?: 0,
                             )
                         }
-                        if (!finalConversation.hasPendingOrUnexecutedTools()) {
+                        if (allowMemoryExtraction && !finalConversation.hasPendingOrUnexecutedTools()) {
                             appScope.launch(Dispatchers.IO + restoreWriteContext(generationRestoreEpoch)) {
                                 memoryExtractor.extractAfterConversation(
                                     conversationStore.loadFullConversationForGeneration(conversationId)

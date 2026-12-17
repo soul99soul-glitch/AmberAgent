@@ -2,6 +2,12 @@ package app.amber.feature.voice
 
 import app.amber.ai.ui.UIMessagePart
 import app.amber.core.model.MainAgentToolProfile
+import app.amber.core.service.tools.forParentWithSubAgents
+import app.amber.core.service.tools.forSubAgentRun
+import app.amber.core.settings.Settings
+import app.amber.feature.bot.SpecialistBotStore
+import app.amber.feature.chat.impl.forVoiceBot
+import app.amber.feature.prompts.AgentSoulState
 import app.amber.feature.tools.ToolExposureState
 import app.amber.feature.tools.ToolProfileFilter
 import app.amber.review.ReflectionFixture
@@ -12,6 +18,7 @@ import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
@@ -24,6 +31,34 @@ import kotlin.uuid.Uuid
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class VoiceCallControlsTest {
+    @Test
+    fun voiceCallStaysWithTheParentWhenSubAgentsAreEnabled() {
+        val tools = listOf(createVoiceCallTool { action, _ -> voiceCallResult(action) })
+        assertEquals(tools, tools.forParentWithSubAgents())
+        assertTrue(tools.forSubAgentRun(inheritedFromVoiceTask = false).isEmpty())
+        assertTrue(tools.forSubAgentRun(inheritedFromVoiceTask = true).isEmpty())
+    }
+
+    @Test
+    fun specialistVoiceUsesItsOwnPersonaAndNoGlobalMemory() {
+        val bots = SpecialistBotStore()
+        val bot = bots.create("译员", "负责口译", tagline = "中英双语")
+        val main = AgentSoulState(displayName = "主化身", userAddressing = "私人称呼", soulMarkdown = "主化身设定")
+        val voice = bots.voicePersona(Uuid.parse(bot.conversationId), main)
+        assertEquals(bot.name, voice.soul.displayName)
+        assertEquals(bot.instructions, voice.soul.soulMarkdown)
+        assertEquals(bot.tagline, voice.soul.tagline)
+        assertEquals("", voice.soul.userAddressing)
+        assertFalse(voice.allowsGlobalMemory)
+        assertEquals(VoiceCallPersona(main, allowsGlobalMemory = true), bots.voicePersona(Uuid.random(), main))
+
+        val settings = Settings()
+        val runtime = settings.forVoiceBot(bot).agentRuntime
+        assertFalse(runtime.enableCoreMemory || runtime.enableShortTermMemory || runtime.enableLongTermMemory)
+        assertFalse(runtime.enableRecentChatsReference)
+        assertEquals(settings, settings.forVoiceBot(null))
+    }
+
     @Test
     fun foregroundStartRequiresPermissionAndCannotTakeOverAnotherConversation() = runTest {
         val call = Fixture(this)
@@ -59,6 +94,30 @@ class VoiceCallControlsTest {
         assertEquals("true", active.field("in_call"))
         assertEquals("listening", active.field("state"))
         assertEquals(call.id.toString(), active.field("conversation_id"))
+    }
+
+    @Test
+    fun statusOnlyShowsTheOwningConversationEvenAfterFailure() = runTest {
+        val call = Fixture(this)
+        val other = Uuid.random()
+        call.mode = VoiceCallEngineMode.CODEX_REALTIME
+        call.start()
+        call.mode = VoiceCallEngineMode.CASCADED
+
+        for (phase in listOf(VoiceCallPhase.LISTENING, VoiceCallPhase.FAILED)) {
+            call.ui = call.ui.copy(phase = phase)
+            val hidden = call.controls.execute(other, call.controls.generation, "status", false)
+            assertEquals("false", hidden.field("in_call"))
+            assertEquals("standard", hidden.field("mode"))
+            assertEquals("idle", hidden.field("state"))
+            assertEquals(JsonNull, hidden["conversation_id"])
+
+            val own = call.controls.execute(call.id, call.controls.generation, "status", false)
+            assertEquals(phase.isActive.toString(), own.field("in_call"))
+            assertEquals(if (phase.isActive) "realtime" else "standard", own.field("mode"))
+            assertEquals(phase.name.lowercase(), own.field("state"))
+            assertEquals(call.id.toString(), own.field("conversation_id"))
+        }
     }
 
     @Test

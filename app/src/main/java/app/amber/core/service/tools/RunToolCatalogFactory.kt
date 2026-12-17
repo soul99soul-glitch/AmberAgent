@@ -125,6 +125,7 @@ class RunToolCatalogFactory(
             app.amber.feature.runtime.ExecutionPolicy.permissive(),
         crossDeviceRoundtrip: Boolean = false,
         isVoiceTask: Boolean = false,
+        isSpecialistVoice: Boolean = false,
     ): List<Tool> = createRunTools(
         settings,
         conversationId,
@@ -136,6 +137,7 @@ class RunToolCatalogFactory(
         conversationProvider = conversationProvider,
         conversationQueueTools = conversationQueueTools,
         isVoiceTask = isVoiceTask,
+        isSpecialistVoice = isSpecialistVoice,
         recipeContext = buildRecipeRunContext(
             conversationId = conversationId,
             runId = runId,
@@ -215,6 +217,7 @@ class RunToolCatalogFactory(
         conversationProvider: (() -> Conversation)? = null,
         conversationQueueTools: List<Tool> = emptyList(),
         isVoiceTask: Boolean = false,
+        isSpecialistVoice: Boolean = false,
         recipeContext: app.amber.feature.recipe.RecipeRunContext? = null,
         // P1-7: the parent run's sandbox policy — handed to SubAgentTools so
         // the children a (possibly narrowed) run starts stay under its sandbox.
@@ -312,11 +315,13 @@ class RunToolCatalogFactory(
                     runId = runId,
                 )
             )
-            addAll(
-                createAgentSoulTools(
-                    store = agentSoulStore ?: app.amber.feature.prompts.AgentSoulStore(context),
+            if (!isSpecialistVoice) {
+                addAll(
+                    createAgentSoulTools(
+                        store = agentSoulStore ?: app.amber.feature.prompts.AgentSoulStore(context),
+                    )
                 )
-            )
+            }
             if (conversationId != null) {
                 addAll(
                     ConversationContextTools(
@@ -356,10 +361,9 @@ class RunToolCatalogFactory(
         // still reach them through its parent list. The read-only listing stays
         // available to subagents.
         // The parent still needs the voice tool. Only the inherited list loses its call-bound closure.
-        val subAgentCatalogTools = profiledRawTools.forSubAgentRun(inheritedFromVoiceTask = false)
         val subAgentParentTools = baseTools.forSubAgentRun(inheritedFromVoiceTask = isVoiceTask)
         val subAgentRawTools = if (conversationId != null && settings.agentRuntime.subAgent.enabled) {
-            subAgentCatalogTools + SubAgentTools(
+            profiledRawTools.forParentWithSubAgents() + SubAgentTools(
                 subAgentManager = subAgentManager,
                 parentConversationId = conversationId,
                 parentRunId = runId,
@@ -532,11 +536,13 @@ private val subAgentExcludedTools = SSH_PROFILE_WRITE_TOOL_NAMES +
     REACT_TO_MESSAGE_TOOL_NAME +
     BOT_COLLABORATION_TOOL_NAMES +
     PERSONAL_TODO_TOOL_NAMES +
-    LEAVE_NOTE_TOOL_NAME +
-    VOICE_CALL_TOOL_NAME
+    LEAVE_NOTE_TOOL_NAME
+
+internal fun List<Tool>.forParentWithSubAgents(): List<Tool> = filterNot { it.name in subAgentExcludedTools }
 
 internal fun List<Tool>.forSubAgentRun(inheritedFromVoiceTask: Boolean): List<Tool> = filterNot {
-    it.name in subAgentExcludedTools || (inheritedFromVoiceTask && it.name == TOOL_SEND_TO_CHAT)
+    it.name in subAgentExcludedTools || it.name == VOICE_CALL_TOOL_NAME ||
+        (inheritedFromVoiceTask && it.name == TOOL_SEND_TO_CHAT)
 }
 
 private fun List<UIMessagePart>.toolOutputPreview(): String =
