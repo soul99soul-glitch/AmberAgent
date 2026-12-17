@@ -225,6 +225,17 @@ data class CrossDeviceApprovalEntry(
 // ---------------------------------------------------------------------------
 
 @Serializable
+data class NotificationInsight(
+    val id: String,
+    val packageName: String,
+    val postedAtMs: Long,
+    val title: String,
+    val text: String,
+) {
+    override fun toString() = "NotificationInsight(redacted)"
+}
+
+@Serializable
 data class DeviceContextSnapshotUpload(
     val capturedAtEpochMs: Long,
     val platform: String = CrossDeviceWave2Contract.PLATFORM_ANDROID,
@@ -234,6 +245,7 @@ data class DeviceContextSnapshotUpload(
     val networkType: String = CrossDeviceWave2Contract.NETWORK_OFFLINE,
     val lastActiveAtMs: Long? = null,
     val activeSummary: String? = null,
+    val notificationBatch: List<NotificationInsight>? = null,
 )
 
 @Serializable
@@ -264,6 +276,7 @@ data class DeviceContextSnapshotResponse(
     val ttlSeconds: Long? = null,
     val expiresAtEpochMs: Long? = null,
     val devices: List<RemoteDevicePresenceSnapshot> = emptyList(),
+    val notificationBatchSupported: Boolean = false,
 )
 
 // ---------------------------------------------------------------------------

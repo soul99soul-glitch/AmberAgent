@@ -75,7 +75,7 @@ class CrossDeviceWave2WireAndSyncTest {
                     200 to """{"resolved":true,"id":"apr-2","status":"answered"}"""
 
                 exchange.requestMethod == "PUT" && exchange.requestURI.rawPath == "/v2/device-context/snapshot" ->
-                    200 to """{"status":"active","platform":"android","foregroundState":"active","batteryPercent":82,"charging":true,"networkType":"wifi","lastActiveAtMs":4000,"ttlSeconds":43200}"""
+                    200 to """{"status":"active","notificationBatchSupported":true,"platform":"android","foregroundState":"active","batteryPercent":82,"charging":true,"networkType":"wifi","lastActiveAtMs":4000,"ttlSeconds":43200}"""
 
                 exchange.requestMethod == "GET" && exchange.requestURI.rawPath == "/v2/device-context/snapshot" ->
                     200 to """{"status":"active","deviceId":"android-1","platform":"android","capturedAtEpochMs":4000,"expiresAtEpochMs":64000,"domains":["calendarUpcoming"],"foregroundState":"active","batteryPercent":82,"charging":true,"networkType":"wifi","lastActiveAtMs":4000}"""
@@ -152,7 +152,14 @@ class CrossDeviceWave2WireAndSyncTest {
                 ),
             )
             assertEquals("active", putCtx.foregroundState)
+            assertTrue(putCtx.notificationBatchSupported)
+            val item = NotificationInsightFilter.filter(
+                "app.amber.agent", "com.example.calendar", "raw-private-key", 4000, "项目评审改期", "今天 15 点改至 14 点，请确认",
+            )!!
+            client.putDeviceContextSnapshot(DeviceContextSnapshotUpload(4001L, notificationBatch = listOf(item)))
+            client.putDeviceContextSnapshot(DeviceContextSnapshotUpload(4002L, notificationBatch = emptyList()))
             val getCtx = client.getDeviceContextSnapshot()
+            assertFalse(getCtx.notificationBatchSupported)
             assertEquals("android-1", getCtx.deviceId)
             assertEquals(64_000L, getCtx.expiresAtEpochMs)
             client.deleteDeviceContextSnapshot()
@@ -202,12 +209,48 @@ class CrossDeviceWave2WireAndSyncTest {
             assertEquals(4000L, ctxBody["lastActiveAtMs"]?.jsonPrimitive?.long)
             assertNotNull(ctxBody["capturedAtEpochMs"])
             assertNull(ctxBody["domains"])
+            assertFalse("notificationBatch" in ctxBody)
+            val snapshots = captured.filter { it.first == "PUT" && it.second == "/v2/device-context/snapshot" }
+            assertEquals(3, snapshots.size)
+            val extended = json.parseToJsonElement(snapshots[1].third).jsonObject
+            assertEquals(ctxBody.keys.minus(setOf("batteryPercent", "charging", "lastActiveAtMs", "activeSummary")) + "notificationBatch", extended.keys)
+            val entry = extended.getValue("notificationBatch").jsonArray.single().jsonObject
+            assertEquals(setOf("id", "packageName", "postedAtMs", "title", "text"), entry.keys)
+            assertEquals("项目评审改期", entry.getValue("title").jsonPrimitive.content)
+            assertFalse("raw-private-key" in snapshots[1].third)
+            assertTrue(json.parseToJsonElement(snapshots[2].third).jsonObject.getValue("notificationBatch").jsonArray.isEmpty())
             val todoBody = json.parseToJsonElement(captured.first { it.second == "/v2/todos/batch" }.third)
                 .jsonObject["items"]!!.jsonArray.single().jsonObject
             assertFalse(todoBody["priority"]!!.jsonPrimitive.isString)
 
             assertTrue(captured.any { it.first == "GET" && it.second == "/v2/todos?since=100" })
             assertTrue(captured.any { it.first == "GET" && it.second == "/v2/handoff/latest?since=5000" })
+        } finally {
+            server.stop(0)
+        }
+    }
+
+    @Test
+    fun snapshotErrorExposesRetryDelayButNeverEchoesTheRejectedPayload() = runBlocking {
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        server.createContext("/") { exchange ->
+            exchange.requestBody.use { it.readBytes() }
+            val body = """{"error":"private-notification-body"}""".toByteArray()
+            exchange.responseHeaders.add("Retry-After", "125")
+            exchange.sendResponseHeaders(429, body.size.toLong())
+            exchange.responseBody.use { it.write(body) }
+        }
+        server.start()
+        try {
+            val client = MacGatewayClient(listOf("127.0.0.1"), server.address.port, "unused", "test", "http")
+            try {
+                client.putDeviceContextSnapshot(DeviceContextSnapshotUpload(5000, notificationBatch = emptyList()))
+                fail("Expected a rate limit")
+            } catch (error: MacGatewayException.Server) {
+                assertEquals(429, error.statusCode)
+                assertEquals(125_000L, error.retryAfterMs)
+                assertFalse(error.toString().contains("private-notification-body"))
+            }
         } finally {
             server.stop(0)
         }

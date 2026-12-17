@@ -2,6 +2,10 @@ package app.amber.feature.macgateway
 
 import java.io.IOException
 import android.content.Context
+import android.database.ContentObserver
+import android.os.Handler
+import android.os.Looper
+import android.provider.Settings as AndroidSettings
 import android.net.ConnectivityManager
 import android.net.Network
 import android.os.Build
@@ -690,7 +694,12 @@ class MacGatewayRepository(
             DeviceContextSnapshotReporter(
                 collector = deviceContextCollector ?: AndroidDeviceContextPresenceCollector(context),
                 prefStore = deviceContextPrefStore ?: DataStoreDeviceContextPreferenceStore(dataStore),
-                transportProvider = { activeClient()?.let(::MacGatewayClientDeviceContextTransport) },
+                notificationSource = AndroidInsightNotificationSource(context),
+                scope = backgroundScope,
+                transportProvider = {
+                    ready.await()
+                    pairingMutex.withLock { client?.let(::MacGatewayClientDeviceContextTransport) }
+                },
                 isForegroundProvider = { isForeground.value },
                 onUnauthorized = { rejectedTransport ->
                     val rejectedClient = (rejectedTransport as? MacGatewayClientDeviceContextTransport)?.client
@@ -823,6 +832,7 @@ class MacGatewayRepository(
                     }
                     backgroundScope.launch {
                         ready.await()
+                        deviceContextReporter?.refreshNotificationAccess()
                         deviceContextReporter?.reportIfNeeded(stateTransition = true)
                         refreshPendingApprovals()
                         refreshLatestHandoffs()
@@ -863,7 +873,7 @@ class MacGatewayRepository(
             }
         }
 
-        if (soulSyncCoordinator != null || memorySyncCoordinator != null || todoSyncCoordinator != null) {
+        if (deviceContextReporter != null || soulSyncCoordinator != null || memorySyncCoordinator != null || todoSyncCoordinator != null) {
             registerSoulNetworkRecoveryObserver()
         }
 
@@ -901,7 +911,8 @@ class MacGatewayRepository(
             }
             if (deviceContextReporter != null) {
                 try {
-                    deviceContextReporter.loadPreference()
+                    deviceContextReporter.loadPreference(activeConnection?.let { PeerDirectDomainKey.fromConnection(it).storageKey })
+                    observeNotificationAccess(deviceContextReporter)
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (_: IOException) {
@@ -1054,7 +1065,7 @@ class MacGatewayRepository(
                     soulSyncCoordinator?.resetConnectionSession()
                     memorySyncCoordinator?.resetConnectionSession()
                     todoSyncCoordinator?.resetConnectionSession()
-                    deviceContextReporter?.resetConnectionSession()
+                    deviceContextReporter?.resetConnectionSession(PeerDirectDomainKey.fromConnection(connection).storageKey)
                     _pendingApprovals.value = emptyList()
                     _approvalsSupported.value = true
                     deviceApprovalReportingSupported = true
@@ -1827,6 +1838,29 @@ class MacGatewayRepository(
         } catch (_: Exception) {
             false
         }
+    }
+
+    private fun observeNotificationAccess(reporter: DeviceContextSnapshotReporter) {
+        if (Build.VERSION.SDK_INT < 26) return
+        val resolver = context.contentResolver
+        val observer = object : ContentObserver(Handler(Looper.getMainLooper())) {
+            override fun onChange(selfChange: Boolean) {
+                backgroundScope.launch { reporter.refreshNotificationAccess() }
+            }
+        }
+        val registered = runCatching {
+            resolver.registerContentObserver(AndroidSettings.Secure.getUriFor(LISTENER_ACCESS_SETTING), false, observer)
+        }.isSuccess
+        backgroundScope.coroutineContext[Job]?.invokeOnCompletion {
+            reporter.resetConnectionSession()
+            if (registered) resolver.unregisterContentObserver(observer)
+        }
+    }
+
+    suspend fun setNotificationInsightEnabled(enabled: Boolean) {
+        val cloud = slot(GatewayEndpointRole.CLOUD)
+        cloud.ready.await()
+        cloud.deviceContextReporter?.setNotificationEnabled(enabled)
     }
 
     suspend fun setDeviceContextSnapshotEnabled(enabled: Boolean) {
@@ -3615,6 +3649,12 @@ class MacGatewayRepository(
                 object : ConnectivityManager.NetworkCallback() {
                     override fun onAvailable(network: Network) {
                         onNetworkAvailableForSoulSync()
+                        deviceContextReporter?.let { reporter ->
+                            backgroundScope.launch {
+                                ready.await()
+                                reporter.networkRecovered()
+                            }
+                        }
                     }
                 },
             )

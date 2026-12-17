@@ -229,7 +229,11 @@ sealed class MacGatewayException(message: String) : Exception(message) {
     class Unauthorized : MacGatewayException("unauthorized")
     class NotFound(val code: String) : MacGatewayException(code)
     class Conflict(val code: String, val rawBody: String? = null) : MacGatewayException(code)
-    open class Server(message: String, val statusCode: Int? = null) : MacGatewayException(message)
+    open class Server(
+        message: String,
+        val statusCode: Int? = null,
+        val retryAfterMs: Long? = null,
+    ) : MacGatewayException(message)
     class MutationUnconfirmed : Server("gateway_request_unconfirmed")
     class Forbidden(
         val code: String,
@@ -1783,6 +1787,18 @@ class MacGatewayClient(
                 }
                 val (code, text, _) = response
                 preferredAddress = address
+                // A rejected snapshot can echo the entire notification batch. Never propagate its body.
+                if (code !in 200..299 && method == "PUT" && segments == listOf("v2", "device-context", "snapshot")) {
+                    val retry = response.headers["Retry-After"]?.trim()?.toLongOrNull()
+                        ?.takeIf { it in 0..Long.MAX_VALUE / 1000 }?.times(1000)
+                        ?: response.headers.getDate("Retry-After")?.let { (it.time - System.currentTimeMillis()).coerceAtLeast(0) }
+                    throw when (code) {
+                        401 -> MacGatewayException.Unauthorized()
+                        403 -> MacGatewayException.Forbidden("snapshot_forbidden")
+                        404 -> MacGatewayException.NotFound("snapshot_not_found")
+                        else -> MacGatewayException.Server("snapshot_http_$code", code, retry)
+                    }
+                }
                 val errorJson = if (code !in 200..299) {
                     runCatching { MacGatewayJson.parseToJsonElement(text).jsonObject }.getOrNull()
                 } else null

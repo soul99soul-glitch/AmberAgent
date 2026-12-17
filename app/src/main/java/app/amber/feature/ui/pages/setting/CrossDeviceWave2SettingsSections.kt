@@ -293,7 +293,7 @@ internal fun DeviceContextSnapshotSettingsSection(
                     color = workspace.ink,
                 )
                 Text(
-                    text = "仅同步电量、网络与前后台状态，方便多设备智能提醒，不会上传聊天或剪贴板内容",
+                    text = "同步电量、网络与前后台状态，方便多设备智能提醒",
                     style = MaterialTheme.typography.bodySmall,
                     color = workspace.muted,
                 )
@@ -315,6 +315,43 @@ internal fun DeviceContextSnapshotSettingsSection(
             )
         }
         ExperimentStatusRow("当前状态", statusSummary)
+        val context = LocalContext.current
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text("通知用于云端洞察", style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium), color = workspace.ink)
+                Text(
+                    "新通知的脱敏摘要会发送给云端模型，生成的留言在配对设备上可见。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = workspace.muted,
+                )
+            }
+            Switch(
+                checked = reportState.notificationEnabled,
+                enabled = !busy && reportState.enabled && (reportState.notificationEnabled ||
+                    (!reportState.notificationUnsupported && !reportState.unsupported)),
+                onCheckedChange = { checked ->
+                    if (checked && !reportState.notificationAccess) {
+                        context.startActivity(android.content.Intent(android.provider.Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
+                        return@Switch
+                    }
+                    busy = true
+                    scope.launch {
+                        try {
+                            repository.setNotificationInsightEnabled(checked)
+                        } finally {
+                            busy = false
+                        }
+                    }
+                },
+            )
+        }
+        if (reportState.enabled && reportState.notificationUnsupported) {
+            ExperimentNote("云端暂不支持通知洞察")
+        }
     }
 }
 
