@@ -810,6 +810,58 @@ internal fun ChatPageScaffold(
             }
         }
     }
+    suspend fun downloadCrossDeviceFile(
+        relayId: String,
+        name: String,
+        mimeType: String,
+        destination: kotlin.uuid.Uuid,
+        slot: MacGatewayRepository = macGatewayRepository.preferredRelaySlot() ?: cloudSlot,
+        generation: Long = slot.connectionGeneration.value,
+    ): Triple<java.io.File, String, String>? {
+        val fileId = java.util.UUID.nameUUIDFromBytes(relayId.toByteArray(Charsets.UTF_8))
+        val initialSafeName = app.amber.feature.tools.SafeMediaSourceResolver.ensureExtension(
+            app.amber.feature.tools.SafeMediaSourceResolver.sanitizeDisplayName(name),
+            mimeType,
+        )
+        val cachedFile = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            val dir = filesManager.getChatMediaDir(destination)
+            java.io.File(dir, "${fileId}_$initialSafeName").takeIf { it.isFile }
+                ?: dir.listFiles()?.firstOrNull { it.isFile && it.name.startsWith("${fileId}_") }
+        }
+        if (cachedFile != null) {
+            val resolvedName = cachedFile.name.removePrefix("${fileId}_").ifBlank { initialSafeName }
+            return Triple(cachedFile, resolvedName, mimeType)
+        }
+        val direct = if (relayId.startsWith("peer-direct:")) {
+            slot.peerDirectInboxFile(relayId, generation) ?: return null
+        } else null
+        val detail = if (direct == null) slot.getRelayItem(relayId, expectedGeneration = generation) else null
+        val resolvedMime = detail?.mimeType?.ifBlank { mimeType } ?: mimeType
+        val safeName = app.amber.feature.tools.SafeMediaSourceResolver.ensureExtension(
+            app.amber.feature.tools.SafeMediaSourceResolver.sanitizeDisplayName(detail?.filename?.takeIf { it.isNotBlank() } ?: name),
+            resolvedMime,
+        )
+        val saved = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            val dir = filesManager.getChatMediaDir(destination)
+            val dest = java.io.File(dir, "${fileId}_$safeName")
+            if (dest.isFile) return@withContext dest
+            val staged = java.io.File.createTempFile("xdev-file-", ".tmp", dir)
+            try {
+                if (direct != null) {
+                    direct.copyTo(staged, overwrite = true)
+                } else {
+                    val b64 = detail?.dataBase64?.takeIf { it.isNotBlank() } ?: return@withContext null
+                    staged.writeBytes(app.amber.feature.macgateway.RelayContract.decodeBase64Capped(b64))
+                }
+                filesManager.publishChatMediaFile(staged, dest)
+                dest
+            } finally {
+                staged.delete()
+            }
+        }
+        return Triple(saved ?: return null, safeName, resolvedMime)
+    }
+
     // Reactively materialize approvals and relay files pushed via SSE or fallback poll.
     // Pending incoming handoffs auto-continue into the active conversation via CrossDeviceHandoffCoordinator.
     LaunchedEffect(crossDeviceApprovals, incomingRelayItems, conversation.id) {
@@ -823,6 +875,40 @@ internal fun ChatPageScaffold(
                 approvals = crossDeviceApprovals,
                 handoffs = emptyList(),
                 relayItems = incomingRelayItems,
+                persistImageRelay = { item ->
+                    val relaySlot = macGatewayRepository.preferredRelaySlot() ?: cloudSlot
+                    try {
+                        val downloaded = downloadCrossDeviceFile(
+                            relayId = item.id,
+                            name = item.filename.orEmpty().ifBlank { "image.jpg" },
+                            mimeType = item.mimeType,
+                            destination = conversation.id,
+                            slot = relaySlot,
+                            generation = relaySlot.connectionGeneration.value,
+                        )
+                        if (downloaded == null) {
+                            app.amber.feature.macgateway.RelayFilePersistResult.Expired
+                        } else {
+                            val (file, resolvedName, resolvedMime) = downloaded
+                            app.amber.feature.macgateway.RelayFilePersistResult.Ready(
+                                app.amber.feature.macgateway.PersistedRelayFile(
+                                    localUri = android.net.Uri.fromFile(file).toString(),
+                                    name = resolvedName,
+                                    mimeType = resolvedMime,
+                                    sizeBytes = file.length(),
+                                ),
+                            )
+                        }
+                    } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                        throw cancelled
+                    } catch (error: Exception) {
+                        if (isCrossDeviceRelayExpiredError(error)) {
+                            app.amber.feature.macgateway.RelayFilePersistResult.Expired
+                        } else {
+                            app.amber.feature.macgateway.RelayFilePersistResult.TransientFailure
+                        }
+                    }
+                },
             )
         }
     }
@@ -1319,54 +1405,6 @@ internal fun ChatPageScaffold(
             },
         )
     }
-    suspend fun downloadCrossDeviceFile(
-        relayId: String,
-        name: String,
-        mimeType: String,
-        destination: kotlin.uuid.Uuid,
-        slot: MacGatewayRepository = cloudSlot,
-        generation: Long = slot.connectionGeneration.value,
-    ): Triple<java.io.File, String, String>? {
-        val direct = if (relayId.startsWith("peer-direct:")) {
-            slot.peerDirectInboxFile(relayId, generation) ?: return null
-        } else null
-        val detail = if (direct == null) slot.getRelayItem(relayId, expectedGeneration = generation) else null
-        val resolvedMime = detail?.mimeType?.ifBlank { mimeType } ?: mimeType
-        val safeName = app.amber.feature.tools.SafeMediaSourceResolver.ensureExtension(
-            app.amber.feature.tools.SafeMediaSourceResolver.sanitizeDisplayName(name),
-            resolvedMime,
-        )
-        val saved = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-            val dir = filesManager.getChatMediaDir(destination)
-            val fileId = java.util.UUID.nameUUIDFromBytes(relayId.toByteArray(Charsets.UTF_8))
-            val dest = java.io.File(dir, "${fileId}_$safeName")
-            if (dest.isFile) return@withContext dest
-            val staged = java.io.File.createTempFile("xdev-file-", ".tmp", dir)
-            try {
-                if (direct != null) {
-                    direct.copyTo(staged, overwrite = true)
-                } else {
-                    val b64 = detail?.dataBase64?.takeIf { it.isNotBlank() } ?: return@withContext null
-                    staged.writeBytes(app.amber.feature.macgateway.RelayContract.decodeBase64Capped(b64))
-                }
-                filesManager.publishChatMediaFile(staged, dest)
-                dest
-            } finally {
-                staged.delete()
-            }
-        }
-        return Triple(saved ?: return null, safeName, resolvedMime)
-    }
-
-    fun attachmentPart(file: java.io.File, fileName: String, mime: String): UIMessagePart {
-        val uri = android.net.Uri.fromFile(file).toString()
-        return when {
-            mime.startsWith("image/", ignoreCase = true) -> UIMessagePart.Image(url = uri)
-            mime.startsWith("video/", ignoreCase = true) -> UIMessagePart.Video(url = uri, mime = mime)
-            mime.startsWith("audio/", ignoreCase = true) -> UIMessagePart.Audio(url = uri, fileName = fileName, mime = mime)
-            else -> UIMessagePart.Document(url = uri, fileName = fileName, mime = mime)
-        }
-    }
 
     suspend fun continueHandoff(
         entry: app.amber.feature.macgateway.CrossDeviceHandoffEntry,
@@ -1401,24 +1439,66 @@ internal fun ChatPageScaffold(
         conversationStore,
         filesManager,
         activity,
+        inputState,
+        composerFocusRequester,
+        keyboardController,
     ) {
-        suspend fun resolveOrDownloadFile(card: UIMessagePart.CrossDeviceCard): Triple<java.io.File, String, String>? {
+        suspend fun resolveOrDownloadFile(card: UIMessagePart.CrossDeviceCard): ResolvedCrossDeviceFile {
             val localPath = (card.payload["localPath"] as? kotlinx.serialization.json.JsonPrimitive)?.content?.trim()
                 ?.takeIf { it.isNotEmpty() }
             val name = (card.payload["name"] as? kotlinx.serialization.json.JsonPrimitive)?.content?.trim()
                 ?.takeIf { it.isNotEmpty() } ?: card.title.ifBlank { "file" }
             val mimeType = (card.payload["mimeType"] as? kotlinx.serialization.json.JsonPrimitive)?.content?.trim()
                 ?.takeIf { it.isNotEmpty() } ?: "application/octet-stream"
+            val isImage = app.amber.feature.macgateway.CrossDeviceInboxCardProjector.isImageFile(mimeType, name)
             if (localPath != null) {
                 val rawPath = if (localPath.startsWith("file://")) {
                     android.net.Uri.parse(localPath).path ?: localPath
                 } else localPath
                 val existing = java.io.File(rawPath)
-                if (existing.exists()) return Triple(existing, name, mimeType)
+                if (existing.isFile && existing.exists()) {
+                    return ResolvedCrossDeviceFile.Ready(existing, name, mimeType)
+                }
             }
             val relayId = (card.payload["relayId"] as? kotlinx.serialization.json.JsonPrimitive)?.content?.trim()
-                ?.takeIf { it.isNotEmpty() } ?: return null
-            return downloadCrossDeviceFile(relayId, name, mimeType, conversation.id)
+                ?.takeIf { it.isNotEmpty() }
+                ?: return ResolvedCrossDeviceFile.Expired(isImage)
+            return try {
+                val downloaded = downloadCrossDeviceFile(relayId, name, mimeType, conversation.id)
+                if (downloaded == null) {
+                    conversationStore.upsertCrossDeviceCard(
+                        conversation.id,
+                        app.amber.feature.macgateway.CrossDeviceInboxCardProjector.markExpired(card),
+                    )
+                    ResolvedCrossDeviceFile.Expired(isImage)
+                } else {
+                    val (file, resolvedName, resolvedMime) = downloaded
+                    val localUri = android.net.Uri.fromFile(file).toString()
+                    conversationStore.upsertCrossDeviceCard(
+                        conversation.id,
+                        app.amber.feature.macgateway.CrossDeviceInboxCardProjector.withLocalFile(
+                            card = card,
+                            localUri = localUri,
+                            name = resolvedName,
+                            mimeType = resolvedMime,
+                            sizeBytes = file.length(),
+                        ),
+                    )
+                    ResolvedCrossDeviceFile.Ready(file, resolvedName, resolvedMime)
+                }
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                if (isCrossDeviceRelayExpiredError(error)) {
+                    conversationStore.upsertCrossDeviceCard(
+                        conversation.id,
+                        app.amber.feature.macgateway.CrossDeviceInboxCardProjector.markExpired(card),
+                    )
+                    ResolvedCrossDeviceFile.Expired(isImage)
+                } else {
+                    ResolvedCrossDeviceFile.Failed(if (isImage) "图片下载失败，请稍后重试" else "文件下载失败，请稍后重试")
+                }
+            }
         }
 
         app.amber.feature.ui.components.message.CrossDeviceCardActions(
@@ -1430,45 +1510,74 @@ internal fun ChatPageScaffold(
                     vm.handleMessageSend(listOf(UIMessagePart.Text(prompt)))
                 }
             },
+            onResolveFile = { card ->
+                when (val resolved = resolveOrDownloadFile(card)) {
+                    is ResolvedCrossDeviceFile.Ready ->
+                        app.amber.feature.ui.components.message.CrossDeviceFileResolveResult.Ready(
+                            android.net.Uri.fromFile(resolved.file).toString(),
+                        )
+                    is ResolvedCrossDeviceFile.Expired ->
+                        app.amber.feature.ui.components.message.CrossDeviceFileResolveResult.Expired
+                    is ResolvedCrossDeviceFile.Failed ->
+                        app.amber.feature.ui.components.message.CrossDeviceFileResolveResult.Failed(resolved.message)
+                }
+            },
+            onPreviewImage = { localUri ->
+                shelfImagePreview = localUri
+            },
+            onFileError = { message ->
+                toaster.show(message, type = ToastType.Error)
+            },
             onOpenFile = { card ->
                 cloudScope.launch {
-                    try {
-                        val resolved = resolveOrDownloadFile(card)
-                        if (resolved == null) {
-                            toaster.show("文件已过期或暂时无法下载", type = ToastType.Error)
-                        } else {
-                            app.amber.feature.ui.components.message.openLocalFileUri(
-                                context,
-                                resolved.first.absolutePath,
-                                resolved.third,
+                    when (val resolved = resolveOrDownloadFile(card)) {
+                        is ResolvedCrossDeviceFile.Expired -> {
+                            toaster.show(
+                                if (resolved.isImage) "图片已过期，请让来源设备重新发送" else "文件已过期，请让来源设备重新发送",
+                                type = ToastType.Error,
                             )
                         }
-                    } catch (cancelled: kotlinx.coroutines.CancellationException) {
-                        throw cancelled
-                    } catch (_: Exception) {
-                        toaster.show("打开文件失败，请稍后重试", type = ToastType.Error)
+                        is ResolvedCrossDeviceFile.Failed -> {
+                            toaster.show(resolved.message, type = ToastType.Error)
+                        }
+                        is ResolvedCrossDeviceFile.Ready -> {
+                            if (app.amber.feature.macgateway.CrossDeviceInboxCardProjector.isImageFile(resolved.mimeType, resolved.fileName)) {
+                                shelfImagePreview = android.net.Uri.fromFile(resolved.file).toString()
+                            } else {
+                                val openResult = app.amber.feature.ui.components.message.openLocalFileUri(
+                                    context,
+                                    resolved.file.absolutePath,
+                                    resolved.mimeType,
+                                )
+                                if (openResult is app.amber.feature.ui.components.message.LocalFileOpenResult.Failed) {
+                                    toaster.show(openResult.message, type = ToastType.Error)
+                                }
+                            }
+                        }
                     }
                 }
             },
-            onSendFileToAgent = { card ->
+            onQuoteFileToComposer = { card ->
                 cloudScope.launch {
-                    try {
-                        val resolved = resolveOrDownloadFile(card)
-                        if (resolved == null) {
-                            toaster.show("文件已过期或暂时无法下载", type = ToastType.Error)
-                            return@launch
+                    when (val resolved = resolveOrDownloadFile(card)) {
+                        is ResolvedCrossDeviceFile.Expired -> {
+                            toaster.show(
+                                if (resolved.isImage) "图片已过期，请让来源设备重新发送" else "文件已过期，请让来源设备重新发送",
+                                type = ToastType.Error,
+                            )
                         }
-                        val (file, fileName, mime) = resolved
-                        vm.handleMessageSend(
-                            listOf(
-                                attachmentPart(file, fileName, mime),
-                                UIMessagePart.Text("请帮我处理这个文件：$fileName"),
-                            ),
-                        )
-                    } catch (cancelled: kotlinx.coroutines.CancellationException) {
-                        throw cancelled
-                    } catch (_: Exception) {
-                        toaster.show("文件准备失败，请稍后重试", type = ToastType.Error)
+                        is ResolvedCrossDeviceFile.Failed -> {
+                            toaster.show(resolved.message, type = ToastType.Error)
+                        }
+                        is ResolvedCrossDeviceFile.Ready -> {
+                            inputState.attachLocalFile(
+                                fileUri = android.net.Uri.fromFile(resolved.file),
+                                fileName = resolved.fileName,
+                                mimeType = resolved.mimeType,
+                            )
+                            runCatching { composerFocusRequester.requestFocus() }
+                            keyboardController?.show()
+                        }
                     }
                 }
             },
@@ -2246,12 +2355,15 @@ internal fun ChatPageScaffold(
                                                                 destination = conversation.id,
                                                                 generation = cloudGatewayState.generation,
                                                             ) ?: error("empty_relay_file")
-                                                            if (mime.startsWith("image/", ignoreCase = true)) {
+                                                            if (app.amber.feature.macgateway.CrossDeviceInboxCardProjector.isImageFile(mime, file.name)) {
                                                                 shelfImagePreview = android.net.Uri.fromFile(file).toString()
                                                             } else {
-                                                                app.amber.feature.ui.components.message.openLocalFileUri(
+                                                                val openResult = app.amber.feature.ui.components.message.openLocalFileUri(
                                                                     context, file.absolutePath, mime,
                                                                 )
+                                                                if (openResult is app.amber.feature.ui.components.message.LocalFileOpenResult.Failed) {
+                                                                    toaster.show(openResult.message, type = ToastType.Error)
+                                                                }
                                                             }
                                                         }
                                                         dismissedTopRightKeys = dismissedTopRightKeys + previewCandidate.key
@@ -3211,3 +3323,18 @@ private fun ChatScaffoldVoiceOrbHost(
         audioLevelsFlow = voiceCallManager.audioLevels,
     )
 }
+
+private sealed interface ResolvedCrossDeviceFile {
+    data class Ready(
+        val file: java.io.File,
+        val fileName: String,
+        val mimeType: String,
+    ) : ResolvedCrossDeviceFile
+
+    data class Expired(val isImage: Boolean) : ResolvedCrossDeviceFile
+    data class Failed(val message: String) : ResolvedCrossDeviceFile
+}
+
+internal fun isCrossDeviceRelayExpiredError(error: Throwable): Boolean =
+    error is app.amber.feature.macgateway.MacGatewayException.NotFound ||
+        (error is app.amber.feature.macgateway.MacGatewayException.Server && error.statusCode in setOf(404, 410))

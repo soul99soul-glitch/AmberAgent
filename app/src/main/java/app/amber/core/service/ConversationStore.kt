@@ -580,7 +580,7 @@ class ConversationStore(
                 val deterministicId = crossDeviceCardNodeId(card.cardId)
                 val owner = conversationRepo.getConversationIdOfNode(deterministicId)
                 if (owner != null) {
-                    if (owner == conversationId.toString() && (card.kind == "orchestration" || card.cardId.startsWith("mac-task:"))) {
+                    if (owner == conversationId.toString() && (card.kind == "orchestration" || card.cardId.startsWith("mac-task:") || card.kind == "file")) {
                         return@withConversationWrite conversationRepo.updateStoredMessageMetadata(conversationId, deterministicId) { message ->
                             message.copy(parts = message.parts.map { part ->
                                 if (part is app.amber.ai.ui.UIMessagePart.CrossDeviceCard && part.cardId == card.cardId) {

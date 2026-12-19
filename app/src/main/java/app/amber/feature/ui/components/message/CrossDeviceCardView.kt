@@ -1,7 +1,13 @@
 package app.amber.feature.ui.components.message
 
+import android.app.Activity
+import android.content.ActivityNotFoundException
+import android.content.ClipData
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.text.format.Formatter
+import android.webkit.MimeTypeMap
+import android.widget.Toast
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.EaseInOut
@@ -32,12 +38,15 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -67,6 +76,7 @@ import app.amber.agent.Screen
 import app.amber.ai.ui.UIMessagePart
 import app.amber.core.automation.display.VirtualDisplayLastFrameCache
 import app.amber.core.automation.display.VirtualDisplayRunRegistry
+import app.amber.feature.macgateway.CrossDeviceInboxCardProjector
 import app.amber.feature.macgateway.CrossDeviceUnifiedContract
 import app.amber.feature.macgateway.CrossDeviceWave2Contract
 import app.amber.feature.ui.components.ai.VirtualDisplayOperationPreviewThumbnail
@@ -82,6 +92,7 @@ import com.composables.icons.lucide.Check
 import com.composables.icons.lucide.ChevronDown
 import com.composables.icons.lucide.ChevronUp
 import com.composables.icons.lucide.FileText
+import com.composables.icons.lucide.Image
 import com.composables.icons.lucide.Laptop
 import com.composables.icons.lucide.Layers
 import com.composables.icons.lucide.Lucide
@@ -100,13 +111,27 @@ import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.longOrNull
 
+sealed interface CrossDeviceFileResolveResult {
+    data class Ready(val localUri: String) : CrossDeviceFileResolveResult
+    data object Expired : CrossDeviceFileResolveResult
+    data class Failed(val message: String) : CrossDeviceFileResolveResult
+}
+
+sealed interface LocalFileOpenResult {
+    data object Opened : LocalFileOpenResult
+    data class Failed(val message: String) : LocalFileOpenResult
+}
+
 /**
  * Callbacks provided by the hosting chat scaffold for interactive [UIMessagePart.CrossDeviceCard] actions.
  */
 data class CrossDeviceCardActions(
     val onScreenRefresh: (card: UIMessagePart.CrossDeviceCard) -> Unit = {},
     val onOpenFile: (card: UIMessagePart.CrossDeviceCard) -> Unit = {},
-    val onSendFileToAgent: (card: UIMessagePart.CrossDeviceCard) -> Unit = {},
+    val onQuoteFileToComposer: (card: UIMessagePart.CrossDeviceCard) -> Unit = {},
+    val onResolveFile: (suspend (card: UIMessagePart.CrossDeviceCard) -> CrossDeviceFileResolveResult)? = null,
+    val onPreviewImage: ((localUri: String) -> Unit)? = null,
+    val onFileError: ((message: String) -> Unit)? = null,
     val onResolveApproval: (card: UIMessagePart.CrossDeviceCard, decision: String, answer: String?) -> Unit = { _, _, _ -> },
     val onContinueHandoff: (card: UIMessagePart.CrossDeviceCard) -> Unit = {},
     val onReturnHandoffResult: (card: UIMessagePart.CrossDeviceCard) -> Unit = {},
@@ -546,6 +571,7 @@ private fun CrossDeviceResultCard(
 ) {
     val tokens = LocalAmberTokens.current
     val context = LocalContext.current
+    val actions = LocalCrossDeviceCardActions.current
     val targetLabel = card.payload.str("targetLabel") ?: card.sourceDeviceName.ifBlank { "跨设备" }
     val summary = card.payload.str("summary").orEmpty()
     val detailText = card.payload.str("detailText").orEmpty()
@@ -611,7 +637,7 @@ private fun CrossDeviceResultCard(
                             border = BorderStroke(0.5.dp, tokens.line2),
                             modifier = Modifier
                                 .clip(RoundedCornerShape(10.dp))
-                                .clickable { openLocalFileUri(context, localPath, mime) },
+                                .clickable { openLocalFileOrNotify(context, actions, localPath, mime) },
                         ) {
                             Row(
                                 modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
@@ -663,17 +689,49 @@ private fun CrossDeviceResultCard(
     }
 }
 
+internal enum class CrossDeviceImageLoadState {
+    READY,
+    LOADING,
+    EXPIRED,
+    FAILED,
+}
+
+internal fun resolveExistingLocalFileUri(localPath: String?): String? {
+    val trimmed = localPath?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+    if (trimmed.startsWith("content://")) return trimmed
+    val file = if (trimmed.startsWith("file://")) {
+        runCatching { trimmed.toUri().toFile() }.getOrNull()
+    } else {
+        File(trimmed)
+    }
+    if (file == null || !file.isFile || !file.exists()) return null
+    return android.net.Uri.fromFile(file).toString()
+}
+
 @Composable
 private fun CrossDeviceFileCard(
     card: UIMessagePart.CrossDeviceCard,
     modifier: Modifier = Modifier,
 ) {
-    val tokens = LocalAmberTokens.current
-    val context = LocalContext.current
-    val actions = LocalCrossDeviceCardActions.current
     val name = card.payload.str("name") ?: card.title.ifBlank { "文件" }
     val mimeType = card.payload.str("mimeType").orEmpty()
     val sizeBytes = card.payload.long("sizeBytes") ?: 0L
+    if (CrossDeviceInboxCardProjector.isImageFile(mimeType, name)) {
+        CrossDeviceImageCard(
+            card = card,
+            name = name,
+            sizeBytes = sizeBytes,
+            modifier = modifier,
+        )
+        return
+    }
+
+    val tokens = LocalAmberTokens.current
+    val context = LocalContext.current
+    val actions = LocalCrossDeviceCardActions.current
+    val localPath = card.payload.str("localPath")
+    val hasLocalFile = remember(localPath) { resolveExistingLocalFileUri(localPath) != null }
+    val isExpired = card.status.equals(CrossDeviceUnifiedContract.CARD_STATUS_EXPIRED, ignoreCase = true) && !hasLocalFile
     val sizeText = remember(sizeBytes) {
         if (sizeBytes > 0L) Formatter.formatShortFileSize(context, sizeBytes) else ""
     }
@@ -686,7 +744,7 @@ private fun CrossDeviceFileCard(
         icon = Lucide.FileText,
         title = name,
         sourceLabel = card.sourceDeviceName.ifBlank { "跨设备文件" },
-        statusBadge = "",
+        statusBadge = if (isExpired) "已过期" else "",
         badgeTone = CardBadgeTone.NEUTRAL,
         modifier = modifier,
     ) {
@@ -699,20 +757,286 @@ private fun CrossDeviceFileCard(
                 overflow = TextOverflow.Ellipsis,
             )
         }
-        Row(
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalAlignment = Alignment.CenterVertically,
+        if (isExpired) {
+            Text(
+                text = "文件已过期，可请来源设备重新发送",
+                color = tokens.ink3,
+                fontSize = 12.sp,
+                lineHeight = 17.sp,
+            )
+        } else {
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                CardPillButton(
+                    label = "打开",
+                    primary = false,
+                    onClick = { actions.onOpenFile(card) },
+                )
+                CardPillButton(
+                    label = "引用到输入框",
+                    primary = true,
+                    onClick = { actions.onQuoteFileToComposer(card) },
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun CrossDeviceImageCard(
+    card: UIMessagePart.CrossDeviceCard,
+    name: String,
+    sizeBytes: Long,
+    modifier: Modifier = Modifier,
+) {
+    val tokens = LocalAmberTokens.current
+    val context = LocalContext.current
+    val actions = LocalCrossDeviceCardActions.current
+    val sourceLabel = card.sourceDeviceName.ifBlank { "其他设备" }
+    val cardLocalPath = card.payload.str("localPath")
+    val relayId = card.payload.str("relayId")
+    val validCardLocalUri = remember(cardLocalPath) { resolveExistingLocalFileUri(cardLocalPath) }
+    val sizeText = remember(sizeBytes) {
+        if (sizeBytes > 0L) Formatter.formatShortFileSize(context, sizeBytes) else ""
+    }
+    val footerMeta = listOfNotNull(
+        name.takeIf { it.isNotBlank() },
+        sizeText.takeIf { it.isNotBlank() },
+    ).joinToString(" · ")
+
+    var resolvedLocalUri by remember(card.cardId, validCardLocalUri) { mutableStateOf(validCardLocalUri) }
+    var loadState by remember(card.cardId, validCardLocalUri, card.status) {
+        mutableStateOf(
+            when {
+                validCardLocalUri != null -> CrossDeviceImageLoadState.READY
+                card.status.equals(CrossDeviceUnifiedContract.CARD_STATUS_EXPIRED, ignoreCase = true) ->
+                    CrossDeviceImageLoadState.EXPIRED
+                relayId != null && actions.onResolveFile != null -> CrossDeviceImageLoadState.LOADING
+                else -> CrossDeviceImageLoadState.EXPIRED
+            },
+        )
+    }
+    var retryToken by remember(card.cardId) { mutableIntStateOf(0) }
+    var inlinePreviewUri by remember(card.cardId) { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(card.cardId, validCardLocalUri, relayId, card.status, retryToken) {
+        if (validCardLocalUri != null) {
+            resolvedLocalUri = validCardLocalUri
+            loadState = CrossDeviceImageLoadState.READY
+            return@LaunchedEffect
+        }
+        if (card.status.equals(CrossDeviceUnifiedContract.CARD_STATUS_EXPIRED, ignoreCase = true) || relayId == null) {
+            loadState = CrossDeviceImageLoadState.EXPIRED
+            return@LaunchedEffect
+        }
+        val resolver = actions.onResolveFile
+        if (resolver == null) {
+            loadState = CrossDeviceImageLoadState.FAILED
+            return@LaunchedEffect
+        }
+        loadState = CrossDeviceImageLoadState.LOADING
+        when (val result = resolver(card)) {
+            is CrossDeviceFileResolveResult.Ready -> {
+                resolvedLocalUri = result.localUri
+                loadState = CrossDeviceImageLoadState.READY
+            }
+            CrossDeviceFileResolveResult.Expired -> {
+                loadState = CrossDeviceImageLoadState.EXPIRED
+            }
+            is CrossDeviceFileResolveResult.Failed -> {
+                loadState = CrossDeviceImageLoadState.FAILED
+            }
+        }
+    }
+
+    fun openBuiltInImagePreview(uri: String) {
+        val handler = actions.onPreviewImage
+        if (handler != null) {
+            handler(uri)
+        } else {
+            inlinePreviewUri = uri
+        }
+    }
+
+    Surface(
+        modifier = modifier
+            .fillMaxWidth()
+            .widthIn(max = 320.dp),
+        shape = CardContainerShape,
+        color = tokens.surface,
+        border = BorderStroke(0.75.dp, tokens.line2),
+        tonalElevation = 0.dp,
+        shadowElevation = 0.dp,
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(10.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            CardPillButton(
-                label = "打开",
-                primary = false,
-                onClick = { actions.onOpenFile(card) },
-            )
-            CardPillButton(
-                label = "交给 Agent 处理",
-                primary = true,
-                onClick = { actions.onSendFileToAgent(card) },
-            )
+            val previewUri = resolvedLocalUri
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(
+                        when (loadState) {
+                            CrossDeviceImageLoadState.READY -> 196.dp
+                            CrossDeviceImageLoadState.LOADING -> 156.dp
+                            CrossDeviceImageLoadState.EXPIRED,
+                            CrossDeviceImageLoadState.FAILED,
+                            -> 124.dp
+                        },
+                    )
+                    .clip(ScreenViewportShape)
+                    .background(tokens.surface2)
+                    .border(0.5.dp, tokens.line2, ScreenViewportShape)
+                    .then(
+                        when {
+                            loadState == CrossDeviceImageLoadState.READY && previewUri != null ->
+                                Modifier.clickable { openBuiltInImagePreview(previewUri) }
+                            loadState == CrossDeviceImageLoadState.FAILED && actions.onResolveFile != null ->
+                                Modifier.clickable { retryToken += 1 }
+                            else -> Modifier
+                        },
+                    ),
+                contentAlignment = Alignment.Center,
+            ) {
+                when (loadState) {
+                    CrossDeviceImageLoadState.READY -> {
+                        if (previewUri != null) {
+                            ZoomableAsyncImage(
+                                model = previewUri,
+                                contentDescription = name,
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier.fillMaxSize(),
+                                onClick = { openBuiltInImagePreview(previewUri) },
+                            )
+                        }
+                    }
+                    CrossDeviceImageLoadState.LOADING -> {
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(18.dp),
+                                strokeWidth = 2.dp,
+                                color = tokens.accent,
+                            )
+                            Text(
+                                text = "正在加载图片…",
+                                color = tokens.ink3,
+                                fontSize = 12.sp,
+                            )
+                        }
+                    }
+                    CrossDeviceImageLoadState.EXPIRED -> {
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                            modifier = Modifier.padding(horizontal = 16.dp),
+                        ) {
+                            Icon(
+                                imageVector = Lucide.Image,
+                                contentDescription = null,
+                                tint = tokens.ink3,
+                                modifier = Modifier.size(20.dp),
+                            )
+                            Text(
+                                text = "图片已过期，无法预览",
+                                color = tokens.ink2,
+                                fontSize = 12.5.sp,
+                                fontWeight = FontWeight.Medium,
+                            )
+                            Text(
+                                text = "可请来源设备重新发送",
+                                color = tokens.ink3,
+                                fontSize = 11.5.sp,
+                            )
+                        }
+                    }
+                    CrossDeviceImageLoadState.FAILED -> {
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                            modifier = Modifier.padding(horizontal = 16.dp),
+                        ) {
+                            Icon(
+                                imageVector = Lucide.Image,
+                                contentDescription = null,
+                                tint = tokens.ink3,
+                                modifier = Modifier.size(20.dp),
+                            )
+                            Text(
+                                text = "图片加载失败，点击重试",
+                                color = tokens.ink2,
+                                fontSize = 12.5.sp,
+                                fontWeight = FontWeight.Medium,
+                            )
+                        }
+                    }
+                }
+
+                Surface(
+                    modifier = Modifier
+                        .align(Alignment.TopStart)
+                        .padding(8.dp),
+                    shape = RoundedCornerShape(999.dp),
+                    color = if (loadState == CrossDeviceImageLoadState.READY) {
+                        Color.Black.copy(alpha = 0.54f)
+                    } else {
+                        tokens.surface.copy(alpha = 0.92f)
+                    },
+                    border = if (loadState == CrossDeviceImageLoadState.READY) {
+                        null
+                    } else {
+                        BorderStroke(0.5.dp, tokens.line2)
+                    },
+                ) {
+                    Text(
+                        text = "来自 $sourceLabel",
+                        color = if (loadState == CrossDeviceImageLoadState.READY) Color.White else tokens.ink2,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Medium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                    )
+                }
+            }
+
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 2.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text(
+                    text = footerMeta.ifBlank { "图片" },
+                    color = tokens.ink3,
+                    fontSize = 12.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                if (loadState != CrossDeviceImageLoadState.EXPIRED) {
+                    CardPillButton(
+                        label = "引用到输入框",
+                        primary = false,
+                        enabled = loadState != CrossDeviceImageLoadState.LOADING,
+                        onClick = { actions.onQuoteFileToComposer(card) },
+                    )
+                }
+            }
+        }
+    }
+
+    inlinePreviewUri?.let { uri ->
+        ImagePreviewDialog(images = listOf(uri)) {
+            inlinePreviewUri = null
         }
     }
 }
@@ -1076,7 +1400,7 @@ private fun CrossDeviceInlineHandoffSourceRow(
                                         border = BorderStroke(0.5.dp, tokens.line2),
                                         modifier = Modifier
                                             .clip(RoundedCornerShape(8.dp))
-                                            .clickable { openLocalFileUri(context, localPath, mime) },
+                                            .clickable { openLocalFileOrNotify(context, actions, localPath, mime) },
                                     ) {
                                         Row(
                                             modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
@@ -1152,6 +1476,7 @@ private fun CrossDeviceOrchestrationCard(
     val tokens = LocalAmberTokens.current
     val workspace = workspaceColors()
     val context = LocalContext.current
+    val actions = LocalCrossDeviceCardActions.current
     val steps = (card.payload["steps"] as? JsonArray).orEmpty().mapNotNull { it as? JsonObject }
     val finalResult = card.payload["finalResult"] as? JsonObject
     val finalSummary = finalResult?.str("summary").orEmpty()
@@ -1311,7 +1636,7 @@ private fun CrossDeviceOrchestrationCard(
                             border = BorderStroke(0.5.dp, tokens.line2),
                             modifier = Modifier
                                 .clip(RoundedCornerShape(10.dp))
-                                .clickable { openLocalFileUri(context, localPath, mime) },
+                                .clickable { openLocalFileOrNotify(context, actions, localPath, mime) },
                         ) {
                             Row(
                                 modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
@@ -1552,23 +1877,115 @@ private fun CardPillButton(
     }
 }
 
-internal fun openLocalFileUri(context: android.content.Context, pathOrUri: String, mimeType: String?) {
-    runCatching {
-        val uri = if (pathOrUri.startsWith("file://") || pathOrUri.startsWith("content://")) {
-            pathOrUri.toUri()
+private fun openLocalFileOrNotify(
+    context: android.content.Context,
+    actions: CrossDeviceCardActions,
+    pathOrUri: String,
+    mimeType: String?,
+) {
+    val result = openLocalFileUri(context, pathOrUri, mimeType)
+    if (result is LocalFileOpenResult.Failed) {
+        val onError = actions.onFileError
+        if (onError != null) {
+            onError(result.message)
         } else {
-            android.net.Uri.fromFile(File(pathOrUri))
+            Toast.makeText(context, result.message, Toast.LENGTH_SHORT).show()
         }
-        val contentUri = if (uri.scheme == "file") {
-            FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", uri.toFile())
+    }
+}
+
+internal fun resolveOpenFileMimeType(mimeType: String?, pathOrUri: String): String {
+    val normalized = mimeType?.trim().orEmpty()
+    if (normalized.isNotEmpty() && !normalized.equals("application/octet-stream", ignoreCase = true)) {
+        return normalized
+    }
+    val ext = pathOrUri.substringBefore('?').substringAfterLast('.', missingDelimiterValue = "").lowercase()
+    if (ext in setOf("md", "markdown", "log")) return "text/plain"
+    if (ext.isNotEmpty()) {
+        MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext)?.takeIf { it.isNotBlank() }?.let { return it }
+    }
+    return "*/*"
+}
+
+internal fun buildOpenLocalFileChooserIntent(
+    context: android.content.Context,
+    pathOrUri: String,
+    mimeType: String?,
+): Pair<Intent?, LocalFileOpenResult.Failed?> {
+    val trimmed = pathOrUri.trim()
+    if (trimmed.isEmpty()) {
+        return null to LocalFileOpenResult.Failed("文件不存在或已被清理")
+    }
+    val contentUri = if (trimmed.startsWith("content://")) {
+        trimmed.toUri()
+    } else {
+        val file = if (trimmed.startsWith("file://")) {
+            runCatching { trimmed.toUri().toFile() }.getOrNull()
         } else {
-            uri
+            File(trimmed)
         }
-        val intent = Intent(Intent.ACTION_VIEW).apply {
-            setDataAndType(contentUri, mimeType?.takeIf { it.isNotBlank() } ?: "*/*")
-            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+        if (file == null || !file.isFile || !file.exists()) {
+            return null to LocalFileOpenResult.Failed("文件不存在或已被清理")
         }
-        context.startActivity(Intent.createChooser(intent, null).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        try {
+            FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+        } catch (_: IllegalArgumentException) {
+            return null to LocalFileOpenResult.Failed("无法访问该本地文件")
+        }
+    }
+
+    val needsNewTask = context !is Activity
+    var resolvedMime = resolveOpenFileMimeType(mimeType, trimmed)
+    val viewIntent = Intent(Intent.ACTION_VIEW).apply {
+        setDataAndType(contentUri, resolvedMime)
+        clipData = ClipData.newRawUri(null, contentUri)
+        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        if (needsNewTask) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    }
+
+    val pm = context.packageManager
+    fun hasExternalHandler(intent: Intent): Boolean =
+        pm.queryIntentActivities(intent, PackageManager.MATCH_DEFAULT_ONLY)
+            .any { it.activityInfo?.packageName != context.packageName }
+
+    if (!hasExternalHandler(viewIntent)) {
+        if (resolvedMime != "*/*") {
+            resolvedMime = "*/*"
+            viewIntent.setDataAndType(contentUri, resolvedMime)
+            if (!hasExternalHandler(viewIntent)) {
+                return null to LocalFileOpenResult.Failed("手机上暂无可打开此文件的应用")
+            }
+        } else {
+            return null to LocalFileOpenResult.Failed("手机上暂无可打开此文件的应用")
+        }
+    }
+
+    val chooser = Intent.createChooser(viewIntent, null).apply {
+        clipData = ClipData.newRawUri(null, contentUri)
+        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        if (needsNewTask) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    }
+    return chooser to null
+}
+
+internal fun openLocalFileUri(
+    context: android.content.Context,
+    pathOrUri: String,
+    mimeType: String?,
+): LocalFileOpenResult {
+    val (chooser, buildError) = buildOpenLocalFileChooserIntent(context, pathOrUri, mimeType)
+    if (buildError != null || chooser == null) {
+        return buildError ?: LocalFileOpenResult.Failed("打开文件失败，请稍后重试")
+    }
+    return try {
+        context.startActivity(chooser)
+        LocalFileOpenResult.Opened
+    } catch (_: ActivityNotFoundException) {
+        LocalFileOpenResult.Failed("手机上暂无可打开此文件的应用")
+    } catch (_: SecurityException) {
+        LocalFileOpenResult.Failed("没有权限打开该文件")
+    } catch (_: Exception) {
+        LocalFileOpenResult.Failed("打开文件失败，请稍后重试")
     }
 }
 

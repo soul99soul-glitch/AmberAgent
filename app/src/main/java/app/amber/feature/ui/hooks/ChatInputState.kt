@@ -293,6 +293,30 @@ class ChatInputState {
         messageContent = newMessage
     }
 
+    /** Attaches an already-persisted local file into the composer's pending draft slot. */
+    fun attachLocalFile(fileUri: Uri, fileName: String, mimeType: String) {
+        val normalizedMime = mimeType.trim()
+        val resolvedName = fileName.trim().ifEmpty { fileUri.lastPathSegment.orEmpty().ifEmpty { "file" } }
+        when {
+            normalizedMime.startsWith("image/", ignoreCase = true) -> addImages(listOf(fileUri))
+            normalizedMime.startsWith("video/", ignoreCase = true) -> addVideos(listOf(fileUri), listOf(normalizedMime))
+            normalizedMime.startsWith("audio/", ignoreCase = true) -> addAudios(
+                uris = listOf(fileUri),
+                fileNames = listOf(resolvedName),
+                mimeTypes = listOf(normalizedMime),
+            )
+            else -> addFiles(
+                listOf(
+                    UIMessagePart.Document(
+                        url = fileUri.toString(),
+                        fileName = resolvedName,
+                        mime = normalizedMime.ifEmpty { "application/octet-stream" },
+                    ),
+                ),
+            )
+        }
+    }
+
     /** Register a source before copying it into the app-owned upload folder. */
     fun beginAttachmentImport(
         conversationId: String,
