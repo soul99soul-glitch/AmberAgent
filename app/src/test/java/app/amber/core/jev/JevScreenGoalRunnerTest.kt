@@ -1,5 +1,7 @@
 package app.amber.core.jev
 
+import app.amber.core.automation.display.VirtualSnapshotProbe
+import app.amber.core.automation.display.VirtualDisplayAccessibilityController
 import app.amber.core.automation.AccessibilityController
 import app.amber.core.automation.AccessibilityTextMatch
 import app.amber.core.automation.PhoneAutomationTakeoverController
@@ -216,6 +218,90 @@ class JevScreenGoalRunnerTest {
 
     private fun status(result: kotlinx.serialization.json.JsonObject): String =
         result["status"]!!.jsonPrimitive.content
+
+    private class VirtualController(
+        val fake: FakeAccessibilityController,
+    ) : AccessibilityController by fake, VirtualSnapshotProbe {
+        var observed: ScreenSnapshot? = null
+        override fun captureScreenSnapshot() = fake.captureScreenSnapshot()?.also { observed = it }
+        override fun observedTargetPackage(snapshot: ScreenSnapshot) =
+            snapshot.packageName.takeIf { observed == snapshot && !isSnapshotInvalidated(snapshot.id) }
+
+        override fun performScreenAction(snapshot: ScreenSnapshot, action: ScreenAction) =
+            if (observed?.id == snapshot.id) fake.performScreenAction(snapshot, action)
+            else ScreenActionReceipt("stale_snapshot", false, reason = "superseded_snapshot")
+    }
+
+    @Test fun virtualAttachedFrameKeepsLatestReferenceForAction() = runTest {
+        val first = snapshot("vd:8:3:1:abc")
+        val fake = FakeAccessibilityController(first, captureOverride = { first.copy(id = "vd:8:3:$it:abc") })
+        val controller = VirtualController(fake)
+        val transport = ScriptedTransport(actionStepAnswers(answer("a0")))
+        val result = runner(runtime(transport) {
+            settings(JevMode.ACTIVE, JevPurpose.PHONE_ACTIONS.requiredScopes + JevDataScope.SCREEN_SCREENSHOTS)
+        }, testScheduler).run(controller, first.packageName, "goal", emptyList(), "stable", maxSteps = 1, autoReturnToHost = false,
+            screenshotProviderOverride = { ScreenshotAttempt.Attached(JevImageAsset(it, "png", byteArrayOf(1))) })
+        assertEquals(result.toString(), "steps_exhausted", status(result))
+        assertEquals(1, fake.actions.size)
+        assertEquals("superseded_snapshot", controller.performScreenAction(first, fake.actions.single()).reason)
+    }
+
+    @Test fun virtualStablePageCompletesWithFreshSequenceAndSamePixels() = runTest {
+        val first = snapshot("vd:8:3:1:abc")
+        val fake = FakeAccessibilityController(first, captureOverride = { first.copy(id = "vd:8:3:$it:abc") })
+        val transport = ScriptedTransport(mutableListOf(answer("done", done = 0.99)))
+        var frames = 0
+        val result = runner(runtime(transport) {
+            settings(JevMode.ACTIVE, JevPurpose.PHONE_ACTIONS.requiredScopes + JevDataScope.SCREEN_SCREENSHOTS)
+        }, testScheduler).run(VirtualController(fake), first.packageName, "goal", emptyList(), "stable-done",
+            autoReturnToHost = false, screenshotProviderOverride = {
+                frames++
+                ScreenshotAttempt.Attached(JevImageAsset(it, "png", byteArrayOf(1)))
+            })
+        assertEquals("completed", status(result))
+        assertEquals(2, fake.captures)
+        assertEquals(2, frames)
+    }
+
+    @Test fun virtualSamePackageWindowReorderGenerationAndPixelsInvalidateDone() = runTest {
+        val first = snapshot("vd:8:3:1:abc", nodes = listOf(node("a","One"), node("b","Two")))
+        val stable = first.copy(id = "vd:8:3:2:abc")
+        for (next in listOf(stable.copy(windowId = 2), stable.copy(nodes = first.nodes.reversed()),
+            stable.copy(id = "vd:8:4:2:abc"), stable.copy(id = "vd:9:3:2:abc"),
+            stable.copy(id = "vd:8:3:2:def"), stable)) {
+            val controller = VirtualController(FakeAccessibilityController(first, captureOverride = { if (it == 1) first else next }))
+            val transport = ScriptedTransport(mutableListOf(answer("done", done = 0.99)))
+            var image = 0
+            val result = runner(runtime(transport) {
+                settings(JevMode.ACTIVE, JevPurpose.PHONE_ACTIONS.requiredScopes + JevDataScope.SCREEN_SCREENSHOTS)
+            }, testScheduler).run(controller, first.packageName, "goal", emptyList(), "changed", autoReturnToHost = false,
+                screenshotProviderOverride = { ScreenshotAttempt.Attached(JevImageAsset(it, "png", byteArrayOf((++image).toByte()))) })
+            assertEquals("completion_snapshot_changed", result["reason"]?.jsonPrimitive?.content)
+            assertTrue(controller.fake.actions.isEmpty())
+        }
+    }
+
+    @Test fun virtualBlackFrameDuringRecheckCannotComplete() = runTest {
+        val first = snapshot("vd:8:3:1:abc")
+        val controller = VirtualController(FakeAccessibilityController(first))
+        val transport = ScriptedTransport(mutableListOf(answer("done", done = 0.99)))
+        var frames = 0
+        val result = runner(runtime(transport) {
+            settings(JevMode.ACTIVE, JevPurpose.PHONE_ACTIONS.requiredScopes + JevDataScope.SCREEN_SCREENSHOTS)
+        }, testScheduler).run(controller, first.packageName, "goal", emptyList(), "black",
+            screenshotProviderOverride = { frames++; ScreenshotAttempt.Attached(JevImageAsset(it, "png", byteArrayOf(1))) },
+            displayFaultProvider = { if (frames > 1) "UNOBSERVABLE" to "black" else null })
+        assertEquals("UNOBSERVABLE", status(result))
+        assertTrue(controller.fake.actions.isEmpty())
+    }
+
+    @Test fun realVirtualControllerRejectsUnissuedIdEvenWithMatchingPackageAndHash() {
+        val controller = VirtualDisplayAccessibilityController(8, 3L, "com.example.target", { true },
+            { error("should never inspect nodes") }, { error("must not inject") })
+        val receipt = controller.performScreenAction(snapshot("vd:8:3:1:abc"), ScreenAction(ScreenActionKind.CLICK, "open"))
+        assertEquals("superseded_snapshot", receipt.reason)
+        assertFalse(receipt.dispatched)
+    }
 
     @Test
     fun twoActionsThenFreshDoneCompletes() = runTest {

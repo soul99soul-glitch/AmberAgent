@@ -504,6 +504,8 @@ fun ChainOfThoughtScope.ChatMessageToolStep(
 /** Jev 复核/分诊把权限收紧为人工审批时，审批卡上说明原因。 */
 @Composable
 private fun jevApprovalNotice(tool: UIMessagePart.Tool): String? {
+    // A parked approval may still carry Jev metadata from before review was switched off.
+    if (!app.amber.feature.ui.context.LocalSettings.current.agentRuntime.smartRiskReviewEnabled) return null
     val parts = listOfNotNull(jevAutoApprovalNotice(tool), jevApprovalTriageNotice(tool))
     return parts.takeIf { it.isNotEmpty() }?.joinToString("\n")
 }

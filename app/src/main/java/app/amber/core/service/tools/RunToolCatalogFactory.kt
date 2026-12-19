@@ -186,6 +186,7 @@ class RunToolCatalogFactory(
         }
         return app.amber.feature.recipe.RecipeRunContext(
             installed = recipeRegistry.installed(),
+            smartRiskReviewEnabled = settings.agentRuntime.smartRiskReviewEnabled,
             dispatcher = toolDispatcher,
             runId = runId,
             conversationId = conversationId.toString(),
@@ -194,7 +195,7 @@ class RunToolCatalogFactory(
             autoApproveTools = settings.agentRuntime.autoApproveAllToolCalls ||
                 conversation.autoApproveToolCalls ||
                 crossDeviceRoundtrip,
-            autoApproveHighRiskTools = !crossDeviceRoundtrip && settings.agentRuntime.autoApproveHighRiskToolCalls,
+            autoApproveHighRiskTools = settings.agentRuntime.autoApproveHighRiskToolCalls,
             autoApprovedToolNames = autoApprovedToolNames,
             capabilityPermissions = recipeCapabilityState,
             approvalHistory = capabilityPermissionStore?.takeIf { recipeCapabilityState != null },

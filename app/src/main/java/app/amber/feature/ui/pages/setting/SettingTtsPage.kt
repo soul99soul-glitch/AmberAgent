@@ -334,6 +334,14 @@ fun SettingTtsPage() {
                                 valueColor = accountValueColor,
                                 onClick = { showCodexVoiceLoginSheet = true },
                             )
+                            VoiceRowDivider()
+                            VoiceSwitchRow(
+                                title = "实时看屏探针（虚拟屏）",
+                                checked = voiceSettings.codexRealtimeVideoProbeEnabled,
+                                onCheckedChange = { enabled ->
+                                    voiceSettingsStore.update { it.copy(codexRealtimeVideoProbeEnabled = enabled) }
+                                },
+                            )
                         }
                     }
                 }

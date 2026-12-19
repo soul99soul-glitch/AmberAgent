@@ -83,6 +83,7 @@ class ChatTurnAgent(
                     settings = session.settings.toGenerationSettings(session.model, session.specialistBotPrompt),
                     model = session.model,
                     messages = session.messages,
+                    localVoiceRound = session.localVoiceRound,
                     inputTransformers = session.inputTransformers,
                     outputTransformers = session.outputTransformers,
                     memories = session.memories,
@@ -604,4 +605,5 @@ data class ChatSession(
     val transientInternalUserPrompt: String? = null,
     val extraSystemPrompt: String? = null,
     val crossDeviceRoundtrip: Boolean = false,
+    val localVoiceRound: ((List<UIMessage>) -> UIMessage?)? = null,
 )

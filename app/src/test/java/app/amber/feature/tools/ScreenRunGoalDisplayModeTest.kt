@@ -194,6 +194,70 @@ class ScreenRunGoalDisplayModeTest {
     }
 
     @Test
+    fun virtualProbePreservesSequenceAndChangedWindowRejectsOldReference() {
+        var window = 1
+        val controller = app.amber.core.automation.display.VirtualDisplayAccessibilityController(
+            7, 3, "pkg", { true }, { android.graphics.Rect(0, 0, 300, 600) }, { error("no input") },
+            windowsProvider = { display ->
+                val root = android.view.accessibility.AccessibilityNodeInfo.obtain().apply {
+                    packageName = "pkg"
+                    isVisibleToUser = true
+                    setBoundsInScreen(android.graphics.Rect(0, 0, 100, 100))
+                }
+                listOf(app.amber.core.automation.display.appWindow(display, "pkg").also {
+                    Shadows.shadowOf(it).setId(window)
+                    Shadows.shadowOf(it).setRoot(root)
+                })
+            },
+        )
+        val first = checkNotNull(controller.captureScreenSnapshot())
+        assertEquals("pkg", controller.observedTargetPackage(first))
+        val second = checkNotNull(controller.captureScreenSnapshot())
+        assertTrue(second.id.startsWith("vd:7:3:2:"))
+        assertEquals(first.id.substringAfterLast(':'), second.id.substringAfterLast(':'))
+        val action = app.amber.core.automation.ScreenAction(
+            app.amber.core.automation.ScreenActionKind.CLICK, first.nodes.first().ref,
+        )
+        assertEquals("superseded_snapshot", controller.performScreenAction(first, action).reason)
+        window = 2
+        assertNull(controller.observedTargetPackage(second))
+        assertEquals("virtual_window_changed", controller.performScreenAction(second, action).reason)
+    }
+
+    @Test
+    fun directToolsReplaceRetainedWindowBeforeOpeningNextTurn() = runTest {
+        val first = "com.example.first"
+        val second = "com.example.second"
+        val scope = ScreenAppScopeTools(RecordingLaunchContext(baseContext, first), null, null,
+            ScreenOperationOwner(AgentToolActivityStore()),
+            virtualDisplayAllowedProvider = { true }, virtualDisplayEnabledProvider = { true },
+            probeCompatibilityProvider = { VirtualDisplayCompatibility.VERIFIED },
+            allowedPackages = { listOf(first, second) },
+            sessionOpener = { id, pkg, _ ->
+                if (pkg == second) assertNull(VirtualDisplayRunRegistry.get(first))
+                val reader = SinglePlaneFrameReaderPort(320, 640, 0xff000000.toInt(), 0xffffffff.toInt())
+                val frame = VirtualDisplayFrameSource(320, 640, reader, ownWorkerThread = false)
+                frame.onImageAvailable()
+                DisplaySessionOutcome.Ready(VirtualDisplaySession(id, pkg, 7, 1L, 320, 640, 320,
+                    FakeConnectedBridge(), frame, windowsProvider = { display ->
+                        listOf(app.amber.core.automation.display.appWindow(display, if (display == 0) "amber" else pkg))
+                    }))
+            })
+        try {
+            for (pkg in listOf(first, second)) {
+                scope.screenOpenAppTool(pkg).bindScreenRun(pkg).execute(
+                    Json.parseToJsonElement("""{"package_name":"$pkg","screen_off":false}"""))
+                assertNotNull(VirtualDisplayRunRegistry.get(pkg))
+                SharedScreenDisplays.onTurnFinished(pkg)
+            }
+            assertEquals(second, SharedScreenDisplays.allActive().single().live.runId)
+        } finally {
+            SharedScreenDisplays.finish(first, "test")
+            SharedScreenDisplays.finish(second, "test")
+        }
+    }
+
+    @Test
     fun directToolsShareVirtualWindowWithoutJevAndStopReleasesIt() = runTest {
         val pkg = "com.example.target"
         val id = "direct"
@@ -231,6 +295,9 @@ class ScreenRunGoalDisplayModeTest {
             assertEquals("virtual", opened["display_mode"]?.jsonPrimitive?.content)
             assertEquals("7", opened["display_id"]?.jsonPrimitive?.content)
             val live = checkNotNull(VirtualDisplayRunRegistry.get(id))
+            val stale = """{"display_mode":"virtual","display_id":7,"generation":2}"""
+            assertEquals("SAFE_PAUSED", result(primitives.screenBackTool, stale)["status"]?.jsonPrimitive?.content)
+            assertEquals("SAFE_PAUSED", result(primitives.screenHomeTool, stale)["status"]?.jsonPrimitive?.content)
             assertTrue(result(primitives.screenReadUiTool, """{"ocr_mode":"off"}""").isNotEmpty())
             val tap = """{"x":500,"y":1500}"""
             assertTrue(result(primitives.screenClickTool, tap).getValue("success").jsonPrimitive.boolean)

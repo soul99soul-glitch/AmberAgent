@@ -193,6 +193,7 @@ val agentRuntimeModule = module {
 
     single {
         ChatSessionResolverImpl(
+            screenAutomation = get(),
             context = get(),
             settingsStore = get(),
             memoryRepository = get(),

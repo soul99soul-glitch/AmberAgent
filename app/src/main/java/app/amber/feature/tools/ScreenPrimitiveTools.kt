@@ -198,13 +198,39 @@ internal class ScreenPrimitiveTools(
             operations.trackScreenTool("screen_back", "返回", input) {
                 val session = this?.live?.session
                 if (session is VirtualDisplaySession) {
+                    val voice = input.string("display_mode") == "virtual"
+                    val before = if (voice) session.controller.captureScreenSnapshot() else null
+                    if (voice && before == null) return@trackScreenTool screenActionResult(false)
+                    val started = System.currentTimeMillis()
                     when (session.pressBack()) {
                         AmberDisplayUserService.BACK_AT_ROOT -> textJson {
                             put("success", true)
                             put("atRoot", true)
+                            if (voice) {
+                                put("display_id", session.displayId)
+                                put("generation", session.generation)
+                            }
                             put("message", "已在应用首页，无需返回。如需结束请调用 screen_stop，或启动其他应用。")
                         }
-                        1 -> screenActionResult(true)
+                        1 -> if (before == null) screenActionResult(true) else {
+                            val after = ScreenSettlePolicy.settleAndCapture(
+                                tier = ScreenActionTier.INPUT_OR_KEY,
+                                previousId = before.id.substringAfterLast(':'),
+                                sinceMs = started,
+                                packageName = before.packageName,
+                                capture = { session.controller.captureScreenSnapshot() },
+                                idOf = { it.id.substringAfterLast(':') },
+                            )
+                            textJson {
+                                put("success", true)
+                                put("display_id", session.displayId)
+                                put("generation", session.generation)
+                                put("page_changed", after != null && session.isGenerationValid &&
+                                    session.frameSource.latestStats.value?.unobservable == false &&
+                                    after.packageName == before.packageName &&
+                                    (before.windowId != after.windowId || before.nodes != after.nodes))
+                            }
+                        }
                         else -> screenActionResult(false)
                     }
                 } else {

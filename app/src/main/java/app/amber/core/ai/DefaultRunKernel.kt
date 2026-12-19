@@ -243,6 +243,7 @@ class DefaultRunKernel(
                     capabilityPermissions = capabilityState,
                     permissionContext = currentPermissions(),
                     turnTainted = isCurrentTurnTainted(),
+                    smartRiskReviewEnabled = session.smartRiskReviewEnabled,
                 )
             },
         )
@@ -328,6 +329,10 @@ class DefaultRunKernel(
             // They are needed only for the local approval re-check below; no
             // provider request is made until all waiting tools are settled.
             toolExposure.exposeToolNames((pendingTools + waitingTools + deferredAutoTools).map { it.toolName })
+            val localRoundMessages = messages
+            val localReply = session.localVoiceRound?.invoke(messages)
+            val localCall = localReply?.getTools()?.singleOrNull()
+            if (localCall != null) toolExposure.exposeToolNames(listOf(localCall.toolName))
             val exposedTools = toolExposure.toolsForStep()
             val toolDefinitionsForPending = exposedTools.associateBy { it.name }
             val resumeApproval = approvalPlanner.planResume(
@@ -362,7 +367,12 @@ class DefaultRunKernel(
                 hasResumableTools = hasResumableTools,
             )
             val genUiEligible = mayOfferGenUi(messages)
-            val toolsInternal = if (shouldHideToolsForBudget) {
+            // An uncertain local action may need prose, never a second dispatch on another display.
+            val summarizeOnly = session.localVoiceRound != null && localReply == null && !hasPendingSteer() &&
+                messages.lastOrNull()?.getTools()?.singleOrNull()?.let {
+                    it.isExecuted && it.toolCallId == "voice_$firstTurnUserId"
+                } == true
+            val toolsInternal = if (shouldHideToolsForBudget || summarizeOnly) {
                 emptyList()
             } else {
                 exposedTools.filter { tool ->
@@ -517,7 +527,15 @@ class DefaultRunKernel(
                         update = update.withMessages(visualMessages),
                     )
                 }
-                val roundOutcome = if (interjectionController == null) {
+                // A local proposal replaces model selection only. Approval, ledger, cancellation,
+                // tool dispatch and the normal assistant timeline still belong to this kernel.
+                val useLocal = localReply != null && preRoundMessages === localRoundMessages &&
+                    !hasPendingSteer() && (localCall == null ||
+                    (stepIndex == 0 && toolsInternal.any { it.name == localCall.toolName }))
+                val roundOutcome = if (useLocal) {
+                    emit(transformRoundUpdate(GenerationUpdate.full(messages + checkNotNull(localReply))))
+                    GenerationRoundOutcome(outputLimitReached = false)
+                } else if (interjectionController == null) {
                     roundEngine.generateRound(roundRequest) { update ->
                         emit(transformRoundUpdate(update))
                     }
@@ -650,7 +668,7 @@ class DefaultRunKernel(
                         }
                     }
                     // 下一步仍能调用工具（非 FINAL 预算阶段）时才续跑，否则续跑也无法运行检查。
-                    if (completionCheck != null &&
+                    if (!useLocal && completionCheck != null &&
                         !completionNudged &&
                         stepIndex < maxSteps - 1 &&
                         app.amber.feature.runtime.AgentLoopBudgetPrompt.stage(stepIndex + 1, maxSteps) !=
@@ -899,6 +917,7 @@ class DefaultRunKernel(
                         )
                     },
                     turnTainted = isCurrentTurnTainted(),
+                    smartRiskReviewEnabled = session.smartRiskReviewEnabled,
                 )
             }
             val currentAssistantId = messages.lastOrNull()?.id?.toString().orEmpty()

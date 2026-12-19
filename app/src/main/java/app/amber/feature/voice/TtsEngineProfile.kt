@@ -210,7 +210,7 @@ enum class VoiceCallEngineMode(
     CODEX_REALTIME(
         title = "ChatGPT 极速语音",
         shortBadge = "极速",
-        detail = "WebRTC 直连 ChatGPT 语音通道（gpt-live-1.1-codex），超低延迟全双工真人语音，遇工具自动委派给 Amber 主脑",
+        detail = "WebRTC 直连 ChatGPT 语音通道（gpt-live-1.2-codex），超低延迟全双工真人语音，遇工具自动委派给 Amber 主脑",
     ),
 
     @SerialName("gemini_live")
@@ -481,6 +481,7 @@ data class AndroidVoiceSettings(
     val cloudAsrLinkedProviderId: String? = null,
     val cloudAsrApiKeyRef: String? = null,
     val showLiveTranscriptInCall: Boolean = true,
+    val codexRealtimeVideoProbeEnabled: Boolean = false,
 ) {
     fun activeTtsProfile(): TtsEngineProfile {
         if (activeTtsProfileId != TtsEngineProfile.SYSTEM_PROFILE_ID) {

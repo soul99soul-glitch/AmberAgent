@@ -208,7 +208,7 @@ class ChatApprovalActions(
             pendingTools.any { tool ->
                 tool.toolName == ASK_USER_TOOL_NAME ||
                     tool.toolName == TOOL_THEME_PACK_IMPORT ||
-                    TurnTaintPolicy.requiresIndividualApproval(tool) ||
+                    (smartRiskReviewEnabled && TurnTaintPolicy.requiresIndividualApproval(tool)) ||
                     (smartRiskReviewEnabled && hasSmartRiskHold(tool.metadata)) ||
                     (tool.metadata?.get("run_id") as? JsonPrimitive)?.contentOrNull != waitingRun.runId
             }

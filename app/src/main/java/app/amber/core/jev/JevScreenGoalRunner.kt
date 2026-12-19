@@ -19,6 +19,8 @@ import app.amber.core.automation.ScreenSnapshotInvalidationRegistry
 import app.amber.core.automation.ScreenTreeCoverageAnalyzer
 import app.amber.core.automation.SensitiveScreenTextClassifier
 import app.amber.core.automation.display.VirtualDisplayAccessibilityController
+import app.amber.core.automation.display.VirtualSnapshotProbe
+import app.amber.core.automation.display.sameVirtualEvidence
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
@@ -93,7 +95,7 @@ class JevScreenGoalRunner(
             }
 
         fun settleId(snapshot: ScreenSnapshot): String =
-            if (fastPath?.reuseChangedSnapshot == true && controller is VirtualDisplayAccessibilityController) {
+            if (controller is VirtualSnapshotProbe) {
                 // Virtual snapshot IDs include a capture sequence before the content hash.
                 snapshot.id.substringAfterLast(':')
             } else {
@@ -372,7 +374,10 @@ class JevScreenGoalRunner(
                     if (asset != null) {
                         // MediaProjection capture suspends; the foreground app may have changed
                         // since the AX observation. Check its package before sending the frame.
-                        val foreground = withContext(mainDispatcher) { captureSnapshot() }
+                        val foreground = withContext(mainDispatcher) {
+                            if (controller is VirtualSnapshotProbe) controller.observedTargetPackage(snapshot)
+                            else captureSnapshot()?.packageName
+                        }
                         if (foreground == null) {
                             imageReport = "skipped:screen_unavailable"
                             val fault = displayFaultProvider?.invoke()
@@ -382,7 +387,7 @@ class JevScreenGoalRunner(
                                 finish("handback", "screen_unavailable")
                             }
                         }
-                        if (foreground.packageName != packageName) {
+                        if (foreground != packageName) {
                             imageReport = "skipped:foreground_package_changed"
                             return@withTimeoutOrNull finish("needs_user_action", "foreground_package_changed")
                         }
@@ -445,8 +450,32 @@ class JevScreenGoalRunner(
                                         ScreenSnapshotInvalidationRegistry.markFreshCapture(captured.id)
                                     }
                                 }
-                                if (fresh == null || fresh.id != snapshot.id || fresh.packageName != packageName) {
+                                if (fresh == null || fresh.packageName != packageName ||
+                                    (if (controller is VirtualSnapshotProbe) !snapshot.sameVirtualEvidence(fresh)
+                                     else fresh.id != snapshot.id)
+                                ) {
                                     return@withTimeoutOrNull finish("handback", "completion_snapshot_changed")
+                                }
+                                if (controller is VirtualSnapshotProbe) {
+                                    // The verifier can rely on pixels or OCR absent from the AX tree.
+                                    val visualMatch = when {
+                                        attempt is ScreenshotAttempt.Attached -> {
+                                            val again = screenshotFn?.invoke(reference) as? ScreenshotAttempt.Attached
+                                            again != null && attempt.asset.data.contentEquals(again.asset.data)
+                                        }
+                                        stepOcr?.triggered == true -> {
+                                            val again = observeOcrIfNeeded(fresh, ocrMode, ocrEngineOverride)
+                                            again?.triggered == true && readableScreen(fresh, again) == readableScreen(snapshot, stepOcr)
+                                        }
+                                        else -> true
+                                    }
+                                    displayFaultProvider?.invoke()?.let { (status, reason) ->
+                                        return@withTimeoutOrNull finish(status, reason)
+                                    }
+                                    if (!visualMatch || controller.isSnapshotInvalidated(snapshot.id) ||
+                                        withContext(mainDispatcher) { controller.observedTargetPackage(fresh) } != packageName ||
+                                        !phoneConfigsUnchanged()
+                                    ) return@withTimeoutOrNull finish("handback", "completion_snapshot_changed")
                                 }
                                 last = fresh
                                 return@withTimeoutOrNull finish("completed")

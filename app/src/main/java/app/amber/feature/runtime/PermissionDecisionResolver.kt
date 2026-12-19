@@ -239,6 +239,7 @@ class PermissionDecisionResolver(
         strings: PermissionDecisionStrings? = null,
         accessibilityDelegationGranted: Boolean = false,
         turnTainted: Boolean = false,
+        smartRiskReviewEnabled: Boolean = false,
     ): PermissionDecision {
         val localized = strings
             ?: appContext?.let(PermissionDecisionStrings::from)
@@ -340,10 +341,9 @@ class PermissionDecisionResolver(
         // A capability denial wins. A capability ASK must retain the stricter per-call
         // confirmation below so generic continuation cannot approve a tainted action.
         if (capabilityDecision?.action == PermissionDecisionAction.DENY) return capabilityDecision
-        // Q2 deterministic anti-exfiltration taint hard gate: once untrusted external content
-        // enters the active turn, unapproved outbound or high-risk write sinks always require
-        // explicit human confirmation regardless of trust tier or in-run auto-approval.
-        if (turnTainted && TurnTaintPolicy.isTaintGatedSink(toolDef, tool, policy)) {
+        val unattendedTurn = autoApproveHighRiskTools && invocationContext == ToolInvocationContext.Normal &&
+            !smartRiskReviewEnabled
+        if (turnTainted && !unattendedTurn && TurnTaintPolicy.isTaintGatedSink(toolDef, tool, policy)) {
             return decision(
                 PermissionDecisionAction.ASK,
                 TurnTaintPolicy.REASON_TAINT_OUTBOUND_GATE,

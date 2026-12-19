@@ -1506,8 +1506,16 @@ class VoiceCallSessionManager(
                 httpTransport = OkHttpCodexRealtimeHttpTransport(okHttpClient),
                 webSocketConnector = OkHttpCodexWebSocketConnector(okHttpClient),
             )
-            val peerEngine = AndroidWebRtcPeerEngine(appContext)
+            val probeEnabled = voiceSettingsStore.current.codexRealtimeVideoProbeEnabled
+            val peerEngine = AndroidWebRtcPeerEngine(appContext, videoProbeEnabled = {
+                probeEnabled && voiceSettingsStore.current.codexRealtimeVideoProbeEnabled && callGeneration == generation
+            })
             CodexRealtimeVoiceTransport(
+                onProbeNotice = if (probeEnabled) { notice ->
+                    if (callGeneration == generation && voiceSettingsStore.current.codexRealtimeVideoProbeEnabled) {
+                        showTransientFallbackNotice(notice)
+                    }
+                } else null,
                 signalingClient = signalingClient,
                 peerEngine = peerEngine,
                 delegationExecutor = delegationExecutor,

@@ -24,8 +24,8 @@ import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
  *
  * If the current turn has ingested untrusted external content (web scrapes, external messages,
  * inbox/mail/notifications, external MCP tool outputs, or sandboxed `<untrusted_input>`),
- * any unapproved outbound or high-risk write sink MUST require explicit human approval,
- * overriding `dailyAuto`, `FULL_AUTONOMOUS`, in-run trust, and `CapabilityPolicy.AUTO`.
+ * outbound and high-risk sinks require confirmation except in normal fully autonomous
+ * turns with Smart Risk Review off. Keep tracking taint for speculation and nested calls.
  */
 object TurnTaintPolicy {
 

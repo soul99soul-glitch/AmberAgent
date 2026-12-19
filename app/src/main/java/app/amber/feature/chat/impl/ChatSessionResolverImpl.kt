@@ -74,6 +74,7 @@ class ChatSessionResolverImpl(
     private val botCollaborationCoordinator: BotCollaborationCoordinator? = null,
     private val personalTodoStore: PersonalTodoStore? = null,
     private val agentNotesStore: AgentNotesStore? = null,
+    private val screenAutomation: app.amber.feature.tools.ScreenAutomationTools? = null,
 ) : ChatSessionResolver {
 
     override suspend fun resolve(
@@ -244,6 +245,11 @@ class ChatSessionResolverImpl(
         val disableTools = input.disableTools || input.toolChoice == app.amber.feature.chat.api.ToolChoicePolicy.NONE
         val executionPolicy = app.amber.feature.runtime.ExecutionPolicy.permissive()
         val toolsStartedAt = if (perfEnabled) System.nanoTime() else 0L
+        // Both cascaded finals and confirmed Realtime delegations arrive here after host routing.
+        val voiceCommand = if (!disableTools && !isCrossDeviceRoundtrip && !hasConcurrentTasks &&
+            managedTask?.isVoiceTask == true && !managedTask.cancelledByUser
+        ) screenAutomation?.voiceCommand(managedTask.anchorUserNode.currentMessage, conversation.currentMessages)
+        else null
         val tools = if (disableTools) {
             emptyList()
         } else {
@@ -255,7 +261,7 @@ class ChatSessionResolverImpl(
                 conversationId = conversationId,
                 runId = runId,
                 conversation = conversation,
-                screenRunId = managedTask?.taskId ?: runId,
+                screenRunId = voiceCommand?.owner ?: managedTask?.taskId ?: runId,
                 durablePath = hooks.durable,
                 conversationProvider = { conversationStore.getConversationFlow(conversationId).value },
                 conversationQueueTools = pendingMessageQueue.createTools(
@@ -281,6 +287,7 @@ class ChatSessionResolverImpl(
         }
 
         return ChatSession(
+            localVoiceRound = voiceCommand?.takeIf { cmd -> tools.any { it.name == cmd.tool } }?.let { it::round },
             settings = settings,
             model = model,
             messages = messages,
@@ -299,15 +306,13 @@ class ChatSessionResolverImpl(
                     app.amber.core.settings.MAX_AGENT_TOOL_LOOP_STEPS,
                 )
             },
-            // Authenticated cross-device tasks dispatched from the user's paired device run with
-            // the Q1 dailyAuto policy (L0 + L1 auto-approved when untainted), while L2/L3
-            // high-risk, destructive, and Q2 taint-gated sinks still stop for approval.
+            // Paired roundtrips have a dailyAuto floor and inherit this device's high-risk setting.
             autoApproveTools = resolveAutoApproveToolsForTurn(
                 settingsAutoApproveAll = settings.agentRuntime.autoApproveAllToolCalls,
                 conversationAutoApprove = conversation.autoApproveToolCalls,
                 crossDeviceRoundtrip = isCrossDeviceRoundtrip,
             ),
-            autoApproveHighRiskTools = !isCrossDeviceRoundtrip && settings.agentRuntime.autoApproveHighRiskToolCalls,
+            autoApproveHighRiskTools = settings.agentRuntime.autoApproveHighRiskToolCalls,
             smartRiskReviewEnabled = settings.agentRuntime.smartRiskReviewEnabled,
             autoApprovedToolNames = emptySet(),
             invocationContext = ToolInvocationContext.Normal,

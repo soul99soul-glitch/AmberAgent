@@ -87,9 +87,7 @@ import app.amber.core.recap.RECAP_MIN_USER_MESSAGES
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import app.amber.ai.core.MessageRole
-import app.amber.ai.core.ReasoningLevel
 import app.amber.ai.provider.Model
-import app.amber.ai.provider.ModelAbility
 import app.amber.ai.provider.ModelType
 import app.amber.ai.ui.UIMessage
 import app.amber.ai.ui.UIMessagePart
@@ -106,13 +104,10 @@ import app.amber.feature.prompts.resolvePersonaAvatarRuntimeState
 import app.amber.feature.runtime.AgentToolActivityStore
 import app.amber.feature.runtime.ToolActivityStatus
 import app.amber.feature.ui.components.ai.AgentSoulSheet
-import app.amber.feature.ui.components.ai.ModelMenuReasoningFooter
 import app.amber.feature.ui.components.ai.ModelPickerSheet
 import app.amber.feature.ui.components.ai.pickerModelsByProvider
-import app.amber.feature.ui.components.ai.reasoningLevelsForModel
 import app.amber.core.settings.Settings
 import app.amber.core.settings.findProvider
-import app.amber.core.settings.defaultReasoningLevelForModel
 import app.amber.core.context.ActiveCompactBoundary
 import app.amber.core.context.CompactLifecycleState
 import app.amber.core.context.ConversationCompact
@@ -2837,13 +2832,6 @@ internal fun ChatPageScaffold(
                     providers.pickerModelsByProvider(ModelType.CHAT, preferredInputModality = null)
                 }
                 val hasModels = availableModels.values.any { it.isNotEmpty() }
-                val reasoningModel = currentChatModel?.takeIf { ModelAbility.REASONING in it.abilities }
-                val reasoningLevels = reasoningModel?.let(::reasoningLevelsForModel).orEmpty()
-                // Freeze footer presence for this open session so picking a reasoning model does
-                // not suddenly insert a footer mid-dismiss and jerk the sheet height.
-                val showReasoningFooter = remember {
-                    reasoningModel != null && reasoningLevels.isNotEmpty()
-                }
                 ModelPickerSheet(
                     modelId = setting.chatModelId.takeIf { currentChatModel != null },
                     providers = providers,
@@ -2862,8 +2850,8 @@ internal fun ChatPageScaffold(
                             pendingRestoreKeyboard = true
                         }
                     },
-                    header = {
-                        if (!hasModels) {
+                    header = if (!hasModels) {
+                        {
                             TextButton(
                                 onClick = {
                                     restoreKeyboardAfterModelPicker = false
@@ -2875,22 +2863,6 @@ internal fun ChatPageScaffold(
                             ) {
                                 Text(stringResource(R.string.chat_setup_configure))
                             }
-                        } else if (conversation.messageNodes.isNotEmpty()) {
-                            ChatModelMenuUsageHeader(vm.conversation, contextCompacts, currentChatModel)
-                        }
-                    },
-                    footer = if (showReasoningFooter && reasoningModel != null && reasoningLevels.isNotEmpty()) {
-                        {
-                            ModelMenuReasoningFooter(
-                                currentLevel = setting.rememberedReasoningLevelsByModelId[reasoningModel.id.toString()]
-                                    ?: if (setting.reasoningLevel == ReasoningLevel.AUTO) {
-                                        setting.defaultReasoningLevelForModel(reasoningModel)
-                                    } else {
-                                        setting.reasoningLevel
-                                    },
-                                levels = reasoningLevels,
-                                onChange = { level -> vm.setChatReasoningLevel(reasoningModel.id, level) },
-                            )
                         }
                     } else null,
                 )

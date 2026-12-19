@@ -50,12 +50,15 @@ import java.net.URLEncoder
 import java.text.BreakIterator
 import java.util.Locale
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ConcurrentMap
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
 object CodexRealtimeConstants {
     const val DEFAULT_CODEX_BASE_URL = "https://chatgpt.com/backend-api/codex"
-    const val DEFAULT_MODEL = "gpt-live-1.1-codex"
+    const val DEFAULT_MODEL = "gpt-live-1.2-codex"
+    val MODEL_FALLBACK_CHAIN = listOf(DEFAULT_MODEL, "gpt-live-1.2", "gpt-live-1.1-codex")
     const val ALPHA_HEADER_NAME = "OpenAI-Alpha"
     const val ALPHA_HEADER_VALUE = "quicksilver=v2"
     const val ORIGINATOR_VALUE = "codex_cli_rs"
@@ -158,6 +161,7 @@ data class CodexRealtimeCallCreationResult(
     val answerSdp: String,
     val sessionId: String,
     val credentials: CodexRealtimeCredentials,
+    val model: String = CodexRealtimeConstants.DEFAULT_MODEL,
 )
 
 enum class CodexRealtimeContextAppendChannel(val wireValue: String) {
@@ -799,6 +803,8 @@ class OkHttpCodexWebSocketConnector(
     }
 }
 
+private val preferredModelsByAccount = ConcurrentHashMap<String, String>()
+
 /**
  * Pure-Kotlin Codex Realtime v3 signaling & Sideband client:
  * 1. `POST https://chatgpt.com/backend-api/codex/realtime/calls?intent=quicksilver&architecture=avas`
@@ -813,6 +819,7 @@ class CodexRealtimeSignalingClient(
     private val retryDelaysMs: List<Long> = CodexRealtimeConstants.SIDEBAND_404_RETRY_DELAYS_MS,
     private val sleepFn: suspend (Long) -> Unit = { delay(it) },
     private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO),
+    private val preferredModels: ConcurrentMap<String, String> = preferredModelsByAccount,
 ) {
     private val mutex = Mutex()
     private var activeSocket: CodexRealtimeWebSocketConnection? = null
@@ -825,28 +832,51 @@ class CodexRealtimeSignalingClient(
         sessionId: String = UUID.randomUUID().toString().lowercase(Locale.ROOT),
     ): CodexRealtimeCallCreationResult {
         var credentials = credentialProvider.resolveCredentials(forceRefresh = false)
-        var response = executeCreateCall(offerSdp, instructions, initialItems, credentials, sessionId)
-
-        if (response.statusCode == 401) {
-            credentials = credentialProvider.resolveCredentials(forceRefresh = true)
-            response = executeCreateCall(offerSdp, instructions, initialItems, credentials, sessionId)
-        }
-
-        if (response.statusCode !in 200..299) {
-            throw CodexRealtimeException.HttpFailure(
-                statusCode = response.statusCode,
-                detail = extractSafeErrorMessage(response.body),
-            )
+        val videoOffer = offerSdp.lineSequence().any { it.startsWith("m=video ") }
+        val preferredModel = preferredModels[credentials.accountId] ?: CodexRealtimeConstants.DEFAULT_MODEL
+        val candidates = linkedSetOf(preferredModel).apply { addAll(CodexRealtimeConstants.MODEL_FALLBACK_CHAIN) }.iterator()
+        var refreshed = false
+        var model = candidates.next()
+        var response: CodexRealtimeHttpResponse
+        while (true) {
+            response = executeCreateCall(offerSdp, instructions, initialItems, credentials, sessionId, model)
+            when {
+                response.statusCode in 200..299 -> break
+                response.statusCode == 401 && !refreshed -> {
+                    credentials = credentialProvider.resolveCredentials(forceRefresh = true)
+                    refreshed = true
+                }
+                candidates.hasNext() && response.isModelRejection(videoOffer) -> model = candidates.next()
+                else -> throw CodexRealtimeException.HttpFailure(
+                    statusCode = response.statusCode,
+                    detail = extractSafeErrorMessage(response.body),
+                )
+            }
         }
 
         val answerSdp = CodexRealtimeWireProtocol.decodeAnswerSdp(response.body)
         val callId = CodexRealtimeWireProtocol.extractCallId(response.locationHeader)
+        preferredModels[credentials.accountId] = model
+        java.util.logging.Logger.getLogger("CodexRealtime").info(model)
         return CodexRealtimeCallCreationResult(
+            model = model,
             callId = callId,
             answerSdp = answerSdp,
             sessionId = sessionId,
             credentials = credentials,
         )
+    }
+
+    private fun CodexRealtimeHttpResponse.isModelRejection(videoOffer: Boolean): Boolean {
+        if (statusCode != 400 && statusCode != 404) return false
+        val detail = body.decodeToString().lowercase(Locale.ROOT)
+        // A rejected media offer must reach the audio retry before trying another model.
+        if (videoOffer && statusCode == 400) {
+            return "video" !in detail && "sdp" !in detail && "media" !in detail &&
+                ("model" in detail || "not_found" in detail)
+        }
+        return listOf("model", "invalid value", "supported values", "not found", "not_found",
+            "unsupported", "invalid_request").any { it in detail }
     }
 
     private suspend fun executeCreateCall(
@@ -855,8 +885,10 @@ class CodexRealtimeSignalingClient(
         initialItems: List<CodexRealtimeInitialItem>,
         credentials: CodexRealtimeCredentials,
         sessionId: String,
+        model: String,
     ): CodexRealtimeHttpResponse {
         val request = CodexRealtimeWireProtocol.makeCreateCallRequest(
+            model = model,
             baseUrl = baseUrl,
             offerSdp = offerSdp,
             instructions = instructions,

@@ -247,7 +247,7 @@ class ChatApprovalActionsTest : DurableRuntimeTestBase() {
     }
 
     @Test
-    fun `taint approval survives settings changes and generic continuation until individually approved`() = runBlocking {
+    fun `taint approval can be rechecked in full autonomy but generic continuation cannot approve it`() = runBlocking {
         val fixture = fixture()
         val runId = "tainted-run"
         val pending = tool("outbound", "share_text").copy(metadata = buildJsonObject {
@@ -261,7 +261,8 @@ class ChatApprovalActionsTest : DurableRuntimeTestBase() {
         fixture.repo.insertConversation(conversation)
         runTerminalStore.begin(runId, conversation.id.toString(), null)
         runTerminalStore.pause(runId, RunTerminalState.WAITING_USER, PauseReason.TOOL_APPROVAL)
-        assertNull(fixture.actions.pendingRunForCurrentApprovalSettings(conversation.id, true))
+        assertNull(fixture.actions.pendingRunForCurrentApprovalSettings(conversation.id, true, smartRiskReviewEnabled = true))
+        assertEquals(runId, fixture.actions.pendingRunForCurrentApprovalSettings(conversation.id, true)?.value)
         assertNull(fixture.actions.approvePendingAutoApprovableTools(conversation.id))
         val continuation = fixture.actions.resolveIdleToolBlockerBeforeDispatch(
             conversation.id, PendingUserMessage("next", listOf(UIMessagePart.Text("继续看网页"))),

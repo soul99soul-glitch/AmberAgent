@@ -139,6 +139,7 @@ class AgentToolDispatcher(
         capabilityPermissions: CapabilityPermissionState? = null,
         permissionContext: CapabilityPermissionContext? = null,
         turnTainted: Boolean = false,
+        smartRiskReviewEnabled: Boolean = false,
     ): PermissionDecision = permissionDecisionResolver.resolve(
         toolDef = toolDef,
         tool = tool,
@@ -152,6 +153,7 @@ class AgentToolDispatcher(
         capabilityPermissions = capabilityPermissions,
         permissionContext = permissionContext,
         turnTainted = turnTainted,
+        smartRiskReviewEnabled = smartRiskReviewEnabled,
     )
 
     suspend fun executeBatch(
@@ -172,6 +174,7 @@ class AgentToolDispatcher(
         onToolStarted: ((toolName: String) -> Unit)? = null,
         onToolFinished: ((toolName: String) -> Unit)? = null,
         turnTainted: Boolean = false,
+        smartRiskReviewEnabled: Boolean = false,
     ): List<UIMessagePart.Tool> {
         val reused = tools.mapNotNull { tool ->
             prefetchedTools[tool.toolCallId]?.takeIf { prefetched ->
@@ -223,6 +226,7 @@ class AgentToolDispatcher(
                                         permissionContext = permissionContext,
                                         executionPolicy = executionPolicy,
                                         turnTainted = turnTainted,
+                                        smartRiskReviewEnabled = smartRiskReviewEnabled,
                                     )
                                 } finally {
                                     onToolFinished?.invoke(tool.toolName)
@@ -266,6 +270,7 @@ class AgentToolDispatcher(
                             permissionContext = permissionContext,
                             executionPolicy = executionPolicy,
                             turnTainted = turnTainted,
+                            smartRiskReviewEnabled = smartRiskReviewEnabled,
                         )
                     } finally {
                         onToolFinished?.invoke(tool.toolName)
@@ -340,6 +345,7 @@ class AgentToolDispatcher(
         permissionContext: CapabilityPermissionContext? = null,
         executionPolicy: ExecutionPolicy = ExecutionPolicy.permissive(),
         turnTainted: Boolean = false,
+        smartRiskReviewEnabled: Boolean = false,
     ): UIMessagePart.Tool? {
         val decision = resolveDecision(
             toolDef = toolDef,
@@ -351,6 +357,7 @@ class AgentToolDispatcher(
             capabilityPermissions = capabilityPermissions,
             permissionContext = permissionContext,
             turnTainted = turnTainted,
+            smartRiskReviewEnabled = smartRiskReviewEnabled,
         )
         val tracedTool = tool.withPermissionTrace(decision.trace.toJson())
         return when (tool.approvalState) {

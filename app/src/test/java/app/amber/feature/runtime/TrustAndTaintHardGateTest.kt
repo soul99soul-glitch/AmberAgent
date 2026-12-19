@@ -57,6 +57,31 @@ class TrustAndTaintHardGateTest {
     )
 
     @Test
+    fun taintedSshFollowsFullAutonomyOnlyInNormalTurnsWithoutReview() {
+        val ssh = fakeTool("terminal_execute", needsApproval = true, allowsAutoApproval = false)
+        fun decide(full: Boolean, review: Boolean = false, daily: Boolean = true,
+                   context: ToolInvocationContext = ToolInvocationContext.Normal) = resolver.resolve(
+            toolDef = ssh,
+            tool = fakeToolCall(ssh.name, """{"runtime":"remote_ssh","command":"pwd"}"""),
+            autoApproveTools = daily,
+            autoApproveHighRiskTools = full,
+            smartRiskReviewEnabled = review,
+            invocationContext = context,
+            turnTainted = true,
+        )
+        assertEquals(PermissionDecisionAction.ALLOW, decide(true).action)
+        for (decision in listOf(decide(false), decide(false, daily = false), decide(true, review = true),
+            decide(true, context = ToolInvocationContext.SubAgent))) {
+            assertEquals(PermissionDecisionAction.ASK, decision.action)
+            assertEquals(TurnTaintPolicy.SOURCE_TAINT_OUTBOUND_GATE, decision.source)
+            assertFalse(decision.reason.contains("智能风控复核"))
+        }
+        for (name in listOf("device_call", "send_to_device", "device_screen_snapshot", "delegate_to")) {
+            assertFalse(name, TurnTaintPolicy.isUntrustedIngestionTool(name))
+        }
+    }
+
+    @Test
     fun `freshInstallDefault is dailyAuto while serialization default remains cautious`() {
         val fresh = AgentRuntimeSetting.freshInstallDefault()
         assertEquals(AgentApprovalMode.STANDARD_AUTO, fresh.approvalMode)
@@ -108,7 +133,7 @@ class TrustAndTaintHardGateTest {
     }
 
     @Test
-    fun `taint hard gate forces ASK on outbound and high-risk writes even in full autonomous mode, while explicit approval proceeds`() {
+    fun `taint hard gate forces ASK on outbound and high-risk writes with smart review enabled, while explicit approval proceeds`() {
         val httpTool = fakeTool("http_request")
         val httpPostCall = fakeToolCall(
             "http_request",
@@ -162,6 +187,7 @@ class TrustAndTaintHardGateTest {
                 tool = sinkCall,
                 autoApproveTools = true,
                 autoApproveHighRiskTools = true,
+                smartRiskReviewEnabled = true,
                 autoApprovedToolNames = setOf("http_request"),
                 capabilityPermissions = CapabilityPermissionState(policies = mapOf(Capability.NETWORK_CONNECT to CapabilityPolicy.AUTO)),
                 turnTainted = true,
@@ -175,6 +201,7 @@ class TrustAndTaintHardGateTest {
             tool = smsSendCall,
             autoApproveTools = true,
             autoApproveHighRiskTools = true,
+            smartRiskReviewEnabled = true,
             turnTainted = true,
         )
         assertEquals(PermissionDecisionAction.ASK, taintedSmsDecision.action)
@@ -200,6 +227,7 @@ class TrustAndTaintHardGateTest {
                 tool = httpPostCall.copy(approvalState = ToolApprovalState.Approved),
                 autoApproveTools = true,
                 autoApproveHighRiskTools = true,
+                smartRiskReviewEnabled = true,
                 turnTainted = true,
             ).action,
         )
@@ -252,7 +280,7 @@ class TrustAndTaintHardGateTest {
 
     private fun taintDecision(name: String, input: String) = resolver.resolve(
         toolDef = fakeTool(name), tool = fakeToolCall(name, input),
-        autoApproveTools = true, autoApproveHighRiskTools = true, turnTainted = true,
+        autoApproveTools = true, autoApproveHighRiskTools = true, turnTainted = true, smartRiskReviewEnabled = true,
     )
 
     @Test
@@ -360,6 +388,7 @@ class TrustAndTaintHardGateTest {
                 tool = fakeToolCall(sink),
                 autoApproveTools = true,
                 autoApproveHighRiskTools = true,
+                smartRiskReviewEnabled = true,
                 turnTainted = true,
             )
             assertEquals(sink, PermissionDecisionAction.ASK, decision.action)

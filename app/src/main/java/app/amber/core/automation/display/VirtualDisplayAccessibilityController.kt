@@ -52,7 +52,7 @@ class VirtualDisplayAccessibilityController(
     },
     private val uptimeMillisProvider: () -> Long = { SystemClock.uptimeMillis() },
     private val keyInjector: ((KeyEvent) -> Boolean)? = null,
-) : AccessibilityController {
+) : AccessibilityController, VirtualSnapshotProbe {
 
     private val snapshotSeq = AtomicLong(0L)
 
@@ -417,6 +417,13 @@ class VirtualDisplayAccessibilityController(
     /**
      * Checks whether the expected target package currently has an application window on [displayId].
      */
+    override fun observedTargetPackage(snapshot: ScreenSnapshot): String? {
+        if (!canDispatch() || snapshot.id != lastSnapshotId || isSnapshotInvalidated(snapshot.id)) return null
+        return withDisplayAppRoot { _, window, pkg ->
+            pkg.takeIf { window == snapshot.windowId && canDispatch() }
+        }
+    }
+
     internal fun observedTargetPackage(): String? {
         if (!canDispatch()) return null
         return withDisplayAppRoot { _, _, packageName -> packageName }
@@ -822,4 +829,18 @@ class VirtualDisplayAccessibilityController(
             if (contentHash.isBlank()) "vd:$displayId:$generation:$seq"
             else "vd:$displayId:$generation:$seq:$contentHash"
     }
+}
+
+/** Foreground check that never issues a new input reference. */
+internal interface VirtualSnapshotProbe {
+    fun observedTargetPackage(snapshot: ScreenSnapshot): String?
+}
+
+// Only completion can compare content across captures. Input still requires lastSnapshotId.
+internal fun ScreenSnapshot.sameVirtualEvidence(other: ScreenSnapshot): Boolean {
+    val before = id.split(':')
+    val after = other.id.split(':')
+    return before.size == 5 && after.size == 5 && before[0] == "vd" &&
+        before.take(3) == after.take(3) && before.last().isNotBlank() && before.last() == after.last() &&
+        packageName == other.packageName && windowId == other.windowId && nodes == other.nodes
 }

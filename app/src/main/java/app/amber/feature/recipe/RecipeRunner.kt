@@ -83,6 +83,7 @@ data class RecipeRunContext(
         app.amber.feature.runtime.ExecutionPolicy.permissive(),
     /** Re-reads the registry at the next model round; defaults to this snapshot. */
     val installedProvider: () -> List<RecipeRecord> = { installed },
+    val smartRiskReviewEnabled: Boolean = false,
 )
 
 private data class RecipeResumeCheckpoint(
@@ -304,6 +305,7 @@ class RecipeRunner(
             recipe.steps.any { it.id in stepOutputs && TurnTaintPolicy.isUntrustedIngestionTool(it.tool) }
         val decision = context.dispatcher.resolveDecision(
             turnTainted = turnTainted,
+            smartRiskReviewEnabled = context.smartRiskReviewEnabled,
             toolDef = toolDef,
             tool = toolCall,
             autoApproveTools = context.autoApproveTools,
@@ -351,6 +353,7 @@ class RecipeRunner(
             withTimeoutOrNull(timeoutMs) {
                 context.dispatcher.execute(
                     turnTainted = turnTainted,
+                    smartRiskReviewEnabled = context.smartRiskReviewEnabled,
                     tool = dispatchCall,
                     toolDef = toolDef,
                     autoApproveTools = context.autoApproveTools,
@@ -371,6 +374,7 @@ class RecipeRunner(
         } else {
             context.dispatcher.execute(
                 turnTainted = turnTainted,
+                smartRiskReviewEnabled = context.smartRiskReviewEnabled,
                 tool = dispatchCall,
                 toolDef = toolDef,
                 autoApproveTools = context.autoApproveTools,

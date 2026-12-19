@@ -64,6 +64,9 @@ class ScreenAutomationTools(
     internal suspend fun captureVirtualFrame(session: app.amber.core.automation.display.PhoneDisplaySession) =
         scope.buildVirtualScreenshotProvider(session)("remote_virtual_screen")
 
+    internal fun voiceCommand(anchor: app.amber.ai.ui.UIMessage, history: List<app.amber.ai.ui.UIMessage>) =
+        scope.voiceCommand(anchor, history)
+
     internal fun isOperationActive(): Boolean = operations.isActive
 
     internal fun hasJevPhoneConfiguration(): Boolean = scope.hasJevPhoneConfiguration()

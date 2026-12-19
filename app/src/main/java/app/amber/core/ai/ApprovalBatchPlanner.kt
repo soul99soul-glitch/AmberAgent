@@ -84,10 +84,10 @@ internal class ApprovalBatchPlanner(
                 waitingTools.isNotEmpty() &&
                 waitingTools.all { it.toolCallId in initialPendingToolCallIds } &&
                 // In full-autonomous mode, nested recipe screen steps follow the unified L2 policy
-                // instead of forcing per-step prompts. Taint-gated calls and active Smart Risk
-                // Review holds remain pinned for explicit confirmation.
+                // instead of forcing per-step prompts. Re-evaluate normal calls under current settings.
                 waitingTools.none {
-                    TurnTaintPolicy.requiresIndividualApproval(it) ||
+                    ((smartRiskReviewEnabled || invocationContext != ToolInvocationContext.Normal) &&
+                        TurnTaintPolicy.requiresIndividualApproval(it)) ||
                         (smartRiskReviewEnabled && hasSmartRiskHold(it.metadata))
                 }
         val autoToolsToRecheck = buildList {

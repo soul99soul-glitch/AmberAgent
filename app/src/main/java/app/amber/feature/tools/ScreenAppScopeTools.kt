@@ -345,6 +345,27 @@ internal class ScreenAppScopeTools(
             .sortedBy { it.second.lowercase() }
     }
 
+    internal fun voiceCommand(
+        anchor: app.amber.ai.ui.UIMessage,
+        history: List<app.amber.ai.ui.UIMessage>,
+    ): VoiceScreenCommand? {
+        if (!virtualDisplayAllowedProvider() || !virtualDisplayEnabledProvider() || sessionOpener == null ||
+            operations.isActive || getActiveAccessibilityController() == null ||
+            probeCompatibilityProvider() != VirtualDisplayCompatibility.VERIFIED
+        ) return null
+        return VoiceScreenCommand.parse(anchor, ::installedLaunchableApps, allowedPackages()) {
+            val display = SharedScreenDisplays.allActive().singleOrNull {
+                (it.live.session as? VirtualDisplaySession)?.isGenerationValid == true
+            } ?: return@parse null
+            val session = display.live.session as? VirtualDisplaySession ?: return@parse null
+            if (display.fault() != null || !session.isGenerationValid ||
+                session.frameSource.latestStats.value?.unobservable != false ||
+                history.none { it.virtualScreenRunId == session.runId && it.role == app.amber.ai.core.MessageRole.ASSISTANT }
+            ) return@parse null
+            VirtualTarget(session.runId, session.packageName, session.displayId, session.generation)
+        }
+    }
+
     fun screenOpenAppTool(runId: String?) = Tool(
         name = "screen_open_app",
         description = "Open the target app for direct screen tools without Jev. Choose virtual for isolated background use.",
@@ -390,6 +411,14 @@ internal class ScreenAppScopeTools(
         if (!virtualDisplayAllowedProvider() || !virtualDisplayEnabledProvider() ||
             probeCompatibilityProvider() != VirtualDisplayCompatibility.VERIFIED || opener == null)
             return displayUnavailableJson(pkg, mode, "virtual_display_not_ready")
+        // Retire the previous turn's retained window, never a paused or concurrently owned one.
+        for (display in SharedScreenDisplays.allActive()) {
+            val live = display.live
+            val previous = live.session as? VirtualDisplaySession ?: continue
+            if (!previous.userPaused && (!SharedScreenDisplays.expectsVirtual(live.runId) || !previous.isGenerationValid)) {
+                SharedScreenDisplays.close(live.runId, "replace_target", live)
+            }
+        }
         val opened = opener(id, pkg, PhoneDisplayMode.VIRTUAL)
         if (opened is DisplaySessionOutcome.Unavailable) return displayUnavailableJson(pkg, mode, opened.reason)
         val session = (opened as DisplaySessionOutcome.Ready).session

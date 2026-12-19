@@ -62,6 +62,13 @@ internal class ScreenOperationOwner(
             if (display != null) {
                 SharedScreenDisplays.touch(display.live.runId)
             }
+            if (toolName in setOf("screen_home", "screen_back") && input.string("display_mode") == "virtual") {
+                val target = display?.live?.session as? app.amber.core.automation.display.VirtualDisplaySession
+                if (target == null || !target.isGenerationValid || target.frameSource.latestStats.value?.unobservable != false ||
+                    input.string("display_id") != target.displayId.toString() ||
+                    input.string("generation") != target.generation.toString()
+                ) return screenFault("SAFE_PAUSED", "virtual_display_unavailable")
+            }
             val switching = toolName == "screen_open_app" || toolName == "screen_run_goal"
             if (display?.live?.controlState?.value == app.amber.core.automation.display.VirtualDisplayRunControlState.PAUSED)
                 return screenFault("SAFE_PAUSED", "user_control")

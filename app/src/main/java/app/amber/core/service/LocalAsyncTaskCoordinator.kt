@@ -1770,6 +1770,15 @@ class LocalAsyncTaskCoordinator(
             return
         }
 
+        // The voice task already owns both the visible receipt and its speech delivery.
+        if (task.isVoiceTask && task.status == LocalTaskStatus.COMPLETED && rawResultText.isNotBlank()) {
+            val callId = "voice_${task.anchorUserNode.currentMessage.id}"
+            if (nodes.any { node ->
+                    node.currentMessage.id in task.streamedMessageIds &&
+                        node.currentMessage.getTools().any { it.toolCallId == callId }
+                }) return
+        }
+
         if (hasInterleavedConversation && task.status == LocalTaskStatus.COMPLETED) {
             // Suppress the buried anchor-position duplicate so the main agent's synthesized
             // report lands cleanly at the bottom in chronological order.

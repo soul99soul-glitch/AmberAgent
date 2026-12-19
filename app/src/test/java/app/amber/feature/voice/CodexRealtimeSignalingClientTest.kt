@@ -18,6 +18,7 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Test
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
 
 class CodexRealtimeSignalingClientTest {
@@ -29,6 +30,98 @@ class CodexRealtimeSignalingClientTest {
     )
 
     private val sampleOfferSdp = "v=0\r\no=- 1 2 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\n"
+
+    private fun client(
+        cache: ConcurrentHashMap<String, String> = ConcurrentHashMap(),
+        account: String = testCreds.accountId,
+        handler: (String) -> CodexRealtimeHttpResponse,
+    ) = CodexRealtimeSignalingClient(
+        preferredModels = cache,
+        credentialProvider = FakeCredProvider(testCreds.copy(accountId = account)),
+        httpTransport = FakeHttpTransport { request ->
+            val buffer = Buffer()
+            request.body!!.writeTo(buffer)
+            val session = Json.parseToJsonElement(buffer.readUtf8()).jsonObject.getValue("session").jsonObject
+            handler(session.getValue("model").jsonPrimitive.content)
+        },
+        webSocketConnector = object : CodexRealtimeWebSocketConnector {
+            override suspend fun connect(request: Request) = error("unexpected sideband")
+        },
+    )
+
+    @Test fun preferredModelSurvivesNewClientsOnlyForTheSameAccount() = runBlocking {
+        val cache = ConcurrentHashMap<String, String>()
+        val attempts = mutableListOf<String>()
+        for (account in listOf("one", "one", "two", "one")) {
+            client(cache, account) { model ->
+                attempts += model
+                if (attempts.size == 1) CodexRealtimeHttpResponse(400, "unknown model".toByteArray(), null)
+                else CodexRealtimeHttpResponse(201, sampleOfferSdp.toByteArray(), "/v1/realtime/calls/rtc_ok")
+            }.createCall(sampleOfferSdp, "test")
+        }
+        assertEquals(listOf("gpt-live-1.2-codex", "gpt-live-1.2", "gpt-live-1.2", "gpt-live-1.2-codex", "gpt-live-1.2"), attempts)
+    }
+
+    @Test fun videoRejectionsRetryAudioBeforeChangingModel() = runBlocking {
+        val offer = sampleOfferSdp + "m=video 9 RTP/AVP 96\r\n"
+        for (detail in listOf("unsupported VIDEO for model", "invalid SDP", "media not_found", "invalid_request")) {
+            val attempts = mutableListOf<Pair<Boolean, String>>()
+            connectWithVideoFallback(true, { assertEquals(400, it) }) { video ->
+                client { model ->
+                    attempts += video to model
+                    if (video) CodexRealtimeHttpResponse(400, detail.toByteArray(), null)
+                    else CodexRealtimeHttpResponse(201, sampleOfferSdp.toByteArray(), "/v1/realtime/calls/rtc_ok")
+                }.createCall(if (video) offer else sampleOfferSdp, "test")
+            }
+            assertEquals(listOf(true to "gpt-live-1.2-codex", false to "gpt-live-1.2-codex"), attempts)
+        }
+        val result = client { model ->
+            if (model.endsWith("-codex")) CodexRealtimeHttpResponse(400, "unsupported model".toByteArray(), null)
+            else CodexRealtimeHttpResponse(201, offer.toByteArray(), "/v1/realtime/calls/rtc_ok")
+        }.createCall(offer, "test")
+        assertEquals("gpt-live-1.2", result.model)
+    }
+
+    @Test fun negotiatesAndCachesAcceptedModel() = runBlocking {
+        val attempts = mutableListOf<String>()
+        val client = client { model ->
+            attempts += model
+            if (attempts.size <= 2) CodexRealtimeHttpResponse(400, "Invalid VaLue: MODEL".toByteArray(), null)
+            else CodexRealtimeHttpResponse(201, sampleOfferSdp.toByteArray(), "/v1/realtime/calls/rtc_ok")
+        }
+        repeat(2) { assertEquals("gpt-live-1.1-codex", client.createCall(sampleOfferSdp, "test").model) }
+        assertEquals(listOf("gpt-live-1.2-codex", "gpt-live-1.2", "gpt-live-1.1-codex", "gpt-live-1.1-codex"), attempts)
+    }
+
+    @Test fun refreshRetriesSameModelAnd404CanNegotiate() = runBlocking {
+        val attempts = mutableListOf<String>()
+        val client = client { model ->
+            attempts += model
+            when (attempts.size) {
+                1 -> CodexRealtimeHttpResponse(401, "model".toByteArray(), null)
+                2 -> CodexRealtimeHttpResponse(404, "NOT_FOUND".toByteArray(), null)
+                else -> CodexRealtimeHttpResponse(201, sampleOfferSdp.toByteArray(), "/v1/realtime/calls/rtc_ok")
+            }
+        }
+        assertEquals("gpt-live-1.2", client.createCall(sampleOfferSdp, "test").model)
+        assertEquals(listOf("gpt-live-1.2-codex", "gpt-live-1.2-codex", "gpt-live-1.2"), attempts)
+    }
+
+    @Test fun unrelatedFailuresNeverSwitchModels() = runBlocking {
+        for (code in listOf(400, 404, 401, 403, 429, 500, 0)) {
+            val attempts = mutableListOf<String>()
+            val client = client { model ->
+                attempts += model
+                if (code == 0) throw java.io.IOException()
+                val detail = if (code == 400 || code == 404) "bad SDP" else "model unsupported"
+                CodexRealtimeHttpResponse(code, detail.toByteArray(), null)
+            }
+            val error = runCatching { client.createCall(sampleOfferSdp, "test") }.exceptionOrNull()
+            if (code == 0) assertTrue(error is java.io.IOException)
+            else assertEquals(code, (error as CodexRealtimeException.HttpFailure).statusCode)
+            assertEquals(List(if (code == 401) 2 else 1) { "gpt-live-1.2-codex" }, attempts)
+        }
+    }
 
     @Test
     fun farewellDelegatesHangupToTheLocalMainBrain() {
@@ -73,7 +166,10 @@ class CodexRealtimeSignalingClientTest {
         assertEquals(sampleOfferSdp, root["sdp"]?.jsonPrimitive?.content)
 
         val session = root["session"]!!.jsonObject
-        assertEquals("gpt-live-1.1-codex", session["model"]?.jsonPrimitive?.content)
+        assertNull(session["speech_eagerness"])
+        assertNull(session["voice"])
+        assertNull(session["video"])
+        assertEquals("gpt-live-1.2-codex", session["model"]?.jsonPrimitive?.content)
         assertEquals("Be concise", session["instructions"]?.jsonPrimitive?.content)
         assertNull("session.audio must be omitted", session["audio"])
         assertNull("initial_items must be omitted when empty", session["initial_items"])

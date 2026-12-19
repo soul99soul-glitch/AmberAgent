@@ -663,6 +663,62 @@ class DefaultRunKernelTest : DurableRuntimeTestBase() {
         )
     }
 
+    @Test fun voiceScreenUsesOneApprovedToolAndOneTimelineReceipt() = runTest {
+        val user = UIMessage.user("打开计算器")
+        val cmd = app.amber.feature.tools.VoiceScreenCommand.parse(
+            user, { listOf("calc" to "计算器") }, listOf("calc"),
+        ) { null }!!
+        var calls = 0
+        var output = """{"status":"opened","display_mode":"virtual","display_id":7,"package_name":"calc"}"""
+        val tool = Tool("screen_open_app", "open", needsApproval = true, mandatoryApproval = true,
+            allowsAutoApproval = false, execute = {
+                calls++
+                listOf(UIMessagePart.Text(output))
+            })
+        val engine = FakeRoundEngine(emptyList())
+        suspend fun turn(auto: Boolean) = lastMessages(kernel(engine).run(
+            session(listOf(user), listOf(tool), autoApproveHighRiskTools = auto, localVoiceRound = cmd::round),
+        ).toList())
+        assertTrue(turn(false).last().getTools().single().isPending)
+        assertEquals(0, calls)
+        val messages = turn(true)
+        assertEquals(1, calls)
+        assertEquals(0, engine.requests.size)
+        assertEquals(1, messages.count { it.toText() == "已在虚拟屏打开计算器。" })
+        output = """{"status":"failed"}"""
+        assertEquals("fallback answer", turn(true).last().toText())
+        assertTrue(engine.requests.single().tools.isEmpty())
+        assertEquals(1, engine.requests.size)
+    }
+
+    @Test fun voiceScreenSteerBeforeReceiptKeepsTools() = runTest {
+        val user = UIMessage.user("打开计算器")
+        val cmd = app.amber.feature.tools.VoiceScreenCommand.parse(
+            user, { listOf("calc" to "计算器") }, listOf("calc"),
+        ) { null }!!
+        val steer = UIMessage.user("再帮我操作一下")
+        val controller = object : RunInterjectionController {
+            var pending = false
+            override val steerSignal = kotlinx.coroutines.flow.emptyFlow<Unit>()
+            override fun hasPendingSteer() = pending
+            override suspend fun consumePendingSteer() =
+                if (pending) listOf(steer).also { pending = false } else emptyList()
+        }
+        val tool = Tool("screen_open_app", "open", execute = {
+            listOf(UIMessagePart.Text("""{"status":"failed"}"""))
+        })
+        val engine = FakeRoundEngine(emptyList())
+        val run = session(listOf(user), listOf(tool), autoApproveHighRiskTools = true,
+            interjectionController = controller, localVoiceRound = { messages ->
+                if (messages.last().getTools().any { it.isExecuted }) controller.pending = true
+                cmd.round(messages)
+            })
+        kernel(engine).run(run).toList()
+        val request = engine.requests.single()
+        assertEquals(steer.id, request.messages.last().id)
+        assertTrue(request.tools.any { it.name == tool.name })
+    }
+
     private fun session(
         messages: List<UIMessage>,
         tools: List<Tool> = emptyList(),
@@ -676,9 +732,13 @@ class DefaultRunKernelTest : DurableRuntimeTestBase() {
         autoApproveHighRiskTools: Boolean = false,
         smartRiskReviewEnabled: Boolean = false,
         runId: String? = null,
+        interjectionController: RunInterjectionController? = null,
+        localVoiceRound: ((List<UIMessage>) -> UIMessage?)? = null,
     ): GenerationRunSession {
         var pendingSteer = steer
         return GenerationRunSession(
+            interjectionController = interjectionController,
+            localVoiceRound = localVoiceRound,
             settings = settings.toGenerationSettings(sessionModel),
             model = sessionModel,
             messages = messages,
@@ -885,6 +945,7 @@ class DefaultRunKernelTest : DurableRuntimeTestBase() {
                 terminals = terminals,
                 steer = listOf(UIMessage.user("再看看")),
                 autoApproveHighRiskTools = true,
+                smartRiskReviewEnabled = true,
             ),
         ).toList()
         assertTrue(sent.isEmpty())
@@ -900,11 +961,23 @@ class DefaultRunKernelTest : DurableRuntimeTestBase() {
                 tools = listOf(approvalTool("http_request", sent)),
                 terminals = resumeTerminals,
                 autoApproveHighRiskTools = true,
+                smartRiskReviewEnabled = true,
             ),
         ).toList()
         assertTrue(sent.isEmpty())
         assertEquals(listOf(GenerationTerminal.WaitingUser), resumeTerminals)
         assertTrue(resumeChunks.isEmpty())
+
+        // With review disabled, re-evaluate the parked call through the dispatcher exactly once.
+        kernel(FakeRoundEngine(emptyList())).run(
+            session(
+                messages = lastMessages(chunks),
+                tools = listOf(approvalTool("http_request", sent)),
+                autoApproveHighRiskTools = true,
+                smartRiskReviewEnabled = false,
+            ),
+        ).toList()
+        assertEquals(listOf("http_request"), sent)
     }
 
     @Test

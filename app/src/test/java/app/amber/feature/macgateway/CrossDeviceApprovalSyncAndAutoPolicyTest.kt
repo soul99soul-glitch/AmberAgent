@@ -170,6 +170,19 @@ class CrossDeviceApprovalSyncAndAutoPolicyTest {
     }
 
     @Test
+    fun pairedRoundtripInheritsHighRiskApprovalOnlyInFullAutonomy() {
+        val auto = app.amber.feature.chat.impl.resolveAutoApproveToolsForTurn(false, false, true)
+        val ssh = toolDef("terminal_execute", needsApproval = true, allowsAutoApproval = false)
+        for (full in listOf(false, true)) {
+            val result = resolver.resolve(
+                ssh, toolCall(ssh.name, input = """{"runtime":"remote_ssh","command":"pwd"}"""),
+                autoApproveTools = auto, autoApproveHighRiskTools = full, turnTainted = true,
+            )
+            assertEquals(if (full) PermissionDecisionAction.ALLOW else PermissionDecisionAction.ASK, result.action)
+        }
+    }
+
+    @Test
     fun `tainted workspace mutations stay pinned and only known phone reads are downgraded`() {
         for (name in listOf("file_write", "file_edit", "file_move", "reminder_delete")) {
             val decision = resolver.resolve(
@@ -235,7 +248,7 @@ class CrossDeviceApprovalSyncAndAutoPolicyTest {
                 toolDef = toolDef(name, needsApproval = needsApproval, allowsAutoApproval = !needsApproval),
                 tool = call,
                 autoApproveTools = true,
-                autoApproveHighRiskTools = true,
+                autoApproveHighRiskTools = false,
                 turnTainted = true,
             )
             assertEquals("$name must ASK when turn is tainted", PermissionDecisionAction.ASK, decision.action)

@@ -81,13 +81,14 @@ interface CodexRealtimeDelegationExecutor {
 }
 
 /**
- * Audio-only Android WebRTC PeerConnection engine (zero camera/video codecs).
+ * Audio-only by default. The opt-in probe sends only virtual display frames.
  * Manages [AudioManager] via [VoiceAudioRouteController], supports direct-mode retry
  * ignoring VPN & loopback adapters, and releases native WebRTC resources cleanly on hang-up.
  */
 class AndroidWebRtcPeerEngine(
     context: Context,
     private val connectTimeoutMs: Long = 12_000L,
+    private val videoProbeEnabled: () -> Boolean = { false },
 ) : CodexRealtimePeerConnectionEngine {
     private val appContext = context.applicationContext
     private val routeController = VoiceAudioRouteController(appContext) { route ->
@@ -97,6 +98,8 @@ class AndroidWebRtcPeerEngine(
     override var onConnectionLost: ((String) -> Unit)? = null
     override var onRouteChanged: ((VoiceAudioRoute) -> Unit)? = null
 
+    private var videoProbe: CodexRealtimeVideoProbe? = null
+    private var audioOnly = false
     private var factory: PeerConnectionFactory? = null
     private var audioDeviceModule: JavaAudioDeviceModule? = null
     private var audioSource: AudioSource? = null
@@ -114,6 +117,19 @@ class AndroidWebRtcPeerEngine(
     override suspend fun connect(
         direct: Boolean,
         exchangeOffer: suspend (offerSdp: String) -> String,
+    ) {
+        connectWithVideoFallback(videoProbeEnabled() && !audioOnly, onRejected = { code ->
+            audioOnly = true
+            Log.i(VIDEO_TAG, "videoFailure=${code ?: "webrtc"} fallbackToAudioOnly=true")
+        }) { video ->
+            connectOnce(direct, video, exchangeOffer)
+        }
+    }
+
+    private suspend fun connectOnce(
+        direct: Boolean,
+        video: Boolean,
+        exchangeOffer: suspend (String) -> String,
     ) {
         close()
         closing.set(false)
@@ -145,10 +161,14 @@ class AndroidWebRtcPeerEngine(
                         PeerConnectionFactory.Options.ADAPTER_TYPE_LOOPBACK
                 }
             }
-            val pcFactory = PeerConnectionFactory.builder()
+            val builder = PeerConnectionFactory.builder()
                 .setOptions(options)
                 .setAudioDeviceModule(adm)
-                .createPeerConnectionFactory()
+            if (video) {
+                videoProbe = CodexRealtimeVideoProbe(videoProbeEnabled)
+                videoProbe?.configure(builder)
+            }
+            val pcFactory = builder.createPeerConnectionFactory()
             factory = pcFactory
 
             val iceServers = listOf(
@@ -214,6 +234,7 @@ class AndroidWebRtcPeerEngine(
             micTrack.setEnabled(!inputMuted)
             localAudioTrack = micTrack
             pc.addTrack(micTrack, listOf("amber-voice"))
+            videoProbe?.attach(pcFactory, pc)
 
             val offerConstraints = MediaConstraints().apply {
                 mandatory.add(MediaConstraints.KeyValuePair("OfferToReceiveAudio", "true"))
@@ -223,6 +244,7 @@ class AndroidWebRtcPeerEngine(
             setLocalDescription(pc, offer)
 
             val answerSdp = exchangeOffer(offer.description)
+            val videoStatus = if (video) videoAnswerStatus(answerSdp) else null
             setRemoteDescription(pc, SessionDescription(SessionDescription.Type.ANSWER, answerSdp))
 
             val deadline = System.currentTimeMillis() + connectTimeoutMs
@@ -246,6 +268,9 @@ class AndroidWebRtcPeerEngine(
                 delay(30L)
             }
 
+            if (videoStatus == AnswerVideoStatus.ACCEPTED) {
+                videoProbe?.start()
+            }
             opened.set(true)
             onRouteChanged?.invoke(routeController.currentAudioRoute())
         } catch (e: CancellationException) {
@@ -300,6 +325,9 @@ class AndroidWebRtcPeerEngine(
     override fun close() {
         closing.set(true)
         opened.set(false)
+        val probe = videoProbe
+        videoProbe = null
+        runCatching { probe?.stop() }
         remoteAudioTrack = null
         runCatching { localAudioTrack?.setEnabled(false) }
         runCatching { localAudioTrack?.dispose() }
@@ -311,6 +339,7 @@ class AndroidWebRtcPeerEngine(
         peer = null
         runCatching { factory?.dispose() }
         factory = null
+        runCatching { probe?.releaseEgl() }
         runCatching { audioDeviceModule?.release() }
         audioDeviceModule = null
         routeController.release()
@@ -449,7 +478,7 @@ class CodexRealtimeDelegationCarryOver internal constructor(
 
 /**
  * Scheme B full-duplex [VoiceCallTransport] connecting directly to ChatGPT subscription
- * Codex Realtime v3 (`gpt-live-1.1-codex`) over WebRTC + Sideband WebSocket, with automatic
+ * Codex Realtime v3 (`gpt-live-1.2-codex`) over WebRTC + Sideband WebSocket, with automatic
  * direct-mode retry ignoring VPN/loopback adapters and live Amber main-brain delegation.
  */
 class CodexRealtimeVoiceTransport(
@@ -461,6 +490,7 @@ class CodexRealtimeVoiceTransport(
     private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate),
     private val shouldSuppressDelegation: () -> Boolean = { false },
     private val isAwaitingApproval: () -> Boolean = { false },
+    private val onProbeNotice: ((String) -> Unit)? = null,
 ) : RealtimeDelegationTransport {
     override val transportName: String = "codex-realtime-v3-webrtc"
     override val handlesFullDuplexAudio: Boolean = true
@@ -669,12 +699,21 @@ class CodexRealtimeVoiceTransport(
 
     private suspend fun connectAttempt(direct: Boolean) {
         var createdCall: CodexRealtimeCallCreationResult? = null
+        var accepted = false
         peerEngine.connect(direct = direct) { offerSdp ->
+            val offeredVideo = onProbeNotice != null && offerSdp.lineSequence().any { it.startsWith("m=video ") }
             val result = signalingClient.createCall(
                 offerSdp = offerSdp,
                 instructions = instructions,
                 initialItems = initialItems,
             )
+            if (onProbeNotice != null) {
+                val answer = inspectAnswerSdpVideoStatus(result.answerSdp)
+                accepted = offeredVideo && answer.status == AnswerVideoStatus.ACCEPTED
+                Log.i(VIDEO_TAG, "negotiatedModel=${result.model} offerHasVideo=$offeredVideo " +
+                    "answerVideoStatus=${answer.status} port=${answer.port} direction=${answer.direction} " +
+                    "codecs=${answer.codecs} fallbackToAudioOnly=${!accepted}")
+            }
             createdCall = result
             result.answerSdp
         }
@@ -697,6 +736,10 @@ class CodexRealtimeVoiceTransport(
         if (isStopped) {
             signalingClient.closeGracefully()
             throw CancellationException()
+        }
+        onProbeNotice?.let { notice ->
+            val status = if (accepted) "已协商视频" else "未协商视频，已回退纯语音"
+            notice("看屏探针：$status（${call.model}）")
         }
     }
 
