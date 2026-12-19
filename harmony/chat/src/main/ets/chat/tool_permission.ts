@@ -251,17 +251,20 @@ export const policyRequiresSubAgentApproval = (p: ToolInvocationPolicy): boolean
 // ===== PermissionDecisionResolver(:75-223) =====
 
 export interface PermissionResolverOpts {
+  smartRiskReviewEnabled?: boolean;
   newId?: () => string;
   pairedTargets?: () => PairedCrossDeviceTargets;
 }
 
 export class PermissionDecisionResolver {
   private readonly newId: () => string;
+  private readonly smartRiskReviewEnabled: boolean;
   private readonly pairedTargets?: () => PairedCrossDeviceTargets;
 
   constructor(opts: PermissionResolverOpts = {}) {
     this.newId = opts.newId ?? defaultNewId;
     this.pairedTargets = opts.pairedTargets;
+    this.smartRiskReviewEnabled = opts.smartRiskReviewEnabled === true;
   }
 
   public resolve(
@@ -327,8 +330,9 @@ export class PermissionDecisionResolver {
       return decision('ask', 'Initial SSH host trust requires an unlocked foreground confirmation.',
         'ssh_host_trust_confirmation', policy);
     }
-    // Q2 确定性 taint 外发/高危写硬门：本轮已摄入外部不可信内容时，未经本次显式人工批准的外发或高危写入恒强制触发人工审批。
-    if (turnTainted && isTaintProtectedSinkTool(tool.toolName, tool.input, policy)) {
+    // 仅普通用户轮次在完全托管且关闭复核时跳过外发确认，仍需核对跨端目标。
+    const skipTaintGate: boolean = fullAuto && invocationContext === 'normal' && !this.smartRiskReviewEnabled;
+    if (turnTainted && !skipTaintGate && isTaintProtectedSinkTool(tool.toolName, tool.input, policy)) {
       return decision(
         'ask',
         formatTaintGateReason(taintSources),

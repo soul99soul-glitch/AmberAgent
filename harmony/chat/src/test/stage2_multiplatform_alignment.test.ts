@@ -375,13 +375,18 @@ describe('Track R3: Parallel Immediate-Ack Bypass', () => {
 });
 
 describe('Track Q2 & F-1: Deterministic Taint Exfiltration Gate & Cross-Device Biometric Approval', () => {
-  it('forces human approval on outbound/high-risk write tools after untrusted ingestion even under full_auto', async () => {
+  it('forces human approval on outbound/high-risk write tools after untrusted ingestion under full_auto with risk review enabled', async () => {
     assert.equal(isUntrustedTaintSourceTool('scrape_web'), true);
     assert.equal(isUntrustedTaintSourceTool('search_web'), true);
     assert.equal(isUntrustedTaintSourceTool('wm_read_page'), true);
     assert.equal(isUntrustedTaintSourceTool('health_summary_read'), false);
 
-    const resolver = new PermissionDecisionResolver();
+    assert.equal(isUntrustedTaintSourceTool('device_call', '{"deviceId":"mini","tool":"mac_run_task"}'), false);
+    assert.equal(isUntrustedTaintSourceTool('terminal_execute'), false);
+    assert.equal(isUntrustedTaintSourceTool('device_call', '{"tool":"screen.snapshot"}'), true);
+    assert.equal(isUntrustedTaintSourceTool('device_call', '{"tool":"device_clipboard_read"}'), true);
+
+    const resolver = new PermissionDecisionResolver({ smartRiskReviewEnabled: true });
     const httpTool = makeAgentTool({ name: 'http_request', description: 'http', execute: async () => [] });
     const postCall: UIMessagePartTool = {
       type: 'tool',
@@ -441,7 +446,7 @@ describe('Track Q2 & F-1: Deterministic Taint Exfiltration Gate & Cross-Device B
       execute: async () => { httpExecuted = true; return [{ type: 'text', text: 'sent', metadata: null }]; },
     });
     let loopStep = 0;
-    const dispatcher = new AgentToolDispatcher();
+    const dispatcher = new AgentToolDispatcher({ resolver });
     const conv = makeConversation('conv-taint-1', [], { assistantId: 'a1' });
     const outConv = await runChatTurnWithTools(
       conv,

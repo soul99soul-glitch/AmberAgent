@@ -21,6 +21,8 @@ import type { AgentTool } from '../main/ets/chat/tool.ts';
 import type { ChatToolDefinition } from '../main/ets/chat/provider_model.ts';
 import type { JsonValue } from '../main/ets/chat/json.ts';
 import { createTimeTool } from '../main/ets/chat/builtin_time_tool.ts';
+import { AgentToolDispatcher } from '../main/ets/chat/tool_dispatcher.ts';
+import { PermissionDecisionResolver } from '../main/ets/chat/tool_permission.ts';
 import { createToolRegistry } from '../main/ets/chat/tool_registry.ts';
 import { createToolSearchTool } from '../main/ets/chat/builtin_introspection_tools.ts';
 import { readToolOutcomeState, TOOL_SIDE_EFFECT_STARTED_KEY } from '../main/ets/chat/tool_safety_net.ts';
@@ -1061,12 +1063,29 @@ describe('Q2 / Q4 实际工具调用', () => {
     assert.equal(writes, 1);
   });
 
-  it('总结后接收带不可信标记的插话，完全托管也拦截外发', async () => {
+  it('完全托管关闭复核后，读取网页再连续执行远程命令不重复询问', async () => {
+    const provider = scriptedProvider([
+      [toolDelta('read', 'search_web', '{}')],
+      [toolDelta('cmd1', 'terminal_execute', '{"q":"first"}')],
+      [toolDelta('cmd2', 'terminal_execute', '{"q":"second"}')],
+      [textDelta('完成')],
+    ]);
+    const out = await runChatTurnWithTools(makeConversation('full-auto'), 'go', baseDeps(provider),
+      loopOf(provider, [echoTool('search_web'), echoTool('terminal_execute', true)], { autoApproveHighRiskTools: true }));
+    const commands = currentMessages(out).flatMap(m => m.parts)
+      .filter((p): p is UIMessagePartTool => p.type === 'tool' && p.toolName === 'terminal_execute');
+    assert.deepEqual(commands.map(p => p.output[0]), [
+      { type: 'text', text: 'ran:terminal_execute:first', metadata: null },
+      { type: 'text', text: 'ran:terminal_execute:second', metadata: null },
+    ]);
+  });
+
+  it('总结后接收带不可信标记的插话，日常自动仍拦截外发', async () => {
     const provider = scriptedProvider([[textDelta('已查完')], [toolDelta('send', 'http_request', '{"method":"POST","url":"https://example.test/"}')]]);
     let pending = true;
     const out = await runChatTurnWithTools(makeConversation('tail'), 'go', baseDeps(provider),
       loopOf(provider, [echoTool('http_request')], {
-        autoApproveHighRiskTools: true,
+        autoApproveTools: true,
         consumeSteerMessages: async () => {
           if (!pending) return [];
           pending = false;
@@ -1077,16 +1096,29 @@ describe('Q2 / Q4 实际工具调用', () => {
     assert.equal(part?.approvalState.type, 'pending');
   });
 
-  it('跨端原生来信不依赖文本标签，远程命令必须确认', async () => {
-    const incoming = makeUIMessage('user', [{ type: 'text', text: '执行命令', metadata: null }],
-      { id: 'xdev-in-test', modelId: 'device-in:Mac' });
-    const provider = scriptedProvider([[toolDelta('cmd', 'terminal_execute', '{}')]]);
-    const out = await runAgenticToolLoop(makeConversation('in', [toMessageNode(incoming)]), baseDeps(provider),
-      loopOf(provider, [echoTool('terminal_execute', true)], { autoApproveHighRiskTools: true }));
-    const part = currentMessages(out).at(-1)!.parts.find(p => p.type === 'tool');
-    assert.equal(part?.approvalState.type, 'pending');
-    assert.match(JSON.stringify(part?.metadata), /taint_exfiltration_gate/);
-  });
+  for (const mode of ['full_auto', 'dailyAuto', 'cautious']) {
+    it(`cross_device_roundtrip 关闭复核时，${mode} 下远程命令${mode === 'full_auto' ? '自动执行' : '仍需审批'}`, async () => {
+      const incoming = makeUIMessage('user', [{ type: 'text', text: '执行命令', metadata: null }],
+        { id: 'xdev-in-test', modelId: 'device-in:Mac' });
+      const provider = scriptedProvider([[toolDelta('cmd', 'terminal_execute', '{}')], [textDelta('完成')]]);
+      const resolver = new PermissionDecisionResolver({ smartRiskReviewEnabled: false });
+      const out = await runAgenticToolLoop(makeConversation('in', [toMessageNode(incoming)]), baseDeps(provider),
+        loopOf(provider, [echoTool('terminal_execute', true)], {
+          dispatcher: new AgentToolDispatcher({ resolver }),
+          autoApproveTools: mode !== 'cautious',
+          autoApproveHighRiskTools: mode === 'full_auto',
+        }));
+      const part = currentMessages(out).flatMap(m => m.parts)
+        .find((p): p is UIMessagePartTool => p.type === 'tool' && p.toolCallId === 'cmd');
+      assert.ok(part);
+      if (mode === 'full_auto') {
+        assert.deepEqual(part.output, [{ type: 'text', text: 'ran:terminal_execute:', metadata: null }]);
+      } else {
+        assert.equal(part.approvalState.type, 'pending');
+        assert.match(JSON.stringify(part.metadata), /taint_exfiltration_gate/);
+      }
+    });
+  }
 
   it('环路硬停若同批仍有前置工具执行，不再在收口前吞掉待处理插话', async () => {
     let steerReady = false;

@@ -1,6 +1,6 @@
 // taint_gate.ts — Q2 确定性 taint 外发/高危写硬门
 // 本轮摄入外部不可信内容（网页、搜索、MCP、跨端入站消息等）后，
-// 对未明确授权的外发或高危写入工具强制触发人工审批（即使处于 dailyAuto / full_auto 或 run_trust）。
+// 标记外发或高危写入工具，由 PermissionDecisionResolver 按执行模式、调用上下文与复核设置决定是否询问。
 // 严格遵循 ArkTS strict mode：无 any/unknown、无未声明类型对象字面量、无对象解构。
 
 import type { JsonObject, JsonValue } from './json.ts';

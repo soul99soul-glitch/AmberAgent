@@ -115,11 +115,14 @@ const createVoiceControllerFixture = (opts = {}) => {
       clear() {}
     },
     VoiceCallStateMachine: require('../main/ets/voice/voice_call_state.ts').VoiceCallStateMachine,
+    CODEX_REALTIME_DEFAULT_MODEL: require('../main/ets/voice/codex_realtime_protocol.ts').CODEX_REALTIME_DEFAULT_MODEL,
+    CODEX_REALTIME_MODEL_FALLBACK_CHAIN: require('../main/ets/voice/codex_realtime_protocol.ts').CODEX_REALTIME_MODEL_FALLBACK_CHAIN,
     CodexRealtimeSignalingClient: class {
       async createCall(offerSDP, instructions, initialItems, sessionId) {
         createCallCount++;
         createCallHistory.push({ offerSDP, instructions, initialItems, sessionId });
         return {
+          model: opts.negotiatedModel,
           callId: `rtc_${createCallCount}`,
           answerSDP: 'v=0\r\n',
           sessionId: `sess_${createCallCount}`,
@@ -466,6 +469,7 @@ test('Task 1 repro: output_transcript.added deltas with per-delta varying itemId
       .filter((m) => m.role === 'assistant');
     assert.equal(assistantMsgs.length, 1);
     assert.equal(assistantMsgs[0].parts[0].text, '欢迎回家');
+    assert.equal(assistantMsgs[0].modelId, 'gpt-live-1.2-codex');
   } finally {
     fx.controller.dispose();
   }
@@ -1625,5 +1629,22 @@ test('manual retry with filler-only transcript gives feedback without requesting
     await fx.controller.retryMinutes(card);
     assert.equal(calls, 0);
     assert.deepEqual(notices, ['暂无可整理的通话内容']);
+  } finally { fx.controller.dispose(); }
+});
+
+test('negotiated model is recorded and historical realtime turns stay out of delegation results', async () => {
+  const fx = createVoiceControllerFixture({ negotiatedModel: 'gpt-live-1.2' });
+  try {
+    await fx.controller.startCall('codex_realtime');
+    delta(fx, 'assistant', '收到', 'model');
+    done(fx, 'assistant', '收到', 'model');
+    await fx.flushWrites();
+    const spokenMessage = recorded(fx).find(m => m.role === 'assistant');
+    assert.equal(spokenMessage.modelId, 'gpt-live-1.2');
+    const messageNodes = ['gpt-live-1.1-codex', 'gpt-live-1.2', 'gpt-live-1.2-codex', 'main'].map(modelId => ({
+      selectIndex: 0, messages: [{ ...spokenMessage, modelId, parts: [{ type: 'text', text: modelId, metadata: null }] }],
+    }));
+    const snapshot = { historyNodeCount: 0, phase: 'completed', conversation: { messageNodes } };
+    assert.equal(fx.controller.extractDelegationRunOutcomeRaw(snapshot), 'main');
   } finally { fx.controller.dispose(); }
 });

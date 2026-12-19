@@ -358,7 +358,10 @@ describe('Codex Realtime v3 Protocol & Signaling Client', () => {
 
     const parsed = JSON.parse(reqNoItems.bodyJson) as Record<string, Object>;
     const session = parsed['session'] as Record<string, Object>;
+    assert.equal(CODEX_REALTIME_DEFAULT_MODEL, 'gpt-live-1.2-codex');
     assert.equal(session['model'], CODEX_REALTIME_DEFAULT_MODEL);
+    assert.equal(reqNoItems.headers['OpenAI-Alpha'], 'quicksilver=v2');
+    assert.deepEqual(Object.keys(session).sort(), ['delegation', 'instructions', 'model']);
     assert.equal('audio' in session, false);
     assert.equal('initial_items' in session, false);
     assert.deepEqual(session['delegation'], { type: 'client', ack_filler: true });
@@ -689,6 +692,77 @@ describe('Codex Realtime v3 Protocol & Signaling Client', () => {
     assert.equal(seenInputs.length, 2);
     assert.ok(seenInputs[0].some((m) => m.role === 'user' && toText(m).includes('请调用天气工具')));
     assert.ok(seenInputs[1].some((m) => m.role === 'user' && toText(m).includes('请调用天气工具')));
+  });
+
+  const negotiation = (responses: (number | string | Error)[], credentials = sampleCreds) => {
+    const models: string[] = [];
+    const refreshes: boolean[] = [];
+    const client = new CodexRealtimeSignalingClient({
+      credentialProvider: {
+        resolveCredentials: async (refresh) => { refreshes.push(refresh); return credentials; },
+      },
+      httpTransport: {
+        send: async (req): Promise<CodexRealtimeHttpResponse> => {
+          const session = JSON.parse(req.bodyJson).session;
+          models.push(session.model);
+          assert.deepEqual(Object.keys(session).sort(), ['delegation', 'instructions', 'model']);
+          const response = responses.shift();
+          if (response instanceof Error) throw response;
+          if (response === 201) return { statusCode: 201, body: 'v=0\ns=ok', headers: { Location: '/v1/live/rtc_live_99' } };
+          if (typeof response === 'string') return { statusCode: 400, body: response, headers: {} };
+          return { statusCode: response ?? 500, body: 'MODEL_NOT_FOUND', headers: {} };
+        },
+      },
+      webSocketConnector: { connect: async () => { throw new Error('unexpected sideband'); } },
+    });
+    return { call: () => client.createCall('v=0\r\n', 'sys', [], 'sess'), models, refreshes };
+  };
+
+  it('falls back in order on model rejection and remembers only the successful model on this client', async () => {
+    const fx = negotiation([400, 'Invalid Value: see Supported Values', 201, 201]);
+    assert.equal((await fx.call()).model, 'gpt-live-1.1-codex');
+    assert.equal((await fx.call()).model, 'gpt-live-1.1-codex');
+    assert.deepEqual(fx.models, ['gpt-live-1.2-codex', 'gpt-live-1.2', 'gpt-live-1.1-codex', 'gpt-live-1.1-codex']);
+    assert.equal((await negotiation([201]).call()).model, 'gpt-live-1.2-codex');
+  });
+
+  it('keeps negotiated models separate when switching accounts on the same client', async () => {
+    const credentials = { ...sampleCreds };
+    const fx = negotiation([400, 201, 201, 201], credentials);
+    assert.equal((await fx.call()).model, 'gpt-live-1.2');
+    credentials.accountId = 'acct_other';
+    assert.equal((await fx.call()).model, 'gpt-live-1.2-codex');
+    credentials.accountId = sampleCreds.accountId;
+    assert.equal((await fx.call()).model, 'gpt-live-1.2');
+    assert.deepEqual(fx.models, ['gpt-live-1.2-codex', 'gpt-live-1.2', 'gpt-live-1.2-codex', 'gpt-live-1.2']);
+  });
+
+  it('refreshes credentials only once across negotiation and retries the same candidate on 401', async () => {
+    const fx = negotiation([404, 401, 201, 201]);
+    assert.equal((await fx.call()).model, 'gpt-live-1.2');
+    await fx.call();
+    assert.deepEqual(fx.models, ['gpt-live-1.2-codex', 'gpt-live-1.2', 'gpt-live-1.2', 'gpt-live-1.2']);
+    assert.deepEqual(fx.refreshes, [false, true, false]);
+    const denied = negotiation([401, 'INVALID_REQUEST', 401]);
+    await assert.rejects(denied.call(), (e: Error) => e instanceof CodexRealtimeError && e.statusCode === 401);
+    assert.deepEqual(denied.refreshes, [false, true]);
+    assert.deepEqual(denied.models, ['gpt-live-1.2-codex', 'gpt-live-1.2-codex', 'gpt-live-1.2']);
+  });
+
+  it('keeps non-model failures on the same model and propagates the final error', async () => {
+    for (const response of [403, 429, 500, 503, 'invalid SDP']) {
+      const fx = negotiation([response]);
+      await assert.rejects(fx.call(), (e: Error) =>
+        e instanceof CodexRealtimeError && e.statusCode === (typeof response === 'number' ? response : 400));
+      assert.deepEqual(fx.models, ['gpt-live-1.2-codex']);
+    }
+    const offline = negotiation([new Error('offline')]);
+    await assert.rejects(offline.call(), /offline/);
+    assert.deepEqual(offline.models, ['gpt-live-1.2-codex']);
+    const refused = negotiation(['Unsupported', 'not found', 404, 201]);
+    await assert.rejects(refused.call(), (e: Error) => e instanceof CodexRealtimeError && e.statusCode === 404);
+    assert.equal((await refused.call()).model, 'gpt-live-1.2-codex');
+    assert.deepEqual(refused.models, ['gpt-live-1.2-codex', 'gpt-live-1.2', 'gpt-live-1.1-codex', 'gpt-live-1.2-codex']);
   });
 
   it('retries Step 1 on 401 refresh and Step 2 Sideband on 404 with [100, 300, 800]ms backoff and sends session.close', async () => {

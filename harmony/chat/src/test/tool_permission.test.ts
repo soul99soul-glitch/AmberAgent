@@ -68,6 +68,35 @@ describe('policyRequiresSubAgentApproval(:212-213)', () => {
 // ===== resolve 优先级链(:76-196) =====
 
 describe('PermissionDecisionResolver.resolve 优先级链', () => {
+  it('外部内容后仅普通轮次完全托管且关闭复核时免确认', () => {
+    const def = defOf('terminal_execute', { needsApproval: true });
+    const call = toolCall('terminal_execute');
+    const resolver = makeResolver();
+    const allowed = resolver.resolve(def, call, false, true, [], 'normal', undefined, true);
+    assert.equal(allowed.action, 'allow');
+    assert.equal(allowed.source, 'settings_unattended');
+    for (const [auto, high, context] of [
+      [false, false, 'normal'], [true, false, 'normal'], [true, true, 'subagent'],
+      [true, true, 'cron'], [true, true, 'model_council'],
+    ] as const) {
+      const result = resolver.resolve(def, call, auto, high, ['terminal_execute'], context,
+        { terminal_execute: 'allow' }, true, ['search_web']);
+      assert.equal(result.action, 'ask');
+      assert.equal(result.source, 'taint_exfiltration_gate');
+      assert.doesNotMatch(result.reason, /智能风控复核/);
+    }
+  });
+
+  it('完全托管跳过外发确认时仍尊重停用、首次 SSH 信任和跨端配对限制', () => {
+    const resolver = makeResolver();
+    assert.equal(resolver.resolve(defOf('terminal_execute'), toolCall('terminal_execute'), true, true, [], 'normal',
+      { terminal_execute: 'deny' }, true).action, 'deny');
+    assert.equal(resolver.resolve(defOf('ssh_host_trust'), toolCall('ssh_host_trust', '{"fingerprint":"new"}'),
+      true, true, [], 'normal', undefined, true).source, 'ssh_host_trust_confirmation');
+    assert.equal(resolver.resolve(defOf('send_to_device', { mandatoryApproval: true }), toolCall('send_to_device'),
+      true, true, [], 'normal', undefined, true).source, 'cross_device_confirmation');
+  });
+
   it('toolDef null → DENY tool_lookup(文案含 tool_search 指引)', () => {
     const d = makeResolver().resolve(null, toolCall('ghost_tool'), false, false);
     assert.equal(d.action, 'deny');

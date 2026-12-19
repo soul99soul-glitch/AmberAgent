@@ -33,6 +33,7 @@ import {
   keepsVoiceCallSurfaceVisible, isHeadwornAudioRoute, recommendedEndpointSilenceMs, shouldTriggerAutomaticBargeIn,
   classifySpokenDirective, VOICE_INTERRUPTED_BANNER_MS, VOICE_FALLBACK_NOTICE_AUTO_CLEAR_MS,
   sharedVoiceCallPromptRegistry,
+  CODEX_REALTIME_DEFAULT_MODEL, CODEX_REALTIME_MODEL_FALLBACK_CHAIN,
   CodexRealtimeSignalingClient, buildCodexRealtimeInstructions, buildCodexRealtimeInitialItems,
   localizeCodexRealtimeServerError,
   DEFAULT_PROMPT_RENDERER_VERSION, resolveVoiceSoulMarkdownReadOnly,
@@ -136,10 +137,8 @@ interface RealtimeSpokenTurn {
   interaction: PendingVoiceInteraction | null;
 }
 
-const CODEX_REALTIME_MODEL_ID: string = 'gpt-live-1.1-codex';
-
 const isRealtimeVoiceModelId = (modelId: string | null): boolean =>
-  modelId === CODEX_REALTIME_MODEL_ID
+  (modelId !== null && CODEX_REALTIME_MODEL_FALLBACK_CHAIN.includes(modelId))
   || modelId === 'gemini-3.8-live'
   || modelId === 'gemini-3.8-live-extended-thinking';
 
@@ -172,6 +171,7 @@ export class VoiceCallController {
   private unsubscribeOutputRoute: (() => void) | null = null;
   private unsubscribeGeminiTts: (() => void) | null = null;
   private readonly webRtcBridge: WebRtcAudioBridgeController = new WebRtcAudioBridgeController();
+  private codexModelId: string = CODEX_REALTIME_DEFAULT_MODEL;
   private readonly signalingClient: CodexRealtimeSignalingClient = new CodexRealtimeSignalingClient({
     credentialProvider: new HarmonyCodexRealtimeCredentialProvider(),
     httpTransport: new HarmonyCodexRealtimeHttpTransport(),
@@ -1746,6 +1746,7 @@ export class VoiceCallController {
       const created = await this.signalingClient.createCall(offerSDP, instructions, initialItems, sessionId);
       if (this.callEpoch !== epoch) return;
 
+      this.codexModelId = created.model ?? CODEX_REALTIME_DEFAULT_MODEL;
       this.stateMachine.setStatusLine('正在建立媒体通道…', false);
       this.syncFromStateMachine();
       await this.webRtcBridge.setRemoteAnswerAndWaitConnected(created.answerSDP);
@@ -1916,7 +1917,7 @@ export class VoiceCallController {
   }
 
   private currentRealtimeModelId(): string | null {
-    if (this.engineMode === 'codex_realtime') return CODEX_REALTIME_MODEL_ID;
+    if (this.engineMode === 'codex_realtime') return this.codexModelId;
     if (this.engineMode === 'gemini_live') return this.geminiLiveTransport.activeModel();
     return null;
   }

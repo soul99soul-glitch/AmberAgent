@@ -14,7 +14,10 @@ import { isVoiceCallSummaryMessage } from './voice_call_record.ts';
 import { formatVoiceMemoriesForPrompt, VOICE_DEFAULT_MEMORY_BUDGET_CHARS } from './voice_reconnect.ts';
 
 export const CODEX_REALTIME_DEFAULT_BASE_URL: string = 'https://chatgpt.com/backend-api/codex';
-export const CODEX_REALTIME_DEFAULT_MODEL: string = 'gpt-live-1.1-codex';
+export const CODEX_REALTIME_DEFAULT_MODEL: string = 'gpt-live-1.2-codex';
+export const CODEX_REALTIME_MODEL_FALLBACK_CHAIN: readonly string[] = [
+  CODEX_REALTIME_DEFAULT_MODEL, 'gpt-live-1.2', 'gpt-live-1.1-codex',
+];
 export const CODEX_REALTIME_ALPHA_HEADER: string = 'OpenAI-Alpha';
 export const CODEX_REALTIME_ALPHA_VALUE: string = 'quicksilver=v2';
 export const CODEX_REALTIME_ORIGINATOR: string = 'codex_cli_rs';
@@ -73,6 +76,7 @@ export interface CodexRealtimeSidebandRequestSpec {
 }
 
 export interface CodexRealtimeCallCreationResult {
+  model?: string;
   callId: string;
   answerSDP: string;
   sessionId: string;
@@ -911,6 +915,7 @@ export class CodexRealtimeSignalingClient {
   private readonly sleepFn: (ms: number) => Promise<void>;
   private activeSocket: CodexRealtimeWebSocketConnection | null = null;
   private socketEpoch: number = 0;
+  private readonly preferredModels: Map<string, string> = new Map<string, string>();
 
   constructor(deps: CodexRealtimeSignalingClientDeps) {
     this.baseUrl = deps.baseUrl ?? CODEX_REALTIME_DEFAULT_BASE_URL;
@@ -929,13 +934,24 @@ export class CodexRealtimeSignalingClient {
     sessionId: string,
   ): Promise<CodexRealtimeCallCreationResult> {
     let credentials: CodexRealtimeCredentials = await this.credentialProvider.resolveCredentials(false);
-    let response: CodexRealtimeHttpResponse = await this.executeCreateCall(
-      offerSDP, instructions, initialItems, credentials, sessionId);
-
-    if (response.statusCode === 401) {
-      credentials = await this.credentialProvider.resolveCredentials(true);
+    const preferred = this.preferredModels.get(credentials.accountId || 'default') ?? CODEX_REALTIME_DEFAULT_MODEL;
+    const models = [preferred, ...CODEX_REALTIME_MODEL_FALLBACK_CHAIN.filter((id: string) => id !== preferred)];
+    let refreshed = false;
+    let index = 0;
+    let response: CodexRealtimeHttpResponse;
+    while (true) {
       response = await this.executeCreateCall(
-        offerSDP, instructions, initialItems, credentials, sessionId);
+        offerSDP, instructions, initialItems, credentials, sessionId, models[index]);
+      if (response.statusCode === 401 && !refreshed) {
+        credentials = await this.credentialProvider.resolveCredentials(true);
+        refreshed = true;
+        continue;
+      }
+      if ((response.statusCode !== 400 && response.statusCode !== 404) || index + 1 >= models.length
+        || !/model|invalid value|supported values|not found|not_found|unsupported|invalid_request/i.test(response.body)) {
+        break;
+      }
+      index++;
     }
 
     if (response.statusCode < 200 || response.statusCode >= 300) {
@@ -956,8 +972,10 @@ export class CodexRealtimeSignalingClient {
     const answerSDP: string = decodeAnswerSDP(response.body);
     const locationHeader: string | null = findHeaderCaseInsensitive(response.headers, 'location');
     const callId: string = extractCallIdFromLocation(locationHeader);
+    this.preferredModels.set(credentials.accountId || 'default', models[index]);
 
     return {
+      model: models[index],
       callId: callId,
       answerSDP: answerSDP,
       sessionId: sessionId,
@@ -971,9 +989,11 @@ export class CodexRealtimeSignalingClient {
     initialItems: CodexRealtimeInitialItem[],
     credentials: CodexRealtimeCredentials,
     sessionId: string,
+    model: string,
   ): Promise<CodexRealtimeHttpResponse> {
     const req: CodexRealtimeCreateCallRequestSpec = buildCodexRealtimeCreateCallRequest({
       baseUrl: this.baseUrl,
+      model: model,
       offerSDP: offerSDP,
       instructions: instructions,
       initialItems: initialItems,

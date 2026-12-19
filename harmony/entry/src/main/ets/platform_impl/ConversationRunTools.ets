@@ -93,15 +93,18 @@ export const buildConversationToolLoop = async (
   const hasDirectMac: boolean = (pairing?.mac ?? null) !== null;
   const options: ToolLoopOptions = {
     dispatcher: new AgentToolDispatcher({ conversationId: ctx.conversationId, autoApprovalReview: ports.createAutoApprovalReview(ctx),
-      resolver: new PermissionDecisionResolver({ pairedTargets: (): PairedCrossDeviceTargets => {
-        const devices: DeviceCapabilitiesSnapshot[] = cloud === null ? [] : getCachedPairedDevices(cloud);
-        return {
-          devices,
-          hasCloud: cloud !== null,
-          hasMac: hasDirectMac || findOnlineCloudMacDevice(devices) !== null,
-          returnDeviceId: extractHandoffOriginFromConversation(ctx.activeConversation())?.sourceDeviceId,
-        };
-      } }),
+      resolver: new PermissionDecisionResolver({
+        smartRiskReviewEnabled: runtime.smartRiskReviewEnabled,
+        pairedTargets: (): PairedCrossDeviceTargets => {
+          const devices: DeviceCapabilitiesSnapshot[] = cloud === null ? [] : getCachedPairedDevices(cloud);
+          return {
+            devices,
+            hasCloud: cloud !== null,
+            hasMac: hasDirectMac || findOnlineCloudMacDevice(devices) !== null,
+            returnDeviceId: extractHandoffOriginFromConversation(ctx.activeConversation())?.sourceDeviceId,
+          };
+        },
+      }),
       toolPolicyOverrides: runtime.toolPolicyOverrides,
       hooks: terminalGuard === null
       ? defaultToolInvocationHooks() : [...defaultToolInvocationHooks(), terminalGuard.hook] }),

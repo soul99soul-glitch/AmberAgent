@@ -261,7 +261,7 @@ test('Q2: external Recipe result requires approval for each subsequent outbound 
   const model = scripted([[call('parent', 'recipe__review_text', {})], [{ type: 'text', text: 'done', metadata: null }]]);
   const loop: ToolLoopOptions = { tools: [...defs, ...createRecipeTools({ store: f.store, installed: f.state.installed, primitives: defs })],
     recipeAdapter: createRecipeLoopAdapter({ store: f.store, installed: f.state.installed }),
-    autoApproveTools: true, autoApproveHighRiskTools: true, makeProviderForStep: model.factory };
+    autoApproveTools: true, autoApproveHighRiskTools: false, makeProviderForStep: model.factory };
   let conv = await runChatTurnWithTools(makeConversation('recipe-read'), 'go', deps(model.provider, f.conversations), loop);
   assert.equal(sent, 0);
   assert.equal(checkpoint(partOf(conv, 'parent')).phase, 'awaiting_approval');
@@ -270,7 +270,7 @@ test('Q2: external Recipe result requires approval for each subsequent outbound 
   assert.equal(checkpoint(partOf(conv, 'parent')).phase, 'awaiting_approval');
 });
 
-test('Q2: mixed batch ordinary untrusted read taints following Recipe outbound step without duplicate pause save', async () => {
+const runMixedBatch = async (fullAuto: boolean) => {
   const d = descriptor({ schema: 'amber.recipe.v1', name: 'send_only', version: '1',
     description: 'Outbound post', inputs: {}, steps: [
       { id: 'send', tool: 'http_request', arguments: { method: 'POST', url: 'https://example.test/', body: 'hi' } },
@@ -283,14 +283,15 @@ test('Q2: mixed batch ordinary untrusted read taints following Recipe outbound s
       sent++; return output({ status: 'ok' });
     } }),
   ];
-  const model = scripted([[call('read-1', 'search_web', {}), call('parent', 'recipe__send_only', {})]]);
+  const model = scripted([[call('read-1', 'search_web', {}), call('parent', 'recipe__send_only', {})],
+    [{ type: 'text', text: 'done', metadata: null }]]);
   const loop: ToolLoopOptions = { tools: [...defs, ...createRecipeTools({ store: f.store, installed: f.state.installed, primitives: defs })],
     recipeAdapter: createRecipeLoopAdapter({ store: f.store, installed: f.state.installed }),
-    autoApproveTools: true, autoApproveHighRiskTools: true, makeProviderForStep: model.factory };
+    autoApproveTools: true, autoApproveHighRiskTools: fullAuto, makeProviderForStep: model.factory };
   const conv = await runChatTurnWithTools(makeConversation('recipe-mixed-taint'), 'go', deps(model.provider, f.conversations), loop);
-  assert.equal(sent, 0);
+  assert.equal(sent, fullAuto ? 1 : 0);
   const parent = partOf(conv, 'parent');
-  assert.equal(checkpoint(parent).phase, 'awaiting_approval');
+  assert.equal(checkpoint(parent).phase, fullAuto ? 'finished' : 'awaiting_approval');
   assert.equal(parent.metadata?.['amber_turn_tainted'], true);
   // Ensure awaiting_approval pause was persisted once rather than duplicated by advance return check.
   const awaitingSaves = f.state.saved.filter((c) => {
@@ -298,5 +299,8 @@ test('Q2: mixed batch ordinary untrusted read taints following Recipe outbound s
       .find((part): part is UIMessagePartTool => part.type === 'tool' && part.toolCallId === 'parent');
     return p?.metadata?.['recipe_v1'] !== undefined && checkpoint(p).phase === 'awaiting_approval';
   });
-  assert.equal(awaitingSaves.length, 1);
-});
+  assert.equal(awaitingSaves.length, fullAuto ? 0 : 1);
+};
+
+test('Q2: mixed batch pauses Recipe outbound once in daily auto', () => runMixedBatch(false));
+test('Q2: mixed batch retains taint but runs Recipe outbound in full auto', () => runMixedBatch(true));
