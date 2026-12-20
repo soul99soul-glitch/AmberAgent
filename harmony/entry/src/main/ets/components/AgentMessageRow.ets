@@ -1000,15 +1000,26 @@ export struct AgentMessageRow {
     return hasTopLevelGenUiOrWidgetFence(raw);
   }
 
-  private genUiSurfaceRawOf(metadata: JsonObject | null | undefined): string | null {
-    return readGenUiSurfaceRawFromMetadata(metadata);
+  private genUiMetadataAt(index: number): JsonObject | null {
+    const block = this.getBlocks()[index];
+    return block?.kind === 'content' && block.part.type === 'text' ? block.part.metadata ?? null : null;
   }
 
-  private genUiValidatedSurfaceOf(metadata: JsonObject | null | undefined): GenUiSurfaceSnapshot | null {
-    const raw: string | null = readGenUiSurfaceRawFromMetadata(metadata);
+  private surfaceRaw: string = '';
+  private surfacePreview: boolean = false;
+  private surfaceCache: GenUiSurfaceSnapshot | null = null;
+
+  private genUiSurfaceAt(index: number): GenUiSurfaceSnapshot | null {
+    const metadata = this.genUiMetadataAt(index);
+    const raw = readGenUiSurfaceRawFromMetadata(metadata);
     if (raw === null) return null;
-    const outcome = validatePersistedGenUiSurface(raw);
-    return outcome.valid ? outcome.snapshot : null;
+    const preview = metadata?.['amber.genui.open'] === true;
+    if (this.surfaceRaw !== raw || preview !== this.surfacePreview) {
+      this.surfaceRaw = raw;
+      this.surfacePreview = preview;
+      this.surfaceCache = validatePersistedGenUiSurface(raw, undefined, preview).snapshot;
+    }
+    return this.surfaceCache;
   }
 
   private genUiFallbackTextOf(metadata: JsonObject | null | undefined, fallbackText: string): string {
@@ -1227,29 +1238,31 @@ export struct AgentMessageRow {
             .width('100%')
             .alignItems(HorizontalAlign.End)
             .margin({ bottom: 4 })
-          } else if (this.genUiSurfaceRawOf(block.part.metadata) !== null) {
-            if (this.genUiValidatedSurfaceOf(block.part.metadata) !== null &&
-              this.genUiValidatedSurfaceOf(block.part.metadata)!.mode === GENUI_MODE_NATIVE) {
+          } else if (readGenUiSurfaceRawFromMetadata(this.genUiMetadataAt(bi)) !== null) {
+            if (this.genUiSurfaceAt(bi) !== null &&
+              this.genUiSurfaceAt(bi)!.mode === GENUI_MODE_NATIVE) {
               GenUiNativeSurface({
-                snapshot: this.genUiValidatedSurfaceOf(block.part.metadata)!,
+                snapshot: this.genUiSurfaceAt(bi)!,
+                preview: this.genUiMetadataAt(bi)?.['amber.genui.open'] === true,
+                viewState: this.viewState,
                 submittedReceipt: this.genUiReceiptFor(
-                  this.genUiValidatedSurfaceOf(block.part.metadata)!.sourceMessageId || this.message.id,
-                  this.genUiValidatedSurfaceOf(block.part.metadata)!.surfaceId,
-                  this.genUiValidatedSurfaceOf(block.part.metadata)!.revision,
+                  this.genUiSurfaceAt(bi)!.sourceMessageId || this.message.id,
+                  this.genUiSurfaceAt(bi)!.surfaceId,
+                  this.genUiSurfaceAt(bi)!.revision,
                 ),
                 fontSize: this.bodyFontSize(),
                 onSubmitEvent: (payload: GenUiSubmissionPayload): Promise<boolean> => this.onSubmitGenUiEvent(payload),
                 onContentGrow: (): void => { this.onTextGrow(); },
               })
-            } else if (GENUI_LIVE_ARKWEB_RELEASED && this.genUiValidatedSurfaceOf(block.part.metadata) !== null &&
-              this.genUiValidatedSurfaceOf(block.part.metadata)!.mode === GENUI_MODE_LIVE) {
+            } else if (GENUI_LIVE_ARKWEB_RELEASED && this.genUiSurfaceAt(bi) !== null &&
+              this.genUiSurfaceAt(bi)!.mode === GENUI_MODE_LIVE) {
               GenUiLiveSurface({
-                snapshot: this.genUiValidatedSurfaceOf(block.part.metadata)!,
+                snapshot: this.genUiSurfaceAt(bi)!,
                 onSubmitLiveMessage: (text: string): Promise<boolean> => this.onSubmitGenUiLiveMessage(text),
                 onContentGrow: (): void => { this.onTextGrow(); },
               })
             } else {
-              Text(this.genUiFallbackTextOf(block.part.metadata, block.part.text))
+              Text(this.genUiFallbackTextOf(this.genUiMetadataAt(bi), block.part.text))
                 .fontSize(this.bodyFontSize())
                 .fontColor(INK)
                 .width('100%')

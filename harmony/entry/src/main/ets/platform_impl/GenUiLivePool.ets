@@ -46,8 +46,9 @@ class GenUiLivePoolManager {
     }
   }
 
-  availableRuntimes(): ReadonlySet<GenUiLiveRuntimeName> {
+  availableRuntimes(requested: string[] = []): ReadonlySet<GenUiLiveRuntimeName> {
     this.ensureRuntimeAvailabilityProbed();
+    if (requested.includes('vchart')) this.readRuntimeScript('vchart');
     return this.availableSet;
   }
 

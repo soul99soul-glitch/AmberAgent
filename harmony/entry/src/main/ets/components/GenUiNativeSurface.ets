@@ -1,4 +1,4 @@
-// GenUiNativeSurface — ArkUI V1 native renderer for Amber GenUI 2.0 (16 primitives + read-only computed formulas)
+// GenUiNativeSurface — ArkUI V1 native renderer for Amber GenUI 2.1 (23 primitives + read-only computed formulas)
 // Pure V1 decorators (@Component/@Prop/@State/@StorageProp), API 12 compatible.
 
 import { util } from '@kit.ArkTS';
@@ -14,14 +14,14 @@ import {
   GENUI_FORMULA_ERROR_DISPLAY_TEXT,
   buildGenUiEventSubmission,
   collectVisibleGenUiBindings,
-  evaluateGenUiFormulas,
+  GENUI_ICONS, genUiCondition, evaluateGenUiFormulas,
 } from '@amber/chat-domain';
 import {
   ACCENT,
   ACCENT_INK,
   BODY,
   BODY2,
-  ERROR,
+  ERROR, SUCCESS_FG, WARNING_FG,
   INK,
   INK2,
   INK3,
@@ -34,7 +34,12 @@ import {
 } from '../design/tokens.ets';
 import { FONT_SANS } from '../design/fonts.ets';
 
+import { GenUiChart, GenUiChartPoint } from './GenUiChart.ets';
+import { GenUiRowDraft, MessageRowViewState } from './MessageRowViewState.ets';
+import { genUiImageUri } from '../platform_impl/GenUiMedia.ets';
+
 interface GenUiOptionItem {
+  icon: string;
   id: string;
   label: string;
   detail: string;
@@ -44,11 +49,6 @@ interface GenUiTabItem {
   id: string;
   label: string;
   child: string;
-}
-
-interface GenUiChartPoint {
-  label: string;
-  value: number;
 }
 
 interface GenUiCompareTableData {
@@ -86,6 +86,9 @@ export struct GenUiNativeSurface {
   @StorageProp('themeEpoch') themeEpoch: number = 0;
   @StorageProp('accentColor') accent: string = ACCENT;
   @Prop @Watch('onSnapshotChanged') snapshot: GenUiSurfaceSnapshot;
+  @Prop preview: boolean = false;
+  viewState: MessageRowViewState | null = null;
+  @State private expanded: Record<string, boolean> = {};
   @Prop submittedReceipt: GenUiEventReceipt | null = null;
   @Prop fontSize: number = BODY;
   onSubmitEvent: (payload: GenUiSubmissionPayload) => Promise<boolean> =
@@ -102,7 +105,7 @@ export struct GenUiNativeSurface {
   @State private localSubmittedEventId: string = '';
 
   private activeSurfaceKey: string = '';
-  private editedKeys: Set<string> = new Set<string>();
+  private localDraft: GenUiRowDraft = new GenUiRowDraft();
   private pendingEventId: string = '';
   private submittedActionKeys: Set<string> = new Set<string>();
 
@@ -119,22 +122,22 @@ export struct GenUiNativeSurface {
     const isNewSurface: boolean = key !== this.activeSurfaceKey;
     if (isNewSurface) {
       this.activeSurfaceKey = key;
-      this.editedKeys.clear();
-      this.selectedTabs = {};
+      const saved = this.viewState?.genUiDraft;
+      this.localDraft = saved?.key === key ? saved : new GenUiRowDraft();
+      this.localDraft.key = key;
+      if (this.viewState) this.viewState.genUiDraft = this.localDraft;
+      this.selectedTabs = this.localDraft.tabs;
+      this.expanded = this.localDraft.expanded;
       this.openDateNodeId = '';
       this.submitError = '';
       this.localSubmittedEventId = '';
       this.pendingEventId = util.generateRandomUUID(false);
     }
 
-    // Draft overrides defaults; late updates never overwrite user-edited keys.
     const nextDraft: Record<string, JsonValue> = {};
     for (const dk of Object.keys(this.snapshot.data)) {
-      if (!isNewSurface && this.editedKeys.has(dk) && this.draftData[dk] !== undefined) {
-        nextDraft[dk] = this.draftData[dk];
-      } else {
-        nextDraft[dk] = this.snapshot.data[dk];
-      }
+      const edited = this.localDraft.edits[dk];
+      nextDraft[dk] = edited !== undefined ? edited : this.snapshot.data[dk];
     }
     this.draftData = nextDraft;
 
@@ -155,7 +158,8 @@ export struct GenUiNativeSurface {
       nextDraft[k] = this.draftData[k];
     }
     nextDraft[key] = value;
-    this.editedKeys.add(key);
+    this.onContentGrow();
+    this.localDraft.edits[key] = value;
     this.pendingEventId = util.generateRandomUUID(false);
     this.submitError = '';
     this.draftData = nextDraft;
@@ -173,7 +177,12 @@ export struct GenUiNativeSurface {
   }
 
   private resetDraft(): void {
-    this.editedKeys.clear();
+    this.onContentGrow();
+    this.localDraft.edits = {};
+    this.localDraft.tabs = {};
+    this.localDraft.expanded = {};
+    this.selectedTabs = {};
+    this.expanded = {};
     const nextDraft: Record<string, JsonValue> = {};
     for (const dk of Object.keys(this.snapshot.data)) {
       nextDraft[dk] = this.snapshot.data[dk];
@@ -193,7 +202,9 @@ export struct GenUiNativeSurface {
   }
 
   private hasDisplayedFormulaError(): boolean {
-    const bindings = collectVisibleGenUiBindings(this.snapshot);
+    const bindings = collectVisibleGenUiBindings(this.snapshot, this.draftData, {
+      values: this.computedValues, errors: this.computedErrors, affectedComputedKeys: [],
+    });
     let hasErr: boolean = false;
     bindings.visibleComputedKeys.forEach((ck: string): void => {
       if (this.computedErrors[ck] !== undefined) hasErr = true;
@@ -212,7 +223,7 @@ export struct GenUiNativeSurface {
       return;
     }
     if (action !== 'submit' && action !== 'ask') return;
-    if (this.submitting || this.hasDisplayedFormulaError()) return;
+    if (this.preview || this.submitting || this.hasDisplayedFormulaError()) return;
     if (action === 'submit' && this.isSubmitAlreadyDone()) return;
     if (this.pendingEventId.length === 0) {
       this.pendingEventId = util.generateRandomUUID(false);
@@ -259,6 +270,34 @@ export struct GenUiNativeSurface {
     });
   }
 
+  private knownIcon(name: string): boolean {
+    return GENUI_ICONS.includes(name);
+  }
+
+  private glyph(name: string): Resource {
+    if (name === 'spark') return $r('sys.symbol.wand_and_stars');
+    if (name === 'check') return $r('sys.symbol.checkmark');
+    if (name === 'warning') return $r('sys.symbol.exclamationmark_triangle');
+    if (name === 'info') return $r('sys.symbol.info_circle');
+    if (name === 'trend_up') return $r('sys.symbol.arrow_up_right');
+    if (name === 'trend_down') return $r('sys.symbol.arrow_down');
+    if (name === 'calendar') return $r('sys.symbol.calendar');
+    if (name === 'clock') return $r('sys.symbol.clock');
+    if (name === 'wallet') return $r('sys.symbol.wallet');
+    if (name === 'heart') return $r('sys.symbol.heart');
+    if (name === 'star') return $r('sys.symbol.star');
+    if (name === 'flame') return $r('sys.symbol.flame');
+    if (name === 'bolt') return $r('sys.symbol.bolt');
+    if (name === 'map') return $r('sys.symbol.map');
+    if (name === 'book') return $r('sys.symbol.book');
+    if (name === 'list') return $r('sys.symbol.list_bullet');
+    if (name === 'sliders') return $r('sys.symbol.slider_horizontal_2');
+    if (name === 'chart') return $r('sys.symbol.waveform');
+    if (name === 'shield') return $r('sys.symbol.checkmark_shield');
+    if (name === 'tag') return $r('sys.symbol.label');
+    return $r('sys.symbol.circle');
+  }
+
   private nodeAt(nodeId: string): JsonObject | null {
     return this.snapshot.nodes[nodeId] ?? null;
   }
@@ -272,7 +311,7 @@ export struct GenUiNativeSurface {
     if (!Array.isArray(raw)) return [];
     const out: string[] = [];
     for (const item of raw) {
-      if (typeof item === 'string' && this.snapshot.nodes[item] !== undefined) {
+      if (typeof item === 'string' && this.isVisible(item)) {
         out.push(item);
       }
     }
@@ -327,7 +366,7 @@ export struct GenUiNativeSurface {
       const id: string = strOf(obj['id']).trim();
       const label: string = strOf(obj['label']).trim();
       if (id.length > 0 && label.length > 0) {
-        out.push({ id, label, detail: strOf(obj['detail']).trim() });
+        out.push({ id, label, icon: strOf(obj['icon']), detail: strOf(obj['detail']).trim() });
       }
     }
     return out;
@@ -343,7 +382,7 @@ export struct GenUiNativeSurface {
       const id: string = strOf(obj['id']).trim();
       const label: string = strOf(obj['label']).trim();
       const child: string = strOf(obj['child']).trim();
-      if (id.length > 0 && label.length > 0 && this.snapshot.nodes[child] !== undefined) {
+      if (id.length > 0 && label.length > 0 && this.isVisible(child)) {
         out.push({ id, label, child });
       }
     }
@@ -367,6 +406,8 @@ export struct GenUiNativeSurface {
     const nextTabs: Record<string, string> = {};
     for (const k of Object.keys(this.selectedTabs)) nextTabs[k] = this.selectedTabs[k];
     nextTabs[nodeId] = tabId;
+    this.onContentGrow();
+    this.localDraft.tabs = nextTabs;
     this.selectedTabs = nextTabs;
     const bind: string = strOf(node['bind']);
     if (bind.startsWith('/data/')) {
@@ -375,9 +416,7 @@ export struct GenUiNativeSurface {
   }
 
   private chartPointsOf(node: JsonObject): GenUiChartPoint[] {
-    const bind: string = strOf(node['bind']);
-    if (!bind.startsWith('/data/')) return [];
-    const raw: JsonValue | undefined = this.draftData[bind.slice('/data/'.length)];
+    const raw = this.bound(node);
     if (!Array.isArray(raw)) return [];
     const out: GenUiChartPoint[] = [];
     for (const item of raw) {
@@ -474,15 +513,6 @@ export struct GenUiNativeSurface {
     return `${y}-${m}-${d}`;
   }
 
-  private chartBarPercent(value: number, points: GenUiChartPoint[]): string {
-    let maxVal: number = 1;
-    for (const p of points) {
-      if (Math.abs(p.value) > maxVal) maxVal = Math.abs(p.value);
-    }
-    const pct: number = Math.min(100, Math.max(4, Math.round((Math.abs(value) / maxVal) * 100)));
-    return `${pct}%`;
-  }
-
   @Builder
   private RenderMetric(node: JsonObject): void {
     Column({ space: 2 }) {
@@ -491,8 +521,8 @@ export struct GenUiNativeSurface {
       }
       Row({ space: 4 }) {
         Text(this.readBoundDisplayValue(node).text)
-          .fontSize(22).fontWeight(FontWeight.Bold).fontFamily(FONT_SANS)
-          .fontColor(this.readBoundDisplayValue(node).isError ? ERROR : INK)
+          .fontSize(this.sizeFor(node, 22)).fontWeight(FontWeight.Bold).fontFamily(FONT_SANS)
+          .fontColor(this.readBoundDisplayValue(node).isError ? ERROR : this.tone(node, INK))
         if (!this.readBoundDisplayValue(node).isError && strOf(node['unit']).length > 0) {
           Text(strOf(node['unit'])).fontSize(META).fontColor(INK2).fontFamily(FONT_SANS)
         }
@@ -501,7 +531,7 @@ export struct GenUiNativeSurface {
     .width('100%')
     .alignItems(HorizontalAlign.Start)
     .padding({ left: 10, right: 10, top: 8, bottom: 8 })
-    .backgroundColor(SURFACE2)
+    .backgroundColor(node['variant'] === undefined || node['variant'] === 'surface' ? SURFACE2 : Color.Transparent)
     .borderRadius(12)
   }
 
@@ -511,29 +541,16 @@ export struct GenUiNativeSurface {
       if (strOf(node['label']).length > 0) {
         Text(strOf(node['label'])).fontSize(META).fontWeight(FontWeight.Medium).fontColor(INK)
       }
-      ForEach(this.chartPointsOf(node), (pt: GenUiChartPoint, idx: number): void => {
-        Row({ space: 8 }) {
-          Text(pt.label).fontSize(LABEL).fontColor(INK2).width(56).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
-          Row() {
-            Row()
-              .width(this.chartBarPercent(pt.value, this.chartPointsOf(node)))
-              .height(strOf(node['kind']) === 'line' ? 6 : 12)
-              .backgroundColor(this.accent)
-              .borderRadius(6)
-          }
-          .layoutWeight(1)
-          .height(14)
-          .alignItems(VerticalAlign.Center)
-          .backgroundColor(SURFACE2)
-          .borderRadius(7)
-          Text(String(pt.value)).fontSize(LABEL).fontColor(INK).width(44).textAlign(TextAlign.End)
-        }.width('100%').alignItems(VerticalAlign.Center)
-      }, (pt: GenUiChartPoint, idx: number): string => `chart-${idx}-${pt.label}`)
+      GenUiChart({
+        points: this.chartPointsOf(node), kind: strOf(node['kind'], 'bar'),
+        ink: this.tone(node), unit: strOf(node['unit']),
+        showValues: boolOf(node['showValues'], node['kind'] === 'bar' || node['kind'] === 'donut'),
+      })
     }
     .width('100%')
     .alignItems(HorizontalAlign.Start)
     .padding(10)
-    .backgroundColor(SURFACE2)
+    .backgroundColor(node['variant'] === undefined || node['variant'] === 'surface' ? SURFACE2 : Color.Transparent)
     .borderRadius(12)
   }
 
@@ -711,14 +728,229 @@ export struct GenUiNativeSurface {
     }.width('100%').alignItems(HorizontalAlign.Start)
   }
 
+  private bound(node: JsonObject): JsonValue | undefined {
+    const key = this.bindKeyOf(node);
+    return strOf(node['bind']).startsWith('/computed/') ? this.computedValues[key] : this.draftData[key];
+  }
+
+  private isVisible(id: string): boolean {
+    const node = this.nodeAt(id);
+    return node !== null && genUiCondition(node['visibleWhen'], this.draftData, this.computedValues, this.computedErrors, true);
+  }
+
+  private disabled(id: string): boolean {
+    return genUiCondition(this.nodeAt(id)?.['disabledWhen'], this.draftData, this.computedValues, this.computedErrors, false);
+  }
+
+  private tone(node: JsonObject, neutral: string = this.accent): string {
+    switch (node['tone']) {
+      case 'accent': return this.accent;
+      case 'positive': return SUCCESS_FG;
+      case 'warning': return WARNING_FG;
+      case 'danger': return ERROR;
+      default: return neutral;
+    }
+  }
+
+  private sizeFor(node: JsonObject, normal: number): number {
+    switch (node['emphasis']) {
+      case 'hero': return 30;
+      case 'title': return 19;
+      case 'caption': return LABEL;
+      default: return normal;
+    }
+  }
+
+  private openDetail(id: string, node: JsonObject): boolean {
+    return node['type'] === 'Callout' || (this.expanded[id] ?? boolOf(node['defaultExpanded']));
+  }
+
+  private toggleDetail(id: string, node: JsonObject): void {
+    this.onContentGrow();
+    const next: Record<string, boolean> = {};
+    for (const key of Object.keys(this.expanded)) next[key] = this.expanded[key];
+    next[id] = !this.openDetail(id, node);
+    this.localDraft.expanded = next;
+    this.expanded = next;
+  }
+
+  @Builder
+  private Detail(id: string, node: JsonObject, depth: number): void {
+    Column({ space: 6 }) {
+      if (strOf(node['title'])) {
+        Row({ space: 8 }) {
+          Text(strOf(node['title'])).fontSize(this.sizeFor(node, BODY)).fontWeight(FontWeight.Medium)
+            .fontColor(this.tone(node, INK)).layoutWeight(1)
+          if (node['type'] === 'Accordion') {
+            SymbolGlyph(this.openDetail(id, node) ? $r('sys.symbol.chevron_down') : $r('sys.symbol.chevron_right'))
+              .fontSize(15).fontColor([INK3])
+          }
+        }.width('100%').constraintSize({ minHeight: node['type'] === 'Accordion' ? 40 : 20 })
+          .onClick((): void => { if (node['type'] === 'Accordion') this.toggleDetail(id, node); })
+      }
+      if (strOf(node['subtitle'])) {
+        Text(strOf(node['subtitle'])).fontSize(LABEL).fontColor(INK3)
+      }
+      if (this.openDetail(id, node)) {
+        if (strOf(node['text']) || strOf(node['bind'])) {
+          Text(strOf(node['text']) || this.readBoundDisplayValue(node).text).fontSize(this.sizeFor(node, BODY2)).fontColor(INK2)
+        }
+        ForEach(this.nodeChildren(node), (child: string) => { this.RenderNode(child, depth + 1) },
+          (child: string): string => child)
+      }
+    }.width('100%').alignItems(HorizontalAlign.Start)
+  }
+
+  private badges(node: JsonObject): JsonObject[] {
+    const list = this.bound(node) ?? node['items'];
+    const out: JsonObject[] = [];
+    if (Array.isArray(list)) {
+      for (const item of list) {
+        if (typeof item === 'string') out.push({ label: item });
+        else {
+          const obj = asObj(item);
+          if (obj && strOf(obj['label'])) out.push(obj);
+        }
+      }
+    }
+    return out;
+  }
+
+  private chosen(node: JsonObject, id: string): boolean {
+    const value = this.bound(node);
+    return Array.isArray(value) ? value.includes(id) : value === id;
+  }
+
+  @Builder
+  private Glyph(node: JsonObject): void {
+    if (strOf(node['icon']) && this.knownIcon(strOf(node['icon']))) {
+      SymbolGlyph(this.glyph(strOf(node['icon']))).fontSize(16).fontColor([this.tone(node)])
+    }
+  }
+
+  @Builder
+  private Chips(node: JsonObject): void {
+    Flex({ wrap: FlexWrap.Wrap }) {
+      if (node['type'] === 'BadgeRow') {
+        ForEach(this.badges(node), (badge: JsonObject) => {
+          Row({ space: 4 }) {
+            this.Glyph(badge)
+            Text(strOf(badge['label'])).fontSize(this.sizeFor(node, LABEL)).fontColor(this.tone(badge, INK2))
+          }.padding({ left: 9, right: 9, top: 4, bottom: 4 }).margin({ right: 6, bottom: 6 })
+            .backgroundColor(accentSoftBg(this.tone(badge))).borderRadius(14)
+        })
+      } else {
+        ForEach(this.optionsOf(node), (opt: GenUiOptionItem) => {
+          Row({ space: 5 }) {
+            if (opt.icon) {
+              SymbolGlyph(this.glyph(opt.icon)).fontSize(15).fontColor([this.tone(node)])
+            }
+            Column() {
+              Text(opt.label).fontSize(this.sizeFor(node, META))
+                .fontColor(this.chosen(node, opt.id) ? this.tone(node) : INK2)
+              if (opt.detail) { Text(opt.detail).fontColor(INK3).fontSize(LABEL) }
+            }
+          }.padding({ left: 12, right: 12, top: 6, bottom: 6 }).constraintSize({ minHeight: 36 })
+            .margin({ right: 6, bottom: 6 }).borderRadius(20)
+            .backgroundColor(this.chosen(node, opt.id) ? accentSoftBg(this.tone(node)) : SURFACE2)
+            .border({ width: 1, color: this.chosen(node, opt.id) ? this.tone(node) : Color.Transparent })
+            .onClick((): void => {
+              const key = this.bindKeyOf(node);
+              if (boolOf(node['multiSelect'])) this.toggleChecklistOption(key, opt.id);
+              else this.updateDataField(key, opt.id);
+            })
+        })
+      }
+    }.width('100%')
+  }
+
+  private stepBy(node: JsonObject, direction: number): void {
+    const value = numOf(this.bound(node), 0) + direction * numOf(node['step'], 1);
+    this.updateDataField(this.bindKeyOf(node), Math.min(numOf(node['max'], 100),
+      Math.max(numOf(node['min'], 0), Number(value.toPrecision(14)))));
+  }
+
+  private mediaUri(node: JsonObject): string {
+    return genUiImageUri(this.snapshot.sourceMessageId, strOf(this.bound(node)) || strOf(node['mediaRef']));
+  }
+
+  @Builder
+  private ValueNode(node: JsonObject): void {
+    if (node['type'] === 'MediaImage') {
+      Column({ space: 5 }) {
+        if (this.mediaUri(node)) {
+          Image(this.mediaUri(node)).width('100%').aspectRatio(numOf(node['aspectRatio'], 1.6))
+            .objectFit(ImageFit.Contain).borderRadius(12)
+        }
+        if (strOf(node['caption'])) { Text(strOf(node['caption'])).fontSize(LABEL).fontColor(INK3) }
+      }.width('100%')
+    } else {
+      Column({ space: 6 }) {
+        Row({ space: 10 }) {
+          Text(strOf(node['label'])).fontSize(META).fontColor(INK2).layoutWeight(1)
+          if (node['type'] === 'Stepper') {
+            Button('−').width(36).height(36).backgroundColor(SURFACE2).fontColor(this.tone(node))
+              .enabled(numOf(this.bound(node), 0) > numOf(node['min'], 0))
+              .onClick((): void => this.stepBy(node, -1))
+          }
+          Text(this.readBoundDisplayValue(node).text + strOf(node['unit'])).fontSize(this.sizeFor(node, BODY))
+            .fontWeight(FontWeight.Medium).fontColor(this.tone(node, INK))
+          if (node['type'] === 'Stepper') {
+            Button('+').width(36).height(36).backgroundColor(SURFACE2).fontColor(this.tone(node))
+              .enabled(numOf(this.bound(node), 0) < numOf(node['max'], 100))
+              .onClick((): void => this.stepBy(node, 1))
+          } else if (node['style'] === 'ring') {
+            Progress({ value: numOf(this.bound(node), 0), total: numOf(node['max'], 100), type: ProgressType.Ring })
+              .width(42).height(42).color(this.tone(node)).backgroundColor(LINE)
+          }
+        }.width('100%')
+        if (node['type'] === 'Progress' && node['style'] !== 'ring') {
+          Progress({ value: numOf(this.bound(node), 0), total: numOf(node['max'], 100), type: ProgressType.Linear })
+            .width('100%').color(this.tone(node)).backgroundColor(LINE)
+        }
+      }.width('100%')
+    }
+  }
+
+  private tinted(node: JsonObject): boolean {
+    return node['variant'] === 'tinted' || (node['type'] === 'Callout' && node['variant'] !== 'inline');
+  }
+
   @Builder
   private RenderNode(nodeId: string, depth: number): void {
+    if (this.isVisible(nodeId)) {
+      Row({ space: 7 }) {
+        this.Glyph(this.nodeAt(nodeId)!)
+        Column() {
+          this.RenderBody(nodeId, depth)
+        }.layoutWeight(1).alignItems(HorizontalAlign.Start)
+      }.width('100%').alignItems(VerticalAlign.Top)
+        .padding(this.tinted(this.nodeAt(nodeId)!) || this.nodeAt(nodeId)!['variant'] === 'outline' ? 10 : 0)
+        .backgroundColor(this.tinted(this.nodeAt(nodeId)!) ? accentSoftBg(this.tone(this.nodeAt(nodeId)!)) : Color.Transparent)
+        .borderWidth(this.nodeAt(nodeId)!['variant'] === 'outline' ? 1 :
+          { left: this.nodeAt(nodeId)!['type'] === 'Callout' ? 3 : 0 })
+        .borderColor(this.tone(this.nodeAt(nodeId)!)).borderRadius(10)
+        .enabled(!this.disabled(nodeId)).opacity(this.disabled(nodeId) ? 0.48 : 1)
+    }
+  }
+
+  @Builder
+  private RenderBody(nodeId: string, depth: number): void {
     if (depth <= 8 && this.nodeAt(nodeId) !== null) {
-      if (this.nodeType(this.nodeAt(nodeId)!) === 'Card') {
+      if (this.nodeType(this.nodeAt(nodeId)!) === 'Callout' || this.nodeType(this.nodeAt(nodeId)!) === 'Accordion') {
+        this.Detail(nodeId, this.nodeAt(nodeId)!, depth)
+      } else if (this.nodeType(this.nodeAt(nodeId)!) === 'BadgeRow' ||
+        this.nodeType(this.nodeAt(nodeId)!) === 'FilterChips') {
+        this.Chips(this.nodeAt(nodeId)!)
+      } else if (this.nodeType(this.nodeAt(nodeId)!) === 'Progress' ||
+        this.nodeType(this.nodeAt(nodeId)!) === 'Stepper' || this.nodeType(this.nodeAt(nodeId)!) === 'MediaImage') {
+        this.ValueNode(this.nodeAt(nodeId)!)
+      } else if (this.nodeType(this.nodeAt(nodeId)!) === 'Card') {
         Column({ space: 10 }) {
           if (strOf(this.nodeAt(nodeId)!['title']).length > 0) {
             Text(strOf(this.nodeAt(nodeId)!['title']))
-              .fontSize(BODY).fontWeight(FontWeight.Bold).fontFamily(FONT_SANS).fontColor(INK)
+              .fontSize(this.sizeFor(this.nodeAt(nodeId)!, BODY)).fontWeight(FontWeight.Bold).fontFamily(FONT_SANS)
+              .fontColor(this.tone(this.nodeAt(nodeId)!, INK))
           }
           if (strOf(this.nodeAt(nodeId)!['subtitle']).length > 0) {
             Text(strOf(this.nodeAt(nodeId)!['subtitle']))
@@ -762,10 +994,10 @@ export struct GenUiNativeSurface {
         Text(strOf(this.nodeAt(nodeId)!['text']).length > 0
           ? strOf(this.nodeAt(nodeId)!['text'])
           : this.readBoundDisplayValue(this.nodeAt(nodeId)!).text)
-          .fontSize(strOf(this.nodeAt(nodeId)!['style']) === 'muted' ? LABEL : BODY2)
+          .fontSize(this.sizeFor(this.nodeAt(nodeId)!, strOf(this.nodeAt(nodeId)!['style']) === 'muted' ? LABEL : BODY2))
           .fontColor(this.readBoundDisplayValue(this.nodeAt(nodeId)!).isError
             ? ERROR
-            : (strOf(this.nodeAt(nodeId)!['style']) === 'muted' ? INK3 : INK))
+            : this.tone(this.nodeAt(nodeId)!, strOf(this.nodeAt(nodeId)!['style']) === 'muted' ? INK3 : INK))
           .width('100%')
       } else if (this.nodeType(this.nodeAt(nodeId)!) === 'Metric') {
         this.RenderMetric(this.nodeAt(nodeId)!);
@@ -875,7 +1107,7 @@ export struct GenUiNativeSurface {
             .layoutWeight(1)
             .enabled(
               strOf(this.nodeAt(nodeId)!['action']) === 'reset' ||
-              (!this.submitting && !this.hasDisplayedFormulaError() &&
+              (!this.preview && !this.submitting && !this.hasDisplayedFormulaError() &&
                 !(strOf(this.nodeAt(nodeId)!['action']) === 'submit' && this.isSubmitAlreadyDone())),
             )
             .onClick((): void => {
@@ -903,10 +1135,11 @@ export struct GenUiNativeSurface {
     }
     .opacity(this.themeEpoch >= 0 ? 1 : 1)
     .width('100%')
-    .padding(14)
-    .backgroundColor(SURFACE)
+    .padding(this.snapshot.nodes.root?.['variant'] === 'inline' ? 0 : 14)
+    .backgroundColor(this.snapshot.nodes.root?.['variant'] === 'inline' ? Color.Transparent : SURFACE)
     .borderRadius(16)
-    .border({ width: 1, color: LINE })
+    .border({ width: this.snapshot.nodes.root?.['variant'] === undefined ||
+      this.snapshot.nodes.root?.['variant'] === 'surface' ? 1 : 0, color: LINE })
     .margin({ bottom: 8 })
     .alignItems(HorizontalAlign.Start)
     .onSizeChange((): void => { this.onContentGrow(); })

@@ -2350,7 +2350,7 @@ export {
   GENUI_SURFACE_METADATA_KEY, GENUI_EVENT_METADATA_KEY,
   RENDER_NATIVE_UI_TOOL_NAME, RENDER_LIVE_WIDGET_TOOL_NAME,
   GENUI_MAX_NODES, GENUI_MAX_DEPTH, GENUI_MAX_NATIVE_BYTES, GENUI_MAX_LIVE_BYTES,
-  GENUI_DEFAULT_MAX_LIVE_CHARS, GENUI_MAX_LINE_BYTES, GENUI_MAX_PATCH_OPS,
+  GENUI_ICONS, GENUI_DEFAULT_MAX_LIVE_CHARS, GENUI_MAX_LINE_BYTES, GENUI_MAX_PATCH_OPS,
   GENUI_MAX_FORMULA_DEPTH, GENUI_MAX_FORMULA_OPS, GENUI_MAX_ID_LENGTH,
   GENUI_FORMULA_ERROR_DISPLAY_TEXT, GENUI_FORBIDDEN_KEYS,
   GENUI_ALLOWED_FORMULA_FUNCTIONS, GENUI_ALLOWED_ACTIONS,
@@ -2366,7 +2366,7 @@ export {
   readGenUiSurfaceRawFromMetadata, readGenUiEventFromMetadata,
   mergeGenUiSurfaceMetadata, removeGenUiSurfaceMetadata,
   validateGenUiFormula, hasGenUiFormulaCycle, getGenUiFormulaDataDependencies,
-  evaluateGenUiFormulas, collectVisibleGenUiBindings, buildGenUiEventSubmission,
+  genUiCondition, evaluateGenUiFormulas, collectVisibleGenUiBindings, buildGenUiEventSubmission,
 } from './chat/genui_contract.ts';
 export type {
   GenUiBindDirection, GenUiPrimitiveCategory, GenUiPrimitiveWireName, GenUiPrimitiveSpec,
@@ -2423,7 +2423,7 @@ export {
   GENUI_POOL_OFFSCREEN_RECLAIM_MS, GENUI_POOL_MAX_STATE_CACHE,
   GENUI_POOL_MAX_STATE_BYTES, GENUI_POOL_MAX_CRASH_REBUILDS,
   defaultGenUiLiveThemeTokens, genUiLiveThemeTokenMap, buildGenUiLiveThemeStyleBlock,
-  resolveGenUiLiveRuntimeAsset, canonicalGenUiLiveRuntimeUrl, rewriteGenUiLiveRuntimeUrls,
+  genUiMediaRequestKey, allowedGenUiRuntime, resolveGenUiLiveRuntimeAsset, canonicalGenUiLiveRuntimeUrl, rewriteGenUiLiveRuntimeUrls,
   buildGenUiLiveMetaCsp, buildGenUiLiveHeaderCsp, buildGenUiLiveResponseHeaders,
   prepareGenUiLiveInlineDocument, GenUiLiveHeightPolicy, GenUiLivePoolPolicy,
 } from './chat/genui_live.ts';

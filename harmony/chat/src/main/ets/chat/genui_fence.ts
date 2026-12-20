@@ -45,7 +45,7 @@ export interface ScannedTopLevelFence {
   closed: boolean;
 }
 
-export const supportsInlineStreamingPreview = (tag: GenUiFenceTag): boolean => tag !== 'genui';
+export const supportsInlineStreamingPreview = (tag: GenUiFenceTag): boolean => GENUI_FENCE_TAGS.includes(tag);
 
 export const isGenUiFenceTag = (value: string): value is GenUiFenceTag =>
   value === 'task-ui' ||

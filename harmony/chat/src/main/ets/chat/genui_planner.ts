@@ -56,6 +56,7 @@ export interface GenUiPlannerPromptOptions {
   setting: GenerativeUiSetting;
   messages: UIMessage[];
   hasImageGenTool?: boolean;
+  media?: { references: (messages: UIMessage[]) => string[] };
   hasNativeUiTool?: boolean;
   allowGenUiFence?: boolean;
   hasCompetingPrimarySurface?: boolean;
@@ -118,6 +119,7 @@ const GENERIC_VISUAL_KEYWORDS: ReadonlyArray<string> = [
   '可视化', '做一张图', '做张图', '生成一张图', '生成张图',
   '简报', '演示',
 ];
+const DATA_CHART = /折线图|柱状图|条形图|面积图|环形图|雷达图|迷你趋势图|高级图表|\b(?:line|bar|area|donut|radar) chart\b|\b(?:sparkline|vchart)\b/i;
 const GENERIC_VISUAL_REGEX: RegExp = /\b(draw|sketch|chart|graph|visualize|visualise|plot)\b/i;
 
 const PLAIN_TEXT_ONLY_REGEX: RegExp =
@@ -191,6 +193,7 @@ export const classifyGenUiVisualRoute = (text: string): VisualRoute => {
   if (imageGenStrong && diagramStrong) return 'DIAGRAM_WIDGET';
   if (diagramStrong) return 'DIAGRAM_WIDGET';
   if (imageGenStrong) return 'IMAGE_GEN';
+  if (DATA_CHART.test(routingText)) return 'PROSE';
   if (containsAny(routingText, GENERIC_VISUAL_KEYWORDS) || GENERIC_VISUAL_REGEX.test(routingText)) {
     return 'AMBIGUOUS_VISUAL';
   }
@@ -200,6 +203,7 @@ export const classifyGenUiVisualRoute = (text: string): VisualRoute => {
 export const isGenUiCasualOrSimpleFact = (lowerTrimmed: string): boolean => {
   const cleaned: string = lowerTrimmed.replace(/[。.!！?？~～ \n]+$/, '');
   if (cleaned.length === 0) return true;
+  if (DATA_CHART.test(cleaned) && !SIMPLE_FACT_REGEX.test(cleaned)) return false;
   if (CASUAL_GREETINGS.has(cleaned)) return true;
   if (containsAny(cleaned, DECISION_OR_INTERACTIVE_CUES)) return false;
   if (SIMPLE_FACT_REGEX.test(cleaned) && cleaned.length <= 36) return true;
@@ -314,6 +318,8 @@ export const buildGenUiPlannerPrompt = (opts: GenUiPlannerPromptOptions): string
     const allowAutonomousLive: boolean = (hasLiveWidgetTool || allowLiveFence) &&
       shouldOfferAutonomousLiveWidget(setting, opts.messages, hasCompetingPrimarySurface);
     if (allowAutonomousNative || allowAutonomousLive) {
+      const refs = opts.media?.references(opts.messages) ?? [];
+      if (refs.length) lines.push('本轮可用图片 mediaRef（依次） ' + refs.join(', '));
       lines.push(buildGenUiPromptGuidance({
         hasNativeTool: hasNativeUiTool && allowAutonomousNative,
         allowFenceFallback: allowGenUiFence && allowAutonomousNative,

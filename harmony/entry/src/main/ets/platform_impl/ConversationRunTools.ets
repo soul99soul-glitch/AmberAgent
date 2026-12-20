@@ -1,3 +1,4 @@
+import { GenUiMediaTurn } from './GenUiMedia.ets';
 // Run-scoped catalog and refresh retain the captured provider and settings.
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import type {
@@ -144,6 +145,7 @@ export const buildConversationToolLoop = async (
     maxSteps: runtime.maxToolLoopSteps,
     genUiTurn: {
       setting: genUiSetting,
+      media: new GenUiMediaTurn(ctx.conversationId),
       platform: 'harmony',
       owner: genUiArbiter.owner,
       arbiter: genUiArbiter,

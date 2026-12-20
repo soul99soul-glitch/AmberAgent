@@ -1,3 +1,4 @@
+import { releaseGenUiMedia } from './GenUiMedia.ets';
 import type { Context } from '@kit.AbilityKit';
 import type { AbortSignalLike } from '@amber/deepread-domain';
 import BuildProfile from 'BuildProfile';
@@ -468,6 +469,7 @@ export class ConversationRunService {
       && session.pendingHandoffOpen === null && session.pendingRoundtrips.length === 0
       && session.listeners.length === 0 && session.navigation.length === 0 && this.sessions.get(session.id) === session) {
       this.clearCompletion(session);
+      releaseGenUiMedia(session.id);
       this.sessions.delete(session.id);
     }
   }
@@ -665,6 +667,7 @@ export class ConversationRunService {
     session.queue = []; session.queueLoaded = true; session.newConversation = null; session.latest = null;
     session.state = emptySnapshot(conversationId); session.state.conversationDeleted = true;
     this.emit(session);
+    releaseGenUiMedia(conversationId);
     this.sessions.delete(conversationId);
     getReturnResultTimingGate().clearConversationRevealState(conversationId);
   }

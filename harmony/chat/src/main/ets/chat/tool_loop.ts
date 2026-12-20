@@ -1,3 +1,4 @@
+import { GenUiPreview } from './genui_preview.ts';
 // tool_loop — agentic 工具循环(D-057)
 //
 // Android 基准: GenerationHandler.kt:161-391(generateText 主循环)
@@ -359,6 +360,10 @@ export interface GenUiToolLoopConfig {
   allowsNativeFence?: boolean;
   modelSupportsTools?: boolean;
   allowLiveTool?: boolean;
+  media?: {
+    references: (messages: UIMessage[]) => string[];
+    bind: (source: string) => void;
+  };
   allowLiveFence?: boolean;
 }
 
@@ -627,6 +632,7 @@ const runToolLoopCore = async (
     const genUiPrompt: string = genUiCfg === undefined ? '' : buildGenUiPlannerPrompt({
       setting: genUiCfg.setting,
       messages: baseMessages,
+      media: genUiCfg.media,
       hasImageGenTool: stepDefsMap.has('generate_image'),
       hasNativeUiTool: stepDefsMap.has(RENDER_NATIVE_UI_TOOL_NAME),
       hasLiveWidgetTool: stepDefsMap.has(RENDER_LIVE_WIDGET_TOOL_NAME),
@@ -725,6 +731,10 @@ const runToolLoopCore = async (
       }
       loop.onExecutionStageChange?.({ kind: 'thinking' });
       // D-063(:519-526/:540-543):raw 快照 → 推测观察(末条消息工具 × 暴露 defs)
+      const preview = new GenUiPreview();
+      const previewTool = genUiCfg !== undefined && stepDefsMap.has(RENDER_NATIVE_UI_TOOL_NAME) &&
+        shouldOfferAutonomousNativeUi(genUiCfg.setting, baseMessages);
+      const previewAllowed = (previewTool || stepAllowsFence) && genUiArbiter?.checkpoint().phase === 'IDLE';
       const stepDeps: ChatTurnDeps = {
         ...deps,
         abortSignal: stepAbort.signal,
@@ -739,7 +749,9 @@ const runToolLoopCore = async (
               loop.onExecutionStageChange?.({ kind: 'streaming' });
             }
           }
-          deps.onUpdate?.(msgs);
+          const currentTail = msgs[msgs.length - 1];
+          if (currentTail?.role === 'assistant') genUiCfg?.media?.bind(currentTail.id);
+          deps.onUpdate?.(previewAllowed ? preview.project(msgs, stepAllowsFence, previewTool) : msgs);
         },
         onRawFlushSnapshot: (msgs: UIMessage[]): void => {
           if (preemptedForSteer) return;
@@ -797,6 +809,8 @@ const runToolLoopCore = async (
       // Android messages = accumulator.snapshot() 全量覆盖:末条 base 消息
       //   (assistant 工具消息)可能被就地合并进新内容(text/tool 续写同一消息);
       //   引用不等 → 节点写回;新增消息 → 追加入列
+      const tail = finalMessages[finalMessages.length - 1];
+      if (tail?.role === 'assistant') genUiCfg?.media?.bind(tail.id);
       const lastBase: UIMessage | undefined = baseMessages.length > 0
         ? baseMessages[baseMessages.length - 1] : undefined;
       const mergedLast: UIMessage | undefined = baseMessages.length > 0

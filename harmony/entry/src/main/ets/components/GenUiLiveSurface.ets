@@ -1,3 +1,4 @@
+import { GenUiMediaDocument } from '../platform_impl/GenUiMedia.ets';
 // GenUiLiveSurface — Strictly offline ArkWeb Live widget host with MCP Apps Bridge,
 // process-wide 4/2 pool discipline, and in-place fullscreen roundtrip preserving instance/generation/state.
 // Pure ArkUI V1 (@Component/@Prop/@State/@StorageProp), API 12 compatible.
@@ -13,12 +14,11 @@ import {
   defaultGenUiLiveThemeTokens,
   genUiLiveThemeTokenMap,
   prepareGenUiLiveInlineDocument,
-  resolveGenUiLiveRuntimeAsset,
+  genUiMediaRequestKey, allowedGenUiRuntime, GENUI_DEFAULT_MAX_LIVE_CHARS,
 } from '@amber/chat-domain';
 import type {
   GenUiLivePreparationOutcome,
   GenUiLivePreparedDocument,
-  GenUiLiveRuntimeName,
   GenUiLiveThemeTokens,
   GenUiMcpDisplayMode,
   GenUiMcpHostContext,
@@ -56,7 +56,8 @@ export struct GenUiLiveSurface {
   @StorageProp('appBackgrounded') @Watch('onBackgroundChanged') backgrounded: boolean = false;
   @Prop @Watch('onSnapshotChanged') snapshot: GenUiSurfaceSnapshot;
   @Prop maxInlineHeightVp: number = GENUI_LIVE_INLINE_MAX_HEIGHT_VP;
-  @Prop maxLiveChars: number = 12000;
+  @Prop maxLiveChars: number = GENUI_DEFAULT_MAX_LIVE_CHARS;
+  private images: GenUiMediaDocument = new GenUiMediaDocument();
   onSubmitLiveMessage: (text: string) => Promise<boolean> =
     (_text: string): Promise<boolean> => Promise.resolve(false);
   onContentGrow: () => void = (): void => {};
@@ -208,7 +209,7 @@ export struct GenUiLiveSurface {
       nonce,
       documentId: docId,
       maxChars: this.maxLiveChars,
-      availableRuntimes: pool.availableRuntimes(),
+      availableRuntimes: pool.availableRuntimes(runtimes),
     });
     if (!prep.valid || prep.prepared === null) {
       pool.release(this.slotKey());
@@ -220,6 +221,7 @@ export struct GenUiLiveSurface {
 
     this.degradedReason = '';
     this.preparedDoc = prep.prepared;
+    this.preparedDoc.html = this.images.prepare(this.preparedDoc.html, this.snapshot.sourceMessageId);
     this.channelToken = token;
 
     const granted: boolean = pool.acquire(this.slotKey(), 'live_interactive', {
@@ -302,6 +304,7 @@ export struct GenUiLiveSurface {
     getGenUiLivePool().setProtected(this.slotKey(), next === 'fullscreen');
     if (this.controllerAttached) {
       this.controller.runJavaScript(
+        `document.body.setAttribute('data-amber-display-mode','${next}');` +
         `window.__amberTrackLiveFullscreen && window.__amberTrackLiveFullscreen(${next === 'fullscreen'});` +
         (next === 'inline' ? 'window.__amberRestoreLiveInlineFocus && window.__amberRestoreLiveInlineFocus();' : ''),
       ).catch((): void => {});
@@ -335,6 +338,7 @@ export struct GenUiLiveSurface {
   }
 
   private teardownActiveDocument(): void {
+    this.images.clear();
     if (this.bridge !== null) {
       this.bridge.sendResourceTeardown();
       this.bridge.invalidateCurrentGeneration();
@@ -356,7 +360,7 @@ export struct GenUiLiveSurface {
   }
 
   private handleInterceptRequest(request: WebResourceRequest): WebResourceResponse {
-    if (request.getRequestMethod() !== 'GET') return this.buildBlockedResponse();
+    if (request.isRedirect() || request.getRequestMethod() !== 'GET') return this.buildBlockedResponse();
     const url: string = request.getRequestUrl();
     const doc: GenUiLivePreparedDocument | null = this.preparedDoc;
     if (request.isMainFrame() && doc !== null && url === doc.documentUrl) {
@@ -370,8 +374,23 @@ export struct GenUiLiveSurface {
       response.setResponseIsReady(true);
       return response;
     }
-    const runtimeName: GenUiLiveRuntimeName | null = resolveGenUiLiveRuntimeAsset(url);
-    if (!request.isMainFrame() && runtimeName !== null && doc?.declaredRuntimes.includes(runtimeName)) {
+    const key = genUiMediaRequestKey(request.getRequestMethod(), url, request.isMainFrame(), request.isRedirect(),
+      (key: string): boolean => this.images.has(key));
+    if (key !== null && doc !== null) {
+      const image = this.images.read(key);
+      if (!image) return this.buildBlockedResponse();
+      const response = new WebResourceResponse();
+      response.setResponseData(image.bytes);
+      response.setResponseMimeType(image.mime);
+      response.setResponseHeader([{ headerKey: 'X-Content-Type-Options', headerValue: 'nosniff' },
+        { headerKey: 'Cache-Control', headerValue: 'no-store' }]);
+      response.setResponseCode(200);
+      response.setReasonMessage('OK');
+      response.setResponseIsReady(true);
+      return response;
+    }
+    const runtimeName = allowedGenUiRuntime(url, doc?.declaredRuntimes ?? []);
+    if (!request.isMainFrame() && runtimeName !== null) {
       const scriptText: string | null = getGenUiLivePool().readRuntimeScript(runtimeName);
       if (scriptText !== null) {
         const response: WebResourceResponse = new WebResourceResponse();
@@ -519,9 +538,11 @@ export struct GenUiLiveSurface {
             })
             .onLoadIntercept((event: OnLoadInterceptEvent): boolean => {
               const url: string = event.data.getRequestUrl();
+              if (event.data.isRedirect() || event.data.getRequestMethod() !== 'GET') return true;
               if (event.data.isMainFrame()) return url !== this.preparedDoc?.documentUrl;
-              const runtime: GenUiLiveRuntimeName | null = resolveGenUiLiveRuntimeAsset(url);
-              return runtime === null || this.preparedDoc?.declaredRuntimes.includes(runtime) !== true;
+              const key = genUiMediaRequestKey('GET', url, false, false, (id: string): boolean => this.images.has(id));
+              if (key !== null) return false;
+              return allowedGenUiRuntime(url, this.preparedDoc?.declaredRuntimes ?? []) === null;
             })
             .onInterceptRequest((event: OnInterceptRequestEvent): WebResourceResponse | null => {
               return this.handleInterceptRequest(event.request);

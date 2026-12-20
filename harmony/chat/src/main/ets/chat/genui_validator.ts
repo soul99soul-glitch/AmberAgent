@@ -2,9 +2,11 @@
 // 1:1 port of K/GenUiNativeReducer.kt (GenUiJsonSafetyScanner + GenUiValidator) (amber-macos@63c4d354).
 // Pure ArkTS, zero SDK deps.
 
+import { compileGenUiExpression } from './genui_expression.ts';
 import type { JsonObject, JsonValue } from './json.ts';
 import { utf8ByteLength } from './miniapp/miniapp_models.ts';
 import {
+  GENUI_TONES, GENUI_EMPHASES, GENUI_VARIANTS, GENUI_ICONS,
   GENUI_ALLOWED_ACTIONS,
   GENUI_ALLOWED_CHART_KINDS,
   GENUI_ALLOWED_LIVE_RUNTIMES,
@@ -216,6 +218,7 @@ interface LivePatternRule {
 }
 
 const LIVE_FORBIDDEN_PATTERNS: ReadonlyArray<LivePatternRule> = [
+  { regex: /\bsendBeacon\b|@import\b/i, code: 'live_forbidden_network' },
   { regex: /file:\/\//i, code: 'live_forbidden_file_scheme' },
   { regex: /content:\/\//i, code: 'live_forbidden_content_scheme' },
   { regex: /intent:\/\//i, code: 'live_forbidden_intent_scheme' },
@@ -240,7 +243,7 @@ const LIVE_FORBIDDEN_PATTERNS: ReadonlyArray<LivePatternRule> = [
 ];
 
 const LIVE_REMOTE_URL_REGEX: RegExp =
-  /(?:https?|wss?|ftp):\/\/(?!amberagent\.local\/(?:full-html|guizang)\/(?:motion|lucide|three)\.min\.js\b)[^\s"'<>`)]+/i;
+  /(?:https?|wss?|ftp):\/\/(?!amberagent\.local\/(?:full-html|guizang|runtime)\/(?:motion|lucide|three|vchart)\.min\.js\b)[^\s"'<>`)]+/i;
 
 const isJsonObj = (v: JsonValue | undefined): v is JsonObject =>
   v !== null && v !== undefined && typeof v === 'object' && !Array.isArray(v);
@@ -391,6 +394,28 @@ const degrade = (
   diagnostics: { codes, byteCount, fixCount, elapsedMs, detail },
 });
 
+const normalizeVisuals = (node: JsonObject, codes: string[], fix: () => void): void => {
+  const check = (key: string, allowed: string[], fallback?: string): void => {
+    if (!(key in node) || allowed.includes(strOrNull(node[key]) ?? '')) return;
+    if (fallback === undefined) delete node[key];
+    else node[key] = fallback;
+    codes.push('defaulted_' + key);
+    fix();
+  };
+  check('tone', GENUI_TONES, 'neutral');
+  check('emphasis', GENUI_EMPHASES, 'body');
+  check('variant', GENUI_VARIANTS, 'surface');
+  check('icon', GENUI_ICONS);
+  if ('aspectRatio' in node) {
+    const ratio = numOrNull(node['aspectRatio']);
+    if (ratio === null || ratio < 0.25 || ratio > 4) {
+      delete node['aspectRatio'];
+      codes.push('defaulted_aspectRatio');
+      fix();
+    }
+  }
+};
+
 const normalizeNode = (
   primitive: GenUiPrimitiveSpec,
   rawNode: JsonObject,
@@ -409,13 +434,24 @@ const normalizeNode = (
     entries[k] = rawNode[k];
   }
 
+  normalizeVisuals(entries, codes, onFix);
+  if (!primitive.hasChildren) delete entries['children'];
+  for (const key of ['options', 'items']) {
+    const list = entries[key];
+    if (Array.isArray(list)) entries[key] = list.map((item: JsonValue): JsonValue => {
+      if (!isJsonObj(item)) return item;
+      const copy = { ...item };
+      normalizeVisuals(copy, codes, onFix);
+      return copy;
+    });
+  }
   let bind: string | null = strOrNull(entries['bind']);
-  if (isSealed && bind !== null && primitive.bindDirection !== 'NONE') {
+  if (bind !== null && primitive.bindDirection !== 'NONE') {
     const key: string = bind.startsWith('/data/') ? bind.slice('/data/'.length) : bind;
     if (isValidGenUiIdentifier(key)) {
       const bare: boolean = bind === key;
-      const inData: boolean = key in data;
-      const inComputed: boolean = key in computed;
+      const inData: boolean = Object.prototype.hasOwnProperty.call(data, key);
+      const inComputed: boolean = Object.prototype.hasOwnProperty.call(computed, key);
       if (bare && inData && inComputed) {
         codes.push('ambiguous_bound_reference');
         return null;
@@ -445,11 +481,14 @@ const normalizeNode = (
       codes.push('invalid_bind_path');
       return null;
     }
+    if (!isSealed && primitive.category === 'INPUT' && !Object.prototype.hasOwnProperty.call(data, bind.slice(6))) {
+      return null;
+    }
     if (isSealed) {
       const exists: boolean = bind.startsWith('/data/')
-        ? bind.slice('/data/'.length) in data
+        ? Object.prototype.hasOwnProperty.call(data, bind.slice('/data/'.length))
         : bind.startsWith('/computed/')
-          ? bind.slice('/computed/'.length) in computed
+          ? Object.prototype.hasOwnProperty.call(computed, bind.slice('/computed/'.length))
           : false;
       if (!exists) {
         if (primitive.wireName === 'ChartBasic') {
@@ -457,12 +496,12 @@ const normalizeNode = (
           codes.push('degraded_chart_to_text');
           onFix();
           return {
-            type: 'Text',
+            ...entries, type: 'Text',
             text: label.length > 0 ? `${label}：暂无图表数据` : '暂无图表数据',
           };
         }
         if (primitive.category === 'INPUT' ||
-          primitive.wireName === 'Metric' ||
+          primitive.wireName === 'Metric' || primitive.wireName === 'Progress' ||
           primitive.wireName === 'CompareTable' ||
           primitive.wireName === 'Timeline') {
           codes.push('missing_bound_reference');
@@ -470,21 +509,49 @@ const normalizeNode = (
         }
       }
     }
-  } else if (isSealed && (
-    primitive.category === 'INPUT' ||
-    primitive.wireName === 'Metric' ||
+  } else if (primitive.category === 'INPUT' || (isSealed && (
+    primitive.wireName === 'Metric' || primitive.wireName === 'Progress' ||
     primitive.wireName === 'ChartBasic' ||
     primitive.wireName === 'CompareTable' ||
     primitive.wireName === 'Timeline'
-  )) {
+  ))) {
     codes.push('missing_required_bind');
     return null;
   }
 
   switch (primitive.wireName) {
+    case 'Callout':
+      if (bind === null && !strOrNull(entries['title']) && !strOrNull(entries['text']) && !childIdsOf(entries).length) return null;
+      break;
+    case 'Accordion':
+      if (!strOrNull(entries['title'])?.trim()) return null;
+      break;
+    case 'BadgeRow':
+      if (!bind && (!Array.isArray(entries['items']) || !entries['items'].some((item: JsonValue): boolean =>
+        typeof item === 'string' || (isJsonObj(item) && !!strOrNull(item['label'])?.trim())))) return null;
+      break;
+    case 'MediaImage':
+      if (!bind && !/^[A-Za-z0-9_-]{1,128}$/.test(strOrNull(entries['mediaRef']) ?? '')) {
+        codes.push('invalid_media_ref');
+        const caption = strOrNull(entries['caption']);
+        if (!caption) return null;
+        entries['type'] = 'Text';
+        entries['text'] = caption;
+        delete entries['mediaRef'];
+        onFix();
+      }
+      break;
+    case 'Progress':
+      if ((numOrNull(entries['max']) ?? 0) <= 0) entries['max'] = 100;
+      if (entries['style'] !== 'ring') entries['style'] = 'bar';
+      break;
+    case 'Text':
+      if (!bind && !strOrNull(entries['text'])?.trim()) return null;
+      break;
     case 'Grid': {
       const cols: number | null = intOrNull(entries['columns']);
       if (cols === null) {
+        if ('columns' in entries) codes.push('defaulted_columns');
         entries['columns'] = 2;
         onFix();
       } else if (cols < 1 || cols > 3) {
@@ -503,7 +570,12 @@ const normalizeNode = (
       }
       break;
     }
+    case 'Stepper':
     case 'Slider': {
+      if (primitive.wireName === 'Stepper') {
+        if (isSealed && bind && numOrNull(data[bind.slice(6)]) === null) return null;
+        if (entries['step'] === undefined) entries['step'] = 1;
+      }
       const minVal: number | null = numOrNull(entries['min']);
       const maxVal: number | null = numOrNull(entries['max']);
       const stepVal: JsonValue | undefined = entries['step'];
@@ -520,8 +592,15 @@ const normalizeNode = (
       }
       break;
     }
+    case 'FilterChips':
     case 'Picker':
     case 'Checklist': {
+      if (isSealed && primitive.wireName === 'FilterChips' && bind) {
+        const selected = data[bind.slice(6)];
+        if (entries['multiSelect'] === true
+          ? !Array.isArray(selected) || selected.some((v: JsonValue): boolean => typeof v !== 'string')
+          : typeof selected !== 'string') return null;
+      }
       const options: JsonValue | undefined = entries['options'];
       if (!Array.isArray(options) || options.length === 0) {
         codes.push('missing_options');
@@ -545,18 +624,10 @@ const normalizeNode = (
     }
     case 'ChartBasic': {
       const kind: string | null = strOrNull(entries['kind']);
-      if (kind === null) {
+      if (!kind || !GENUI_ALLOWED_CHART_KINDS.has(kind)) {
+        if ('kind' in entries) codes.push('defaulted_kind');
         entries['kind'] = 'bar';
         onFix();
-      } else if (!GENUI_ALLOWED_CHART_KINDS.has(kind)) {
-        if (isSealed) {
-          const summary: string = summarizeChartData(strOrNull(entries['label']), bind, data);
-          codes.push('degraded_chart_to_text');
-          onFix();
-          return { type: 'Text', text: summary };
-        }
-        codes.push('invalid_chart_kind');
-        return null;
       }
       if (isSealed && bind !== null && bind.startsWith('/data/')) {
         const points: JsonValue | undefined = data[bind.slice('/data/'.length)];
@@ -569,7 +640,7 @@ const normalizeNode = (
           const summary: string = summarizeChartData(strOrNull(entries['label']), bind, data);
           codes.push('degraded_chart_to_text');
           onFix();
-          return { type: 'Text', text: summary };
+          return { ...entries, type: 'Text', text: summary };
         }
       }
       break;
@@ -596,6 +667,12 @@ const normalizeNode = (
       break;
     }
     case 'ActionBar': {
+      const fields = entries['fields'];
+      if (isSealed && entries['action'] !== 'reset' && (!Array.isArray(fields) ||
+        fields.some((f: JsonValue): boolean => typeof f !== 'string' || !Object.prototype.hasOwnProperty.call(data, f)))) {
+        codes.push('invalid_action_field');
+        return null;
+      }
       const action: string | null = strOrNull(entries['action']);
       if (action === null || !GENUI_ALLOWED_ACTIONS.has(action)) {
         codes.push('invalid_action_type');
@@ -627,13 +704,15 @@ const validateLiveSnapshot = (
   const codes: string[] = [];
   let fixCount: number = 0;
   const effectiveCharCap: number = Math.min(GENUI_MAX_LIVE_BYTES, Math.max(1000, Math.trunc(maxLiveChars)));
-  const clampedHeight: number | null = snapshot.initialHeight !== undefined && snapshot.initialHeight !== null
+  const clampedHeight: number | null = snapshot.initialHeight !== undefined && snapshot.initialHeight !== null && Number.isFinite(snapshot.initialHeight)
     ? Math.min(720, Math.max(96, Math.trunc(snapshot.initialHeight)))
     : null;
   const clampedRatio: number | null = snapshot.aspectRatio !== undefined && snapshot.aspectRatio !== null &&
     Number.isFinite(snapshot.aspectRatio) && snapshot.aspectRatio >= 0.25 && snapshot.aspectRatio <= 4.0
     ? snapshot.aspectRatio
     : null;
+  if (snapshot.initialHeight != null && snapshot.initialHeight !== clampedHeight) { codes.push('clamped_initialHeight'); fixCount++; }
+  if (snapshot.aspectRatio != null && snapshot.aspectRatio !== clampedRatio) { codes.push('defaulted_aspectRatio'); fixCount++; }
 
   if (!isSealed) {
     const skeleton: GenUiSurfaceSnapshot = {
@@ -745,6 +824,7 @@ export const validateAndAutoFixGenUi = (
   isSealed: boolean,
   byteCount: number = 0,
   maxLiveChars: number = GENUI_DEFAULT_MAX_LIVE_CHARS,
+  persisted: boolean = false,
 ): GenUiValidationOutcome => {
   const startedAt: number = Date.now();
   const elapsed = (): number => Math.max(0, Date.now() - startedAt);
@@ -777,22 +857,40 @@ export const validateAndAutoFixGenUi = (
       return degrade(fallback, ['invalid_data_key'], byteCount, fixCount, elapsed());
     }
   }
+  const computed: JsonObject = { ...snapshot.computed };
   for (const key of Object.keys(snapshot.computed)) {
     if (!isValidGenUiIdentifier(key) || FORBIDDEN_PERMISSION_FIELDS.has(key)) {
       return degrade(fallback, ['invalid_computed_key'], byteCount, fixCount, elapsed());
     }
-    const err: string | null = validateGenUiFormula(snapshot.computed[key]);
+    const raw = snapshot.computed[key];
+    if (typeof raw === 'string' && !persisted) {
+      computed[key] = compileGenUiExpression(raw, snapshot.data, snapshot.computed);
+      if (computed[key] === null) {
+        codes.push('invalid_expression');
+        fixCount++;
+      }
+      continue;
+    }
+    if (persisted && raw === null) continue;
+    const err: string | null = validateGenUiFormula(raw);
     if (err !== null) {
-      return degrade(fallback, [err], byteCount, fixCount, elapsed());
+      if (err === 'formula_depth_exceeded' || err === 'formula_ops_exceeded') {
+        return degrade(fallback, [err], byteCount, fixCount, elapsed());
+      }
+      computed[key] = null;
+      codes.push(err);
+      fixCount++;
     }
   }
+  snapshot = { ...snapshot, computed };
   if (hasGenUiFormulaCycle(snapshot.computed)) {
     return degrade(fallback, ['computed_cycle'], byteCount, fixCount, elapsed());
   }
 
   const cleanedNodes: Record<string, JsonObject> = {};
+  let missingMetricDetail: string | null = null;
   for (const nodeId of nodeKeys) {
-    const rawNode: JsonObject = snapshot.nodes[nodeId];
+    const rawNode: JsonObject = { ...snapshot.nodes[nodeId] };
     if (!isValidGenUiIdentifier(nodeId)) {
       return degrade(fallback, ['invalid_node_id'], byteCount, fixCount, elapsed());
     }
@@ -802,23 +900,35 @@ export const validateAndAutoFixGenUi = (
       }
     }
     const typeStr: string | null = strOrNull(rawNode['type']);
-    const primitive: GenUiPrimitiveSpec | null = genUiPrimitiveFromWireName(typeStr);
+    let primitive: GenUiPrimitiveSpec | null = genUiPrimitiveFromWireName(typeStr);
     if (primitive === null) {
-      if (!isSealed) {
-        return degrade(fallback, ['unknown_node_type'], byteCount, fixCount, elapsed());
-      }
+      if (nodeId === snapshot.root) return degrade(fallback, ['unknown_node_type'], byteCount, fixCount, elapsed());
       const hasInputMarkers: boolean = 'bind' in rawNode || 'action' in rawNode ||
         'options' in rawNode || 'min' in rawNode || 'max' in rawNode;
       const plainText: string = (strOrNull(rawNode['text']) ?? strOrNull(rawNode['label']) ?? '').trim();
       if (!hasInputMarkers && plainText.length > 0) {
-        cleanedNodes[nodeId] = { type: 'Text', text: plainText };
+        primitive = genUiPrimitiveFromWireName('Text')!;
+        rawNode['type'] = 'Text';
+        rawNode['text'] = plainText;
         codes.push('converted_unknown_display_to_text');
         fixCount++;
       } else {
-        return degrade(fallback, ['unknown_interactive_node'], byteCount, fixCount, elapsed());
+        codes.push('pruned_unknown_node');
+        fixCount++;
+        continue;
       }
-      continue;
     }
+    for (const key of ['visibleWhen', 'disabledWhen']) {
+      if (!(key in rawNode)) continue;
+      const raw = rawNode[key];
+      const expr = !persisted && typeof raw === 'string' ? compileGenUiExpression(raw, snapshot.data, computed) : raw;
+      if (nodeId === snapshot.root || validateGenUiFormula(expr) !== null) {
+        delete rawNode[key];
+        codes.push('defaulted_' + key);
+        fixCount++;
+      } else rawNode[key] = expr;
+    }
+    const before = codes.length;
     const normalized: JsonObject | null = normalizeNode(
       primitive,
       rawNode,
@@ -829,6 +939,14 @@ export const validateAndAutoFixGenUi = (
       (): void => { fixCount++; },
     );
     if (normalized === null) {
+      if (nodeId !== snapshot.root) {
+        if (primitive.wireName === 'Metric' && codes.slice(before).includes('missing_bound_reference')) {
+          missingMetricDetail = bindingErrorDetail('missing_bound_reference', nodeId, rawNode, primitive.bindDirection);
+        }
+        codes.push('pruned_invalid_node');
+        fixCount++;
+        continue;
+      }
       const failCodes: string[] = codes.length > 0 ? codes : ['invalid_node'];
       return degrade(
         fallback,
@@ -874,7 +992,14 @@ export const validateAndAutoFixGenUi = (
       const seenLocal = new Set<string>();
       let mutated: boolean = false;
       for (const childId of rawChildren) {
-        if (!isValidGenUiIdentifier(childId)) return 'invalid_child_id';
+        if (!isValidGenUiIdentifier(childId) || !existingKeys.has(childId)) {
+          if (isSealed) {
+            codes.push('pruned_missing_child_ref');
+            fixCount++;
+          }
+          mutated = true;
+          continue;
+        }
         if (seenLocal.has(childId)) {
           codes.push('deduplicated_child_ref');
           fixCount++;
@@ -886,26 +1011,21 @@ export const validateAndAutoFixGenUi = (
         if (existingParent !== undefined && existingParent !== nodeId) {
           return 'dual_parent_detected';
         }
-        if (isSealed && !existingKeys.has(childId)) {
-          codes.push('pruned_missing_child_ref');
-          fixCount++;
-          mutated = true;
-          continue;
-        }
         parentOf.set(childId, nodeId);
-        deduped.push(childId);
-        if (existingKeys.has(childId)) {
-          const subErr: string | null = traverse(childId, depth + 1);
-          if (subErr !== null) return subErr;
-        }
+        const subErr: string | null = traverse(childId, depth + 1);
+        if (subErr !== null) return subErr;
+        if (existingKeys.has(childId)) deduped.push(childId);
+        else mutated = true;
       }
       if (mutated) {
         const repaired: JsonObject = replaceChildren(node, deduped, existingKeys, isSealed);
-        if (strOrNull(repaired['type']) === 'Tabs' &&
-          (!Array.isArray(repaired['tabs']) || repaired['tabs'].length === 0)) {
-          return 'missing_tabs';
-        }
         cleanedNodes[nodeId] = repaired;
+      }
+      if (isSealed && nodeId !== snapshot.root && !deduped.length &&
+        (['Stack', 'Grid', 'Tabs'].includes(strOrNull(node['type']) ?? '') ||
+          (node['type'] === 'Card' && !strOrNull(node['title']) && !strOrNull(node['subtitle'])))) {
+        existingKeys.delete(nodeId);
+        reachable.delete(nodeId);
       }
     }
     visiting.delete(nodeId);
@@ -933,19 +1053,12 @@ export const validateAndAutoFixGenUi = (
   }
 
   if (isSealed) {
-    for (const id of Object.keys(finalNodes)) {
-      const node: JsonObject = finalNodes[id];
-      const spec: GenUiPrimitiveSpec | null = genUiPrimitiveFromWireName(strOrNull(node['type']));
-      if (spec !== null && spec.wireName === 'ActionBar') {
-        const action: string | null = strOrNull(node['action']);
-        if (action === 'submit' || action === 'ask') {
-          const fields: JsonValue | undefined = node['fields'];
-          if (!Array.isArray(fields) || fields.some((f: JsonValue): boolean =>
-            typeof f !== 'string' || !(f in snapshot.data))) {
-            return degrade(fallback, [...codes, 'invalid_action_field'], byteCount, fixCount, elapsed());
-          }
-        }
-      }
+    // Keep the v2 tool's same-turn correction when a calculator would only show inputs.
+    if (missingMetricDetail && Object.keys(computed).length && !Object.values(finalNodes).some((n: JsonObject) =>
+      genUiPrimitiveFromWireName(strOrNull(n['type']))?.category === 'DISPLAY') &&
+      Object.values(finalNodes).some((n: JsonObject) =>
+        genUiPrimitiveFromWireName(strOrNull(n['type']))?.category === 'INPUT')) {
+      return degrade(fallback, ['missing_bound_reference'], byteCount, fixCount, elapsed(), missingMetricDetail);
     }
     const finalRoot: JsonObject | undefined = finalNodes[GENUI_ROOT_NODE_ID];
     const rootSpec: GenUiPrimitiveSpec | null = finalRoot !== undefined
@@ -960,7 +1073,7 @@ export const validateAndAutoFixGenUi = (
     }
   }
 
-  const clampedHeight: number | null = snapshot.initialHeight !== undefined && snapshot.initialHeight !== null
+  const clampedHeight: number | null = snapshot.initialHeight !== undefined && snapshot.initialHeight !== null && Number.isFinite(snapshot.initialHeight)
     ? Math.min(1200, Math.max(80, Math.trunc(snapshot.initialHeight)))
     : null;
   const clampedRatio: number | null = snapshot.aspectRatio !== undefined && snapshot.aspectRatio !== null &&
@@ -968,6 +1081,8 @@ export const validateAndAutoFixGenUi = (
     ? snapshot.aspectRatio
     : null;
 
+  if (snapshot.initialHeight != null && snapshot.initialHeight !== clampedHeight) { codes.push('clamped_initialHeight'); fixCount++; }
+  if (snapshot.aspectRatio != null && snapshot.aspectRatio !== clampedRatio) { codes.push('defaulted_aspectRatio'); fixCount++; }
   const finalSnapshot: GenUiSurfaceSnapshot = {
     ...snapshot,
     fallback,

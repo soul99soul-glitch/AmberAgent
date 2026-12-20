@@ -220,7 +220,7 @@ function loadEntry(filename, imports, storage, cache = new Map()) {
   }).outputText;
   const requireEntry = name => {
     if (Object.prototype.hasOwnProperty.call(imports, name)) return imports[name];
-    if (name === './EntryAbortController.ets' || name === './ConversationRunGuard.ets'
+    if (name === './GenUiMedia.ets' || name === './EntryAbortController.ets' || name === './ConversationRunGuard.ets'
       || name === './GenerationProgressTracker.ets' || name === './ChatVisualWeatherFixture.ets'
       || name === './ChatSmartUiComponentFixture.ets' || name === './ConversationRunAuxiliary.ets') {
       return loadEntry(name, imports, storage, cache);
@@ -303,6 +303,7 @@ async function serviceFixture(initialIds = ['A', 'B'], options = {}) {
   const imports = {
     BuildProfile: { default: { DEBUG: true }, DEBUG: true },
     '@amber/chat-domain': domain,
+    '@kit.CoreFileKit': {},
     '@kit.ArkTS': { util: { TextEncoder: { create: () => ({ encodeInto: text => new TextEncoder().encode(text) }) } } },
     './BackgroundGenerationKeepAlive.ets': { reportGenerationProgress: (context, progress) => {
       if (progress.generationActive) liveRuns.add(progress.runId);
@@ -1138,4 +1139,43 @@ test('text, cascaded voice and realtime delegation pass the same peer tools to t
     request.finish();
     await run.done;
   }
+});
+
+test('GenUI image grants bind to the current turn, source and document and expire on teardown', () => {
+  const png = Uint8Array.from([137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13]);
+  const files = new Map([['/files/upload/a.png', png], ['/files/chat_images/c/b.png', png],
+    ['/files/images/bad.png', new Uint8Array(12)]]);
+  const fileIo = {
+    OpenMode: { READ_ONLY: 0 },
+    lstatSync: path => ({ isFile: () => files.has(path), isDirectory: () => !files.has(path), size: files.get(path)?.length }),
+    openSync: path => ({ fd: path }), closeSync: () => {},
+    readSync: (fd, buf) => { new Uint8Array(buf).set(files.get(fd)); return buf.byteLength; },
+  };
+  const media = loadEntry('GenUiMedia.ets', {
+    '@kit.CoreFileKit': { fileIo },
+    '@kit.ArkTS': { util: { generateRandomUUID: () => require('node:crypto').randomUUID() } },
+  }, { get: () => ({ filesDir: '/files' }) });
+  const turn = new media.GenUiMediaTurn('c');
+  const image = url => ({ type: 'image', url });
+  const refs = turn.references([
+    { role: 'user', parts: [image('file:///files/upload/a.png'), image('file:///files/images/bad.png'),
+      image('https://example.invalid/x.png'), image('file:///files/chat_images/other/b.png')] },
+    { role: 'assistant', parts: [{ type: 'tool', toolName: 'generate_image',
+      output: [image('file:///files/chat_images/c/b.png')] }] },
+  ]);
+  assert.equal(refs.length, 2);
+  turn.bind('assistant');
+  assert.equal(media.genUiImageUri('other', refs[0]), '');
+  assert.equal(media.genUiImageUri('assistant', '/files/upload/a.png'), '');
+  assert.equal(media.genUiImageUri('assistant', refs[0]), 'file:///files/upload/a.png');
+  const doc = new media.GenUiMediaDocument();
+  const key = doc.prepare('/media/' + refs[1], 'assistant').slice(7);
+  assert.notEqual(key, refs[1]);
+  assert.equal(doc.read(key).mime, 'image/png');
+  assert.deepEqual(Array.from(new Uint8Array(doc.read(key).bytes)), Array.from(png));
+  assert.equal(new media.GenUiMediaDocument().read(key), null);
+  doc.clear();
+  assert.equal(doc.read(key), null);
+  media.releaseGenUiMedia('c');
+  assert.equal(media.genUiImageUri('assistant', refs[0]), '');
 });

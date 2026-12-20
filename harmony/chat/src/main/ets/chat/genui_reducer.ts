@@ -68,6 +68,20 @@ const intOrNull = (v: JsonValue | undefined): number | null =>
 const numOrNull = (v: JsonValue | undefined): number | null =>
   typeof v === 'number' && Number.isFinite(v) ? v : null;
 
+const invalidLayoutHints = (obj: JsonObject): string[] => {
+  const codes: string[] = [];
+  if ('initialHeight' in obj && intOrNull(obj['initialHeight']) === null) codes.push('defaulted_initialHeight');
+  if ('aspectRatio' in obj && numOrNull(obj['aspectRatio']) === null) codes.push('defaulted_aspectRatio');
+  return codes;
+};
+
+const withLayoutDiagnostics = (result: GenUiValidationOutcome, obj: JsonObject): GenUiValidationOutcome => {
+  const codes = invalidLayoutHints(obj);
+  result.diagnostics.codes.push(...codes);
+  result.diagnostics.fixCount += codes.length;
+  return result;
+};
+
 const cloneRecordObj = (src: Record<string, JsonObject>): Record<string, JsonObject> => {
   const out: Record<string, JsonObject> = {};
   for (const k of Object.keys(src)) out[k] = src[k];
@@ -347,6 +361,9 @@ export class GenUiStreamReducer {
       }
       this.mode = openMode;
       this.fallback = openFallback;
+      const hints = invalidLayoutHints(obj);
+      this.diagnosticCodes.push(...hints);
+      this.fixCount += hints.length;
       this.initialHeight = intOrNull(obj['initialHeight']);
       this.aspectRatio = numOrNull(obj['aspectRatio']);
       this.nodes = {};
@@ -423,9 +440,10 @@ export class GenUiStreamReducer {
         for (const c of validation.diagnostics.codes) this.diagnosticCodes.push(c);
         return;
       }
-      this.nodes = cloneRecordObj(validation.snapshot.nodes);
-      this.data = cloneRecordVal(validation.snapshot.data);
-      this.computed = cloneRecordVal(validation.snapshot.computed);
+      // Retain unresolved references and expressions until their targets arrive.
+      this.nodes = draftNodes;
+      this.data = draftData;
+      this.computed = draftComputed;
       this.publishedSnapshot = validation.snapshot;
       this.fixCount += validation.diagnostics.fixCount;
       this.acceptedBySeq.set(effectiveSeq, canonicalBody);
@@ -610,6 +628,7 @@ export const fromRenderNativeToolInput = (
   sourceMessageId: string = '',
   sourceToolCallId: string | null = null,
   revision: number = 1,
+  sealed: boolean = true,
 ): GenUiValidationOutcome => {
   const raw: string = toolInputJson.trim();
   const byteCount: number = utf8ByteLength(raw);
@@ -657,7 +676,7 @@ export const fromRenderNativeToolInput = (
   const fallback: string = (strOrNull(obj['fallback']) ?? '').trim();
   const safeFallback: string = fallback.length > 0 ? fallback : '界面暂不可用。';
   const nodesVal: JsonValue | undefined = obj['nodes'];
-  const dataVal: JsonValue | undefined = obj['data'];
+  const dataVal: JsonValue | undefined = !sealed && !('data' in obj) ? {} : obj['data'];
   const computedVal: JsonValue | undefined = obj['computed'];
   const initialHeight: number | null = intOrNull(obj['initialHeight']);
   const aspectRatio: number | null = numOrNull(obj['aspectRatio']);
@@ -670,13 +689,11 @@ export const fromRenderNativeToolInput = (
     }
   }
   if (
-    fallback.length === 0 ||
-    !Array.isArray(nodesVal) ||
+    (sealed && fallback.length === 0) ||
+    !Array.isArray(nodesVal) || nodesVal.length > GENUI_MAX_NODES ||
     !isJsonObj(dataVal) ||
     hasUnknownTopKey ||
-    ('computed' in obj && !isJsonObj(computedVal)) ||
-    ('initialHeight' in obj && initialHeight === null) ||
-    ('aspectRatio' in obj && aspectRatio === null)
+    ('computed' in obj && !isJsonObj(computedVal))
   ) {
     return {
       snapshot: null,
@@ -688,18 +705,14 @@ export const fromRenderNativeToolInput = (
   }
 
   const nodesMap: Record<string, JsonObject> = {};
+  let pruned = 0;
   for (const el of nodesVal) {
-    if (!isJsonObj(el)) {
-      return {
-        snapshot: null,
-        fallbackText: safeFallback,
-        valid: false,
-        degradedToFallback: true,
-        diagnostics: { codes: ['invalid_node_entry'], byteCount, fixCount: 0, elapsedMs: 0, detail: null },
-      };
+    const nodeId = isJsonObj(el) ? strOrNull(el['id']) : null;
+    if (!isJsonObj(el) || !nodeId || !isValidGenUiIdentifier(nodeId)) {
+      pruned++;
+      continue;
     }
-    const nodeId: string | null = strOrNull(el['id']);
-    if (nodeId === null || !isValidGenUiIdentifier(nodeId) || nodeId in nodesMap) {
+    if (nodeId in nodesMap) {
       return {
         snapshot: null,
         fallbackText: safeFallback,
@@ -722,7 +735,7 @@ export const fromRenderNativeToolInput = (
     revision,
     sourceMessageId,
     sourceToolCallId,
-    fallback,
+    fallback: safeFallback,
     initialHeight,
     aspectRatio,
     root: GENUI_ROOT_NODE_ID,
@@ -731,7 +744,12 @@ export const fromRenderNativeToolInput = (
     computed: isJsonObj(computedVal) ? cloneRecordVal(computedVal) : {},
     live: null,
   };
-  return validateAndAutoFixGenUi(snapshot, true, byteCount);
+  const result = validateAndAutoFixGenUi(snapshot, sealed, byteCount);
+  if (pruned) {
+    result.diagnostics.codes.push('pruned_invalid_node');
+    result.diagnostics.fixCount += pruned;
+  }
+  return withLayoutDiagnostics(result, obj);
 };
 
 export const fromRenderLiveToolInput = (
@@ -803,9 +821,7 @@ export const fromRenderLiveToolInput = (
     fallback.length === 0 ||
     html.length === 0 ||
     hasUnknownTopKey ||
-    ('runtime' in obj && !Array.isArray(runtimeVal)) ||
-    ('initialHeight' in obj && initialHeight === null) ||
-    ('aspectRatio' in obj && aspectRatio === null)
+    ('runtime' in obj && !Array.isArray(runtimeVal))
   ) {
     return {
       snapshot: null,
@@ -835,12 +851,13 @@ export const fromRenderLiveToolInput = (
     computed: {},
     live: liveObj,
   };
-  return validateAndAutoFixGenUi(snapshot, true, byteCount, maxLiveChars);
+  return withLayoutDiagnostics(validateAndAutoFixGenUi(snapshot, true, byteCount, maxLiveChars), obj);
 };
 
 export const validatePersistedGenUiSurface = (
   surfaceJson: string,
   maxLiveChars: number = GENUI_DEFAULT_MAX_LIVE_CHARS,
+  preview: boolean = false,
 ): GenUiValidationOutcome => {
   const byteCount: number = utf8ByteLength(surfaceJson);
   if (byteCount > GENUI_MAX_NATIVE_BYTES) {
@@ -872,7 +889,7 @@ export const validatePersistedGenUiSurface = (
       diagnostics: { codes: ['invalid_surface_json'], byteCount, fixCount: 0, elapsedMs: 0, detail: null },
     };
   }
-  return validateAndAutoFixGenUi(parsed, true, byteCount, maxLiveChars);
+  return validateAndAutoFixGenUi(parsed, !preview, byteCount, maxLiveChars, true);
 };
 
 /**

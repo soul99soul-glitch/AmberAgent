@@ -95,6 +95,7 @@ test('skill management refreshes the real run catalog and discovery while preser
     }).outputText;
     vm.runInNewContext(js, { exports, require: module => {
       if (module.startsWith('../platform_impl/')) module = './' + module.slice('../platform_impl/'.length);
+      if (module === './GenUiMedia.ets') return load('GenUiMedia.ets');
       if (module === './RunToolCatalog.ets') return load('RunToolCatalog.ets');
       if (module === './ConversationRunToolScope.ets') return load('ConversationRunToolScope.ets');
       if (Object.hasOwn(deps, module)) return deps[module];

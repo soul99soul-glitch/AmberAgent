@@ -339,6 +339,9 @@ const hasLeadingListIndentation = (text: string, lineStart: number, lineContentE
  * - Explicit `<amber-split/>` markers outside code/math immediately commit the preceding bubble
  *   and reset the per-bubble commit budget for the next bubble.
  */
+// Native JSONL streams separately into the reducer. Never commit its wire text as Markdown.
+const streamsAsMarkdown = (tag: GenUiFenceTag): boolean => tag !== 'genui' && supportsInlineStreamingPreview(tag);
+
 export const committedSegmentedReplyPrefix = (
   text: string,
   streaming: boolean,
@@ -422,7 +425,7 @@ export const committedSegmentedReplyPrefix = (
         activeGenUiTag = null;
         closedFence = true;
         if (closedGenUi !== null) {
-          committedEnd = supportsInlineStreamingPreview(closedGenUi) ? lineContentEnd : lineEnd;
+          committedEnd = streamsAsMarkdown(closedGenUi) ? lineContentEnd : lineEnd;
           uncommittedVisibleLength = 0;
           needsFollowingContent = false;
           lastNonBlankContentEnd = lineContentEnd;
@@ -431,7 +434,7 @@ export const committedSegmentedReplyPrefix = (
         }
       }
       if (activeGenUiTag !== null) {
-        if (supportsInlineStreamingPreview(activeGenUiTag)) {
+        if (streamsAsMarkdown(activeGenUiTag)) {
           committedEnd = Math.max(committedEnd, lineEnd);
         }
         // Isolated `genui` fence stays uncommitted until closing fence arrives.
@@ -544,7 +547,7 @@ export const committedSegmentedReplyPrefix = (
         activeGenUiTag = opening.genUITag;
         // Commit preceding prose independently; old 4 tags stream inline immediately,
         // while `genui` stays isolated until its closing fence.
-        committedEnd = supportsInlineStreamingPreview(opening.genUITag)
+        committedEnd = streamsAsMarkdown(opening.genUITag)
           ? lineEnd
           : Math.max(committedEnd, lastNonBlankContentEnd);
         uncommittedVisibleLength = 0;
@@ -588,7 +591,7 @@ export const committedSegmentedReplyPrefix = (
   }
 
   let effectiveCommitted: number = committedEnd;
-  if (activeGenUiTag !== null && supportsInlineStreamingPreview(activeGenUiTag) &&
+  if (activeGenUiTag !== null && streamsAsMarkdown(activeGenUiTag) &&
     fenceMarker !== null && scannedLimit > processedEnd) {
     const trailing: string = text.substring(processedEnd, scannedLimit);
     if (trailingLineMayBecomeClosingFence(trailing, fenceMarker)) {

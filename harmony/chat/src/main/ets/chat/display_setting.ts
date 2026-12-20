@@ -1,3 +1,4 @@
+import { GENUI_DEFAULT_MAX_LIVE_CHARS } from './genui_contract.ts';
 // display_setting — 显示偏好设置(core/settings/PreferencesStore.kt:315-355)
 //
 // Android 基准: DisplaySetting data class(~30 字段),序列化到 Preferences DataStore
@@ -82,7 +83,7 @@ export const makeDisplaySetting = (opts: Partial<DisplaySetting> = {}): DisplayS
   enableGenUiSemanticGeneration: opts.enableGenUiSemanticGeneration ?? true,
   enableGenUiToolDirectBinding: opts.enableGenUiToolDirectBinding ?? true,
   enableGenUiLiveWidgets: opts.enableGenUiLiveWidgets ?? true,
-  genUiMaxWidgetCodeChars: opts.genUiMaxWidgetCodeChars ?? 12000,
+  genUiMaxWidgetCodeChars: opts.genUiMaxWidgetCodeChars ?? GENUI_DEFAULT_MAX_LIVE_CHARS,
   genUiMaxWidgetHeightVp: opts.genUiMaxWidgetHeightVp ?? 440,
   enableBlurEffect: opts.enableBlurEffect ?? false,
   chatFontFamily: opts.chatFontFamily ?? 'DEFAULT',

@@ -8,10 +8,10 @@ import {
 } from './genui_contract.ts';
 import { buildGenUiMcpPageBootstrapHtml } from './genui_mcp_apps.ts';
 
-export type GenUiLiveRuntimeName = 'three' | 'motion' | 'lucide';
+export type GenUiLiveRuntimeName = 'three' | 'motion' | 'lucide' | 'vchart';
 
 export const GENUI_LIVE_DOC_BASE_URL: string = 'https://amberagent.local/live/';
-export const GENUI_LIVE_RUNTIME_BASE_URL: string = 'https://amberagent.local/full-html/';
+export const GENUI_LIVE_RUNTIME_BASE_URL: string = 'https://amberagent.local/runtime/';
 export const GENUI_LIVE_SCRIPT_SOURCE_POLICY: string =
   `script-src 'unsafe-inline' ${GENUI_LIVE_RUNTIME_BASE_URL}`;
 
@@ -70,6 +70,8 @@ export const genUiLiveThemeTokenMap = (theme: GenUiLiveThemeTokens): Record<stri
   return {
     theme: colorScheme,
     isDark: theme.isDark ? 'true' : 'false',
+    '--ok': theme.isDark ? '#8FCC9A' : '#2E7D32',
+    '--warn': theme.isDark ? '#D19A66' : '#A64500',
     '--bg': theme.bg,
     '--fg': theme.fg,
     '--surface': theme.surface,
@@ -100,6 +102,8 @@ export const buildGenUiLiveThemeStyleBlock = (theme: GenUiLiveThemeTokens): stri
     '<style id="amber-live-host-theme">',
     `:root, :root[data-theme="${scheme}"] {`,
     `  color-scheme: ${scheme};`,
+    `  --ok: ${theme.isDark ? '#8FCC9A' : '#2E7D32'};`,
+    `  --warn: ${theme.isDark ? '#D19A66' : '#A64500'};`,
     `  --bg: ${theme.bg};`,
     `  --fg: ${theme.fg};`,
     `  --surface: ${theme.surface};`,
@@ -140,10 +144,10 @@ export const buildGenUiLiveThemeStyleBlock = (theme: GenUiLiveThemeTokens): stri
 export const resolveGenUiLiveRuntimeAsset = (rawUrl: string): GenUiLiveRuntimeName | null => {
   const lower: string = rawUrl.trim().toLowerCase();
   const match: RegExpMatchArray | null =
-    /^(?:amber-full-html:\/\/runtime\/|https:\/\/amberagent\.local\/(?:full-html|guizang)\/)(three|motion|lucide)\.min\.js$/.exec(lower);
+    /^(?:amber-full-html:\/\/runtime\/|https:\/\/amberagent\.local\/(?:full-html|guizang|runtime)\/)(three|motion|lucide|vchart)\.min\.js$/.exec(lower);
   if (match === null) return null;
   const name: string = match[1];
-  if (name === 'three' || name === 'motion' || name === 'lucide') return name;
+  if (name === 'three' || name === 'motion' || name === 'lucide' || name === 'vchart') return name;
   return null;
 };
 
@@ -152,13 +156,44 @@ export const canonicalGenUiLiveRuntimeUrl = (name: GenUiLiveRuntimeName): string
 
 export const rewriteGenUiLiveRuntimeUrls = (html: string): string =>
   html
-    .replace(/amber-full-html:\/\/runtime\/(three|motion|lucide)\.min\.js/gi,
+    .replace(/amber-full-html:\/\/runtime\/(three|motion|lucide|vchart)\.min\.js/gi,
       (_all: string, name: string): string => `${GENUI_LIVE_RUNTIME_BASE_URL}${name.toLowerCase()}.min.js`)
-    .replace(/https:\/\/amberagent\.local\/(?:full-html|guizang)\/(three|motion|lucide)\.min\.js/gi,
+    .replace(/https:\/\/amberagent\.local\/(?:full-html|guizang|runtime)\/(three|motion|lucide|vchart)\.min\.js/gi,
       (_all: string, name: string): string => `${GENUI_LIVE_RUNTIME_BASE_URL}${name.toLowerCase()}.min.js`);
 
+export const genUiMediaRequestKey = (method: string, url: string, main: boolean, redirect: boolean,
+  registered: (token: string) => boolean): string | null => {
+  if (method !== 'GET' || main || redirect) return null;
+  const key = /^https:\/\/amberagent\.local\/media\/([a-f0-9]{32})$/.exec(url)?.[1] ?? null;
+  return key && registered(key) ? key : null;
+};
+
+export const allowedGenUiRuntime = (url: string, declared: GenUiLiveRuntimeName[]): GenUiLiveRuntimeName | null => {
+  const name = resolveGenUiLiveRuntimeAsset(url);
+  return name && declared.includes(name) && url === canonicalGenUiLiveRuntimeUrl(name) ? name : null;
+};
+
+// amber-live-kit.css — bundled as text so the pure assembler and ArkWeb use identical CSS.
+const LIVE_KIT = `<style id="amber-live-kit">
+.a-shell,.a-stack,.a-card,.a-kpi{display:flex;flex-direction:column;gap:10px;min-width:0}
+.a-shell{background:var(--bg);color:var(--fg);padding:12px}
+.a-card{padding:14px;background:var(--surface);border:1px solid var(--border);border-radius:var(--radius-lg)}
+.a-row,.a-tabs{display:flex;align-items:center;flex-wrap:wrap;gap:8px}
+.a-grid-2,.a-grid-3{display:grid;gap:10px;grid-template-columns:repeat(2,minmax(0,1fr))}
+.a-grid-3{grid-template-columns:repeat(3,minmax(0,1fr))}
+.a-divider{height:1px;background:var(--border);border:0}
+.a-title{font-size:1.2em;font-weight:650}.a-kpi{gap:3px}.a-kpi-val{font-size:1.8em;font-weight:650;font-variant-numeric:tabular-nums}
+.a-sub,.a-kpi-label{font-size:.86em;color:var(--muted)}.a-muted{color:var(--muted)}
+.a-pill,.a-btn,.a-tab{display:inline-flex;align-items:center;justify-content:center;font:inherit;color:var(--fg);border:0;background:var(--sub);padding:8px 12px;border-radius:var(--radius-md)}
+.a-pill{padding:4px 9px;font-size:.86em;border-radius:999px}
+.a-pill-accent{color:var(--primary)}.a-pill-ok{color:var(--ok)}.a-pill-warn{color:var(--warn)}
+.a-btn-primary,.a-tab.is-active{background:var(--primary);color:var(--primary-ink)}
+.a-range{accent-color:var(--primary);width:100%}
+body:not([data-amber-display-mode="fullscreen"]) .a-fullscreen-only,body[data-amber-display-mode="fullscreen"] .a-inline-only{display:none!important}
+</style>`;
+
 export const buildGenUiLiveMetaCsp = (nonce: string): string =>
-  `default-src 'none'; script-src 'nonce-${nonce}' ${GENUI_LIVE_RUNTIME_BASE_URL}; style-src 'unsafe-inline'; img-src data:; font-src data:; connect-src 'none'; frame-src 'none'; worker-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'`;
+  `default-src 'none'; script-src 'nonce-${nonce}' ${GENUI_LIVE_RUNTIME_BASE_URL}; style-src 'unsafe-inline'; img-src data: https://amberagent.local/media/; font-src data:; connect-src 'none'; frame-src 'none'; worker-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'`;
 
 export const buildGenUiLiveHeaderCsp = (nonce: string): string =>
   `${buildGenUiLiveMetaCsp(nonce)}; sandbox allow-scripts; webrtc 'block', ${GENUI_LIVE_SCRIPT_SOURCE_POLICY}`;
@@ -227,7 +262,7 @@ const INLINE_LIVE_BLOCKED_PATTERNS: ReadonlyArray<BlockedPattern> = [
 ];
 
 const EXTERNAL_URL_OUTSIDE_LOCAL_RUNTIME: RegExp =
-  /(?:https?|wss?|ftp):\/\/(?!amberagent\.local\/full-html\/(?:three|motion|lucide)\.min\.js\b)[^\s"'<>`)]+/i;
+  /(?:https?|wss?|ftp):\/\/(?!amberagent\.local\/runtime\/(?:three|motion|lucide|vchart)\.min\.js\b)[^\s"'<>`)]+/i;
 
 const escapeAttr = (value: string): string =>
   value
@@ -241,7 +276,7 @@ const normalizeLiveRuntimes = (runtimes: ReadonlyArray<string>): GenUiLiveRuntim
   const out: GenUiLiveRuntimeName[] = [];
   for (const rt of runtimes) {
     const clean: string = rt.trim().toLowerCase();
-    if ((clean === 'three' || clean === 'motion' || clean === 'lucide') && !seen.has(clean)) {
+    if ((clean === 'three' || clean === 'motion' || clean === 'lucide' || clean === 'vchart') && !seen.has(clean)) {
       seen.add(clean);
       out.push(clean);
     }
@@ -383,12 +418,21 @@ export const prepareGenUiLiveInlineDocument = (opts: PrepareGenUiLiveOptions): G
   }
 
   const normalizedRuntimes: GenUiLiveRuntimeName[] = normalizeLiveRuntimes(opts.runtimes);
+  if (opts.runtimes.some(rt => !normalizedRuntimes.includes(rt.trim().toLowerCase() as GenUiLiveRuntimeName))) {
+    return { valid: false, reason: 'unknown runtime', prepared: null };
+  }
   const referencedRuntimes = new Set<GenUiLiveRuntimeName>(normalizedRuntimes);
   const scriptErr: string | null = validateScriptsAndImports(rewritten, referencedRuntimes);
   if (scriptErr !== null) {
     return { valid: false, reason: scriptErr, prepared: null };
   }
 
+  for (const rt of referencedRuntimes) {
+    // Legacy v2 full-html URLs were themselves declarations. Canonical paths require runtime[].
+    if (!normalizedRuntimes.includes(rt) && (rt === 'vchart' || trimmed.includes(canonicalGenUiLiveRuntimeUrl(rt)))) {
+      return { valid: false, reason: 'runtime requires explicit declaration', prepared: null };
+    }
+  }
   if (opts.availableRuntimes !== undefined) {
     let missing: GenUiLiveRuntimeName | null = null;
     referencedRuntimes.forEach((rt: GenUiLiveRuntimeName): void => {
@@ -409,6 +453,7 @@ export const prepareGenUiLiveInlineDocument = (opts: PrepareGenUiLiveOptions): G
     `<meta http-equiv="Content-Security-Policy" content="${escapeAttr(GENUI_LIVE_SCRIPT_SOURCE_POLICY)}">`,
     '<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">',
     buildGenUiLiveThemeStyleBlock(opts.theme),
+    LIVE_KIT,
     buildGenUiMcpPageBootstrapHtml(opts.nonce, opts.channelToken, displayMode),
     runtimeTags,
   ].filter((s: string): boolean => s.length > 0).join('\n');

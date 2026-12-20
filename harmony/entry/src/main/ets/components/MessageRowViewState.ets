@@ -1,6 +1,16 @@
+import type { JsonValue } from '@amber/chat-domain';
+
+export class GenUiRowDraft {
+  key: string = '';
+  edits: Record<string, JsonValue> = {};
+  tabs: Record<string, string> = {};
+  expanded: Record<string, boolean> = {};
+}
+
 // The timeline owns one snapshot per message; lazy row destruction only releases views.
 // These values restore user choices and drafts, never provider or Smart UI state.
 export class MessageRowViewState {
+  genUiDraft?: GenUiRowDraft;
   reasoningStates: Record<string, string> = {};
   askAnswers: Record<string, string> = {};
   askMultiAnswers: Record<string, string[]> = {};

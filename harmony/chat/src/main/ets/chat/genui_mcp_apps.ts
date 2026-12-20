@@ -2,6 +2,7 @@
 // 1:1 port of S/GenUIMCPAppsBridge.swift (amber-macos@63c4d354). Pure ArkTS, zero SDK deps.
 
 import type { JsonObject, JsonValue } from './json.ts';
+import { checkGenUiJsonSafety } from './genui_validator.ts';
 import { utf8ByteLength } from './miniapp/miniapp_models.ts';
 
 export const GENUI_MCP_HANDLER_NAME: string = 'amberMcpAppsBridge';
@@ -210,6 +211,9 @@ export class GenUiMcpAppsBridge {
     }
     if (utf8ByteLength(payloadJson) > GENUI_MCP_MAX_INBOUND_BYTES) {
       return JSON.stringify(rpcError(null, -32602, 'payload exceeds 32 KiB limit'));
+    }
+    if (checkGenUiJsonSafety(payloadJson) !== null) {
+      return JSON.stringify(rpcError(null, -32600, 'invalid json-rpc envelope'));
     }
     let parsed: JsonValue;
     try {

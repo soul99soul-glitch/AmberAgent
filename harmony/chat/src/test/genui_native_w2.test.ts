@@ -114,8 +114,12 @@ test('golden vector evaluates 420->500 => 1820->1980, auto-fixes /data/total, se
 });
 
 test('validator and formula engine enforce ambiguous bare key, editable computed bind, div0, cycles, round half-to-even and safety scanner', () => {
-  // 16 primitives and schema
-  assert.equal(supportedGenUiRenderKeys().length, 16);
+  // Preserve all 16 legacy names and order, then check the additive v2.1 catalog.
+  assert.deepEqual(supportedGenUiRenderKeys().slice(0, 16), [
+    'Card', 'Stack', 'Grid', 'Text', 'Metric', 'ChartBasic', 'CompareTable', 'Timeline',
+    'Picker', 'Checklist', 'Toggle', 'Slider', 'Input', 'Date', 'Tabs', 'ActionBar',
+  ]);
+  assert.equal(supportedGenUiRenderKeys().length, 23);
   const nativeSchema = JSON.parse(renderNativeUiToolSchemaJson()) as Record<string, unknown>;
   assert.equal(nativeSchema['additionalProperties'], false);
   assert.deepEqual(nativeSchema['required'], ['fallback', 'nodes', 'data']);
@@ -554,9 +558,15 @@ test('the normal no-tool turn advertises and persists a native fence only for an
     [true, '帮我做个可调预算的住宿对比方案', false],
     [false, '你好', false],
   ] as const) {
+    let previewed = false;
     let advertised = false;
     const conversation = makeConversation('fence-conv', [toMessageNode(makeUserMessage(prompt))]);
     const result = await runAgenticToolLoop(conversation, {
+      onUpdate: messages => {
+        if (messages.at(-1)?.parts.some(p => p.type === 'text' && p.metadata?.['amber.genui.open'] === true)) {
+          previewed = true;
+        }
+      },
       assistant: makeAssistant(), inputTransformers: [], outputTransformers: [],
       store: createMemoryConversationStore(),
       provider: { async streamText() {} },
@@ -582,6 +592,8 @@ test('the normal no-tool turn advertises and persists a native fence only for an
     });
     const assistant = result.messageNodes.at(-1)!.messages[0];
     assert.equal(advertised, expected);
+    assert.equal(previewed, expected);
+    assert.ok(assistant.parts.every(p => p.type !== 'text' || p.metadata?.['amber.genui.open'] === undefined));
     assert.equal(assistant.parts.some((p) => p.type === 'text' &&
       readGenUiSurfaceRawFromMetadata(p.metadata) !== null), expected);
     assert.equal(assistant.parts.some((p) => p.type === 'text' && p.text.includes('后文')), true);
