@@ -91,7 +91,8 @@ class AgentLiveStatusNotifier(
         if (existingSession != null &&
             fastFingerprint != 0L &&
             existingSession.fastFingerprint == fastFingerprint &&
-            now - existingSession.updatedAt < MIN_UPDATE_INTERVAL_MS
+            existingSession.runId == runId &&
+            now - existingSession.updatedAt < STEADY_REFRESH_INTERVAL_MS
         ) {
             return
         }
@@ -100,13 +101,14 @@ class AgentLiveStatusNotifier(
         if (status.kind == AgentLiveStatusKind.IDLE) return
 
         val session = existingSession ?: sessions.getOrPut(conversationId) { Session(startedAt = now) }
-        val signature = "${status.kind}:${status.title}:${status.content}:${status.stepsDone}"
-        if (session.signature == signature && now - session.updatedAt < MIN_UPDATE_INTERVAL_MS) {
+        val signature = "${status.kind}:${status.title}:${status.content}:${status.stepsDone}:${runId.orEmpty()}"
+        if (session.signature == signature && now - session.updatedAt < STEADY_REFRESH_INTERVAL_MS) {
             session.fastFingerprint = fastFingerprint
             return
         }
         session.signature = signature
         session.fastFingerprint = fastFingerprint
+        session.runId = runId
         session.updatedAt = now
         session.progress = status.progress()
         val waiting = status.kind.isWaiting()
@@ -762,6 +764,7 @@ class AgentLiveStatusNotifier(
         var updatedAt: Long = 0
         var signature: String? = null
         var fastFingerprint: Long = 0L
+        var runId: String? = null
         var progress: Int = 18
         var waitingSince: Long? = null
     }
@@ -807,7 +810,9 @@ class AgentLiveStatusNotifier(
         private const val REPLY_ACTION_REQUEST_OFFSET = 23_000
         private const val RETRY_ACTION_REQUEST_OFFSET = 24_000
         private const val ASK_USER_TOOL = "ask_user"
-        private const val MIN_UPDATE_INTERVAL_MS = 1_000L
+        // Chronometer ticks natively in SystemUI; identical steady-state status signatures do not
+        // need per-second NotificationManager IPC re-posts during long streaming turns.
+        private const val STEADY_REFRESH_INTERVAL_MS = 30_000L
         private const val MAX_TOOL_TITLE_CHARS = 32
         private const val MAX_COMMAND_CHARS = 48
         private const val MAX_QUESTION_CHARS = 60

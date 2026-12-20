@@ -728,19 +728,21 @@ internal fun computeTaskInboxBadgeCount(
 internal fun alignToMinuteMs(timestampMs: Long): Long = (timestampMs / 60_000L) * 60_000L
 
 @Composable
-internal fun rememberMinuteAlignedNowMs(): Long {
+internal fun rememberMinuteAlignedNowMs(enabled: Boolean = true): Long {
     val lifecycleOwner = LocalLifecycleOwner.current
     var minuteEpochMs by remember { mutableLongStateOf(alignToMinuteMs(System.currentTimeMillis())) }
-    LaunchedEffect(lifecycleOwner) {
-        lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
-            while (true) {
-                val now = System.currentTimeMillis()
-                val aligned = alignToMinuteMs(now)
-                if (aligned != minuteEpochMs) {
-                    minuteEpochMs = aligned
+    if (enabled) {
+        LaunchedEffect(lifecycleOwner) {
+            lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+                while (true) {
+                    val now = System.currentTimeMillis()
+                    val aligned = alignToMinuteMs(now)
+                    if (aligned != minuteEpochMs) {
+                        minuteEpochMs = aligned
+                    }
+                    val nextMinuteDelayMs = (60_000L - (now % 60_000L)).coerceAtLeast(1_000L)
+                    delay(nextMinuteDelayMs)
                 }
-                val nextMinuteDelayMs = (60_000L - (now % 60_000L)).coerceAtLeast(1_000L)
-                delay(nextMinuteDelayMs)
             }
         }
     }
@@ -784,7 +786,7 @@ internal fun PersonalTasksInboxContent(
     onDelegateSuggestion: (PersonalTodoItem) -> Unit,
     onClearCompleted: () -> Unit,
     modifier: Modifier = Modifier,
-    nowMs: Long = rememberMinuteAlignedNowMs(),
+    nowMs: Long = rememberMinuteAlignedNowMs(enabled = !projection.isEmpty),
 ) {
     val tokens = LocalAmberTokens.current
     val type = LocalAmberType.current
@@ -855,29 +857,39 @@ internal fun PersonalTasksInboxContent(
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
         if (projection.activeItems.isNotEmpty()) {
-            item(key = "section-active") {
+            item(key = "section-active", contentType = "tasks-header") {
                 TasksSectionHeader(
                     title = stringResource(R.string.personal_agent_tasks_active_section),
                     count = projection.activeItems.size,
                     modifier = Modifier.testTag("tasks-section-active"),
                 )
             }
-            items(items = projection.activeItems, key = { it.id }) { entry ->
+            items(
+                items = projection.activeItems,
+                key = { it.id },
+                contentType = { "tasks-active-row" },
+            ) { entry ->
+                val toggleComplete = remember(entry, onToggleComplete) { { onToggleComplete(entry) } }
+                val togglePin = remember(entry, onTogglePin) { { onTogglePin(entry) } }
+                val deleteEntry = remember(entry, onDelete) { { onDelete(entry) } }
+                val openConv = remember(entry.conversationId, onOpenConversation) {
+                    entry.conversationId?.let { convId -> { onOpenConversation(convId) } }
+                }
                 SwipeableTaskEntryCard(
                     entry = entry,
                     nowMs = nowMs,
                     isSuggestion = false,
-                    onToggleComplete = { onToggleComplete(entry) },
-                    onTogglePin = { onTogglePin(entry) },
-                    onDelete = { onDelete(entry) },
-                    onOpenConversation = entry.conversationId?.let { convId -> { onOpenConversation(convId) } },
+                    onToggleComplete = toggleComplete,
+                    onTogglePin = togglePin,
+                    onDelete = deleteEntry,
+                    onOpenConversation = openConv,
                     onDelegateSuggestion = null,
                 )
             }
         }
 
         if (projection.suggestedItems.isNotEmpty()) {
-            item(key = "section-suggested") {
+            item(key = "section-suggested", contentType = "tasks-header") {
                 TasksSectionHeader(
                     title = stringResource(R.string.personal_agent_tasks_suggested_section),
                     count = projection.suggestedItems.size,
@@ -886,22 +898,35 @@ internal fun PersonalTasksInboxContent(
                     modifier = Modifier.testTag("tasks-section-suggested"),
                 )
             }
-            items(items = projection.suggestedItems, key = { it.id }) { entry ->
+            items(
+                items = projection.suggestedItems,
+                key = { it.id },
+                contentType = { "tasks-suggestion-row" },
+            ) { entry ->
+                val toggleComplete = remember(entry, onToggleComplete) { { onToggleComplete(entry) } }
+                val togglePin = remember(entry, onTogglePin) { { onTogglePin(entry) } }
+                val deleteEntry = remember(entry, onDelete) { { onDelete(entry) } }
+                val openConv = remember(entry.conversationId, onOpenConversation) {
+                    entry.conversationId?.let { convId -> { onOpenConversation(convId) } }
+                }
+                val delegate = remember(entry.todoItem, onDelegateSuggestion) {
+                    entry.todoItem?.let { item -> { onDelegateSuggestion(item) } }
+                }
                 SwipeableTaskEntryCard(
                     entry = entry,
                     nowMs = nowMs,
                     isSuggestion = true,
-                    onToggleComplete = { onToggleComplete(entry) },
-                    onTogglePin = { onTogglePin(entry) },
-                    onDelete = { onDelete(entry) },
-                    onOpenConversation = entry.conversationId?.let { convId -> { onOpenConversation(convId) } },
-                    onDelegateSuggestion = entry.todoItem?.let { item -> { onDelegateSuggestion(item) } },
+                    onToggleComplete = toggleComplete,
+                    onTogglePin = togglePin,
+                    onDelete = deleteEntry,
+                    onOpenConversation = openConv,
+                    onDelegateSuggestion = delegate,
                 )
             }
         }
 
         if (projection.recentDoneItems.isNotEmpty()) {
-            item(key = "section-recap") {
+            item(key = "section-recap", contentType = "tasks-header") {
                 TasksSectionHeader(
                     title = stringResource(R.string.personal_agent_tasks_recap_section),
                     count = projection.recentDoneItems.size,
@@ -912,20 +937,30 @@ internal fun PersonalTasksInboxContent(
                     modifier = Modifier.testTag("tasks-section-recap"),
                 )
             }
-            items(items = visibleDoneItems, key = { it.id }) { entry ->
+            items(
+                items = visibleDoneItems,
+                key = { it.id },
+                contentType = { "tasks-done-row" },
+            ) { entry ->
+                val toggleComplete = remember(entry, onToggleComplete) { { onToggleComplete(entry) } }
+                val togglePin = remember(entry, onTogglePin) { { onTogglePin(entry) } }
+                val deleteEntry = remember(entry, onDelete) { { onDelete(entry) } }
+                val openConv = remember(entry.conversationId, onOpenConversation) {
+                    entry.conversationId?.let { convId -> { onOpenConversation(convId) } }
+                }
                 SwipeableTaskEntryCard(
                     entry = entry,
                     nowMs = nowMs,
                     isSuggestion = false,
-                    onToggleComplete = { onToggleComplete(entry) },
-                    onTogglePin = { onTogglePin(entry) },
-                    onDelete = { onDelete(entry) },
-                    onOpenConversation = entry.conversationId?.let { convId -> { onOpenConversation(convId) } },
+                    onToggleComplete = toggleComplete,
+                    onTogglePin = togglePin,
+                    onDelete = deleteEntry,
+                    onOpenConversation = openConv,
                     onDelegateSuggestion = null,
                 )
             }
             if (projection.recentDoneItems.size > RECENT_DONE_COMPACT_LIMIT) {
-                item(key = "section-recap-toggle") {
+                item(key = "section-recap-toggle", contentType = "tasks-toggle") {
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()

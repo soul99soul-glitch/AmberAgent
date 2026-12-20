@@ -3,6 +3,10 @@ package app.amber.feature.ui.components.ds
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawWithCache
@@ -133,11 +137,22 @@ fun Modifier.amberGlass(
     val (fillTop, fillBottom) = fill?.let { lerp(it, Color.White, if (tokens.isDark) .06f else .12f) to it }
         ?: glassFill(role, tokens)
     val bodyAlpha = if (fill != null) 1f else r.bodyAlpha
-    val accentMixState = animateFloatAsState(
-        targetValue = if (highlighted) 1f else 0f,
-        animationSpec = tween(180),
-        label = "amber-glass-highlight",
-    )
+    // Most glass chrome (Well, Lens, Panel, Chip, default Control) is never highlighted.
+    // Deferring animateFloatAsState until the first highlight avoids allocating an Animatable,
+    // Channel, and LaunchedEffect coroutine on every static glass surface.
+    var everHighlighted by remember { mutableStateOf(highlighted) }
+    if (highlighted && !everHighlighted) {
+        everHighlighted = true
+    }
+    val accentMixState = if (everHighlighted) {
+        animateFloatAsState(
+            targetValue = if (highlighted) 1f else 0f,
+            animationSpec = tween(180),
+            label = "amber-glass-highlight",
+        )
+    } else {
+        null
+    }
     val staticPresence = presence.coerceIn(0f, 1f)
     val shadowInk = if (tokens.isDark) Color.Black else lerp(tokens.ink, Color.Black, .35f)
     val tintStrength = if (tokens.isDark) .16f else .10f
@@ -207,7 +222,7 @@ fun Modifier.amberGlass(
                 startY = 0f,
                 endY = h,
             )
-            val accentEdgeBrush = if (fill == null) {
+            val accentEdgeBrush = if (fill == null && everHighlighted) {
                 val accentEdgeStrong = tokens.accent.copy(alpha = if (tokens.isDark) .45f else .30f)
                 Brush.verticalGradient(
                     0f to accentEdgeStrong.copy(alpha = accentEdgeStrong.alpha * .60f),
@@ -231,7 +246,7 @@ fun Modifier.amberGlass(
             onDrawBehind {
                 val p = (presenceProvider?.invoke() ?: staticPresence).coerceIn(0f, 1f)
                 if (p <= 0f) return@onDrawBehind
-                val mix = accentMixState.value.coerceIn(0f, 1f)
+                val mix = (accentMixState?.value ?: 0f).coerceIn(0f, 1f)
 
                 drawOutline(bodyOutline, brush = baseBody, alpha = p)
                 if (fill == null && mix > 0f) {

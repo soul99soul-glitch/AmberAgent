@@ -196,27 +196,34 @@ fun VirtualDisplayMiniWindowOverlay(
         )
     }
 
-    BoxWithConstraints(modifier = modifier.fillMaxSize()) {
-        val density = LocalDensity.current
-        val containerWidthPx = with(density) { maxWidth.toPx() }
-        val containerHeightPx = with(density) { maxHeight.toPx() }
-        val statusTop = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
-        val navBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
-        val edgeMarginPx = with(density) { MiniWindowEdgeMargin.toPx() }
-        val topSafePx = with(density) { (statusTop + PersonalAgentTopChromeHeight + 10.dp).toPx() }
-        val bottomSafePx = with(density) {
-            resolveMiniWindowBottomSafePadding(
-                navBottom = navBottom,
-                extraBottomSafePadding = extraBottomSafePadding,
-            ).toPx()
-        }
+    var lastVisibleRun by remember { mutableStateOf(visibleRun) }
+    if (visibleRun != null && lastVisibleRun !== visibleRun) {
+        lastVisibleRun = visibleRun
+    }
 
-        AnimatedVisibility(
-            visible = visibleRun != null,
-            enter = fadeIn(tween(200)),
-            exit = fadeOut(tween(160)),
-        ) {
-            val run = visibleRun ?: return@AnimatedVisibility
+    // Keep BoxWithConstraints (SubcomposeLayout) and WindowInsets reads inside AnimatedVisibility
+    // so idle sessions without an active virtual display pay zero subcomposition/layout cost.
+    AnimatedVisibility(
+        visible = visibleRun != null,
+        enter = fadeIn(tween(200)),
+        exit = fadeOut(tween(160)),
+        modifier = modifier.fillMaxSize(),
+    ) {
+        val run = visibleRun ?: lastVisibleRun ?: return@AnimatedVisibility
+        BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+            val density = LocalDensity.current
+            val containerWidthPx = with(density) { maxWidth.toPx() }
+            val containerHeightPx = with(density) { maxHeight.toPx() }
+            val statusTop = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
+            val navBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
+            val edgeMarginPx = with(density) { MiniWindowEdgeMargin.toPx() }
+            val topSafePx = with(density) { (statusTop + PersonalAgentTopChromeHeight + 10.dp).toPx() }
+            val bottomSafePx = with(density) {
+                resolveMiniWindowBottomSafePadding(
+                    navBottom = navBottom,
+                    extraBottomSafePadding = extraBottomSafePadding,
+                ).toPx()
+            }
             Box(Modifier.fillMaxSize()) {
                 VirtualDisplayMiniWindowFloatingHost(
                     activeRun = run,

@@ -34,6 +34,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.produceState
 import androidx.compose.ui.Alignment
@@ -109,6 +110,7 @@ import org.koin.androidx.compose.koinViewModel
 import org.koin.compose.koinInject
 import java.util.Locale
 
+@Immutable
 private data class SettingHomeEntry(
     @StringRes val title: Int,
     val icon: ImageVector,
@@ -158,10 +160,10 @@ fun SettingPage(vm: SettingVM = koinViewModel()) {
             verticalArrangement = Arrangement.spacedBy(20.dp),
         ) {
             if (settings.isNotConfigured()) {
-                item { ProviderConfigWarningCard(navController) }
+                item(key = "providerWarning", contentType = "setting-warning") { ProviderConfigWarningCard(navController) }
             }
 
-            item("generalSettings") {
+            item(key = "generalSettings", contentType = "setting-group") {
                 val cloudPaired = cloudGateway.connection != null
                 val macPaired = macGateway.connection != null
                 SettingHomeGroup(
@@ -194,7 +196,7 @@ fun SettingPage(vm: SettingVM = koinViewModel()) {
                 )
             }
 
-            item("agentRuntimeSettings") {
+            item(key = "agentRuntimeSettings", contentType = "setting-group") {
                 SettingHomeGroup(
                     R.string.setting_page_agent_runtime,
                     navController,
@@ -221,7 +223,7 @@ fun SettingPage(vm: SettingVM = koinViewModel()) {
                 )
             }
 
-            item("modelServices") {
+            item(key = "modelServices", contentType = "setting-group") {
                 SettingHomeGroup(
                     R.string.setting_page_model_and_services,
                     navController,
@@ -233,7 +235,7 @@ fun SettingPage(vm: SettingVM = koinViewModel()) {
                 )
             }
 
-            item("advancedFeatures") {
+            item(key = "advancedFeatures", contentType = "setting-group") {
                 SettingHomeGroup(
                     R.string.setting_page_advanced_features,
                     navController,
@@ -243,7 +245,7 @@ fun SettingPage(vm: SettingVM = koinViewModel()) {
                 )
             }
 
-            item("dataSettings") {
+            item(key = "dataSettings", contentType = "setting-group") {
                 val (fileCount, storageBytes) = produceState(-1 to 0L) {
                     value = filesManager.countChatFiles()
                 }.value
@@ -277,7 +279,7 @@ fun SettingPage(vm: SettingVM = koinViewModel()) {
                 )
             }
 
-            item("about") {
+            item(key = "about", contentType = "setting-group") {
                 SettingHomeGroup(
                     R.string.app_name,
                     navController,

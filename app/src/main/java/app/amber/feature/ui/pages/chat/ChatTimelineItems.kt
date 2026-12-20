@@ -118,6 +118,75 @@ internal fun ChatTimelineEntry.lazyContentType(): String = when (this) {
     ChatTimelineEntry.TimelineTail -> "timeline-tail"
 }
 
+internal class GenUiBranchReceiptsCache {
+    private var previousJoinedHistory: List<MessageNode>? = null
+    private var previousNodes: List<MessageNode>? = null
+    private var cachedByAssistantIndex: Map<Int, List<app.amber.core.ai.generative.GenUiEventReceipt>> = emptyMap()
+
+    fun resolve(nodes: List<MessageNode>): Map<Int, List<app.amber.core.ai.generative.GenUiEventReceipt>> {
+        if (nodes.size <= 1) {
+            previousJoinedHistory = null
+            previousNodes = nodes
+            cachedByAssistantIndex = emptyMap()
+            return emptyMap()
+        }
+        // Fast path during assistant streaming: rememberMainTimelineConversation constructs
+        // JoinedTimelineList(visibleHistory, listOfNotNull(last)) where `tail` holds the shared
+        // immutable history prefix and `history` holds the single streaming tail node.
+        if (nodes is JoinedTimelineList<MessageNode>) {
+            val tailSlice = nodes.history
+            val tailHasUser = tailSlice.any { it.currentMessage.role == MessageRole.USER }
+            if (!tailHasUser && nodes.tail === previousJoinedHistory) {
+                return cachedByAssistantIndex
+            }
+            previousJoinedHistory = if (!tailHasUser) nodes.tail else null
+        } else {
+            previousJoinedHistory = null
+        }
+        val prior = previousNodes
+        if (prior != null && prior.size == nodes.size) {
+            var userNodesIdentical = true
+            for (i in nodes.indices) {
+                val curRole = nodes[i].currentMessage.role
+                val prevRole = prior[i].currentMessage.role
+                if (curRole == MessageRole.USER || prevRole == MessageRole.USER) {
+                    if (nodes[i] !== prior[i]) {
+                        userNodesIdentical = false
+                        break
+                    }
+                }
+            }
+            if (userNodesIdentical) {
+                previousNodes = nodes
+                return cachedByAssistantIndex
+            }
+        }
+        previousNodes = nodes
+        // Single backward pass: collect receipts from later USER nodes in chronological order.
+        val suffixReceiptsReversed = ArrayList<app.amber.core.ai.generative.GenUiEventReceipt>()
+        var result: HashMap<Int, List<app.amber.core.ai.generative.GenUiEventReceipt>>? = null
+        for (i in nodes.lastIndex downTo 0) {
+            val msg = nodes[i].currentMessage
+            if (msg.role == MessageRole.ASSISTANT) {
+                if (suffixReceiptsReversed.isNotEmpty()) {
+                    val map = result ?: HashMap<Int, List<app.amber.core.ai.generative.GenUiEventReceipt>>().also { result = it }
+                    map[i] = suffixReceiptsReversed.asReversed().toList()
+                }
+            } else if (msg.role == MessageRole.USER) {
+                val receipts = app.amber.core.ai.generative.GenUiAndroidRuntime.eventReceipts(msg)
+                if (receipts.isNotEmpty()) {
+                    for (rIdx in receipts.lastIndex downTo 0) {
+                        suffixReceiptsReversed.add(receipts[rIdx])
+                    }
+                }
+            }
+        }
+        val resolved = result ?: emptyMap()
+        cachedByAssistantIndex = resolved
+        return resolved
+    }
+}
+
 internal fun LazyListScope.chatTimelineItems(
     conversation: Conversation,
     chatTimelinePlan: ChatTimelinePlan,
@@ -132,9 +201,12 @@ internal fun LazyListScope.chatTimelineItems(
     tailIndicatorReserveVisible: Boolean,
     tailIndicatorDotVisible: Boolean,
     processingStatus: String?,
+    processingStatusProvider: (() -> String?)? = null,
     agentDisplayName: String? = null,
     settings: Settings,
     themeTryOnCardTarget: ThemeTryOnCardTarget?,
+    genUiBranchReceiptsByIndex: Map<Int, List<app.amber.core.ai.generative.GenUiEventReceipt>> = emptyMap(),
+    latestMessageNodesState: State<List<MessageNode>>? = null,
     onRegenerate: (UIMessage) -> Unit,
     onEdit: (UIMessage) -> Unit,
     onQuote: (String) -> Unit,
@@ -334,45 +406,49 @@ internal fun LazyListScope.chatTimelineItems(
                         val onToggleFavoriteRow = remember(node, onToggleFavorite) {
                             { onToggleFavorite?.invoke(node); Unit }
                         }
-                        val streamingFrontendHint = remember(
-                            isLastMessage,
-                            isLoadingMessage,
-                            index,
-                            conversation.messageNodes,
-                            settings.agentRuntime.generativeUi,
-                            settings.agentRuntime.miniApp.enabled,
-                        ) {
-                            if (isLastMessage && isLoadingMessage && node.currentMessage.role == MessageRole.ASSISTANT) {
-                                val priorMessages = conversation.messageNodes
-                                    .take(index + 1)
-                                    .map { it.currentMessage }
-                                app.amber.core.ai.generative.StreamingFrontendArtifact.inferHint(
-                                    messages = priorMessages,
-                                    generativeUiSetting = settings.agentRuntime.generativeUi,
-                                    miniAppEnabled = settings.agentRuntime.miniApp.enabled,
-                                )
+                        val streamingFrontendHint = if (isLastMessage && isLoadingMessage && node.currentMessage.role == MessageRole.ASSISTANT) {
+                            val precedingUserMessage = run {
+                                var found: UIMessage? = null
+                                for (priorIdx in (index - 1) downTo 0) {
+                                    val candidate = conversation.messageNodes[priorIdx].currentMessage
+                                    if (candidate.role == MessageRole.USER) {
+                                        found = candidate
+                                        break
+                                    }
+                                }
+                                found
+                            }
+                            if (precedingUserMessage != null) {
+                                remember(
+                                    precedingUserMessage,
+                                    settings.agentRuntime.generativeUi,
+                                    settings.agentRuntime.miniApp.enabled,
+                                ) {
+                                    app.amber.core.ai.generative.StreamingFrontendArtifact.inferHint(
+                                        messages = listOf(precedingUserMessage),
+                                        generativeUiSetting = settings.agentRuntime.generativeUi,
+                                        miniAppEnabled = settings.agentRuntime.miniApp.enabled,
+                                    )
+                                }
                             } else {
                                 null
                             }
+                        } else {
+                            null
                         }
-                        val genUiBranchReceipts = remember(index, conversation.messageNodes) {
-                            if (node.currentMessage.role != MessageRole.ASSISTANT || index + 1 >= conversation.messageNodes.size) {
-                                emptyList()
-                            } else {
-                                buildList {
-                                    for (laterIdx in (index + 1) until conversation.messageNodes.size) {
-                                        val laterMsg = conversation.messageNodes[laterIdx].currentMessage
-                                        if (laterMsg.role == MessageRole.USER) {
-                                            addAll(app.amber.core.ai.generative.GenUiAndroidRuntime.eventReceipts(laterMsg))
-                                        }
-                                    }
-                                }
+                        val genUiBranchReceipts = if (node.currentMessage.role == MessageRole.ASSISTANT) {
+                            genUiBranchReceiptsByIndex[index] ?: emptyList()
+                        } else {
+                            emptyList()
+                        }
+                        val genUiMediaProvider = remember(conversationId, index, latestMessageNodesState) {
+                            {
+                                val nodesSnapshot = latestMessageNodesState?.value ?: conversation.messageNodes
+                                GenUiTurnImages.current(conversationId, index) { nodesSnapshot[it].currentMessage }
                             }
                         }
                         CompositionLocalProvider(
-                            LocalGenUiMedia provides {
-                                GenUiTurnImages.current(conversationId, index) { conversation.messageNodes[it].currentMessage }
-                            },
+                            LocalGenUiMedia provides genUiMediaProvider,
                             LocalStreamingTextVisualActivity provides visualActivity,
                             LocalStreamingPresentationHandover provides
                                 (streamingHandover ?: ImmediateStreamingPresentationHandover),
@@ -535,9 +611,13 @@ internal fun LazyListScope.chatTimelineItems(
                         val onToggleFavoriteVirtualRow = remember(node, onToggleFavorite) {
                             { onToggleFavorite?.invoke(node); Unit }
                         }
-                        CompositionLocalProvider(LocalGenUiMedia provides {
-                            GenUiTurnImages.current(conversationId, index) { conversation.messageNodes[it].currentMessage }
-                        }) {
+                        val virtualGenUiMediaProvider = remember(conversationId, index, latestMessageNodesState) {
+                            {
+                                val nodesSnapshot = latestMessageNodesState?.value ?: conversation.messageNodes
+                                GenUiTurnImages.current(conversationId, index) { nodesSnapshot[it].currentMessage }
+                            }
+                        }
+                        CompositionLocalProvider(LocalGenUiMedia provides virtualGenUiMediaProvider) {
                             ChatMessageVirtualItemContent(
                                 node = node,
                                 item = virtualItem,
@@ -576,6 +656,7 @@ internal fun LazyListScope.chatTimelineItems(
                 PostSendWaitingIndicator(
                     visible = true,
                     processingStatus = processingStatus,
+                    processingStatusProvider = processingStatusProvider,
                     agentDisplayName = waitingAgentHeader,
                     modifier = Modifier.padding(bottom = TimelineItemSpacing),
                 )
@@ -656,6 +737,7 @@ internal fun LazyListScope.chatTimelineItems(
                     if (tailIndicatorReserveVisible) {
                         TimelineTailWorkingIndicator(
                             processingStatus = processingStatus,
+                            processingStatusProvider = processingStatusProvider,
                             visible = tailIndicatorDotVisible,
                             agentDisplayName = tailAgentHeader,
                             modifier = Modifier.padding(bottom = TimelineItemSpacing),

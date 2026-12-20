@@ -89,10 +89,28 @@ class AgentTaskBubbleController(
         val settings = settingsStore.settingsFlow.value
         val enabled = settings.agentRuntime.agentTaskBubbleEnabled
         val service = AmberAccessibilityService.getActiveService()
-        val foregroundIsAmber = service?.activePackageName() == context.packageName
+        val prev = _uiState.value
+        val foregroundIsAmber = if (RouteActivity.isResumed) {
+            true
+        } else if (enabled && service != null) {
+            service.activePackageName() == context.packageName
+        } else {
+            false
+        }
+        // Fast path: when bubble is disabled, accessibility is disconnected, or user is already
+        // viewing Amber in the foreground, skip per-second currentMessages copy & reducer work
+        // while hidden and idle.
+        if ((!enabled || service == null || foregroundIsAmber) && !window.isShowing && !prev.isActive) {
+            if (takeoverController?.state?.value?.isActive == true &&
+                chatService.activeConversationIds.value.isEmpty() &&
+                activityStore.sandboxActivity.value == null
+            ) {
+                takeoverController.finishSession()
+            }
+            return
+        }
         val activeIds = chatService.activeConversationIds.value.map { it.toString() }.toSet()
         val activity = activityStore.sandboxActivity.value
-        val prev = _uiState.value
         val now = System.currentTimeMillis()
 
         val picked = AgentBubbleReducer.pickConversation(activeIds, activity?.conversationId, prev)

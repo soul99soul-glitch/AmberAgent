@@ -38,6 +38,7 @@ import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -979,6 +980,21 @@ internal fun buildNotesWallProjection(
  * - 2-column staggered warm paper sticky-note waterfall below
  * - Smooth ModalBottomSheet detail card with "接着聊", "置顶 / 取消置顶", and "知道了"
  */
+@Immutable
+private class NotesAvatarSnapshot(
+    val bytes: ByteArray?,
+    val pack: app.amber.feature.prompts.PersonaAvatarStatePack,
+) {
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is NotesAvatarSnapshot) return false
+        return pack == other.pack &&
+            (bytes === other.bytes || (bytes != null && other.bytes != null && bytes.contentEquals(other.bytes)))
+    }
+
+    override fun hashCode(): Int = 31 * (bytes?.contentHashCode() ?: 0) + pack.hashCode()
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun PersonalNotesWallContent(
@@ -990,17 +1006,23 @@ internal fun PersonalNotesWallContent(
     onContinueInChat: (NotesWallEntry) -> Unit,
     onOpenProactiveSettings: () -> Unit,
     modifier: Modifier = Modifier,
-    nowMs: Long = rememberMinuteAlignedNowMs(),
+    nowMs: Long = rememberMinuteAlignedNowMs(enabled = !projection.isEmpty),
 ) {
     val tokens = LocalAmberTokens.current
     val type = LocalAmberType.current
     var openedNote by remember { mutableStateOf<NotesWallEntry?>(null) }
-
-    val openDetail: (NotesWallEntry) -> Unit = { entry ->
-        if (!entry.read) {
-            onMarkRead(entry)
+    val avatarPack = savedPersonaAvatarPack()
+    val avatarSnapshot = remember(personaAvatar, avatarPack) {
+        NotesAvatarSnapshot(personaAvatar, avatarPack)
+    }
+    val latestOnMarkRead by rememberUpdatedState(onMarkRead)
+    val openDetail: (NotesWallEntry) -> Unit = remember {
+        { entry ->
+            if (!entry.read) {
+                latestOnMarkRead(entry)
+            }
+            openedNote = entry.copy(read = true)
         }
-        openedNote = entry.copy(read = true)
     }
 
     if (projection.isEmpty) {
@@ -1080,13 +1102,15 @@ internal fun PersonalNotesWallContent(
                 projection.focusNote?.let { focus ->
                     item(
                         key = "focus-${focus.id}",
+                        contentType = "notes-focus-postcard",
                         span = StaggeredGridItemSpan.FullLine,
                     ) {
+                        val onFocusClick = remember(focus, openDetail) { { openDetail(focus) } }
                         FocusPostcardNote(
                             entry = focus,
-                            personaAvatar = personaAvatar,
+                            avatar = avatarSnapshot,
                             nowMs = nowMs,
-                            onClick = { openDetail(focus) },
+                            onClick = onFocusClick,
                         )
                     }
                 }
@@ -1094,12 +1118,14 @@ internal fun PersonalNotesWallContent(
                 items(
                     items = projection.gridNotes,
                     key = { it.id },
+                    contentType = { "notes-sticky-card" },
                 ) { note ->
+                    val onNoteClick = remember(note, openDetail) { { openDetail(note) } }
                     StickyGridNoteCard(
                         entry = note,
-                        personaAvatar = personaAvatar,
+                        avatar = avatarSnapshot,
                         nowMs = nowMs,
-                        onClick = { openDetail(note) },
+                        onClick = onNoteClick,
                     )
                 }
             }
@@ -1119,7 +1145,7 @@ internal fun PersonalNotesWallContent(
         ) {
             NoteDetailSheetBody(
                 entry = selectedNote,
-                personaAvatar = personaAvatar,
+                avatar = avatarSnapshot,
                 nowMs = nowMs,
                 onContinueInChat = {
                     openedNote = null
@@ -1141,7 +1167,7 @@ internal fun PersonalNotesWallContent(
 @Composable
 private fun FocusPostcardNote(
     entry: NotesWallEntry,
-    personaAvatar: ByteArray?,
+    avatar: NotesAvatarSnapshot,
     nowMs: Long,
     onClick: () -> Unit,
 ) {
@@ -1184,7 +1210,7 @@ private fun FocusPostcardNote(
                 NoteAuthorAvatar(
                     isMainPersona = entry.isMainPersona,
                     emoji = entry.authorAvatarEmoji,
-                    personaAvatar = personaAvatar,
+                    avatar = avatar,
                     size = 34.dp,
                 )
                 Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
@@ -1255,7 +1281,7 @@ private fun FocusPostcardNote(
 @Composable
 private fun StickyGridNoteCard(
     entry: NotesWallEntry,
-    personaAvatar: ByteArray?,
+    avatar: NotesAvatarSnapshot,
     nowMs: Long,
     onClick: () -> Unit,
 ) {
@@ -1298,7 +1324,7 @@ private fun StickyGridNoteCard(
                 NoteAuthorAvatar(
                     isMainPersona = entry.isMainPersona,
                     emoji = entry.authorAvatarEmoji,
-                    personaAvatar = personaAvatar,
+                    avatar = avatar,
                     size = 22.dp,
                 )
                 Text(
@@ -1369,7 +1395,7 @@ private fun StickyGridNoteCard(
 @Composable
 private fun NoteDetailSheetBody(
     entry: NotesWallEntry,
-    personaAvatar: ByteArray?,
+    avatar: NotesAvatarSnapshot,
     nowMs: Long,
     onContinueInChat: () -> Unit,
     onTogglePin: () -> Unit,
@@ -1398,7 +1424,7 @@ private fun NoteDetailSheetBody(
             NoteAuthorAvatar(
                 isMainPersona = entry.isMainPersona,
                 emoji = entry.authorAvatarEmoji,
-                personaAvatar = personaAvatar,
+                avatar = avatar,
                 size = 38.dp,
             )
             Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
@@ -1552,7 +1578,7 @@ private fun NoteDetailSheetBody(
 private fun NoteAuthorAvatar(
     isMainPersona: Boolean,
     emoji: String?,
-    personaAvatar: ByteArray?,
+    avatar: NotesAvatarSnapshot,
     size: Dp,
 ) {
     val tokens = LocalAmberTokens.current
@@ -1560,7 +1586,8 @@ private fun NoteAuthorAvatar(
         AmberPersonaMedallion(
             diameter = size,
             generating = false,
-            avatar = personaAvatar,
+            avatar = avatar.bytes,
+            avatarPack = avatar.pack,
             animated = false,
         )
     } else {

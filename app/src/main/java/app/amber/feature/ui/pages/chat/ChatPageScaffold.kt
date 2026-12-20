@@ -261,7 +261,10 @@ internal fun ChatPageScaffold(
             }
             .distinctUntilChanged()
     }
-    val activeTaskProgressText by activeTaskProgressFlow.collectAsStateWithLifecycle(initialValue = null)
+    val hasActiveTaskProgressFlow = remember(activeTaskProgressFlow) {
+        activeTaskProgressFlow.map { it != null }.distinctUntilChanged()
+    }
+    val hasActiveTaskProgress by hasActiveTaskProgressFlow.collectAsStateWithLifecycle(initialValue = false)
     val remoteDialogueUiFlow = remember(remoteGateway) {
         remoteGateway?.cloudDialogueState ?: kotlinx.coroutines.flow.flowOf(null)
     }
@@ -271,20 +274,20 @@ internal fun ChatPageScaffold(
     val remoteSupportsReplyRef = remoteDialogueUiState?.supportsReplyRef == true
     val remoteSupportsReaction = remoteDialogueUiState?.supportsReaction == true
     val animatedReactionKeys = remoteDialogueUiState?.recentlyAnimatedReactionKeys.orEmpty()
-    val livingStatus by vm.livingStatus.collectAsStateWithLifecycle()
-    val effectiveProcessingStatus = app.amber.core.service.sanitizeSingleLineStatusText(
-        processingStatus?.trim()?.takeIf { it.isNotEmpty() }
-            ?: activeTaskProgressText
-            ?: if (!isCloudDialogueActive) livingStatus?.trim()?.takeIf { it.isNotEmpty() } else null,
-    )
     val fallbackProcessingStatus = stringResource(R.string.chat_inline_status_preparing_reply)
-    val inlineStatusActive = loadingJob != null || activeTaskProgressText != null
-    val pacedProcessingStatus = rememberPacedInlineStatus(
-        active = loadingJob != null || effectiveProcessingStatus != null,
-        rawStatus = effectiveProcessingStatus,
+    val inlineStatusActive = loadingJob != null || hasActiveTaskProgress
+    val pacedProcessingStatusState = rememberPacedInlineStatusState(
+        loading = loadingJob != null,
+        processingStatusFlow = vm.processingStatus,
+        livingStatusFlow = vm.livingStatus,
+        activeTaskProgressFlow = activeTaskProgressFlow,
+        isCloudDialogueActive = isCloudDialogueActive,
         fallbackStatus = fallbackProcessingStatus,
         resetKey = conversation.id to composerGeneration,
     )
+    val pacedProcessingStatusProvider = remember(pacedProcessingStatusState) {
+        { pacedProcessingStatusState.value }
+    }
     val liveSandboxActivity by activityStore.sandboxActivity.collectAsStateWithLifecycle()
     val localScreenRuns by remember(localAsyncTaskCoordinator) {
         localAsyncTaskCoordinator.uiState.map { state ->
@@ -305,6 +308,7 @@ internal fun ChatPageScaffold(
         screenOwners = localScreenRuns,
         isInlineSplitPane = app.amber.feature.ui.adaptive.isInlineSplitPaneLayout(stage.shellLayout),
         forceFloating = voiceCallSlice.phase.isActive,
+        processingStatusFlow = vm.processingStatus,
     )
     val sandboxTimeline = sandboxProjection.timeline
     val scopedLiveSandboxActivity = sandboxProjection.scopedLiveActivity
@@ -2201,7 +2205,8 @@ internal fun ChatPageScaffold(
                             inputActions = inputActions,
                             loading = loadingJob != null,
                             inlineStatusActive = inlineStatusActive,
-                            processingStatus = pacedProcessingStatus,
+                            processingStatus = null,
+                            processingStatusProvider = pacedProcessingStatusProvider,
                             setting = setting,
                             timelineLoadState = timelineLoadState,
                             contextCompacts = contextCompacts,
@@ -2277,15 +2282,19 @@ internal fun ChatPageScaffold(
                             )
                         }
 
-                        val materializedCardIds = remember(conversation.messageNodes) {
-                            conversation.messageNodes.asSequence()
-                                .flatMap { it.currentMessage.parts.asSequence() }
-                                .filterIsInstance<UIMessagePart.CrossDeviceCard>()
-                                .map { it.cardId }
-                                .toSet()
-                        }
-                        val unmaterializedApproval = crossDeviceApprovals.firstOrNull { entry ->
-                            "approval:${entry.slotRole.name}:${entry.item.id}" !in materializedCardIds
+                        val unmaterializedApproval = if (crossDeviceApprovals.isEmpty()) {
+                            null
+                        } else {
+                            val materializedCardIds = remember(conversation.messageNodes) {
+                                conversation.messageNodes.asSequence()
+                                    .flatMap { it.currentMessage.parts.asSequence() }
+                                    .filterIsInstance<UIMessagePart.CrossDeviceCard>()
+                                    .map { it.cardId }
+                                    .toSet()
+                            }
+                            crossDeviceApprovals.firstOrNull { entry ->
+                                "approval:${entry.slotRole.name}:${entry.item.id}" !in materializedCardIds
+                            }
                         }
                         CrossDeviceWave2ChatOverlay(
                             visible = !recapOpen && !shelfOpen && !modeOverlayOpen && continuityPreviewCandidate == null && whisperPanelCandidate == null,
@@ -2544,7 +2553,7 @@ internal fun ChatPageScaffold(
                 val resolvedHeroDisplayName = stage.activeSpecialistBot?.name?.takeIf { it.isNotBlank() }
                     ?: soulState.displayName.ifBlank { "Amber" }
                 val resolvedHeroStatus = if (loadingJob != null) {
-                    pacedProcessingStatus?.takeIf { it.isNotBlank() } ?: "正在思考"
+                    pacedProcessingStatusState.value?.takeIf { it.isNotBlank() } ?: "正在思考"
                 } else {
                     stage.personaStatusText
                 }

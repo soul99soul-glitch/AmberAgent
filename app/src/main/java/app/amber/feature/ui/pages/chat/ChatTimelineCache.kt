@@ -62,14 +62,16 @@ internal class ChatTimelinePlanReuseCache {
         timeZone: TimeZone = TimeZone.currentSystemDefault(),
     ): ChatTimelinePlan {
         val nodes = conversation.messageNodes
+        val assistantList = if (assistant.isNullOrEmpty()) emptyList() else assistant
+        val protectedIds = if (protectedStreamingNodeIds.isEmpty()) emptySet() else protectedStreamingNodeIds
         val inputs = ChatTimelinePlanInputs(
-            assistant = assistant.orEmpty().toList(),
+            assistant = assistantList,
             showAssistantBubble = showAssistantBubble,
             timelineLoading = timelineLoading,
             hasHistoryLoadingItem = hasHistoryLoadingItem,
             pendingMessageCount = pendingMessageCount,
             postSendState = postSendState,
-            protectedStreamingNodeIds = protectedStreamingNodeIds.toSet(),
+            protectedStreamingNodeIds = protectedIds,
             preparedRevision = virtualItemCache.preparedRevision,
             proactiveCards = proactiveCards,
             timeZone = timeZone,

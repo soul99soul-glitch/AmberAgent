@@ -104,6 +104,7 @@ internal fun ChatListNormal(
     loading: Boolean,
     inlineStatusActive: Boolean = loading,
     processingStatus: String? = null,
+    processingStatusProvider: (() -> String?)? = null,
     settings: Settings,
     errors: List<ChatError>,
     globalErrors: List<ChatError> = emptyList(),
@@ -186,13 +187,20 @@ internal fun ChatListNormal(
             ?: resolveAgentPersonaDisplayName(soulState.isDefault, soulState.displayName, activeHostSource)
     }
     val activeThemeTryOn by themePackageManager.tryOn.collectAsState(initial = null)
-    val themeTryOnCardTarget = remember(
-        conversation.messageNodes,
-        activeThemeTryOn?.pkg?.id,
-        activeThemeTryOn?.candidateDigest,
-    ) {
-        resolveThemeTryOnCardTarget(conversation.messageNodes, activeThemeTryOn)
+    val themeTryOnCardTarget = if (activeThemeTryOn == null) {
+        null
+    } else {
+        remember(
+            conversation.messageNodes,
+            activeThemeTryOn?.pkg?.id,
+            activeThemeTryOn?.candidateDigest,
+        ) {
+            resolveThemeTryOnCardTarget(conversation.messageNodes, activeThemeTryOn)
+        }
     }
+    val genUiReceiptsCache = remember(conversation.id) { GenUiBranchReceiptsCache() }
+    val genUiBranchReceiptsByIndex = genUiReceiptsCache.resolve(conversation.messageNodes)
+    val latestMessageNodesState = rememberUpdatedState(conversation.messageNodes)
     val scope = rememberCoroutineScope()
     val pendingUserMessagesState = rememberUpdatedState(pendingUserMessages)
     val latestConversation by rememberUpdatedState(conversation)
@@ -305,16 +313,21 @@ internal fun ChatListNormal(
                         regexes = settings.regexes,
                         sessionId = conversation.id,
                     )
-                    val stagedLazyTopIndex = remember(
-                        conversation.messageNodes,
-                        chatTimelinePlan,
-                        sendStage?.stagedMessageKey,
-                    ) {
-                        findStagedLazyTopIndex(
-                            conversation = conversation,
-                            timelinePlan = chatTimelinePlan,
-                            stagedMessageKey = sendStage?.stagedMessageKey,
-                        )
+                    val stagedMessageKey = sendStage?.stagedMessageKey
+                    val stagedLazyTopIndex = if (stagedMessageKey == null) {
+                        null
+                    } else {
+                        remember(
+                            conversation.messageNodes,
+                            chatTimelinePlan,
+                            stagedMessageKey,
+                        ) {
+                            findStagedLazyTopIndex(
+                                conversation = conversation,
+                                timelinePlan = chatTimelinePlan,
+                                stagedMessageKey = stagedMessageKey,
+                            )
+                        }
                     }
                     val keyboardController = LocalSoftwareKeyboardController.current
                     val imeInsets = WindowInsets.ime
@@ -427,9 +440,12 @@ internal fun ChatListNormal(
                             tailIndicatorReserveVisible = tailPresentation.reserveVisible,
                             tailIndicatorDotVisible = tailPresentation.dotVisible,
                             processingStatus = processingStatus,
+                            processingStatusProvider = processingStatusProvider,
                             agentDisplayName = waitingAgentDisplayName,
                             settings = settings,
                             themeTryOnCardTarget = themeTryOnCardTarget,
+                            genUiBranchReceiptsByIndex = genUiBranchReceiptsByIndex,
+                            latestMessageNodesState = latestMessageNodesState,
                             onRegenerate = onRegenerate,
                             onEdit = onEdit,
                             onQuote = onQuote,

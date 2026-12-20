@@ -18,18 +18,15 @@ import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.dp
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 import app.amber.ai.core.MessageRole
 import app.amber.core.settings.Settings
 import app.amber.core.model.Conversation
 import app.amber.core.service.ConversationTimelineLoadState
 import app.amber.core.service.PendingUserMessage
-import app.amber.feature.ui.components.richtext.prewarmMarkdownContent
 import app.amber.core.utils.ChatSendTransitionTracker
 import kotlin.math.abs
 import kotlin.uuid.Uuid
@@ -164,7 +161,6 @@ internal fun ChatTimelineScrollEffects(
     val currentConversationState by rememberUpdatedState(conversation)
     val currentPendingUserMessages by rememberUpdatedState(pendingUserMessages)
     val timelineLoadStateState by rememberUpdatedState(timelineLoadState)
-    val chatTimelinePlanState by rememberUpdatedState(chatTimelinePlan)
     val loadOlderTimelineState by rememberUpdatedState(onLoadOlderTimeline)
     val onRecentScrollChangedState by rememberUpdatedState(onRecentScrollChanged)
     LaunchedEffect(conversation.id, activeGeneration) {
@@ -352,46 +348,6 @@ internal fun ChatTimelineScrollEffects(
                     val delta = current.offset - previous.offset
                     if (abs(delta) > 1) {
                         state.scrollBy(delta.toFloat())
-                    }
-                }
-            }
-    }
-
-    LaunchedEffect(conversation.id, chatRegexes) {
-        snapshotFlow {
-            val latestConversation = currentConversationState
-            val latestTimelinePlan = chatTimelinePlanState
-            val nodes = latestConversation.messageNodes
-            val visibleItems = state.layoutInfo.visibleItemsInfo
-            var minMsgIdx = Int.MAX_VALUE
-            var maxMsgIdx = -1
-            for (item in visibleItems) {
-                val msgIdx = latestTimelinePlan.messageIndexAt(item.index)
-                if (msgIdx != null && msgIdx in nodes.indices) {
-                    if (msgIdx < minMsgIdx) minMsgIdx = msgIdx
-                    if (msgIdx > maxMsgIdx) maxMsgIdx = msgIdx
-                }
-            }
-            if (maxMsgIdx < 0) {
-                null
-            } else {
-                Triple(minMsgIdx, maxMsgIdx, (nodes.size shl 1) or (if (latestTimelinePlan.timelineLoading) 1 else 0))
-            }
-        }
-            .distinctUntilChanged()
-            .collectLatest { window ->
-                if (window == null) return@collectLatest
-                val latestConversation = currentConversationState
-                val latestTimelinePlan = chatTimelinePlanState
-                val contents = state.markdownPrewarmTexts(
-                    messageNodes = latestConversation.messageNodes,
-                    regexes = chatRegexes,
-                    loadingLastMessage = latestTimelinePlan.timelineLoading,
-                    timelinePlan = latestTimelinePlan,
-                )
-                withContext(Dispatchers.Default) {
-                    contents.distinct().forEach { content ->
-                        prewarmMarkdownContent(content)
                     }
                 }
             }

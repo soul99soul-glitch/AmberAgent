@@ -67,6 +67,7 @@ import app.amber.feature.ui.pages.proactive.LocalProactiveCardDetailOpener
 import app.amber.feature.ui.pages.proactive.ProactiveDetailSheet
 import app.amber.feature.voice.VoiceCallSessionManager
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flowOf
@@ -74,6 +75,9 @@ import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
 import org.koin.compose.getKoin
 import org.koin.compose.koinInject
 import kotlin.uuid.Uuid
@@ -173,7 +177,7 @@ fun PersonalAgentPage(
     val soulStore: AgentSoulStore = koinInject()
     val notesState = notesStore.state.collectAsStateWithLifecycle().value
     val personaName = soulStore.state.collectAsStateWithLifecycle().value.displayName
-    val nowMs = rememberMinuteAlignedNowMs()
+    val lifecycleOwner = LocalLifecycleOwner.current
     val notesProjection = key(activeConnection?.gatewayId, activeConnection?.deviceId) {
         val cardsFlow = remember(proactiveRepository) {
             if (activeConnection != null) proactiveRepository.cards(activeConnection.gatewayId, activeConnection.deviceId)
@@ -181,10 +185,25 @@ fun PersonalAgentPage(
         }
         val cards = cardsFlow.collectAsStateWithLifecycle(initialValue = null).value
         val bots = specialistBots
-        produceState<NotesWallProjection?>(null, notesState, cards, mainId, personaName, bots, nowMs) {
+        // Keep minute-aligned card expiry inside produceState so PersonalAgentPage does NOT
+        // recompose every 60s when nothing expired (and runs zero timer loop when cards is empty).
+        produceState<NotesWallProjection?>(null, notesState, cards, mainId, personaName, bots, lifecycleOwner) {
             if (cards == null) return@produceState
-            value = withContext(Dispatchers.Default) {
-                buildNotesWallProjection(notesState, cards, mainId, personaName, bots, nowMs)
+            val initial = withContext(Dispatchers.Default) {
+                buildNotesWallProjection(notesState, cards, mainId, personaName, bots, alignToMinuteMs(System.currentTimeMillis()))
+            }
+            if (value != initial) value = initial
+            if (cards.isEmpty()) return@produceState
+            lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+                while (true) {
+                    val now = System.currentTimeMillis()
+                    val nextMinuteDelayMs = (60_000L - (now % 60_000L)).coerceAtLeast(1_000L)
+                    delay(nextMinuteDelayMs)
+                    val refreshed = withContext(Dispatchers.Default) {
+                        buildNotesWallProjection(notesState, cards, mainId, personaName, bots, alignToMinuteMs(System.currentTimeMillis()))
+                    }
+                    if (value != refreshed) value = refreshed
+                }
             }
         }
     }
@@ -826,10 +845,16 @@ fun PersonalAgentPage(
         )
     }
 
+    val latestResolvedId = rememberUpdatedState(resolvedId)
+    val openProactiveCardDetail: (String) -> Unit = remember(proactiveDeepLinkInbox) {
+        { signalId ->
+            val conn = latestActiveConnection.value
+            proactiveDeepLinkInbox.submit(signalId, conn?.gatewayId, conn?.deviceId, latestResolvedId.value)
+        }
+    }
+
     CompositionLocalProvider(
-        LocalProactiveCardDetailOpener provides { signalId ->
-            proactiveDeepLinkInbox.submit(signalId, activeConnection?.gatewayId, activeConnection?.deviceId, resolvedId)
-        },
+        LocalProactiveCardDetailOpener provides openProactiveCardDetail,
     ) {
         Box(modifier = Modifier.fillMaxSize()) {
             key(resolvedId) {

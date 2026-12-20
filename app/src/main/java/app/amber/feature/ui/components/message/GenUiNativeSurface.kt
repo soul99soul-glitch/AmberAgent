@@ -232,31 +232,6 @@ internal fun GenUiSurfaceHost(
     }
 }
 
-@Composable
-internal fun GenUiLiveFallbackCard(
-    snapshot: GenUiSurfaceSnapshot,
-    modifier: Modifier = Modifier,
-) {
-    val tokens = LocalAmberTokens.current
-    val chatTheme = LocalChatTheme.current
-    val cardBg = chatTheme.widgetCanvas.takeIf { it.isSpecified } ?: tokens.surface
-    val borderColor = chatTheme.surfaceEdge.takeIf { it.isSpecified } ?: tokens.line
-    Surface(
-        modifier = modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(14.dp),
-        color = cardBg,
-        contentColor = tokens.ink,
-        border = BorderStroke(1.dp, borderColor),
-    ) {
-        Text(
-            text = snapshot.fallback,
-            style = MaterialTheme.typography.bodyMedium,
-            color = tokens.ink,
-            modifier = Modifier.padding(14.dp),
-        )
-    }
-}
-
 /**
  * Native Jetpack Compose renderer for all 23 GenUI 2.1 primitives with local reactive formula
  * evaluation, per-surface draft isolation, and branch-aware receipt locking.

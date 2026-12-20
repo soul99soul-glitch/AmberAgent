@@ -8,6 +8,8 @@ import android.os.Build
 import android.view.Display
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityWindowInfo
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.asExecutor
 import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -34,15 +36,19 @@ class AmberAccessibilityService : AccessibilityService(), AccessibilityControlle
             AccessibilityEvent.TYPE_VIEW_SCROLLED,
             AccessibilityEvent.TYPE_WINDOWS_CHANGED,
             -> {
-                val now = System.currentTimeMillis()
                 screenEventRevision++
-                _screenEvents.tryEmit(
-                    ScreenEvent(
-                        packageName = e.packageName?.toString().orEmpty(),
-                        eventType = e.eventType,
-                        atMillis = now,
+                // Avoid allocating packageName String / ScreenEvent on every system-wide scroll or
+                // content event when no Live/automation consumer is observing screenEvents.
+                if (_screenEvents.subscriptionCount.value > 0) {
+                    val now = System.currentTimeMillis()
+                    _screenEvents.tryEmit(
+                        ScreenEvent(
+                            packageName = e.packageName?.toString().orEmpty(),
+                            eventType = e.eventType,
+                            atMillis = now,
+                        )
                     )
-                )
+                }
             }
         }
     }
@@ -170,13 +176,11 @@ class AmberAccessibilityService : AccessibilityService(), AccessibilityControlle
             val launched = runCatching {
                 takeScreenshot(
                     Display.DEFAULT_DISPLAY,
-                    mainExecutor,
+                    screenshotCopyExecutor,
                     object : TakeScreenshotCallback {
                         override fun onSuccess(result: ScreenshotResult) {
-                            val bitmap = Bitmap.wrapHardwareBuffer(result.hardwareBuffer, result.colorSpace)
-                                ?.copy(Bitmap.Config.ARGB_8888, false)
-                            result.hardwareBuffer.close()
-                            if (cont.isActive) cont.resume(bitmap)
+                            val bitmap = copyAndReleaseScreenshotResult(result)
+                            if (cont.isActive) cont.resume(bitmap) else bitmap?.recycle()
                         }
 
                         override fun onFailure(errorCode: Int) {
@@ -199,13 +203,11 @@ class AmberAccessibilityService : AccessibilityService(), AccessibilityControlle
             val launched = runCatching {
                 takeScreenshotOfWindow(
                     windowId,
-                    mainExecutor,
+                    screenshotCopyExecutor,
                     object : TakeScreenshotCallback {
                         override fun onSuccess(result: ScreenshotResult) {
-                            val bitmap = Bitmap.wrapHardwareBuffer(result.hardwareBuffer, result.colorSpace)
-                                ?.copy(Bitmap.Config.ARGB_8888, false)
-                            result.hardwareBuffer.close()
-                            if (cont.isActive) cont.resume(bitmap)
+                            val bitmap = copyAndReleaseScreenshotResult(result)
+                            if (cont.isActive) cont.resume(bitmap) else bitmap?.recycle()
                         }
 
                         override fun onFailure(errorCode: Int) {
@@ -237,7 +239,19 @@ class AmberAccessibilityService : AccessibilityService(), AccessibilityControlle
             )
             if (!dispatched && continuation.isActive) continuation.resume(false)
         }
+    @Suppress("NewApi")
+    private fun copyAndReleaseScreenshotResult(result: ScreenshotResult): Bitmap? {
+        val hardwareBitmap = Bitmap.wrapHardwareBuffer(result.hardwareBuffer, result.colorSpace)
+        return try {
+            hardwareBitmap?.copy(Bitmap.Config.ARGB_8888, false)
+        } finally {
+            hardwareBitmap?.recycle()
+            result.hardwareBuffer.close()
+        }
+    }
+
     companion object {
+        private val screenshotCopyExecutor = Dispatchers.Default.asExecutor()
         private val activeService = MutableStateFlow<AmberAccessibilityService?>(null)
         internal val connectedService = activeService.asStateFlow()
 

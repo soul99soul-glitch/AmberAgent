@@ -30,8 +30,8 @@ class SettingEntryPointReachabilityTest {
     @Test
     fun multiDevicePageIsReachableFromGeneralSettings() {
         val settings = source("app/src/main/java/app/amber/feature/ui/pages/setting/SettingPage.kt")
-        val general = settings.substringAfter("item(\"generalSettings\")", "")
-            .substringBefore("item(\"agentRuntimeSettings\")", "")
+        val general = settings.substringAfter("\"generalSettings\"", "")
+            .substringBefore("\"agentRuntimeSettings\"", "")
         assertTrue(
             "General settings must offer an Amber Multi-device row wired to the gateway destination",
             groupedEntry("SettingExperimentalMacGateway", "setting_home_multi_device_title")

@@ -11,10 +11,6 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.drawWithCache
-import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.PathEffect
-import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.unit.dp
 import app.amber.ai.ui.UIMessage
@@ -54,24 +50,6 @@ internal const val StreamingDrainAmortizeGraceMs = 1_500L
 internal val TimelineMessageInnerSpacing = 4.dp
 internal val TimelineSelectionToolbarOffset = 56.dp
 
-internal fun Modifier.dashedRoundedBorder(color: Color, radius: androidx.compose.ui.unit.Dp): Modifier {
-    return drawWithCache {
-        val cornerRadius = androidx.compose.ui.geometry.CornerRadius(radius.toPx(), radius.toPx())
-        val stroke = Stroke(
-            width = 1.dp.toPx(),
-            pathEffect = PathEffect.dashPathEffect(floatArrayOf(9.dp.toPx(), 7.dp.toPx())),
-        )
-        onDrawBehind {
-            drawRoundRect(
-                color = color,
-                size = size,
-                cornerRadius = cornerRadius,
-                style = stroke,
-            )
-        }
-    }
-}
-
 @Composable
 internal fun ChatList(
     innerPadding: PaddingValues,
@@ -89,6 +67,7 @@ internal fun ChatList(
     loading: Boolean,
     inlineStatusActive: Boolean = loading,
     processingStatus: String? = null,
+    processingStatusProvider: (() -> String?)? = null,
     previewMode: Boolean,
     settings: Settings,
     errors: List<ChatError> = emptyList(),
@@ -156,6 +135,7 @@ internal fun ChatList(
             loading = loading,
             inlineStatusActive = inlineStatusActive,
             processingStatus = processingStatus,
+            processingStatusProvider = processingStatusProvider,
             settings = settings,
             errors = errors,
             globalErrors = globalErrors,

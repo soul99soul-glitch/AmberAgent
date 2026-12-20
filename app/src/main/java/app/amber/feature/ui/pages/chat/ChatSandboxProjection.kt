@@ -113,6 +113,7 @@ internal fun rememberChatSandboxProjection(
     screenOwners: Map<String, String>,
     isInlineSplitPane: Boolean = false,
     forceFloating: Boolean = false,
+    processingStatusFlow: StateFlow<String?>? = null,
 ): ChatSandboxProjection {
     val conversationIdText = conversation.id.toString()
     val latestSandboxLoading by rememberUpdatedState(loading)
@@ -127,7 +128,9 @@ internal fun rememberChatSandboxProjection(
         initialValue = emptyList<SandboxActivityUiState>(),
         key1 = conversation.id,
         key2 = screenRunId,
+        key3 = processingStatusFlow,
     ) {
+        val statusFlow = processingStatusFlow ?: snapshotFlow { latestSandboxProcessingStatus }
         combine(
             conversationFlow.map { latestConversation ->
                 SandboxToolsSnapshot(
@@ -139,19 +142,14 @@ internal fun rememberChatSandboxProjection(
                     previous.tools.size == current.tools.size &&
                     previous.tools.indices.all { previous.tools[it] === current.tools[it] }
             }.flowOn(Dispatchers.Default),
-            snapshotFlow {
-                Triple(
-                    latestSandboxLoading,
-                    latestSandboxProcessingStatus,
-                    latestSandboxLocaleTag,
-                )
-            },
-        ) { tools, status ->
+            snapshotFlow { latestSandboxLoading to latestSandboxLocaleTag }.distinctUntilChanged(),
+            statusFlow.distinctUntilChanged(),
+        ) { tools, loadingAndLocale, statusText ->
             SandboxActivityInput(
                 tools = tools,
-                loading = status.first,
-                processingStatus = status.second,
-                localeTag = status.third,
+                loading = loadingAndLocale.first,
+                processingStatus = statusText,
+                localeTag = loadingAndLocale.second,
             )
         }.collectLatest { input ->
             value = withContext(Dispatchers.Default) {

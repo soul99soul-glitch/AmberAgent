@@ -191,7 +191,6 @@ fun ChatPage(
     val isCompacting by vm.isCompacting.collectAsStateWithLifecycle()
     val streamingSummary by vm.streamingSummary.collectAsStateWithLifecycle()
     val loadingJob by vm.conversationJob.collectAsStateWithLifecycle()
-    val processingStatus by vm.processingStatus.collectAsStateWithLifecycle()
     val currentChatModel by vm.currentChatModel.collectAsStateWithLifecycle()
     val configurationIssue = rememberChatConfigurationIssue(currentChatModel, setting.providers)
     val latestConfigurationIssue by rememberUpdatedState(configurationIssue)
@@ -365,7 +364,6 @@ fun ChatPage(
             inputState = inputState,
             inputSubmissionOwner = inputSubmissionOwner,
             loadingJob = loadingJob,
-            processingStatus = processingStatus,
             setting = setting,
             conversation = conversation,
             timelineLoadState = timelineLoadState,

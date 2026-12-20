@@ -37,13 +37,22 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.State
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.flowOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
@@ -572,6 +581,89 @@ internal fun rememberPacedInlineStatus(
     return evaluatedState.displayedText
 }
 
+/**
+ * Isolated single-line status pacer that collects upstream status flows inside a coroutine and
+ * publishes only into a [State], so mid-stream status/living-status updates never recompose the
+ * enclosing `ChatPageScaffold` / `ChatList` / `LazyColumn`.
+ */
+@Composable
+internal fun rememberPacedInlineStatusState(
+    loading: Boolean,
+    processingStatusFlow: StateFlow<String?>,
+    livingStatusFlow: StateFlow<String?>,
+    activeTaskProgressFlow: Flow<String?>,
+    isCloudDialogueActive: Boolean,
+    fallbackStatus: String,
+    resetKey: Any? = Unit,
+    minIntervalMs: Long = InlineStatusMinUpdateIntervalMs,
+    clockMs: () -> Long = { System.nanoTime() / 1_000_000L },
+): State<String?> {
+    val state = remember(resetKey, minIntervalMs) { mutableStateOf<String?>(null) }
+    val latestFallback by rememberUpdatedState(fallbackStatus)
+    val latestClock by rememberUpdatedState(clockMs)
+    LaunchedEffect(
+        resetKey,
+        minIntervalMs,
+        loading,
+        processingStatusFlow,
+        livingStatusFlow,
+        activeTaskProgressFlow,
+        isCloudDialogueActive,
+    ) {
+        val holder = InlineStatusPacerHolder()
+        val effectiveLivingFlow = if (isCloudDialogueActive) flowOf(null) else livingStatusFlow
+        combine(
+            processingStatusFlow,
+            activeTaskProgressFlow,
+            effectiveLivingFlow,
+        ) { processing, activeTask, living ->
+            app.amber.core.service.sanitizeSingleLineStatusText(
+                processing?.trim()?.takeIf { it.isNotEmpty() }
+                    ?: activeTask
+                    ?: living?.trim()?.takeIf { it.isNotEmpty() },
+            )
+        }
+            .distinctUntilChanged()
+            .collectLatest { rawStatus ->
+                val active = loading || rawStatus != null
+                val evaluated = holder.state.reduceInput(
+                    active = active,
+                    rawStatus = rawStatus,
+                    fallbackStatus = latestFallback,
+                    nowMs = latestClock(),
+                    minIntervalMs = minIntervalMs,
+                )
+                holder.state = evaluated
+                if (state.value != evaluated.displayedText) {
+                    state.value = evaluated.displayedText
+                }
+                if (!evaluated.isActive || evaluated.pendingText == null) return@collectLatest
+                while (true) {
+                    val current = holder.state
+                    val delayMs = current.nextUpdateDelayMs(
+                        nowMs = latestClock(),
+                        minIntervalMs = minIntervalMs,
+                    ) ?: break
+                    if (delayMs > 0L) delay(delayMs)
+                    val next = holder.state.reduceTimerElapsed(
+                        nowMs = latestClock(),
+                        minIntervalMs = minIntervalMs,
+                    )
+                    if (next != holder.state) {
+                        holder.state = next
+                        if (state.value != next.displayedText) {
+                            state.value = next.displayedText
+                        }
+                        break
+                    }
+                    if (!next.isActive || next.pendingText == null) break
+                    delay(1L)
+                }
+            }
+    }
+    return state
+}
+
 internal fun resolveAgentPersonaHeaderTextStyle(baseMetaStyle: TextStyle): TextStyle =
     baseMetaStyle.copy(
         fontWeight = FontWeight.Bold,
@@ -745,6 +837,7 @@ internal fun TimelineTailWorkingIndicator(
     visible: Boolean,
     agentDisplayName: String? = null,
     modifier: Modifier = Modifier,
+    processingStatusProvider: (() -> String?)? = null,
 ) {
     Box(
         modifier = modifier
@@ -767,7 +860,7 @@ internal fun TimelineTailWorkingIndicator(
         }
         if (dotVisible) {
             AgentWorkingIndicator(
-                processingStatus = processingStatus,
+                processingStatus = processingStatusProvider?.invoke() ?: processingStatus,
                 agentDisplayName = agentDisplayName,
                 modifier = Modifier.graphicsLayer { alpha = dotAlphaState.value },
             )
@@ -781,6 +874,7 @@ internal fun PostSendWaitingIndicator(
     processingStatus: String? = null,
     agentDisplayName: String? = null,
     modifier: Modifier = Modifier,
+    processingStatusProvider: (() -> String?)? = null,
 ) {
     if (!visible) {
         // Zero-height when the follow-animation setting is off — a 56dp blank
@@ -794,6 +888,7 @@ internal fun PostSendWaitingIndicator(
         visible = true,
         agentDisplayName = agentDisplayName,
         modifier = modifier,
+        processingStatusProvider = processingStatusProvider,
     )
 }
 

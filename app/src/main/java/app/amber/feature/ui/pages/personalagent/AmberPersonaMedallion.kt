@@ -2,12 +2,14 @@ package app.amber.feature.ui.pages.personalagent
 
 import android.graphics.BitmapFactory
 import androidx.compose.animation.Crossfade
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
+import kotlinx.coroutines.delay
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -82,7 +84,7 @@ internal fun decodeCachedPersonaAvatar(bytes: ByteArray?): ImageBitmap? {
 }
 
 @Composable
-private fun savedPersonaAvatarPack(): PersonaAvatarStatePack {
+internal fun savedPersonaAvatarPack(): PersonaAvatarStatePack {
     val store = remember { GlobalContext.getOrNull()?.getOrNull<AgentPersonaAvatarStore>() }
     return store?.statePack?.collectAsStateWithLifecycle()?.value ?: PersonaAvatarStatePack()
 }
@@ -156,26 +158,31 @@ fun AmberPersonaMedallion(
     val consumedPreviewKey = remember { androidx.compose.runtime.mutableIntStateOf(0) }
 
     val isBuiltInFox = renderTarget is MedallionAvatarRenderTarget.BuiltInFox
-    val shouldAnimateHaloOrFox = animated && !occluded && (showStatusRing || isBuiltInFox) && isAvatarPlaybackAllowed()
+    val playbackAllowed = animated && !occluded && isAvatarPlaybackAllowed()
+    // Only run continuous 60/120Hz infinite transitions while actively working/generating.
+    // When idle, the built-in Amber Fox uses a Muse-style intermittent cadence (rest ~9s with
+    // zero Choreographer frames, then a gentle nod) so LTPO displays drop to 1-10Hz and GPU stays cool.
+    val continuousActiveAnimation = playbackAllowed && showStatusRing
+    val intermittentIdleFox = playbackAllowed && !showStatusRing && isBuiltInFox
     val haloPulseState: State<Float>?
-    val idleTiltState: State<Float>?
-    if (shouldAnimateHaloOrFox) {
+    val activeTiltState: State<Float>?
+    if (continuousActiveAnimation) {
         val infiniteTransition = rememberInfiniteTransition(label = "personaMedallion")
         haloPulseState = infiniteTransition.animateFloat(
             initialValue = 0f,
             targetValue = 1f,
             animationSpec = infiniteRepeatable(
-                animation = tween(durationMillis = if (showStatusRing) 1300 else 3200, easing = FastOutSlowInEasing),
+                animation = tween(durationMillis = 1300, easing = FastOutSlowInEasing),
                 repeatMode = RepeatMode.Reverse,
             ),
             label = "personaHaloPulse",
         )
-        idleTiltState = if (isBuiltInFox) {
+        activeTiltState = if (isBuiltInFox) {
             infiniteTransition.animateFloat(
-                initialValue = if (generating) -3.2f else -1.1f,
-                targetValue = if (generating) 3.2f else 1.1f,
+                initialValue = -3.2f,
+                targetValue = 3.2f,
                 animationSpec = infiniteRepeatable(
-                    animation = tween(durationMillis = if (generating) 1400 else 4200, easing = FastOutSlowInEasing),
+                    animation = tween(durationMillis = 1400, easing = FastOutSlowInEasing),
                     repeatMode = RepeatMode.Reverse,
                 ),
                 label = "personaTilt",
@@ -185,7 +192,17 @@ fun AmberPersonaMedallion(
         }
     } else {
         haloPulseState = null
-        idleTiltState = null
+        activeTiltState = null
+    }
+    val idleFoxTilt = if (intermittentIdleFox) remember { Animatable(0f) } else null
+    if (idleFoxTilt != null) {
+        LaunchedEffect(idleFoxTilt) {
+            while (true) {
+                delay(9_000L)
+                idleFoxTilt.animateTo(1.2f, tween(durationMillis = 800, easing = FastOutSlowInEasing))
+                idleFoxTilt.animateTo(0f, tween(durationMillis = 800, easing = FastOutSlowInEasing))
+            }
+        }
     }
 
     val drawFox: @Composable () -> Unit = {
@@ -194,10 +211,10 @@ fun AmberPersonaMedallion(
             cream = if (tokens.isDark) Color(0xFFF5F0E8) else Color(0xFFFBF9F5),
             ink = if (tokens.isDark) Color(0xFF14110E) else tokens.ink,
             tintGlow = accent.copy(alpha = if (generating) 0.18f else 0.10f),
-            headTiltDegreesProvider = { idleTiltState?.value ?: 0f },
+            headTiltDegreesProvider = { activeTiltState?.value ?: idleFoxTilt?.value ?: 0f },
             headBobFractionProvider = {
-                val pulse = haloPulseState?.value ?: 0.5f
-                if (generating) (pulse - 0.5f) * 0.028f else (pulse - 0.5f) * 0.01f
+                val pulse = haloPulseState?.value
+                if (pulse != null) (pulse - 0.5f) * 0.028f else 0f
             },
             modifier = Modifier.fillMaxSize().padding(diameter * 0.035f),
         )

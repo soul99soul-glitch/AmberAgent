@@ -102,9 +102,6 @@ import app.amber.feature.ui.utils.ChatPerfHomeEntry
 import app.amber.feature.ui.utils.HOME_FIRST_PATH
 import app.amber.feature.ui.utils.NATIVE_STRESS_PATH
 import org.json.JSONObject
-import app.amber.feature.ui.overlay.AppModalOverlayHost
-import app.amber.feature.ui.overlay.LocalAppModalOverlayHost
-import app.amber.feature.ui.overlay.rememberAppModalOverlayHostState
 import app.amber.feature.ui.pages.live.LiveCompanionDeepLink
 import app.amber.core.utils.openUrl
 import app.amber.feature.macgateway.ProactiveDeepLinkInbox
@@ -658,10 +655,6 @@ class RouteActivity : FragmentActivity() {
     fun AppRoutes() {
         val toastState = rememberToasterState()
         val settings by settingsStore.settingsFlow.collectAsStateWithLifecycle()
-        // One app-level modal layer above every route (and above the two-pane list) so a route's
-        // modal scrim covers the whole interactive window. The owning route publishes the content;
-        // the shell keeps no modal-specific state.
-        val appModalOverlay = rememberAppModalOverlayHostState()
 
         val notificationLink = remember { notificationDeepLinkFrom(intent) }
         val startMode = remember { readLaunchStartMode() }
@@ -707,10 +700,9 @@ class RouteActivity : FragmentActivity() {
         val navigationEntries = remember { appNavigationEntries() }
         var currentIntent by remember { mutableStateOf(intent) }
         val perfDarkMode = if (ChatPerfHomeEntry.enabled) LocalDarkMode.current else false
-        // Read the snapshot-backed stack IN composition: an effect-only read
-        // does not subscribe this parent when NavDisplay changes its top entry.
-        val currentTopEntry = backStack.lastOrNull()
-        val perfTop = if (ChatPerfHomeEntry.enabled) currentTopEntry else null
+        // Only subscribe AppRoutes() to snapshot-backed backStack changes when perf tracing is enabled;
+        // otherwise NavDisplay observes backStack directly without recomposing the entire Activity root.
+        val perfTop = if (ChatPerfHomeEntry.enabled) backStack.lastOrNull() else null
         val perfTopRoute = when (perfTop) {
             is Screen.SessionHome -> "Home"
             is Screen.Chat -> "Chat"
@@ -767,7 +759,6 @@ class RouteActivity : FragmentActivity() {
                 LocalSettings provides settings,
                 LocalHighlighter provides highlighter,
                 LocalToaster provides toastState,
-                LocalAppModalOverlayHost provides appModalOverlay,
             ) {
                 Toaster(
                     state = toastState,
@@ -782,13 +773,15 @@ class RouteActivity : FragmentActivity() {
                         .fillMaxSize()
                         .background(MaterialTheme.colorScheme.background)
                 ) {
+                    val saveableDecorator = rememberSaveableStateHolderNavEntryDecorator<NavKey>()
+                    val viewModelDecorator = rememberViewModelStoreNavEntryDecorator<NavKey>()
+                    val themeChromeDecorator = rememberThemePageChromeDecorator()
+                    val entryDecorators = remember(saveableDecorator, viewModelDecorator, themeChromeDecorator) {
+                        listOf(saveableDecorator, viewModelDecorator, themeChromeDecorator)
+                    }
                     NavDisplay(
                         backStack = backStack,
-                        entryDecorators = listOf(
-                            rememberSaveableStateHolderNavEntryDecorator(),
-                            rememberViewModelStoreNavEntryDecorator(),
-                            rememberThemePageChromeDecorator(),
-                        ),
+                        entryDecorators = entryDecorators,
                         modifier = Modifier.fillMaxSize().weight(1f),
                         onBack = { backStack.removeLastOrNull() },
                         sceneStrategies = rememberAdaptiveSceneStrategies(),
@@ -801,7 +794,6 @@ class RouteActivity : FragmentActivity() {
                         entryProvider = navigationEntries,
                     )
                 }
-                AppModalOverlayHost(appModalOverlay)
                 }
             }
         }
