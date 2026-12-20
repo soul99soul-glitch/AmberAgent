@@ -74,7 +74,6 @@ import app.amber.feature.miniapp.MiniAppSandbox
 import app.amber.feature.miniapp.MiniAppSearchBridge
 import app.amber.feature.miniapp.MiniAppShell
 import app.amber.feature.miniapp.MiniAppSpeechEngine
-import app.amber.feature.miniapp.MiniAppStorage
 import app.amber.feature.miniapp.MiniAppPermission
 import app.amber.feature.miniapp.MiniAppSystemBridge
 import app.amber.feature.miniapp.MiniAppWorkspaceWriter
@@ -342,7 +341,6 @@ private fun MiniAppWebView(
     val miniAppSetting = appSettings.agentRuntime.miniApp
     val json = remember { Json { ignoreUnknownKeys = true } }
     val sessionToken = remember(app.id) { Uuid.random().toString() }
-    val storage = remember { MiniAppStorage(context.applicationContext) }
     val httpClient = remember { MiniAppHttpClient() }
     val imageProxy = remember(context, httpClient) { MiniAppImageProxy(context, httpClient) }
     val permissions = remember(app.id, app.permissionsJson) {
@@ -530,7 +528,6 @@ private fun MiniAppWebView(
                         appProvider = { app },
                         sandbox = sandbox,
                         repository = repository,
-                        storage = storage,
                         httpClient = httpClient,
                         searchBridge = searchBridge,
                         aiBridge = aiBridge,

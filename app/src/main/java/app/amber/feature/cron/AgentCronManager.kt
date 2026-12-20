@@ -191,6 +191,7 @@ class AgentCronManager(
                         requireNotNull(nextRunAt) { "Schedule expression has no run time in the next 366 days" }
                     }
                     task.withTargetBot(nextTargetBotId).copy(
+                        lostTargetBot = task.lostTargetBot && !clearTargetBot && targetBotId == null,
                         title = nextTitle,
                         prompt = nextPrompt,
                         cronExpression = expression.raw,
@@ -293,7 +294,9 @@ class AgentCronManager(
                     } else {
                         null
                     }
-                    task.withTargetBot(task.targetBotId?.takeIf(botExists)).copy(
+                    val liveBot = task.targetBotId?.takeIf(botExists)
+                    task.withTargetBot(liveBot).copy(
+                        lostTargetBot = task.lostTargetBot || (task.targetBotId != null && liveBot == null),
                         lastRunAtMs = now,
                         nextRunAtMs = nextRunAt,
                         lastStatus = AgentCronTaskStatus.Queued,
@@ -546,6 +549,7 @@ class AgentCronManager(
                 lastResultSummary = obj.string("lastResultSummary"),
                 runCount = obj["runCount"]?.jsonPrimitive?.intOrNull ?: 0,
                 targetBotId = obj.string("targetBotId")?.takeIf { it.isNotBlank() },
+                lostTargetBot = obj["lostTargetBot"]?.jsonPrimitive?.booleanOrNull ?: false,
             )
         }
     }

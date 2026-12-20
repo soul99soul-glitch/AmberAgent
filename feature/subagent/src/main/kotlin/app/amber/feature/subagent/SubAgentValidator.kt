@@ -49,6 +49,7 @@ object SubAgentValidator {
         }
 
     val defaultDynamicReadOnlyTools = setOf(
+        "miniapp_list", "miniapp_read",
         "tools_list", "file_list", "file_read", "file_search",
         "conversation_search", "conversation_expand",
         "session_list", "session_search",
@@ -60,6 +61,7 @@ object SubAgentValidator {
         val task = input["task"]?.jsonObject ?: error("task object is required")
         val spec = SubAgentTaskSpec(
             objective = task.string("objective"),
+            miniAppId = task.stringOrBlank("miniapp_id"),
             outputFormat = task.stringOrBlank("output_format").ifBlank { DEFAULT_TASK_OUTPUT_FORMAT },
             toolsAndSources = task.stringOrBlank("tools_and_sources").ifBlank { DEFAULT_TASK_TOOLS_AND_SOURCES },
             boundaries = task.stringOrBlank("boundaries").ifBlank { DEFAULT_TASK_BOUNDARIES },
@@ -330,6 +332,7 @@ object SubAgentValidator {
     }
 
     private fun SubAgentToolProfile.allowedToolNames(): Set<String> = when (this) {
+        SubAgentToolProfile.MINIAPP -> setOf("miniapp_list", "miniapp_read", "miniapp_data_write", "miniapp_update")
         SubAgentToolProfile.NONE -> emptySet()
         SubAgentToolProfile.READ_ONLY -> defaultDynamicReadOnlyTools
         SubAgentToolProfile.WORKSPACE_READ -> setOf(

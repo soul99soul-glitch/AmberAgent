@@ -23,6 +23,8 @@ data class AgentCronTask(
     val targetBotId: String? = null,
     /** Persistent Dragon-Quest pixel helper assigned to this scheduled proactive task. */
     val pixelHelperName: String? = null,
+    /** Automatic fallback changes delivery, never the MiniApp authority of the task. */
+    val lostTargetBot: Boolean = false,
 ) {
     fun resolvedPixelHelperName(): String =
         pixelHelperName?.trim()?.takeIf { it.isNotEmpty() }

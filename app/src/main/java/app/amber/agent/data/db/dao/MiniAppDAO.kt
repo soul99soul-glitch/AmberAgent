@@ -45,6 +45,9 @@ interface MiniAppDAO {
     )
     fun observeAll(): Flow<List<MiniAppEntity>>
 
+    @Query("SELECT * FROM mini_app ORDER BY id")
+    suspend fun listAll(): List<MiniAppEntity>
+
     @Query("SELECT * FROM mini_app WHERE id = :id")
     suspend fun getById(id: String): MiniAppEntity?
 
@@ -177,7 +180,10 @@ interface MiniAppSharedDataDAO {
     @Query("DELETE FROM mini_app_shared_data WHERE namespace = :namespace AND `key` = :key")
     suspend fun delete(namespace: String, key: String)
 
-    @Query("SELECT COALESCE(SUM(LENGTH(value)), 0) FROM mini_app_shared_data WHERE namespace = :namespace")
+    @Query("SELECT `key` FROM mini_app_shared_data WHERE namespace = :namespace ORDER BY `key`")
+    suspend fun keys(namespace: String): List<String>
+
+    @Query("SELECT COALESCE(SUM(LENGTH(CAST(value AS BLOB))), 0) FROM mini_app_shared_data WHERE namespace = :namespace")
     suspend fun namespaceBytes(namespace: String): Int
 
     @Query("DELETE FROM mini_app_shared_data WHERE lastWriterId = :appId OR namespace = :appId")

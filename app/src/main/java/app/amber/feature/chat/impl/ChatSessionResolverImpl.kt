@@ -10,6 +10,15 @@ import app.amber.feature.runtime.ToolInvocationContext
 import app.amber.core.ai.transformers.Base64ImageToLocalFileTransformer
 import app.amber.core.ai.transformers.DocumentAsPromptTransformer
 import app.amber.core.ai.transformers.MiniAppOutputTransformer
+import app.amber.core.ai.transformers.MiniAppGenerationPrompt
+import app.amber.core.ai.transformers.MiniAppTurn
+import app.amber.feature.miniapp.MiniAppCaller
+import app.amber.feature.miniapp.MiniAppRepository
+import app.amber.feature.miniapp.MiniAppTools
+import app.amber.feature.bot.MiniAppCreationRequest
+import app.amber.feature.bot.MINIAPP_REQUEST_ID
+import app.amber.feature.bot.MINIAPP_REQUEST_TEXT
+import app.amber.feature.bot.RELAY_TARGET_BOT_ID
 import app.amber.core.ai.transformers.MiniAppPromptTransformer
 import app.amber.core.ai.transformers.OcrTransformer
 import app.amber.core.ai.transformers.PlaceholderTransformer
@@ -59,6 +68,8 @@ import kotlin.uuid.Uuid
 
 class ChatSessionResolverImpl(
     private val context: Context,
+    private val miniAppRepository: MiniAppRepository,
+    private val mainSessionStore: app.amber.agent.PersonalAgentMainSessionStore,
     private val settingsStore: SettingsAggregator,
     private val memoryRepository: MemoryRepository,
     private val templateTransformer: TemplateTransformer,
@@ -127,33 +138,6 @@ class ChatSessionResolverImpl(
             anchorNodeId = anchorNodeId,
         )
 
-        val inputTransformers = buildList {
-            add(TimeReminderTransformer)
-            add(CurrentTimeTransformer)
-            add(PromptInjectionTransformer)
-            add(MiniAppPromptTransformer)
-            add(PlaceholderTransformer)
-            add(app.amber.core.ai.transformers.CrossDeviceCardContextTransformer)
-            add(DocumentAsPromptTransformer)
-            add(OcrTransformer)
-            if (localAsyncTaskCoordinator != null && managedTask?.backgroundScreen != true) {
-                add(
-                    BackgroundScreenStatusTransformer {
-                        localAsyncTaskCoordinator.activeBackgroundScreenSummaries(
-                            conversationId = conversationId,
-                            excludingRunId = runId,
-                        )
-                    },
-                )
-            }
-        }
-        val outputTransformers = listOf(
-            ThinkTagTransformer,
-            Base64ImageToLocalFileTransformer,
-            MiniAppOutputTransformer,
-            RegexOutputTransformer,
-        )
-
         val memories = if (settings.agentRuntime.enableCoreMemory) {
             // resolve 已是挂起函数：直接挂起读取，不再 runBlocking 阻塞 runner 线程
             runCatching { memoryRepository.getGlobalMemories() }.getOrElse {
@@ -198,9 +182,42 @@ class ChatSessionResolverImpl(
                 .takeIf { voiceDelivery != null },
         ).joinToString("\n\n").takeIf { it.isNotBlank() }
         val currentRelayHop = extractRelayHopFromMessages(messages)
+        val (miniCaller, miniTurn) = if (settings.agentRuntime.miniApp.enabled && input.crossDeviceRoundtripId == null) {
+            resolveMiniAppTurn(conversationId.toString(), mainSessionStore.localMainConversationId() == conversationId.toString(),
+                specialistBot, messages, input.transientInternalUserPrompt != null)
+        } else null to null
+        val inputTransformers = buildList {
+            add(TimeReminderTransformer)
+            add(CurrentTimeTransformer)
+            add(PromptInjectionTransformer)
+            if (miniTurn != null) add(MiniAppGenerationPrompt({ miniAppRepository }, miniTurn))
+            add(PlaceholderTransformer)
+            add(app.amber.core.ai.transformers.CrossDeviceCardContextTransformer)
+            add(DocumentAsPromptTransformer)
+            add(OcrTransformer)
+            if (localAsyncTaskCoordinator != null && managedTask?.backgroundScreen != true) {
+                add(
+                    BackgroundScreenStatusTransformer {
+                        localAsyncTaskCoordinator.activeBackgroundScreenSummaries(
+                            conversationId = conversationId,
+                            excludingRunId = runId,
+                        )
+                    },
+                )
+            }
+        }
+        val outputTransformers = listOfNotNull(
+            ThinkTagTransformer,
+            Base64ImageToLocalFileTransformer,
+            miniTurn?.let { MiniAppOutputTransformer(miniAppRepository, it) },
+            RegexOutputTransformer,
+        )
+
         val botTools = botCollaborationCoordinator?.createToolsForConversation(
             conversationId = specialistBot?.let { Uuid.parse(it.conversationId) } ?: conversationId,
             currentHop = currentRelayHop,
+            creation = miniTurn?.takeIf { currentRelayHop == 0 && MiniAppPromptTransformer.revisionAppId(it.request) == null }
+                ?.let { MiniAppCreationRequest(it.originalId, it.request) },
         ).orEmpty()
         val todoTools = personalTodoStore?.let { store ->
             createPersonalTodoTools(
@@ -255,6 +272,8 @@ class ChatSessionResolverImpl(
         } else {
             val excluded = input.excludedToolNames
             toolCatalogFactory.createKernelRunTools(
+                miniApps = miniCaller?.let { MiniAppTools(miniAppRepository, it) },
+                excluded = excluded,
                 isVoiceTask = managedTask?.isVoiceTask == true,
                 isSpecialistVoice = voiceBot != null,
                 settings = settings,
@@ -347,6 +366,40 @@ internal fun resolveAutoApproveToolsForTurn(
     conversationAutoApprove: Boolean,
     crossDeviceRoundtrip: Boolean,
 ): Boolean = settingsAutoApproveAll || conversationAutoApprove || crossDeviceRoundtrip
+
+internal fun resolveMiniAppTurn(
+    conversationId: String,
+    localMain: Boolean,
+    specialistBot: SpecialistBot?,
+    messages: List<UIMessage>,
+    internalPrompt: Boolean,
+): Pair<MiniAppCaller?, MiniAppTurn?> {
+    val currentRelayHop = extractRelayHopFromMessages(messages)
+    val anchor = messages.lastOrNull { it.role == MessageRole.USER }
+    val parts = anchor?.parts?.filterIsInstance<UIMessagePart.Text>().orEmpty()
+    fun metadata(key: String) = parts.firstNotNullOfOrNull { (it.metadata?.get(key) as? JsonPrimitive)?.contentOrNull }
+    val scheduled = metadata("cron_task_id") != null || metadata(CRON_SPECIALIST_BOT_ID_METADATA_KEY) != null
+    val targetId = metadata(RELAY_TARGET_BOT_ID) ?: metadata(CRON_SPECIALIST_BOT_ID_METADATA_KEY)
+    val miniCaller = when {
+        metadata("cron_lost_target_bot") == "true" -> null
+        targetId != null && specialistBot?.id != targetId -> null
+        specialistBot != null -> MiniAppCaller(specialistBot.id)
+        localMain || scheduled -> MiniAppCaller(canBind = localMain && currentRelayHop == 0 && !scheduled)
+        else -> null
+    }
+    val original = when {
+        scheduled || internalPrompt || anchor == null || miniCaller == null -> null
+        currentRelayHop == 0 -> MiniAppCreationRequest(anchor.id.toString(), parts.joinToString("\n") { it.text })
+        currentRelayHop == 1 && targetId != null -> metadata(MINIAPP_REQUEST_ID)?.let { id ->
+            metadata(MINIAPP_REQUEST_TEXT)?.let { text -> MiniAppCreationRequest(id, text) }
+        }
+        else -> null
+    }?.takeIf { MiniAppPromptTransformer.isExplicitMiniAppRequest(it.text) }
+    val turn = if (miniCaller != null && anchor != null && original != null) {
+        MiniAppTurn(miniCaller, conversationId, anchor.id, original.messageId, original.text)
+    } else null
+    return miniCaller to turn
+}
 
 internal fun SpecialistBotStore.resolveTurnBot(
     conversationId: Uuid,

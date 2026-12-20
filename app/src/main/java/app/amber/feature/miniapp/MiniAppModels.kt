@@ -113,7 +113,11 @@ data class MiniAppBridgeResponse(
  * Bridge failure with a stable machine-readable [code] (P3-03 "结构化错误回给
  * MiniApp"). [message] stays human-readable for the existing `error` field.
  */
-class MiniAppBridgeException(val code: String, message: String) : IllegalArgumentException(message)
+class MiniAppBridgeException(
+    val code: String,
+    message: String,
+    val candidates: kotlinx.serialization.json.JsonArray? = null,
+) : IllegalArgumentException(message)
 
 enum class MiniAppPermission(val value: String) {
     @SerialName("storage")

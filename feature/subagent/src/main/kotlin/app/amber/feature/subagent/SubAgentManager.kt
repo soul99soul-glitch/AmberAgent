@@ -46,6 +46,8 @@ import kotlin.coroutines.CoroutineContext
 import kotlin.coroutines.EmptyCoroutineContext
 import kotlin.uuid.Uuid
 
+class MiniAppDelegation(val owner: String, val resolve: suspend (String) -> List<Tool>)
+
 class SubAgentManager(
     context: Context,
     appScope: AppScope,
@@ -150,6 +152,7 @@ class SubAgentManager(
          * (producer cannot know it) keeps the permissive v1 default.
          */
         parentPolicy: ExecutionPolicy? = null,
+        miniApps: MiniAppDelegation? = null,
     ): JsonObject = withContext(Dispatchers.IO) {
         val settings = settingsStore.settingsFlow.value
         val subAgentSetting = settings.agentRuntime.subAgent
@@ -157,9 +160,15 @@ class SubAgentManager(
             return@withContext errorPayload("subagent_disabled", "Subagent experimental mode is disabled.")
         }
 
-        val parentToolNames = parentTools.map { it.name }.toSet()
-        val task = runCatching { SubAgentValidator.parseTask(input) }
+        val parsedTask = runCatching { SubAgentValidator.parseTask(input) }
             .getOrElse { return@withContext errorPayload("invalid_task", it.message ?: it.toString()) }
+        val appTools = if (parsedTask.miniAppId.isBlank()) emptyList()
+            else miniApps?.resolve?.invoke(parsedTask.miniAppId).orEmpty()
+        if (parsedTask.miniAppId.isNotBlank() && appTools.isEmpty()) {
+            return@withContext errorPayload("denied", "MiniApp access denied")
+        }
+        val task = parsedTask.copy(miniAppOwner = if (appTools.isEmpty()) "" else miniApps!!.owner)
+        val parentToolNames = (parentTools + appTools).map { it.name }.toSet()
         val definition = runCatching {
             SubAgentValidator.resolveDefinition(input, subAgentSetting, parentToolNames).definition
         }.getOrElse {
@@ -228,7 +237,7 @@ class SubAgentManager(
         // a later turn or exposed through the model payload.
         val webMountScopeId = Uuid.random().toString()
         val scopedParentTools = parentToolsForRun?.invoke(webMountScopeId) ?: parentTools
-        val allowedTools = scopedParentTools
+        val allowedTools = (scopedParentTools + appTools)
             .filterNot { it.name.startsWith("subagent_") || it.isMainPersonaTool() }
             .filter { it.name in effectiveDefinition.toolAllowlist }
             .map { tool ->
@@ -471,6 +480,7 @@ class SubAgentManager(
         onRunFinished: ((String, String, Boolean) -> Unit)? = null,
         /** P1-7: same contract as [start] — the calling run's sandbox policy. */
         parentPolicy: ExecutionPolicy? = null,
+        miniApps: MiniAppDelegation? = null,
     ): JsonObject = withContext(Dispatchers.IO) {
         threadOperationLock(threadId).withLock {
             if (!threadGraphEnabled()) {
@@ -524,7 +534,16 @@ class SubAgentManager(
                 .getOrElse { return@withLock errorPayload("invalid_task", it.message ?: it.toString()) }
             // Merge the original task context so the continuation stays within the
             // thread's boundaries; the followup objective drives the new turn.
+            val appTools = if (followupTask.miniAppId.isBlank()) emptyList() else {
+                if (miniApps == null || restored.task.miniAppOwner != miniApps.owner ||
+                    restored.task.miniAppId != followupTask.miniAppId
+                ) return@withLock errorPayload("denied", "MiniApp scope mismatch")
+                miniApps.resolve(followupTask.miniAppId).ifEmpty {
+                    return@withLock errorPayload("denied", "MiniApp access denied")
+                }
+            }
             val mergedTask = followupTask.copy(
+                miniAppOwner = if (appTools.isEmpty()) "" else restored.task.miniAppOwner,
                 context = buildString {
                     append(restored.task.context)
                     if (restored.task.context.isNotBlank() && followupTask.context.isNotBlank()) append("\n")
@@ -551,7 +570,7 @@ class SubAgentManager(
                     threadId = threadId,
                     definition = restored.definition,
                     task = mergedTask,
-                    parentTools = scopedParentTools,
+                    parentTools = scopedParentTools + appTools,
                     parentRunId = parentRunId,
                     previousAnswer = restored.previousAnswer,
                     writeContext = threadGraphWriteContext,

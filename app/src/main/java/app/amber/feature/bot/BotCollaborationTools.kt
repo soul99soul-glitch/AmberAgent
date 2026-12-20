@@ -39,6 +39,11 @@ val BOT_COLLABORATION_TOOL_NAMES: Set<String> = setOf(
 
 const val CRON_SPECIALIST_BOT_ID_METADATA_KEY = "cron_specialist_bot_id"
 
+data class MiniAppCreationRequest(val messageId: String, val text: String)
+internal const val MINIAPP_REQUEST_ID = "miniapp_request_id"
+internal const val MINIAPP_REQUEST_TEXT = "miniapp_request_text"
+internal const val RELAY_TARGET_BOT_ID = "relay_target_bot_id"
+
 const val MAX_BOT_RELAY_HOPS = 2
 const val BOT_RELAY_HOP_METADATA_KEY = "bot_relay_hop"
 const val BOT_RELAY_FROM_ID_METADATA_KEY = "bot_relay_from_id"
@@ -135,10 +140,11 @@ class BotCollaborationCoordinator(
     fun createToolsForConversation(
         conversationId: Uuid,
         currentHop: Int = 0,
+        creation: MiniAppCreationRequest? = null,
     ): List<Tool> = listOf(
-        createBotCreateTool(conversationId = conversationId, currentHop = currentHop),
+        createBotCreateTool(conversationId = conversationId, currentHop = currentHop, creation = creation),
         createBotListTool(),
-        createBotSendMessageTool(conversationId = conversationId, currentHop = currentHop),
+        createBotSendMessageTool(conversationId = conversationId, currentHop = currentHop, creation = creation),
     )
 
     private fun mainPersonaDisplayName(): String =
@@ -160,6 +166,8 @@ class BotCollaborationCoordinator(
         message: String,
         hop: Int,
         replyToSender: Boolean,
+        targetBotId: String?,
+        creation: MiniAppCreationRequest? = null,
     ): List<UIMessagePart> {
         val body = buildString {
             appendLine("来自「$senderName」的协作消息：")
@@ -174,6 +182,13 @@ class BotCollaborationCoordinator(
             put(BOT_RELAY_HOP_METADATA_KEY, hop)
             put(BOT_RELAY_FROM_ID_METADATA_KEY, senderId)
             put(BOT_RELAY_FROM_NAME_METADATA_KEY, senderName)
+            if (targetBotId != null) {
+                put(RELAY_TARGET_BOT_ID, targetBotId)
+                if (creation != null && hop == 1) {
+                    put(MINIAPP_REQUEST_ID, creation.messageId)
+                    put(MINIAPP_REQUEST_TEXT, creation.text)
+                }
+            }
         }
         return listOf(UIMessagePart.Text(text = body, metadata = metadata))
     }
@@ -185,10 +200,13 @@ class BotCollaborationCoordinator(
         message: String,
         hop: Int,
         replyToSender: Boolean,
+        creation: MiniAppCreationRequest?,
     ): BotDispatchResult {
         val (senderId, senderName) = senderDescriptor(senderConversationId)
         val senderBot = specialistBotStore.findByConversationId(senderConversationId.toString())
         val parts = buildRelayParts(
+            targetBotId = targetBot?.id,
+            creation = creation,
             senderId = senderId,
             senderName = senderName,
             message = message,
@@ -214,6 +232,7 @@ class BotCollaborationCoordinator(
                     val responderId = targetBot?.id ?: "main"
                     val responderName = targetBot?.name ?: mainPersonaDisplayName()
                     val backParts = buildRelayParts(
+                        targetBotId = senderBot?.id,
                         senderId = responderId,
                         senderName = responderName,
                         message = cleanReply,
@@ -242,6 +261,7 @@ class BotCollaborationCoordinator(
     private fun createBotCreateTool(
         conversationId: Uuid,
         currentHop: Int,
+        creation: MiniAppCreationRequest?,
     ): Tool = Tool(
         name = BOT_CREATE_TOOL_NAME,
         description = "Create a new persistent on-device Specialist Bot with its own independent conversation and tailored role instructions (main persona session only). Optionally send an initial_message so the new bot starts working immediately in parallel.",
@@ -345,6 +365,7 @@ class BotCollaborationCoordinator(
                         senderConversationId = conversationId,
                         targetConversationId = Uuid.parse(created.conversationId),
                         targetBot = created,
+                        creation = creation,
                         message = initialMessage,
                         hop = nextHop,
                         replyToSender = false,
@@ -432,6 +453,7 @@ class BotCollaborationCoordinator(
     private fun createBotSendMessageTool(
         conversationId: Uuid,
         currentHop: Int,
+        creation: MiniAppCreationRequest?,
     ): Tool = Tool(
         name = BOT_SEND_MESSAGE_TOOL_NAME,
         description = "Send an asynchronous message or task to another Specialist Bot (by bot_id or name) or back to the main persona (target=\"main\"). Runs concurrently on the target's own conversation without blocking you. Guarded by max_hops=2 and forbids sending to yourself.",
@@ -522,6 +544,7 @@ class BotCollaborationCoordinator(
                 senderConversationId = conversationId,
                 targetConversationId = targetConvId,
                 targetBot = targetBot,
+                creation = creation,
                 message = message,
                 hop = nextHop,
                 replyToSender = canReply,

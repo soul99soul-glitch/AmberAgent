@@ -7,11 +7,12 @@ import app.amber.ai.ui.UIMessagePart
 import app.amber.agent.R
 import app.amber.feature.miniapp.MiniAppOutputParser
 import app.amber.feature.miniapp.MiniAppRepository
-import org.koin.core.component.KoinComponent
-import org.koin.core.component.inject
+import app.amber.feature.miniapp.MiniAppBridgeException
 
-object MiniAppOutputTransformer : OutputMessageTransformer, KoinComponent {
-    private val repository: MiniAppRepository by inject()
+internal class MiniAppOutputTransformer(
+    private val repository: MiniAppRepository,
+    private val turn: MiniAppTurn,
+) : OutputMessageTransformer {
     private val parser = MiniAppOutputParser()
 
     override suspend fun onGenerationFinish(
@@ -21,15 +22,8 @@ object MiniAppOutputTransformer : OutputMessageTransformer, KoinComponent {
         if (!ctx.settings.miniAppEnabled) return messages
         val assistantIndex = messages.indexOfLast { it.role == MessageRole.ASSISTANT }
         if (assistantIndex < 0) return messages
-        val lastUserIndex = messages.take(assistantIndex).indexOfLast { it.role == MessageRole.USER }
-        val lastUserText = if (lastUserIndex >= 0) {
-            messages[lastUserIndex].parts
-                .filterIsInstance<UIMessagePart.Text>()
-                .joinToString("\n") { it.text }
-        } else {
-            ""
-        }
-        if (!MiniAppPromptTransformer.isExplicitMiniAppRequest(lastUserText)) return messages
+        if (!turn.canGenerate(messages) || assistantIndex <= messages.indexOfLast { it.role == MessageRole.USER }) return messages
+        val lastUserText = turn.request
         val message = messages[assistantIndex]
         if (message.parts.any { it is UIMessagePart.MiniApp }) return messages
         val textPartIndex = message.parts.indexOfLast { it is UIMessagePart.Text }
@@ -45,19 +39,27 @@ object MiniAppOutputTransformer : OutputMessageTransformer, KoinComponent {
         val output = parser.parseOrNull(textPart.text) ?: return messages
         val revisionAppId = MiniAppPromptTransformer.revisionAppId(lastUserText)
         val revisionVersion = MiniAppPromptTransformer.revisionVersion(lastUserText)
-        val entity = if (revisionAppId != null) {
-            repository.saveRevision(
-                appId = revisionAppId,
-                output = output,
-                expectedBaseVersion = revisionVersion,
-                sourceMessageId = message.id.toString(),
-                changeNote = revisionChangeNote(lastUserText),
-            ) ?: return revisionFailed(ctx.context, messages, assistantIndex, message, textPartIndex, textPart)
-        } else {
-            repository.saveGenerated(
-                output = output,
-                sourceMessageId = message.id.toString(),
-            )
+        val entity = try {
+            if (revisionAppId != null) {
+                repository.saveRevision(
+                    appId = revisionAppId,
+                    output = output,
+                    expectedBaseVersion = requireNotNull(revisionVersion),
+                    caller = turn.caller,
+                    sourceMessageId = message.id.toString(),
+                    changeNote = revisionChangeNote(lastUserText),
+                )
+            } else {
+                repository.saveGenerated(
+                    caller = turn.caller,
+                    createdFrom = turn.originalId,
+                    sourceConversationId = turn.conversationId,
+                    output = output,
+                    sourceMessageId = message.id.toString(),
+                )
+            }
+        } catch (failure: MiniAppBridgeException) {
+            return revisionFailed(ctx.context, messages, assistantIndex, message, textPartIndex, textPart, failure)
         }
         val ref = repository.toCardRef(entity)
         val statusText = if (revisionAppId != null) {
@@ -113,12 +115,16 @@ object MiniAppOutputTransformer : OutputMessageTransformer, KoinComponent {
         message: UIMessage,
         textPartIndex: Int,
         textPart: UIMessagePart.Text,
+        failure: MiniAppBridgeException,
     ): List<UIMessage> {
         val updated = message.copy(
             parts = message.parts.mapIndexed { index, part ->
                 if (index == textPartIndex) {
                     UIMessagePart.Text(
-                        text = context.getString(R.string.miniapp_status_update_failed),
+                        text = if (failure.code == "already_exists") {
+                            "已有同名小应用，未新建。请先确认要继续使用哪一个。"
+                        }
+                        else context.getString(R.string.miniapp_status_update_failed) + " (" + failure.code + ")",
                         metadata = textPart.metadata,
                     )
                 } else {

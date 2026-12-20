@@ -128,12 +128,15 @@ class RunToolCatalogFactory(
         crossDeviceRoundtrip: Boolean = false,
         isVoiceTask: Boolean = false,
         isSpecialistVoice: Boolean = false,
+        miniApps: app.amber.feature.miniapp.MiniAppTools? = null,
+        excluded: Set<String> = emptySet(),
     ): List<Tool> = createRunTools(
         settings,
         conversationId,
         runId,
         screenRunId = screenRunId,
-        excludedToolNames = if (crossDeviceRoundtrip) app.amber.core.service.ROUNDTRIP_EXCLUDED_TOOL_NAMES else emptySet(),
+        miniApps = miniApps,
+        excludedToolNames = excluded + if (crossDeviceRoundtrip) app.amber.core.service.ROUNDTRIP_EXCLUDED_TOOL_NAMES else emptySet(),
         casAuditEnabled = capabilityFlags?.isEnabled(
             app.amber.core.settings.Capability.CapabilityPermissions
         ) == true,
@@ -218,6 +221,7 @@ class RunToolCatalogFactory(
         runId: String? = null,
         screenRunId: String? = runId,
         excludedToolNames: Set<String> = emptySet(),
+        miniApps: app.amber.feature.miniapp.MiniAppTools? = null,
         casAuditEnabled: Boolean = false,
         conversationProvider: (() -> Conversation)? = null,
         conversationQueueTools: List<Tool> = emptyList(),
@@ -267,6 +271,7 @@ class RunToolCatalogFactory(
             .tools
             .any { it.name == WEBVIEW_SEARCH_OPEN_TOOL_NAME }
         val rawTools = buildList {
+            if (miniApps != null) addAll(miniApps.tools())
             if (settings.enableWebSearch) {
                 addAll(
                     createSearchTools(
@@ -383,6 +388,11 @@ class RunToolCatalogFactory(
         val subAgentRawTools = if (conversationId != null && settings.agentRuntime.subAgent.enabled) {
             profiledRawTools.forParentWithSubAgents() + SubAgentTools(
                 subAgentManager = subAgentManager,
+                miniApps = miniApps?.let { scoped ->
+                    app.amber.feature.subagent.MiniAppDelegation(scoped.owner) { id ->
+                        scoped.forChild(id).filter { baseRegistry.metadataFor(it.name) != null }
+                    }
+                },
                 parentConversationId = conversationId,
                 parentRunId = runId,
                 parentPolicy = executionPolicy,
@@ -575,10 +585,10 @@ private val subAgentExcludedTools = SSH_PROFILE_WRITE_TOOL_NAMES +
     PERSONAL_TODO_TOOL_NAMES +
     LEAVE_NOTE_TOOL_NAME
 
-internal fun List<Tool>.forParentWithSubAgents(): List<Tool> = filterNot { it.name in subAgentExcludedTools }
+internal fun List<Tool>.forParentWithSubAgents(): List<Tool> = filterNot { it.name in subAgentExcludedTools && it.name !in BOT_COLLABORATION_TOOL_NAMES }
 
 internal fun List<Tool>.forSubAgentRun(inheritedFromVoiceTask: Boolean): List<Tool> = filterNot {
-    it.name in subAgentExcludedTools || it.name == VOICE_CALL_TOOL_NAME ||
+    it.name.startsWith("miniapp_") || it.name in subAgentExcludedTools || it.name == VOICE_CALL_TOOL_NAME ||
         (inheritedFromVoiceTask && it.name == TOOL_SEND_TO_CHAT)
 }
 

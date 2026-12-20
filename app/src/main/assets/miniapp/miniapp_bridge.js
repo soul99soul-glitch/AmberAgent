@@ -144,6 +144,8 @@
       generate: function (options) { return call('ai.generate', options || {}, 65000); }
     }),
     sharedStore: Object.freeze({
+      query: function (options) { return call('sharedStore.query', options || {}); },
+      mutate: function (options) { return call('sharedStore.mutate', options || {}); },
       get: function (options) { return call('sharedStore.get', options || {}); },
       set: function (options) { return call('sharedStore.set', options || {}); },
       remove: function (options) { return call('sharedStore.remove', options || {}); }

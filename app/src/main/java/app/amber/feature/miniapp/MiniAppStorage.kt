@@ -5,6 +5,9 @@ import android.content.Context
 class MiniAppStorage(context: Context) {
     private val prefs = context.getSharedPreferences("mini_app_storage", Context.MODE_PRIVATE)
 
+    fun keys(appId: String): List<String> = prefs.all.keys
+        .filter { it.startsWith("$appId:") }.map { it.removePrefix("$appId:") }.sorted()
+
     fun get(appId: String, key: String): String? {
         validateKey(key)
         return prefs.getString(storageKey(appId, key), null)
@@ -14,15 +17,25 @@ class MiniAppStorage(context: Context) {
         validateKey(key)
         val valueBytes = value.encodeToByteArray().size
         if (valueBytes > MAX_VALUE_BYTES) {
-            throw MiniAppValidationException("Storage value is too large")
+            throw MiniAppBridgeException("quota_exceeded", "Storage value is too large")
         }
         enforceAppQuota(appId, key, valueBytes)
-        prefs.edit().putString(storageKey(appId, key), value).apply()
+        commit(storageKey(appId, key), value)
     }
 
     fun remove(appId: String, key: String) {
         validateKey(key)
-        prefs.edit().remove(storageKey(appId, key)).apply()
+        commit(storageKey(appId, key), null)
+    }
+
+    // commit() also updates the in-memory map on disk failure. Restore the previous
+    // value before a later retry can mistake it for a successful append.
+    private fun commit(key: String, value: String?) {
+        val old = prefs.getString(key, null)
+        if (!prefs.edit().putString(key, value).commit()) {
+            prefs.edit().putString(key, old).commit()
+            throw MiniAppBridgeException("storage_error", "Storage commit failed")
+        }
     }
 
     private fun validateKey(key: String) {
@@ -47,10 +60,10 @@ class MiniAppStorage(context: Context) {
             if (storedKey == targetKey) oldValueBytes = bytes
         }
         if (oldValueBytes == 0 && count >= MAX_KEYS_PER_APP) {
-            throw MiniAppValidationException("Storage key limit exceeded")
+            throw MiniAppBridgeException("quota_exceeded", "Storage key limit exceeded")
         }
         if (totalBytes - oldValueBytes + newValueBytes > MAX_TOTAL_BYTES_PER_APP) {
-            throw MiniAppValidationException("Storage quota exceeded")
+            throw MiniAppBridgeException("quota_exceeded", "Storage quota exceeded")
         }
     }
 

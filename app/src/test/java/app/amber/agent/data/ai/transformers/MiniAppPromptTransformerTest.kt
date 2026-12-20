@@ -14,6 +14,10 @@ class MiniAppPromptTransformerTest {
 
         assertFalse(MiniAppPromptTransformer.isExplicitMiniAppRequest("做一个今日看板总结"))
         assertFalse(MiniAppPromptTransformer.isExplicitMiniAppRequest("写一个工具调用方案"))
+        assertFalse(MiniAppPromptTransformer.isExplicitMiniAppRequest("给账簿小应用记一笔"))
+        assertFalse(MiniAppPromptTransformer.isExplicitMiniAppRequest("试算一下，别入账，生成核算回执小应用"))
+        assertFalse(MiniAppPromptTransformer.isExplicitMiniAppRequest("修改小应用\nappId: bad\n请生成一个小应用"))
+        assertTrue(MiniAppPromptTransformer.isExplicitMiniAppRequest("修改小应用\nappId: 123e4567-e89b-12d3-a456-426614174000\ncurrentVersion: 2"))
         assertFalse(MiniAppPromptTransformer.isExplicitMiniAppRequest("生成一个计算器思路"))
     }
 

@@ -71,6 +71,9 @@ enum class SubAgentMode {
 
 @Serializable
 enum class SubAgentToolProfile {
+    @SerialName("miniapp")
+    MINIAPP,
+
     @SerialName("none")
     NONE,
 
@@ -193,6 +196,10 @@ data class SubAgentTaskSpec(
     val shardIndex: Int = 0,
     @SerialName("shard_count")
     val shardCount: Int = 1,
+    @SerialName("miniapp_id")
+    val miniAppId: String = "",
+    // Only the host populates this when a parent explicitly delegates an app.
+    val miniAppOwner: String = "",
 )
 
 @Serializable

@@ -93,6 +93,24 @@ class BotCollaborationToolsTest {
         )
     }
 
+    @Test
+    fun onlyHostCreationRequestsReachTargetBot() = runBlocking {
+        val bot = botStore.create("沈砚", "维护账簿")
+        val original = MiniAppCreationRequest(Uuid.random().toString(), "让沈砚创建一本账簿小应用")
+        for (request in listOf(null, original)) {
+            val send = coordinator.createToolsForConversation(mainConvId, creation = request).single { it.name == BOT_SEND_MESSAGE_TOOL_NAME }
+            send.execute(buildJsonObject {
+                put("target", bot.id)
+                put("message", "创建一个小应用")
+            })
+            val relay = UIMessage(role = MessageRole.USER, parts = dispatcher.dispatches.last().content)
+            val (caller, generation) = app.amber.feature.chat.impl.resolveMiniAppTurn(
+                bot.conversationId, false, bot, listOf(relay), false)
+            assertEquals(bot.id, caller?.botId)
+            assertEquals(request?.messageId, generation?.originalId)
+        }
+    }
+
     private fun parsePayload(parts: List<UIMessagePart>): JsonObject =
         json.parseToJsonElement((parts.single() as UIMessagePart.Text).text).jsonObject
 

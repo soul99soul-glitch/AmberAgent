@@ -45,7 +45,7 @@ import app.amber.feature.miniapp.MiniAppSandbox
 import app.amber.feature.miniapp.MiniAppSearchBridge
 import app.amber.feature.miniapp.MiniAppSendDecision
 import app.amber.feature.miniapp.MiniAppSendGate
-import app.amber.feature.miniapp.MiniAppStorage
+import app.amber.feature.miniapp.MiniAppCaller
 import app.amber.feature.miniapp.MiniAppSystemBridge
 import app.amber.feature.miniapp.MiniAppSystemCapabilityHandler
 import app.amber.feature.miniapp.MiniAppSystemCapabilityRegistry
@@ -68,7 +68,6 @@ class MiniAppBridge(
     private val appProvider: () -> MiniAppEntity,
     private val sandbox: MiniAppSandbox,
     private val repository: MiniAppRepository,
-    private val storage: MiniAppStorage,
     private val httpClient: MiniAppHttpClient,
     private val searchBridge: MiniAppSearchBridge,
     private val aiBridge: MiniAppAiBridge,
@@ -93,7 +92,7 @@ class MiniAppBridge(
             "storage.get", "storage.set", "storage.remove", "toast", "host.getTheme", "fetch",
             "search", "clipboard.copy", "host.updateBoardSummary", "host.getConversationContext",
             "host.sendToConversation", "host.createArtifact", "ai.generate", "sharedStore.get",
-            "sharedStore.set", "sharedStore.remove", "eventBus.subscribe", "eventBus.unsubscribe",
+            "sharedStore.set", "sharedStore.remove", "sharedStore.query", "sharedStore.mutate", "eventBus.subscribe", "eventBus.unsubscribe",
             "eventBus.publish", "launch", "clipboard.read", "location.getCurrent",
             "sensor.subscribe", "sensor.unsubscribe",
         )
@@ -191,6 +190,50 @@ class MiniAppBridge(
         }
     }
 
+    private suspend fun handleData(method: String, params: JsonObject): JsonElement {
+        val store = method.substringBefore('.')
+        val op = method.substringAfter('.')
+        val permission = if (store == "storage") MiniAppPermission.Storage else MiniAppPermission.SharedStore
+        try {
+            sandbox.require(permission)
+        } catch (_: SecurityException) {
+            throw MiniAppBridgeException("denied", "Data access denied")
+        }
+        val legacy = op != "query" && op != "mutate"
+        if (!legacy && params.keys.any { it in setOf("namespace", "appId", "store") }) {
+            throw MiniAppBridgeException("denied", "Only the current app is accessible")
+        }
+        if (params.stringOrNull("namespace")?.trim()?.ifBlank { appId }?.let { it != appId } == true) {
+            throw MiniAppBridgeException("denied", "Cross-app namespace denied")
+        }
+        val read = op == "get" || op == "query"
+        val args = buildJsonObject {
+            params.forEach { (k, v) -> put(k, v) }
+            put("appId", appId)
+            put("store", store)
+            put("view", "data")
+            if (legacy) {
+                put("key", params.string("key"))
+                put("op", op)
+            }
+        }
+        val result = repository.request(MiniAppCaller(), if (read) "miniapp_read" else "miniapp_data_write",
+            args, legacy = legacy, page = true)
+        // An audit failure after commit must not turn a successful write into a retry.
+        try {
+            audit(method, permission, method, JsonPrimitive(method))
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            Log.w("MiniAppBridge", "Data operation completed, audit unavailable")
+        }
+        return when (op) {
+            "get" -> result["value"] ?: JsonNull
+            "set", "remove" -> JsonPrimitive(true)
+            else -> result
+        }
+    }
+
     private suspend fun handle(method: String, params: JsonObject): JsonElement {
         if (method == "app.info") return appInfo()
         if (method == "app.capabilities") return capabilities()
@@ -198,26 +241,9 @@ class MiniAppBridge(
             return dispatchSystem(method, params)
         }
         return when (method) {
-            "storage.get" -> {
-                sandbox.require(MiniAppPermission.Storage)
-                val key = params.string("key")
-                val stored = storage.get(appId, key) ?: return JsonNull
-                runCatching { json.parseToJsonElement(stored) }.getOrElse { JsonPrimitive(stored) }
-            }
-
-            "storage.set" -> {
-                sandbox.require(MiniAppPermission.Storage)
-                val key = params.string("key")
-                val value = params["value"] ?: JsonNull
-                storage.set(appId, key, json.encodeToString(JsonElement.serializer(), value))
-                JsonPrimitive(true)
-            }
-
-            "storage.remove" -> {
-                sandbox.require(MiniAppPermission.Storage)
-                storage.remove(appId, params.string("key"))
-                JsonPrimitive(true)
-            }
+            "storage.get", "storage.set", "storage.remove",
+            "sharedStore.get", "sharedStore.set", "sharedStore.remove",
+            "sharedStore.query", "sharedStore.mutate" -> handleData(method, params)
 
             "toast" -> {
                 sandbox.require(MiniAppPermission.Toast)
@@ -363,34 +389,6 @@ class MiniAppBridge(
                     audit(method, MiniAppPermission.AiGenerate, "ai.generate", JsonPrimitive(prompt))
                     aiBridge.generate(appId, params)
                 }
-            }
-
-            "sharedStore.get" -> {
-                sandbox.require(MiniAppPermission.SharedStore)
-                val namespace = params.stringOrNull("namespace") ?: appId
-                val key = params.string("key")
-                audit(method, MiniAppPermission.SharedStore, "sharedStore.get", params)
-                repository.sharedGet(appId, namespace, key) ?: JsonNull
-            }
-
-            "sharedStore.set" -> {
-                sandbox.require(MiniAppPermission.SharedStore)
-                val namespace = params.stringOrNull("namespace") ?: appId
-                val key = params.string("key")
-                val value = params["value"] ?: JsonNull
-                requirePayloadSize(value, 32 * 1024)
-                repository.sharedSet(appId, namespace, key, value)
-                audit(method, MiniAppPermission.SharedStore, "sharedStore.set", JsonPrimitive("ok"))
-                JsonPrimitive(true)
-            }
-
-            "sharedStore.remove" -> {
-                sandbox.require(MiniAppPermission.SharedStore)
-                val namespace = params.stringOrNull("namespace") ?: appId
-                val key = params.string("key")
-                repository.sharedRemove(appId, namespace, key)
-                audit(method, MiniAppPermission.SharedStore, "sharedStore.remove", params)
-                JsonPrimitive(true)
             }
 
             "eventBus.subscribe" -> {

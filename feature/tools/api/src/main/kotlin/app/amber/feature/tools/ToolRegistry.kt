@@ -690,6 +690,7 @@ fun Tool.invocationPolicy(input: JsonElement?): ToolInvocationPolicy {
 }
 
 internal fun Tool.category(): String = when {
+    name.startsWith("miniapp_") -> "miniapp"
     name.startsWith("external_file_") -> "external_file"
     name.startsWith("file_") || name.startsWith("archive_") ||
         name in setOf(
@@ -767,6 +768,7 @@ private val EXTERNAL_ACTION_TOOLS = setOf(
 )
 
 private fun Tool.mutatesState(): Boolean {
+    if (name.startsWith("miniapp_")) return name in setOf("miniapp_data_write", "miniapp_update", "miniapp_bind")
     if (name in EXTERNAL_ACTION_TOOLS || name in SSH_PROFILE_WRITE_TOOL_NAMES) return true
     if (isExternalMcpCall()) return true
     if (name == "memory_tool") return true
@@ -843,6 +845,8 @@ private fun Tool.riskProfile(): RiskProfile = when {
     name == "relay_receive_item" -> RiskProfile(ToolRisk.Normal, explicit = true)
     name == "http_request" -> RiskProfile(ToolRisk.High, explicit = true)
     name == "memory_tool" -> RiskProfile(ToolRisk.High, explicit = true)
+    name in setOf("miniapp_update", "miniapp_bind") -> RiskProfile(ToolRisk.High, explicit = true)
+    name.startsWith("miniapp_") -> RiskProfile(ToolRisk.Sensitive, explicit = true)
     isExternalMcpCall() -> RiskProfile(ToolRisk.Sensitive, explicit = true)
     name in setOf("wm_eval", "wm_site_add", "wm_site_remove") ||
         name in ACCESSIBILITY_L3_ACTION_TOOLS ->
@@ -923,6 +927,7 @@ private fun Tool.concurrencySafe(): Boolean = when {
 }
 
 private fun Tool.sensitiveRead(): Boolean =
+    name.startsWith("miniapp_") ||
     name in setOf("session_read", "session_expand") ||
         name.startsWith("screen_")
 
@@ -950,6 +955,8 @@ private fun Tool.speculativeBlockReason(
 }
 
 private fun Tool.outputBudgetChars(): Int = when (name) {
+    "miniapp_read", "miniapp_data_write" -> 48_000
+    "miniapp_list" -> 262_144
     // 262_144 = FILE_READ_HARD_MAX_CHARS in WorkspaceTools.kt (kept in :app
     // as an internal const). Inlined here so :feature:tools:api can compute
     // budgets without depending on the heavy WorkspaceTools module.

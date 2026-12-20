@@ -102,6 +102,7 @@ internal fun extractExplicitNaturalToolIntent(
     toolName: String,
     arguments: JsonElement?,
 ): String? {
+    if (toolName.startsWith("miniapp_")) return null
     val displayTitle = arguments.stringField("display_title")
         ?.let(SensitiveScreenTextClassifier::redactIfSensitive)
         ?.compactNaturalPreview(24)
@@ -293,6 +294,11 @@ internal fun describeToolActivityNaturally(
         "todo_complete" -> "正在更新待办状态"
         "todo_list" -> "正在查看待办清单"
         "leave_note" -> "正在给你留便签"
+        "miniapp_list" -> "正在找小应用"
+        "miniapp_read" -> "正在核对小应用里的内容"
+        "miniapp_data_write" -> "正在更新记录"
+        "miniapp_update" -> "正在调整小应用"
+        "miniapp_bind" -> "正在调整助手权限"
         "bot_create" -> "正在创建专职助手"
         "bot_list" -> "正在查看专职助手"
         "bot_send_message" -> {

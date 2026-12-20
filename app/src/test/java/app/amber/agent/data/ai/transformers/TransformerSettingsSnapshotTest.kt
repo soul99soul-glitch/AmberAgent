@@ -76,7 +76,10 @@ class TransformerSettingsSnapshotTest {
         assertEquals(3, timed.size)
         assertTrue(timed[1].toText().contains("<time_reminder>"))
         // A disabled run snapshot must not resolve the MiniApp repository or inject instructions.
-        assertEquals(messages, MiniAppPromptTransformer.transform(ctx, messages))
+        val turn = MiniAppTurn(app.amber.feature.miniapp.MiniAppCaller(), "local", messages.last().id,
+            messages.last().id.toString(), messages.last().toText())
+        val transformer = MiniAppGenerationPrompt({ error("disabled snapshot must not resolve repository") }, turn)
+        assertEquals(messages, transformer.transform(ctx, messages))
         val disabled = ctx.settings.copy(timeReminderEnabled = false)
         assertEquals(messages, TimeReminderTransformer.transform(
             TransformerContext(ctx.context, ctx.model, disabled), messages,

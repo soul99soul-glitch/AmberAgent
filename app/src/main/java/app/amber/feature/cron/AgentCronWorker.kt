@@ -101,8 +101,10 @@ class AgentCronWorker(
                 append(task.prompt)
             }
             val chatService = get<ChatService>()
-            val assignment = boundBot?.let { bot ->
-                buildJsonObject { put(CRON_SPECIALIST_BOT_ID_METADATA_KEY, bot.id) }
+            val assignment = buildJsonObject {
+                put("cron_task_id", taskId)
+                if (task.lostTargetBot) put("cron_lost_target_bot", true)
+                boundBot?.let { put(CRON_SPECIALIST_BOT_ID_METADATA_KEY, it.id) }
             }
             val result = withTimeout(CRON_GENERATION_TIMEOUT_MS) {
                 chatService.startTaskMessage(

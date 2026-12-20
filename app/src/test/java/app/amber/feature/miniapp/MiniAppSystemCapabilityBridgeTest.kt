@@ -1,6 +1,17 @@
 package app.amber.feature.miniapp
 
 import android.app.Application
+import app.amber.ai.core.MessageRole
+import app.amber.ai.core.Tool
+import app.amber.ai.provider.Model
+import app.amber.ai.ui.UIMessage
+import app.amber.ai.ui.UIMessagePart
+import app.amber.core.ai.transformers.MiniAppOutputTransformer
+import app.amber.core.ai.transformers.TransformerContext
+import app.amber.core.ai.transformers.toTransformerSettings
+import app.amber.feature.bot.SpecialistBotStore
+import app.amber.feature.chat.impl.resolveMiniAppTurn
+import kotlinx.serialization.json.int
 import android.content.Context
 import android.webkit.WebView
 import androidx.room.Room
@@ -74,6 +85,8 @@ import org.robolectric.annotation.Config
 @Config(sdk = [34], application = Application::class)
 class MiniAppSystemCapabilityBridgeTest {
 
+    private val bots = SpecialistBotStore()
+    private var miniSetting = MiniAppSetting()
     private lateinit var context: Context
     private lateinit var db: AppDatabase
     private lateinit var repository: MiniAppRepository
@@ -142,6 +155,11 @@ class MiniAppSystemCapabilityBridgeTest {
         db = Room.inMemoryDatabaseBuilder(context, AppDatabase::class.java)
             .allowMainThreadQueries()
             .build()
+        attachRepository()
+        webView = WebView(context)
+    }
+
+    private fun attachRepository() {
         repository = MiniAppRepository(
             context = context,
             database = db,
@@ -151,8 +169,9 @@ class MiniAppSystemCapabilityBridgeTest {
             auditLogDao = db.miniAppAuditLogDao(),
             sharedDataDao = db.miniAppSharedDataDao(),
             json = JsonInstant,
+            bots = bots,
+            setting = { miniSetting },
         )
-        webView = WebView(context)
     }
 
     @After
@@ -160,6 +179,97 @@ class MiniAppSystemCapabilityBridgeTest {
         db.close()
         testRoot.deleteRecursively()
         Dispatchers.resetMain()
+    }
+
+    private suspend fun List<Tool>.call(name: String, input: String): JsonObject {
+        val response = single { it.name == name }.execute(Json.parseToJsonElement(input)).single()
+        return Json.parseToJsonElement((response as UIMessagePart.Text).text).jsonObject
+    }
+
+    @Test
+    fun closedLedgerSurvivesReopenAndPageMutations() = runBlocking {
+        val file = "ledger-" + kotlin.uuid.Uuid.random()
+        fun reopen() {
+            db.close()
+            db = Room.databaseBuilder(context, AppDatabase::class.java, file).allowMainThreadQueries().build()
+            attachRepository()
+        }
+        reopen()
+        val bot = bots.create("三司使·沈砚", "维护账簿")
+        val owner = MiniAppCaller(bot.id)
+        fun user(text: String) = UIMessage(role = MessageRole.USER, parts = listOf(UIMessagePart.Text(text)))
+        fun turn(text: String) = resolveMiniAppTurn(bot.conversationId, false, bot, listOf(user(text)), false).second
+        val create = user("帮我创建一个沈砚账簿小应用")
+        val request = requireNotNull(resolveMiniAppTurn(bot.conversationId, false, bot, listOf(create), false).second)
+        val output = MiniAppGeneratedOutput("沈砚账簿", "收支", permissions = listOf("sharedStore", "storage"),
+            html = """<html><body><button onclick="load()">刷新</button><ul id="rows"></ul>
+              <script>async function load(){const r=await Amber.sharedStore.query({prefix:"entry."});
+              rows.replaceChildren(...r.items.map(({value:v})=>{const li=document.createElement('li');
+              li.textContent=v.item+' '+(v.amountFen/100).toFixed(2);return li}))}load()</script></body></html>""")
+        val response = UIMessage(role = MessageRole.ASSISTANT, parts = listOf(UIMessagePart.Text(Json.encodeToString(output))))
+        val ctx = TransformerContext(context, Model(), settingsStore.settingsFlow.value.toTransformerSettings())
+        val result = MiniAppOutputTransformer(repository, request).onGenerationFinish(ctx, listOf(create, response))
+        val id = result.last().parts.filterIsInstance<UIMessagePart.MiniApp>().single().appId
+        val initial = db.miniAppDao().listAll().single()
+        val before = db.artifactDao().listAll()
+        assertEquals(id, repository.saveGenerated(output.copy(title = "核算回执"), createdFrom = request.originalId, caller = owner).id)
+        assertEquals("already_exists", (runCatching { repository.saveGenerated(output) }.exceptionOrNull() as MiniAppBridgeException).code)
+        val tools = MiniAppTools(repository, owner).tools()
+        val addr = """"appId":"$id","store":"sharedStore""""
+        val prefix = """{$addr,"view":"data","prefix":"entry."}"""
+        val dinner = """{$addr,"op":"append","key":"entry.e01","value":{"item":"晚餐","amountFen":1890}}"""
+        val train = """{$addr,"op":"append","key":"entry.e02","value":{"item":"地铁","amountFen":800}}"""
+        suspend fun records() = tools.call("miniapp_read", prefix).getValue("items").jsonArray
+        assertEquals(null, turn("记一笔晚餐 18.90 元"))
+        val first = tools.call("miniapp_data_write", dinner)
+        assertEquals(1, records().size)
+        assertEquals(null, turn("再记地铁 8 元"))
+        tools.call("miniapp_data_write", train)
+        assertEquals(2, records().size)
+        assertEquals("false", tools.call("miniapp_data_write", train)["changed"].toString())
+        assertEquals(null, turn("把账簿小应用里那笔晚餐加上餐具费，改为 19.45 元"))
+        val patch = """{$addr,"op":"patch","key":"entry.e01","value":{"amountFen":1945},"ifMatch":${first["etag"]}}"""
+        assertEquals("true", tools.call("miniapp_data_write", patch)["changed"].toString())
+        assertEquals("conflict", tools.call("miniapp_data_write", patch)["error"]?.jsonPrimitive?.content)
+        val expected = records()
+        assertEquals(listOf(1945, 800), expected.map { it.jsonObject.getValue("value").jsonObject.getValue("amountFen").jsonPrimitive.int })
+        reopen()
+        for (actor in listOf(owner, MiniAppCaller())) {
+            val cold = MiniAppTools(repository, actor).tools().call("miniapp_read", prefix)
+            assertEquals(expected, cold["items"])
+        }
+        val page = bridgeOf(initial, null, ScriptedConfirmation(true))
+        assertEquals(expected, page.request("sharedStore.query", """{"prefix":"entry."}""").data?.jsonObject?.get("items"))
+        assertEquals(initial, db.miniAppDao().listAll().single())
+        assertEquals(before, db.artifactDao().listAll())
+        assertEquals(1, db.miniAppVersionDao().maxVersionNumber(id))
+        println("Isolated ledger appId=$id version=${initial.version} htmlHash=${initial.htmlHash} artifacts=${before.size} counts=1,2,2")
+        val coldTools = MiniAppTools(repository, owner).tools()
+        assertTrue(page.request("sharedStore.mutate", """{"op":"append","key":"probe","value":1}""").ok)
+        val probe = coldTools.call("miniapp_read", """{$addr,"view":"data","key":"probe"}""")
+        assertEquals("1", probe["value"].toString())
+        assertTrue(page.request("storage.set", """{"key":"probe","value":2}""").ok)
+        val revision = """{"appId":"$id","expectedBaseVersion":1,"output":${Json.encodeToString(output.copy(description = "收支明细"))}}"""
+        assertEquals("2", coldTools.call("miniapp_update", revision)["version"].toString())
+        assertEquals("conflict", coldTools.call("miniapp_update", revision)["error"]?.jsonPrimitive?.content)
+        assertEquals(expected, coldTools.call("miniapp_read", prefix)["items"])
+        val child = MiniAppTools(repository, owner).forChild(id)
+        assertEquals("denied", child.call("miniapp_read", prefix.replace(id, "other"))["error"]?.jsonPrimitive?.content)
+        val main = MiniAppTools(repository, MiniAppCaller(canBind = true)).tools()
+        val bind = """"appId":"$id","botId":"${bot.id}""""
+        main.call("miniapp_bind", """{$bind,"access":"data"}""")
+        assertEquals("denied", coldTools.call("miniapp_read", """{"appId":"$id","view":"source"}""")["error"]?.jsonPrimitive?.content)
+        val old = coldTools.call("miniapp_read", """{"appId":"$id","view":"data","store":"storage","key":"probe"}""")
+        assertEquals("2", old["value"].toString())
+        val edit = """{"appId":"$id","store":"storage","op":"upsert","key":"probe","ifMatch":${old["etag"]},"value":3}"""
+        assertEquals("true", child.call("miniapp_data_write", edit)["changed"].toString())
+        assertEquals("3", page.request("storage.get", """{"key":"probe"}""").data.toString())
+        assertEquals("1", page.request("sharedStore.get", """{"key":"probe"}""").data.toString())
+        main.call("miniapp_bind", """{$bind,"access":"none"}""")
+        assertEquals("denied", child.call("miniapp_data_write", train)["error"]?.jsonPrimitive?.content)
+        miniSetting = miniSetting.copy(enabled = false)
+        assertEquals("denied", main.call("miniapp_read", prefix)["error"]?.jsonPrimitive?.content)
+        page.close()
     }
 
     @Test
@@ -224,7 +334,6 @@ class MiniAppSystemCapabilityBridgeTest {
                 grantDecision = { permission -> runBlocking { repository.grantDecision(app.id, permission) } },
             ),
             repository = repository,
-            storage = MiniAppStorage(context),
             httpClient = httpClient,
             searchBridge = MiniAppSearchBridge(settingsStore),
             aiBridge = MiniAppAiBridge(context, settingsStore, providerCatalog),

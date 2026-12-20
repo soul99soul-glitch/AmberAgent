@@ -351,7 +351,7 @@ class RoomToolEffectLedger(
                 entity.copy(
                     status = ToolEffectStatus.FINISHED.name,
                     finishedAtMs = now(),
-                    resultSummary = outputSummary(output),
+                    resultSummary = if (entity.toolName.startsWith("miniapp_")) null else outputSummary(output),
                     resultPayload = payload,
                     errorCategory = null,
                     updatedAtMs = now(),
@@ -398,7 +398,7 @@ class RoomToolEffectLedger(
                 entity.copy(
                     status = ToolEffectStatus.FAILED.name,
                     finishedAtMs = now(),
-                    resultSummary = outputSummary(output),
+                    resultSummary = if (entity.toolName.startsWith("miniapp_")) null else outputSummary(output),
                     resultPayload = payload,
                     errorCategory = errorCategory,
                     updatedAtMs = now(),

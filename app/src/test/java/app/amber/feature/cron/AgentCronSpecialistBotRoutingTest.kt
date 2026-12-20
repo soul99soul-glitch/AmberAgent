@@ -165,6 +165,7 @@ class AgentCronSpecialistBotRoutingTest {
         }
         val fallback = manager.prepareTriggeredRun(task.id, work.id, botExists = { botStore.findById(it) != null })!!
         assertNull(fallback.targetBotId)
+        assertEquals(true, fallback.lostTargetBot)
         assertNotEquals(rebound.conversationId, fallback.conversationId)
         assertEquals(fallback, manager.listTasks().single { it.id == task.id })
     }

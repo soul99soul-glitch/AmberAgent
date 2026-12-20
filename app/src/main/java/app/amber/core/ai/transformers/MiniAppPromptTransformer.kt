@@ -5,17 +5,59 @@ import app.amber.ai.ui.UIMessage
 import app.amber.ai.ui.UIMessagePart
 import app.amber.core.utils.appLocale
 import app.amber.feature.miniapp.MiniAppRepository
-import org.koin.core.component.KoinComponent
-import org.koin.core.component.inject
+import app.amber.feature.miniapp.MiniAppCaller
+import app.amber.feature.miniapp.MiniAppBridgeException
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonArray
 import java.util.Locale
+import kotlin.uuid.Uuid
 
-object MiniAppPromptTransformer : InputMessageTransformer, KoinComponent {
-    private val repository: MiniAppRepository by inject()
+internal data class MiniAppTurn(
+    val caller: MiniAppCaller,
+    val conversationId: String,
+    val anchor: Uuid,
+    val originalId: String,
+    val request: String,
+) {
+    fun canGenerate(messages: List<UIMessage>): Boolean {
+        val index = messages.indexOfLast { it.role == MessageRole.USER }
+        if (index < 0 || messages[index].id != anchor) return false
+        return messages.drop(index + 1).none { message ->
+            message.parts.any { part ->
+                part is UIMessagePart.MiniApp || part is UIMessagePart.Tool && part.blocksGeneration()
+            }
+        }
+    }
 
-    override suspend fun transform(
+    private fun UIMessagePart.Tool.blocksGeneration(): Boolean = when (toolName) {
+        "miniapp_list" -> runCatching {
+            val args = Json.parseToJsonElement(input).jsonObject
+            val response = output.filterIsInstance<UIMessagePart.Text>().first().text
+            val items = Json.parseToJsonElement(response).jsonObject.getValue("items").jsonArray
+            "appId" in args || ("query" in args && items.isNotEmpty())
+        }.getOrDefault(true)
+        "miniapp_read", "miniapp_update", "miniapp_data_write", "miniapp_bind", "bot_send_message", "bot_create" -> true
+        else -> false
+    }
+}
+
+internal class MiniAppGenerationPrompt(
+    private val repository: () -> MiniAppRepository,
+    private val turn: MiniAppTurn,
+) : InputMessageTransformer {
+    override suspend fun transform(ctx: TransformerContext, messages: List<UIMessage>) =
+        MiniAppPromptTransformer.apply(ctx, messages, repository, turn)
+}
+
+object MiniAppPromptTransformer {
+    internal suspend fun apply(
         ctx: TransformerContext,
         messages: List<UIMessage>,
+        repository: () -> MiniAppRepository,
+        turn: MiniAppTurn,
     ): List<UIMessage> {
+        if (!turn.canGenerate(messages)) return messages
         val lastUserIndex = messages.indexOfLast { it.role == MessageRole.USER }
         if (!ctx.settings.miniAppEnabled) return messages
         if (lastUserIndex < 0) return messages
@@ -23,10 +65,11 @@ object MiniAppPromptTransformer : InputMessageTransformer, KoinComponent {
         val textIndex = message.parts.indexOfLast { it is UIMessagePart.Text }
         if (textIndex < 0) return messages
         val text = (message.parts[textIndex] as UIMessagePart.Text).text
-        if (!isExplicitMiniAppRequest(text)) return messages
-        val requestedRevisionAppId = revisionAppId(text)
-        val requestedRevisionVersion = revisionVersion(text)
-        val revisionApp = requestedRevisionAppId?.let { repository.getById(it) }
+        val requestedRevisionAppId = revisionAppId(turn.request)
+        val requestedRevisionVersion = revisionVersion(turn.request)
+        val revisionApp = requestedRevisionAppId?.let {
+            try { repository().authorized(it, turn.caller, edit = true) } catch (_: MiniAppBridgeException) { null }
+        }
         val locale = ctx.context.appLocale()
         val instruction = when {
             requestedRevisionAppId != null && revisionApp == null ->
@@ -39,7 +82,15 @@ object MiniAppPromptTransformer : InputMessageTransformer, KoinComponent {
                 html = revisionApp.htmlContent,
                 locale = locale,
             )
-            else -> instructionFor(locale)
+            else -> {
+                val delegation = if (locale.isChinese()) {
+                    "如指定专职助手制作，先委派并只回复文字。自行制作前先查原应用，命中目标就停止新建。仅在确需首次创建时遵循以下格式。"
+                } else {
+                    "Delegate to the requested Bot if named and reply in text. Check for an existing app first. Use this format only for first creation."
+                }
+                val original = if (turn.originalId != turn.anchor.toString()) "Original request: ${turn.request}\n" else ""
+                original + delegation + "\n" + instructionFor(locale)
+            }
         }
 
         val updatedParts = message.parts.toMutableList()
@@ -59,10 +110,23 @@ object MiniAppPromptTransformer : InputMessageTransformer, KoinComponent {
             "小应用" in text ||
             "小程序" in text
         if (!mentionsMiniApp) return false
+        if (text.trimStart().startsWith("修改小应用\n")) {
+            return revisionAppId(text)?.let { runCatching { Uuid.parse(it) }.isSuccess } == true &&
+                (revisionVersion(text) ?: 0) > 0
+        }
+        if (existingOrSimulation.containsMatchIn(text)) return false
         if (miniAppNegationPattern.containsMatchIn(text)) return false
         if (isPresentationRequest(text) && !positiveMiniAppIntentPattern.containsMatchIn(text)) return false
-        return true
+        return createPattern.containsMatchIn(text)
     }
+
+    private val existingOrSimulation = Regex(
+        """(?i)\b(?:appId|currentVersion)\b|核算|试算|测试|回执|对账|查账|纠错|(?:创建|新建|做|生成)(?:过|好|完|了)?的|每次.{0,18}(?:新建|创建|生成)|\b(?:test|receipt|simulate|existing)\b"""
+    )
+    private val createPattern = Regex(
+        """(?:做成|做一?个|新建|创建|生成|开发|写一?个|搭建|制作|设计一?个|另建|再建|建一?个|\b(?:create|build|make|generate|develop)\b)[^，。！？\n]{0,48}?(?:小应用|小程序|mini\s*app)""",
+        RegexOption.IGNORE_CASE,
+    )
 
     fun revisionAppId(text: String): String? =
         revisionAppIdPattern.find(text)?.groupValues?.getOrNull(1)
@@ -73,7 +137,7 @@ object MiniAppPromptTransformer : InputMessageTransformer, KoinComponent {
     private val revisionAppIdPattern = Regex("""(?im)^\s*appId\s*:\s*([0-9a-fA-F-]{32,36})\s*$""")
     private val revisionVersionPattern = Regex("""(?im)^\s*currentVersion\s*:\s*(\d+)\s*$""")
     private val miniAppNegationPattern = Regex(
-        """(?:不要|别|别再|不要再|不是|无需|不用|别给我|不要给我).{0,16}(?:小应用|小程序|mini\s*app|miniapp)|(?:小应用|小程序|mini\s*app|miniapp).{0,12}(?:不要|别|不需要|不用|别做|别生成)""",
+        """(?:do not|don\x27t|never|不要|别|别再|不要再|不是|无需|不用|别给我|不要给我).{0,16}(?:小应用|小程序|mini\s*app|miniapp)|(?:小应用|小程序|mini\s*app|miniapp).{0,12}(?:不要|别|不需要|不用|别做|别生成)""",
         RegexOption.IGNORE_CASE,
     )
     private val positiveMiniAppIntentPattern = Regex(
@@ -193,7 +257,7 @@ object MiniAppPromptTransformer : InputMessageTransformer, KoinComponent {
         Network access must use await Amber.fetch({ url, method, headers, body, responseType }) or fetch("https://...") and must declare network; fetch is bridged to Amber.fetch.
         Search must use await Amber.search({ query, limit }) and must declare search; results contain title/url/snippet/source/publishedAt.
         Clipboard writes use await Amber.clipboard.copy(text) and require clipboard.copy. Reads use await Amber.clipboard.read() and require clipboard.read; reads show a confirmation.
-        Persistence uses await Amber.storage.get/set/remove, toasts use await Amber.toast, and themes use await Amber.host.getTheme.
+        Preserve existing storage keys on revisions. For new persistent data declare sharedStore. Use await Amber.sharedStore.query({prefix,cursor}) on open/resume/refresh through nextCursor (items have key,value,etag), or query({key}). Use mutate({op,key,value,ifMatch}) with stable per-record keys, append on insert, patch/upsert/delete with current etag. Re-read after edits, retain drafts on conflict. Never seed sample records. Legacy Amber.storage.get/set/remove remains available. Toasts use await Amber.toast, and themes use await Amber.host.getTheme.
         Host context is available only through await Amber.host.getConversationContext({mode:"summary", maxChars:8000}); declare host.context and do not assume full chat history.
         Host writes use await Amber.host.sendToConversation({text, mode:"draft"}) or await Amber.host.createArtifact({title,type,content}); declare the matching permission and expect confirmation.
         AI uses await Amber.ai.generate({prompt, system, maxOutputChars, temperature}); declare ai.generate and expect confirmation plus a generous daily limit.
@@ -255,7 +319,7 @@ object MiniAppPromptTransformer : InputMessageTransformer, KoinComponent {
         网络通过 await Amber.fetch({ url, method, headers, body, responseType }) 或 fetch("https://...")，必须声明 network 权限；fetch 会被安全桥接到 Amber.fetch。
         搜索只能通过 await Amber.search({ query, limit })，必须声明 search 权限；搜索结果是 title/url/snippet/source/publishedAt 的结构化列表。
         剪贴板写入只能用 await Amber.clipboard.copy(text)，必须声明 clipboard.copy；读取只能用 await Amber.clipboard.read()，必须声明 clipboard.read 且会弹确认。
-        持久化用 await Amber.storage.get/set/remove，提示用 await Amber.toast，主题用 await Amber.host.getTheme。
+        修订保留原存储及键。新应用持久化声明 sharedStore，每条记录一个稳定键。首开、回前台及页内刷新用 await Amber.sharedStore.query({prefix,cursor}) 按 nextCursor 读完 items（key,value,etag）或 query({key})。用 mutate({op,key,value,ifMatch}) 追加 append，改删 patch/upsert/delete 带原 etag，成功重读，冲突保留草稿提示刷新。不灌入示例。旧 Amber.storage.get/set/remove 仍可用。提示用 await Amber.toast，主题用 await Amber.host.getTheme。
         宿主上下文只能通过 await Amber.host.getConversationContext({mode:"summary", maxChars:8000}) 读取最小上下文，必须声明 host.context；不要假设能拿到完整聊天历史。
         写回宿主只能通过 await Amber.host.sendToConversation({text, mode:"draft"}) 或 await Amber.host.createArtifact({title,type,content})，必须声明对应权限，且会弹确认。
         AI 只能通过 await Amber.ai.generate({prompt, system, maxOutputChars, temperature})，必须声明 ai.generate，且会弹确认和较宽松的每日限额。

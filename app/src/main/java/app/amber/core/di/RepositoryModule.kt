@@ -88,6 +88,8 @@ val repositoryModule = module {
             versionDao = get(),
             auditLogDao = get(),
             sharedDataDao = get(),
+            bots = get(),
+            setting = { get<app.amber.core.settings.prefs.SettingsAggregator>().settingsFlow.value.agentRuntime.miniApp },
             json = get(),
             restoreWriteGate = get(),
         )

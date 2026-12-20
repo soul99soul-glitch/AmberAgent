@@ -25,16 +25,6 @@ import app.amber.agent.R
 import app.amber.core.ai.mcp.McpManager
 import app.amber.core.sync.core.SyncRestoreWriteEpoch
 import app.amber.core.sync.core.SyncRestoreWriteGate
-import app.amber.core.ai.transformers.Base64ImageToLocalFileTransformer
-import app.amber.core.ai.transformers.DocumentAsPromptTransformer
-import app.amber.core.ai.transformers.MiniAppOutputTransformer
-import app.amber.core.ai.transformers.MiniAppPromptTransformer
-import app.amber.core.ai.transformers.OcrTransformer
-import app.amber.core.ai.transformers.PlaceholderTransformer
-import app.amber.core.ai.transformers.PromptInjectionTransformer
-import app.amber.core.ai.transformers.RegexOutputTransformer
-import app.amber.core.ai.transformers.ThinkTagTransformer
-import app.amber.core.ai.transformers.TimeReminderTransformer
 import app.amber.core.context.ActiveCompactBoundary
 import app.amber.core.context.CompactLifecycleState
 import app.amber.core.context.ConversationContextEngine
@@ -57,28 +47,6 @@ internal suspend fun finalizeChatGeneration(block: suspend () -> Unit) =
     withContext(NonCancellable) { block() }
 
 private const val ASK_USER_TOOL_NAME = "ask_user"
-
-
-
-private val inputTransformers by lazy {
-    listOf(
-        TimeReminderTransformer,
-        PromptInjectionTransformer,
-        MiniAppPromptTransformer,
-        PlaceholderTransformer,
-        DocumentAsPromptTransformer,
-        OcrTransformer,
-    )
-}
-
-private val outputTransformers by lazy {
-    listOf(
-        ThinkTagTransformer,
-        Base64ImageToLocalFileTransformer,
-        MiniAppOutputTransformer,
-        RegexOutputTransformer,
-    )
-}
 
 class ChatService(
     private val context: Application,

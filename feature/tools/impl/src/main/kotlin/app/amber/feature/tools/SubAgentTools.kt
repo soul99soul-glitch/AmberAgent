@@ -45,6 +45,7 @@ class SubAgentTools(
     private val displayLocalizer: SubAgentDisplayLocalizer = SubAgentDisplayLocalizer {
         SubAgentDisplay.from(it)
     },
+    private val miniApps: app.amber.feature.subagent.MiniAppDelegation? = null,
 ) {
     fun tools(): List<Tool> = buildList {
         add(listTool())
@@ -204,6 +205,7 @@ class SubAgentTools(
                         put("properties", buildJsonObject {
                             put("objective", stringProp("Required. The exact subtask objective."))
                             put("output_format", stringProp("Recommended. How the subagent should report back. Defaults to a concise summary with findings/evidence/risks/next steps."))
+                            put("miniapp_id", stringProp("Delegate this one accessible MiniApp. Use profile miniapp for edits or read_only for queries."))
                             put("tools_and_sources", stringProp("Recommended. Which tools/sources it may use or should avoid. Defaults to granted tools only."))
                             put("boundaries", stringProp("Recommended. Scope limits, non-goals, and safety constraints. Defaults to staying within the objective, no subagents, report once and stop."))
                             put("context", stringProp("Optional. Minimal context needed for the task; do not paste the whole parent conversation, raw tool results, or large dumps."))
@@ -236,6 +238,7 @@ class SubAgentTools(
                 parentConversationId = parentConversationId,
                 input = input.jsonObject,
                 parentTools = parentToolsProvider(),
+                miniApps = miniApps,
                 parentRunId = parentRunId,
                 parentToolsForRun = parentToolsForRun,
                 onRunFinished = onRunFinished,
@@ -319,6 +322,7 @@ class SubAgentTools(
                         put("properties", buildJsonObject {
                             put("objective", stringProp("Required. What the thread should do next."))
                             put("output_format", stringProp("Optional. Overrides the original output format."))
+                            put("miniapp_id", stringProp("Repeat the original id to continue MiniApp access."))
                             put("boundaries", stringProp("Optional. Additional followup boundaries."))
                             put("context", stringProp("Optional. Additional context for the followup turn."))
                         })
@@ -335,6 +339,7 @@ class SubAgentTools(
                 threadId = threadId,
                 input = input.jsonObject,
                 parentTools = parentToolsProvider(),
+                miniApps = miniApps,
                 parentRunId = parentRunId,
                 parentToolsForRun = parentToolsForRun,
                 onRunFinished = onRunFinished,

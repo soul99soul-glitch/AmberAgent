@@ -381,6 +381,11 @@ class ToolSearchIndex(
         if (name.startsWith("bot_")) {
             addAll(listOf("专职助手", "专职bot", "小助手", "机器人", "bot", "多助手", "协作", "分身"))
             when (name) {
+                "miniapp_list" -> addAll(listOf("小应用", "账簿"))
+                "miniapp_read" -> addAll(listOf("查账", "小应用数据", "小应用源码"))
+                "miniapp_data_write" -> addAll(listOf("记账", "改账", "更新小应用数据"))
+                "miniapp_update" -> addAll(listOf("修改小应用", "更新界面"))
+                "miniapp_bind" -> addAll(listOf("绑定小应用", "授权助手"))
                 "bot_create" -> addAll(listOf("创建助手", "新建助手", "创建bot", "新建bot"))
                 "bot_list" -> addAll(listOf("助手列表", "查看助手", "bot列表"))
                 "bot_send_message" -> addAll(listOf("给助手发消息", "转告助手", "派活", "bot发消息"))
@@ -619,6 +624,7 @@ class ToolExposureState private constructor(
             "agent_soul_update",
             VOICE_CALL_TOOL_NAME,
             "react_to_message",
+            "miniapp_list",
             "bot_create",
             "bot_list",
             "bot_send_message",
