@@ -179,6 +179,15 @@ val dataSourceModule = module {
         app.amber.feature.plugin.PluginObservabilityStore()
     }
 
+    single { app.amber.feature.plugin.PluginHistory(get()) { get<AppDatabase>().openHelper.readableDatabase } }
+    single { app.amber.feature.plugin.PluginHttpFetcher(okHttpClient = OkHttpClient()) }
+    single {
+        app.amber.feature.plugin.PluginEventRuntime(
+            store = get(), history = get(), engine = app.amber.feature.plugin.QuickJsPluginEngine(),
+            http = get(), conversations = get(), deliver = app.amber.feature.plugin.PluginWakeDelivery()::deliver,
+        )
+    }
+
     single {
         val store: app.amber.feature.plugin.PluginFileStore = get()
         app.amber.feature.plugin.PluginToolFactory(
@@ -189,7 +198,8 @@ val dataSourceModule = module {
                 store = store,
             ),
             // Keep plugin requests outside the host's credential and request logging interceptors.
-            httpFetcher = app.amber.feature.plugin.PluginHttpFetcher(okHttpClient = OkHttpClient()),
+            httpFetcher = get(),
+            events = get(),
         )
     }
 

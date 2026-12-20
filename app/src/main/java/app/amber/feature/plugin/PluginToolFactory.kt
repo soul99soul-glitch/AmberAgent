@@ -119,8 +119,8 @@ internal class PluginInvocation(
 }
 
 /**
- * Builds the 8 plugin management tools (`plugins_list`, `plugin_sdk`, `plugin_validate`,
- * `plugin_test`, `plugin_import`, `plugin_enable`, `plugin_disable`, `plugin_delete`)
+ * Builds plugin management tools (`plugins_list`, `plugin_sdk`, `plugin_validate`,
+ * `plugin_read`, `plugin_trigger_control`, `plugin_test`, `plugin_import`, `plugin_enable`, `plugin_disable`, `plugin_delete`)
  * plus one dynamic `plugin__<id>__<tool>` [Tool] per enabled plugin tool (§1-§3).
  */
 class PluginToolFactory(
@@ -129,6 +129,8 @@ class PluginToolFactory(
     private val sourceLoader: PluginSourceLoader,
     private val httpFetcher: PluginHttpFetcher = PluginHttpFetcher(),
     private val jsEngine: PluginJsEngine = QuickJsPluginEngine(),
+    private val events: PluginEventRuntime = PluginEventRuntime(store, observabilityStore, jsEngine, httpFetcher,
+        deliver = { _, _ -> error("Plugin wake delivery unavailable") }),
 ) {
     fun createManagementTools(
         runId: String?,
@@ -137,6 +139,8 @@ class PluginToolFactory(
     ): List<Tool> = listOf(
         pluginsListTool(),
         pluginSdkTool(),
+        events.readTool(),
+        events.controlTool(),
         pluginValidateTool(),
         pluginTestTool(runId, catalogProvider, primitivesProvider),
         pluginImportTool(),
@@ -164,12 +168,31 @@ class PluginToolFactory(
         }
     }
 
+    internal fun recordBackgroundDenial(pkg: PluginPackage) {
+        observabilityStore.recordEvent("plugin", pkg.manifest.id, "denied", "background_approval")
+    }
+
+    internal fun subagentTools(pkg: PluginPackage, spec: PluginSubagentSpec): List<Tool> = buildList {
+        store.requireEnabled(pkg)
+        val allowed = spec.authorized(store.canReadHistory(pkg)).allowedTools.orEmpty()
+        val historyRead = "history_read" in allowed
+        if (historyRead) addAll(events.conversations?.tools(pkg).orEmpty())
+        if ("plugin_self" in allowed) {
+            for (resolved in pkg.tools) {
+                val tool = buildDynamicPluginTool(pkg, resolved, null,
+                    primitivesProvider = { ToolRegistry.from(emptyList()) }, historyRead = historyRead)
+                if (tool.needsApproval || tool.mandatoryApproval) recordBackgroundDenial(pkg) else add(tool)
+            }
+        }
+    }
+
     private fun buildDynamicPluginTool(
         pkg: PluginPackage,
         resolved: PluginResolvedTool,
         runId: String?,
         catalogProvider: (() -> ToolRegistry)? = null,
         primitivesProvider: () -> ToolRegistry,
+        historyRead: Boolean = true,
     ): Tool {
         val jsHandler = resolved.handler as PluginToolHandler.JavaScript
         val hasNetwork = pkg.manifest.capabilities.networkDomains.isNotEmpty()
@@ -193,6 +216,7 @@ class PluginToolFactory(
                     catalogProvider = catalogProvider,
                     primitivesProvider = primitivesProvider,
                     kvStore = store.kvStoreFor(pkg.manifest.id),
+                    historyRead = historyRead,
                 )
                 listOf(UIMessagePart.Text(outputText))
             },
@@ -207,6 +231,7 @@ class PluginToolFactory(
         catalogProvider: (() -> ToolRegistry)? = null,
         primitivesProvider: () -> ToolRegistry,
         kvStore: PluginKVStore,
+        historyRead: Boolean = true,
     ): String {
         val inputIssues = resolved.inputSchema.validateValue(arguments)
         if (inputIssues.isNotEmpty()) {
@@ -225,6 +250,7 @@ class PluginToolFactory(
 
         val bridge = PluginJsHostBridge(
             hostToolNames = jsHandler.hostTools,
+            readHistory = if (historyRead) events.conversations?.jsReader(pkg) else null,
             callHostTool = { name, argsJson ->
                 if (name !in hostToolsAllowed) {
                     buildJsonObject { put("__error", "主机工具 $name 未在 host_tools 中声明。") }.toString()
@@ -418,6 +444,10 @@ class PluginToolFactory(
                 properties = buildJsonObject {
                     put("workspace_directory", stringProp("Optional workspace directory path containing plugin.json and scripts/*.js."))
                     put("archive_path", stringProp("Optional .zip archive path containing the plugin package."))
+                    put("wake", buildJsonObject {
+                        put("type", "object")
+                        put("description", "Optional sample wake result including subagent for static validation.")
+                    })
                 },
             )
         },
@@ -427,12 +457,15 @@ class PluginToolFactory(
             val obj = input as? JsonObject ?: JsonObject(emptyMap())
             val files = loadCandidateFiles(obj)
             val pkg = store.validateCandidate(files)
+            obj.optionalPluginArg("wake")?.let { PluginWake.parse(it, pkg.manifest.capabilities.historyRead) }
             val payload = buildJsonObject {
                 put("ok", true)
                 put("id", pkg.manifest.id)
                 put("name", pkg.manifest.name)
                 put("version", pkg.manifest.version)
                 put("candidate_hash", pkg.hash)
+                put("historyRead", pkg.manifest.capabilities.historyRead)
+                put("historyGranted", store.canReadHistory(pkg))
                 put(
                     "tools",
                     buildJsonArray {
@@ -458,7 +491,7 @@ class PluginToolFactory(
         primitivesProvider: () -> ToolRegistry,
     ) = Tool(
         name = "plugin_test",
-        description = "Dry-run one tool from a candidate plugin package (workspace_directory or archive_path) or an installed plugin (plugin_id) using ephemeral in-memory storage without mutating live plugins.",
+        description = "Dry-run a tool, trigger_id or hook_event from a candidate plugin package (workspace_directory or archive_path) or an installed plugin (plugin_id) using ephemeral in-memory storage without mutating live plugins.",
         parameters = {
             InputSchema.Obj(
                 properties = buildJsonObject {
@@ -466,6 +499,11 @@ class PluginToolFactory(
                     put("archive_path", stringProp("Optional candidate plugin .zip archive path."))
                     put("plugin_id", stringProp("Optional already-installed plugin id to test."))
                     put("tool", stringProp("Tool name declared in plugin.json tools[].name."))
+                    put("trigger_id", stringProp("Trigger id instead of tool."))
+                    put("hook_event", stringProp("after_turn, on_foreground, conversation.archived or voice_call.ended instead of tool."))
+                    put("hook_id", stringProp("Choose a hook if several match hook_event."))
+                    put("mock_context", buildJsonObject { put("type", "object") })
+                    put("input", buildJsonObject { put("type", "object") })
                     put("inputs", buildJsonObject {
                         put("type", "object")
                         put("description", "JSON object passed as `input` to the plugin tool.")
@@ -474,23 +512,36 @@ class PluginToolFactory(
                         put("description", "Optional expected JSON result value for assertion.")
                     })
                 },
-                required = listOf("tool"),
             )
         },
         needsApproval = false,
         allowsAutoApproval = true,
         execute = { input ->
             val obj = input as? JsonObject ?: JsonObject(emptyMap())
-            val toolName = obj.optionalString("tool") ?: error("tool is required")
+            val toolName = obj.optionalString("tool")
+            val trigger = obj.optionalString("trigger_id")
+            val hook = obj.optionalString("hook_event")
+            require(listOfNotNull(toolName, trigger, hook).size == 1) { "Choose tool, trigger_id or hook_event" }
             val pluginId = obj.optionalString("plugin_id") ?: obj.optionalString("id")
             val pkg = if (pluginId != null && obj.optionalString("workspace_directory") == null && obj.optionalString("archive_path") == null) {
                 store.readLivePlugin(pluginId)
             } else {
                 store.validateCandidate(loadCandidateFiles(obj))
             }
+            val inputArg = obj.optionalPluginArg("input")
+            val inputsArg = obj.optionalPluginArg("inputs")
+            if (toolName == null) {
+                val hookId = obj.optionalString("hook_id")
+                val spec = if (trigger != null) pkg.manifest.triggers.singleOrNull { it.id == trigger }
+                    else pkg.manifest.hooks.singleOrNull { it.event == hook && (hookId == null || hookId == it.id) }
+                requireNotNull(spec) { "Unknown or ambiguous trigger_id / hook_event. Specify hook_id for duplicate events." }
+                val sample = (inputArg ?: inputsArg)?.jsonObject ?: spec.input
+                val result = events.dryRun(pkg, spec.copy(input = sample), obj.optionalPluginArg("mock_context")?.jsonObject)
+                return@Tool listOf(UIMessagePart.Text(result.toString()))
+            }
             val resolved = pkg.tools.firstOrNull { it.toolName == toolName || it.qualifiedName == toolName }
                 ?: error("插件 ${pkg.manifest.id} 中找不到工具：$toolName")
-            val inputsObj = obj["inputs"]?.let { it as? JsonObject ?: error("inputs 必须是 JSON 对象。") }
+            val inputsObj = (inputsArg ?: inputArg)?.let { it as? JsonObject ?: error("inputs 必须是 JSON 对象。") }
                 ?: JsonObject(emptyMap())
             val rawOutput = executePluginTool(
                 pkg = pkg,
@@ -527,7 +578,7 @@ class PluginToolFactory(
 
     private fun pluginImportTool() = Tool(
         name = "plugin_import",
-        description = "Import a dynamic plugin from workspace_directory or archive_path. Empty optional parameters are ignored, expected_candidate_hash is optional, and enable defaults to true (1-step import & enable).",
+        description = "Import a dynamic plugin from workspace_directory or archive_path. Approval grants any declared historyRead for this package. Empty optional parameters are ignored, expected_candidate_hash is optional, and enable defaults to true (1-step import & enable).",
         parameters = {
             InputSchema.Obj(
                 properties = buildJsonObject {
@@ -569,13 +620,15 @@ class PluginToolFactory(
                 put("ok", true)
                 put("id", receipt.id)
                 put("package_hash", receipt.hash)
+                put("historyRead", installedPkg.manifest.capabilities.historyRead)
+                put("historyGranted", store.canReadHistory(installedPkg))
                 put("changed", receipt.changed)
                 put("enabled", receipt.enabled)
                 put("permission_expanded", receipt.permissionExpanded)
                 put("tools", buildJsonArray {
                     installedPkg.tools.forEach { add(JsonPrimitive(it.qualifiedName)) }
                 })
-                put("note", if (receipt.enabled) "插件已安装并启用，下一轮即可通过 tool_search 调用 plugin__${receipt.id}__*。" else "插件已安装（未启用）。")
+                put("note", if (receipt.enabled && installedPkg.tools.isEmpty()) "插件已安装并启用，使用 plugin_trigger_control 查询状态。" else if (receipt.enabled) "插件已安装并启用，下一轮即可通过 tool_search 调用 plugin__${receipt.id}__*。" else "插件已安装（未启用）。")
             }
             listOf(UIMessagePart.Text(payload.toString()))
         },
@@ -674,6 +727,8 @@ class PluginToolFactory(
         val MANAGEMENT_TOOL_NAMES: Set<String> = setOf(
             "plugins_list",
             "plugin_sdk",
+            "plugin_read",
+            "plugin_trigger_control",
             "plugin_validate",
             "plugin_test",
             "plugin_import",
@@ -728,6 +783,7 @@ class PluginToolFactory(
         fun buildSdkDocumentationJson(): String = buildJsonObject {
             put("ok", true)
             put("schema", PluginLimits.SCHEMA_VERSION)
+            put("proactive", proactiveSdk())
             put("workflow", buildJsonArray {
                 add(JsonPrimitive("先用 tool_search / plugins_list 检查已有能力。需要持久复用工具时，在 /workspace 下创建 plugin.json 和 scripts/*.js。"))
                 add(JsonPrimitive("plugin_validate 校验候选包，plugin_test 用样例输入试运行（使用内存 KV，只允许只读宿主工具，不开放 http.fetch）。"))
@@ -736,14 +792,14 @@ class PluginToolFactory(
             })
             put("contract", buildJsonObject {
                 put("required_manifest_fields", buildJsonArray {
-                    listOf("id", "name", "tools").forEach { add(JsonPrimitive(it)) }
+                    listOf("id", "name").forEach { add(JsonPrimitive(it)) }
                 })
                 put("optional_manifest_fields", buildJsonObject {
                     put("schema", "默认 amber.plugin.v1")
                     put("version", "默认 1.0.0")
                     put("description", "默认空字符串")
                     put("backgroundAllowed", "默认 false")
-                    put("capabilities", "默认全空数组：workspaceReadPrefixes / workspaceWritePrefixes / networkDomains / webMountActions / localRuntimes")
+                    put("capabilities", "默认全空数组：workspaceReadPrefixes / workspaceWritePrefixes / networkDomains / webMountActions / localRuntimes / excludeConversationIds；historyRead 默认 false")
                 })
                 put("json_schema_keywords", buildJsonArray {
                     PluginJsonSchema.ALLOWED_KEYWORDS.sorted().forEach { add(JsonPrimitive(it)) }

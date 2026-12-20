@@ -221,6 +221,8 @@ val chatModule = module {
 
     single {
         ChatRunCoordinator(
+            pluginEvents = get(),
+            mainSession = get(),
             context = get(),
             appScope = get(),
             settingsStore = get(),

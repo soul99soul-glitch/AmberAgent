@@ -44,6 +44,8 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
@@ -585,6 +587,7 @@ class VoiceCallSessionManager(
     private val cuePlayer: VoiceCallCuePlayer = AndroidVoiceCallCuePlayer(),
     private val reconnectBackoffMs: List<Long> = VoiceCallReconnectPolicy.DEFAULT_BACKOFF_MS,
     private val digestLlmClient: VoiceCallDigestLlmClient? = null,
+    private val pluginEvents: app.amber.feature.plugin.PluginEventRuntime? = null,
 ) {
     private val appContext = context.applicationContext
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -2939,7 +2942,7 @@ class VoiceCallSessionManager(
                         conv.withVoiceCallSummary(summary, moveToEnd = false)
                     } else conv
                 }
-                persistVoiceTimeline(conversationId)
+                persistVoiceTimeline(conversationId, ended = summary.takeIf { insert })
             }
             val original = retry ?: chatService.getConversationFlow(conversationId).value.currentMessages
                 .lastOrNull { it.voiceCallSummary?.callId == callId }?.voiceCallSummary
@@ -3033,7 +3036,7 @@ class VoiceCallSessionManager(
             digestAvailable = if (recoverable) null else digestLlmClient?.isAvailable() == true,
         ) ?: return
         chatService.updateConversationState(session.conversationId) { it.withVoiceCallSummary(summary) }
-        persistVoiceTimeline(session.conversationId)
+        persistVoiceTimeline(session.conversationId, ended = summary.takeUnless { recoverable })
     }
 
     internal fun showTransientFallbackNotice(message: String, durationMs: Long = 4_500L) {
@@ -3104,12 +3107,27 @@ class VoiceCallSessionManager(
         persistVoiceTimeline(conversationId)
     }
 
-    private fun persistVoiceTimeline(conversationId: Uuid) {
+    private fun persistVoiceTimeline(
+        conversationId: Uuid,
+        ended: UIMessageAnnotation.VoiceCallSummary? = null,
+    ) {
         // The call may release its last reference while the Room write is queued.
         scope.launch(start = CoroutineStart.UNDISPATCHED) {
             chatService.addConversationReference(conversationId)
             try {
-                withContext(NonCancellable + Dispatchers.IO) { chatService.persistCurrentWindow(conversationId) }
+                val saved = withContext(NonCancellable + Dispatchers.IO) { chatService.persistCurrentWindow(conversationId) }
+                if (saved && ended != null && ended.turnCount > 0 && pluginEvents != null) {
+                    val metadata = buildJsonObject {
+                        put("conversationId", conversationId.toString())
+                        put("callId", ended.callId)
+                        put("durationSec", ended.durationSeconds)
+                        put("turnCount", ended.turnCount)
+                    }
+                    scope.launch(Dispatchers.IO) {
+                        runCatching { pluginEvents.dispatch("voice_call.ended", metadata = metadata) }
+                            .onFailure { android.util.Log.w("PluginEvents", "Voice hook failed", it) }
+                    }
+                }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {

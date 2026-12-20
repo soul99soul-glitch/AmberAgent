@@ -36,6 +36,8 @@ data class PluginJsHostBridge(
     val metricsJson: (scope: String?, sinceMs: Long?) -> String,
     val eventsJson: (limit: Int?, kind: String?, sinceMs: Long?) -> String,
     val isAborted: () -> Boolean,
+    val eventContext: JsonObject? = null,
+    val readHistory: ((String, String) -> String)? = null,
 )
 
 sealed class PluginJsEvalOutcome {
@@ -131,9 +133,9 @@ class QuickJsPluginEngine : PluginJsEngine {
 
             val global = context.globalObject
             installNativeBridges(global, bridge)
-            context.evaluate(buildBootstrapJs(bridge.hostToolNames))
+            context.evaluate(buildBootstrapJs(bridge.hostToolNames, bridge.eventContext))
 
-            val wrappedScript = buildWrappedScript(scriptBody, inputJson)
+            val wrappedScript = buildWrappedScript(scriptBody, inputJson, bridge.eventContext != null)
             val evaluated = context.evaluate(wrappedScript)
             val resultJson = when (evaluated) {
                 null -> "null"
@@ -200,6 +202,12 @@ class QuickJsPluginEngine : PluginJsEngine {
                 bridge.httpFetch(url, optionsJson)
             },
         )
+        bridge.readHistory?.let { read ->
+            global.setProperty("__amberHistory", JSCallFunction { args ->
+                if (bridge.isAborted()) return@JSCallFunction errorEnvelope("history unavailable")
+                read(args.getOrNull(0)?.toString().orEmpty(), args.getOrNull(1)?.toString() ?: "{}")
+            })
+        }
         global.setProperty(
             "__amberHostCatalog",
             JSCallFunction { bridge.catalogJson() },
@@ -252,7 +260,7 @@ class QuickJsPluginEngine : PluginJsEngine {
         private fun errorEnvelope(message: String): String =
             buildJsonObject { put("__error", message) }.toString()
 
-        internal fun buildBootstrapJs(hostToolNames: List<String>): String {
+        internal fun buildBootstrapJs(hostToolNames: List<String>, eventContext: JsonObject? = null): String {
             val whitelistLiteral = buildJsonArray { hostToolNames.forEach { add(JsonPrimitive(it)) } }.toString()
             return """
             (function () {
@@ -345,6 +353,17 @@ class QuickJsPluginEngine : PluginJsEngine {
               });
 
               // Deep-frozen read-only self-observability SDK: host.*
+              const nativeHistoryRead = globalThis.__amberHistory;
+              const history = {};
+              if (nativeHistoryRead) {
+                for (const method of ['list_days', 'read_range', 'delta', 'search']) {
+                  history[method] = function(options) {
+                    const result = parse(nativeHistoryRead(method, stringify(options || {})));
+                    if (result.__error) throw new Error(result.__error);
+                    return deepFreeze(result);
+                  };
+                }
+              }
               const nativeCatalog = globalThis.__amberHostCatalog;
               const nativePlugins = globalThis.__amberHostPlugins;
               const nativeHistory = globalThis.__amberHostExecutionHistory;
@@ -353,8 +372,11 @@ class QuickJsPluginEngine : PluginJsEngine {
               const parseFrozen = function (raw, fallback) {
                 try { return deepFreeze(parse(raw)); } catch (e) { return deepFreeze(fallback); }
               };
+              const event = parseFrozen(${JsonPrimitive(eventContext.toString())}, null);
               Object.defineProperty(globalThis, 'host', {
                 value: Object.freeze({
+                  history: nativeHistoryRead ? Object.freeze(history) : undefined,
+                  eventContext: function () { return event; },
                   catalog: function () { return parseFrozen(nativeCatalog(), []); },
                   plugins: function () { return parseFrozen(nativePlugins(), []); },
                   executionHistory: function (options) {
@@ -381,6 +403,7 @@ class QuickJsPluginEngine : PluginJsEngine {
               delete globalThis.__amberKVDelete;
               delete globalThis.__amberKVKeys;
               delete globalThis.__amberHttpFetch;
+              delete globalThis.__amberHistory;
               delete globalThis.__amberHostCatalog;
               delete globalThis.__amberHostPlugins;
               delete globalThis.__amberHostExecutionHistory;
@@ -399,15 +422,15 @@ class QuickJsPluginEngine : PluginJsEngine {
             """.trimIndent()
         }
 
-        internal fun buildWrappedScript(scriptBody: String, inputJson: String): String {
+        internal fun buildWrappedScript(scriptBody: String, inputJson: String, event: Boolean = false): String {
             val encodedInputLiteral = PluginJsonCodec.encodeToString(JsonPrimitive.serializer(), JsonPrimitive(inputJson))
             return """
             (function () {
               'use strict';
               const input = JSON.parse($encodedInputLiteral);
-              const out = (function (input) {
+              const out = (function (input${if (event) ", context" else ""}) {
             $scriptBody
-              })(input);
+              })(input${if (event) ", host.eventContext()" else ""});
               if (out === undefined) return 'null';
               const serialized = JSON.stringify(out);
               if (serialized === undefined) {

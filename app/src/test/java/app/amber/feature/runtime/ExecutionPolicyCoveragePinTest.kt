@@ -249,7 +249,9 @@ class ExecutionPolicyCoveragePinTest {
             "deep_read_finish",
             // Recipe runtime preview (import/rollback/delete are mapped) & read-only plugin SDK/validation/dry-run.
             "recipe_preview",
-            "plugins_list", "plugin_sdk", "plugin_validate", "plugin_test",
+            "plugins_list", "plugin_sdk", "plugin_validate", "plugin_test", "plugin_read",
+            // Trigger control uses per-action approval and the run's network restrictions.
+            "plugin_trigger_control",
             // js_cell_*: sandboxed cell-private state (P4-03).
             "js_cell_create", "js_cell_load", "js_cell_run", "js_cell_store",
             "js_cell_terminate", "js_cell_wait",
