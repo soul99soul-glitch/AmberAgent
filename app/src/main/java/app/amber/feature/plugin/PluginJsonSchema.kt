@@ -1,6 +1,7 @@
 package app.amber.feature.plugin
 
 import app.amber.ai.core.InputSchema
+import java.math.BigDecimal
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
@@ -323,15 +324,15 @@ data class PluginJsonSchema(
             element: JsonElement?,
             path: String,
             issues: MutableList<PluginJsonSchemaIssue>,
-        ): Double? {
+        ): BigDecimal? {
             if (element == null) return null
             val prim = element as? JsonPrimitive
             if (prim == null || prim.isString || prim.booleanOrNull != null) {
                 issues += PluginJsonSchemaIssue(path, "必须是数字。")
                 return null
             }
-            val value = prim.doubleOrNull
-            if (value == null || !value.isFinite()) {
+            val value = prim.content.toBigDecimalOrNull()
+            if (value == null) {
                 issues += PluginJsonSchemaIssue(path, "必须是有限数字。")
                 return null
             }
@@ -394,7 +395,7 @@ data class PluginJsonSchema(
                 }
                 is JsonPrimitive -> {
                     if (candidate.isString) {
-                        val len = candidate.content.length.toLong()
+                        val len = candidate.content.codePointCount(0, candidate.content.length).toLong()
                         val minLength = extractNonNegativeInt(schema["minLength"])
                         val maxLength = extractNonNegativeInt(schema["maxLength"])
                         if (minLength != null && len < minLength) {
@@ -404,10 +405,10 @@ data class PluginJsonSchema(
                             issues += PluginJsonSchemaIssue(path, "字符串长度 $len 超过 maxLength($maxLength)。")
                         }
                     } else if (candidate !is JsonNull && candidate.booleanOrNull == null) {
-                        val num = candidate.doubleOrNull
-                        if (num != null && num.isFinite()) {
-                            val minimum = extractFiniteDouble(schema["minimum"])
-                            val maximum = extractFiniteDouble(schema["maximum"])
+                        val num = candidate.content.toBigDecimalOrNull()
+                        if (num != null) {
+                            val minimum = (schema["minimum"] as? JsonPrimitive)?.content?.toBigDecimalOrNull()
+                            val maximum = (schema["maximum"] as? JsonPrimitive)?.content?.toBigDecimalOrNull()
                             if (minimum != null && num < minimum) {
                                 issues += PluginJsonSchemaIssue(path, "数值 $num 小于 minimum($minimum)。")
                             }
@@ -430,7 +431,7 @@ data class PluginJsonSchema(
             "number" -> value is JsonPrimitive && !value.isString && value.booleanOrNull == null &&
                 value.doubleOrNull?.isFinite() == true
             "integer" -> value is JsonPrimitive && !value.isString && value.booleanOrNull == null &&
-                (value.longOrNull != null || (value.doubleOrNull?.let { it.isFinite() && it % 1.0 == 0.0 } == true))
+                (value.longOrNull != null || value.content.toBigDecimalOrNull()?.stripTrailingZeros()?.scale()?.let { it <= 0 } == true)
             else -> false
         }
 
@@ -439,9 +440,9 @@ data class PluginJsonSchema(
             if (a is JsonPrimitive && b is JsonPrimitive && !a.isString && !b.isString &&
                 a.booleanOrNull == null && b.booleanOrNull == null
             ) {
-                val da = a.doubleOrNull
-                val db = b.doubleOrNull
-                if (da != null && db != null && da.isFinite() && db.isFinite()) return da == db
+                val da = a.content.toBigDecimalOrNull()
+                val db = b.content.toBigDecimalOrNull()
+                if (da != null && db != null) return da.compareTo(db) == 0
             }
             return false
         }
@@ -468,11 +469,6 @@ data class PluginJsonSchema(
             return prim.doubleOrNull?.takeIf { it.isFinite() && it >= 0.0 && it % 1.0 == 0.0 }?.toLong()
         }
 
-        private fun extractFiniteDouble(element: JsonElement?): Double? {
-            val prim = element as? JsonPrimitive ?: return null
-            if (prim.isString || prim.booleanOrNull != null) return null
-            return prim.doubleOrNull?.takeIf { it.isFinite() }
-        }
     }
 }
 

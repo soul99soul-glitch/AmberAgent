@@ -89,6 +89,10 @@ class QuickJsPluginEngine : PluginJsEngine {
             aborted.set(true)
             future.cancel(true)
             PluginJsEvalOutcome.TimedOut(timeoutMs)
+        } catch (err: InterruptedException) {
+            aborted.set(true)
+            future.cancel(true)
+            throw err
         } catch (err: Throwable) {
             aborted.set(true)
             PluginJsEvalOutcome.Failure(err.cause?.message ?: err.message ?: "插件脚本执行失败")
@@ -384,6 +388,11 @@ class QuickJsPluginEngine : PluginJsEngine {
               delete globalThis.__amberHostEvents;
 
               // Sandbox hardening: disable dynamic code generation
+              for (const fn of [function(){}, async function(){}, function*(){}, async function*(){}]) {
+                Object.defineProperty(Object.getPrototypeOf(fn), 'constructor', {
+                  value: undefined, writable: false, configurable: false
+                });
+              }
               globalThis.eval = undefined;
               globalThis.Function = undefined;
             })();
@@ -452,6 +461,13 @@ object PluginOutputFormatter {
     fun capOutputText(payload: JsonObject, maxChars: Int): String {
         val raw = payload.toString()
         val limit = maxChars.coerceAtLeast(256)
-        return if (raw.length <= limit) raw else raw.take(limit)
+        if (raw.length <= limit) return raw
+        // Never send a partial JSON token as a successful result.
+        return buildJsonObject {
+            put("ok", false)
+            put("status", "failed")
+            put("code", "output_too_large")
+            put("max_output_chars", limit)
+        }.toString()
     }
 }

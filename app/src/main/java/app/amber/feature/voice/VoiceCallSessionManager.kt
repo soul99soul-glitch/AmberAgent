@@ -88,7 +88,7 @@ data class VoiceAudioLevels(
 )
 
 internal fun VoiceCallUiState.readyForReceipt(outputPending: Boolean): Boolean =
-    phase == VoiceCallPhase.LISTENING && !outputPending
+    phase == VoiceCallPhase.LISTENING && !outputPending && readingState != VoiceReadingState.READING
 
 internal fun VoiceCallUiState.acceptsReceipt(receipt: DeviceReceipt): Boolean =
     phase.isActive && conversationId == receipt.conversationId
@@ -645,6 +645,8 @@ class VoiceCallSessionManager(
     private var reading = VoiceReading()
     private var readingJob: Job? = null
     private var awaitingRealtimeReadingEnd = false
+    private var realtimeReadingStarted = false
+    private var interruptedReadingOutput: CompletableDeferred<Unit>? = null
     private val allowedReadingAttachmentRoot: java.io.File
         get() = java.io.File(appContext.filesDir, app.amber.core.files.FileFolders.UPLOAD)
     private var timerJob: Job? = null
@@ -957,6 +959,8 @@ class VoiceCallSessionManager(
             pushToTalkFinalTranscript = null
             if (state.phase == VoiceCallPhase.SPEAKING) {
                 interruptAndListen()
+            } else {
+                pauseReading()
             }
             if (hasPendingApprovalInteraction) capturePendingSpeechTarget()
             _uiState.update { it.copy(isPushToTalkActive = true, phase = VoiceCallPhase.LISTENING) }
@@ -1032,13 +1036,16 @@ class VoiceCallSessionManager(
             return false
         }
         if (trimmed.isEmpty() && attachment == null) return false
+        val transport = activeTransport ?: return false
+        if (!transport.handlesFullDuplexAudio && hasPendingApprovalInteraction) {
+            showTransientFallbackNotice("请先处理通话中的待确认事项")
+            return false
+        }
 
         if (state.phase == VoiceCallPhase.SPEAKING) {
             interruptAndListen(automatic = false)
         }
         pauseReading()
-
-        appendCallTextUserMessageToTimeline(conversationId, trimmed, attachment)
 
         if (attachment != null) {
             val source = VoiceReading.Source(
@@ -1046,38 +1053,27 @@ class VoiceCallSessionManager(
                 preview = attachment.preview,
                 path = attachment.localFilePath ?: attachment.fileUriString,
             )
-            if (source.isText) {
-                loadReading(source)
-                return true
-            }
-        } else {
-            VoiceReading.inlineLongTextSource(trimmed)?.let { inlineSource ->
-                loadReading(inlineSource)
-                return true
-            }
-            if (handleReadingCommand(conversationId, trimmed)) {
-                return true
-            }
+            if (!source.isText) return false
+            appendCallTextUserMessageToTimeline(conversationId, trimmed, attachment)
+            loadReading(source)
+            return true
+        }
+        val inline = VoiceReading.inlineLongTextSource(trimmed)
+        if (inline != null || handleReadingCommand(conversationId, trimmed)) {
+            appendCallTextUserMessageToTimeline(conversationId, trimmed, null)
+            if (inline != null) loadReading(inline)
+            return true
         }
 
-        val combinedText = buildString {
-            if (trimmed.isNotEmpty()) append(trimmed)
-            if (attachment != null) {
-                if (isNotEmpty()) append("\n")
-                append("[附件: ${attachment.fileName}]")
-                if (attachment.preview.isNotBlank()) {
-                    append("\n")
-                    append(attachment.preview.take(2_000))
-                }
-            }
-        }
-
-        val transport = activeTransport ?: return false
+        // The cascaded path persists its own node in submitVoiceMessage / sendCloudMessage.
         if (transport.handlesFullDuplexAudio) {
+            appendCallTextUserMessageToTimeline(conversationId, trimmed, null)
             val generation = callGeneration
             scope.launch {
+                awaitReadingInterruption()
+                if (activeTransport !== transport || callGeneration != generation) return@launch
                 val delivered = deliverSpokenRelay(
-                    realtimePrompt = "用户在通话中打字说，请直接用语音回应：\n$combinedText",
+                    realtimePrompt = "用户在通话中打字说，请直接用语音回应：\n$trimmed",
                     cascadedText = "",
                 )
                 if (!delivered && callGeneration == generation && _uiState.value.phase.isActive) {
@@ -1085,7 +1081,7 @@ class VoiceCallSessionManager(
                 }
             }
         } else {
-            commitCascadedUserUtterance(combinedText)
+            commitCascadedUserUtterance(trimmed)
         }
         return true
     }
@@ -1101,9 +1097,11 @@ class VoiceCallSessionManager(
         syncReadingUiState()
         if (reading.current != null) {
             playReadingChunk()
-        } else if (!state.isRealtimeFullDuplex && !state.isMuted && state.interruptMode != VoiceCallInterruptMode.PUSH_TO_TALK) {
+        } else {
             _uiState.update { it.copy(phase = VoiceCallPhase.LISTENING, liveAgentCaption = "") }
-            speechRecognizer?.resumeListening()
+            if (!state.isRealtimeFullDuplex && !state.isMuted && state.interruptMode != VoiceCallInterruptMode.PUSH_TO_TALK) {
+                speechRecognizer?.resumeListening()
+            }
         }
         return true
     }
@@ -1132,6 +1130,11 @@ class VoiceCallSessionManager(
     private fun pauseReading() {
         readingJob?.cancel()
         readingJob = null
+        if (awaitingRealtimeReadingEnd && activeTransport?.handlesFullDuplexAudio == true) {
+            // Stopping the local TTS player cannot silence a WebRTC track. Keep delegation intact.
+            activeTransport?.setRemoteVolume(0.0)
+            interruptedReadingOutput = CompletableDeferred()
+        }
         awaitingRealtimeReadingEnd = false
         val paused = reading.pause()
         if (paused != reading) {
@@ -1140,7 +1143,23 @@ class VoiceCallSessionManager(
         }
     }
 
+    private suspend fun awaitReadingInterruption() {
+        val pending = interruptedReadingOutput ?: return
+        // Some transports interrupt without sending the previous turn's completion.
+        withTimeoutOrNull(1_000L) { pending.await() }
+        if (interruptedReadingOutput === pending) releaseInterruptedReading()
+    }
+
+    private fun releaseInterruptedReading() {
+        val pending = interruptedReadingOutput ?: return
+        interruptedReadingOutput = null
+        activeTransport?.setRemoteVolume(1.0)
+        pending.complete(Unit)
+    }
+
     private fun resetReading() {
+        interruptedReadingOutput?.cancel()
+        interruptedReadingOutput = null
         readingJob?.cancel()
         readingJob = null
         awaitingRealtimeReadingEnd = false
@@ -1191,6 +1210,9 @@ class VoiceCallSessionManager(
         if (transport.handlesFullDuplexAudio) {
             readingJob?.cancel()
             readingJob = scope.launch {
+                awaitReadingInterruption()
+                if (activeTransport !== transport || callGeneration != generation) return@launch
+                realtimeReadingStarted = false
                 awaitingRealtimeReadingEnd = true
                 try {
                     transport.injectContext(
@@ -1201,14 +1223,16 @@ class VoiceCallSessionManager(
                     throw e
                 } catch (_: Throwable) {
                     if (callGeneration != generation) return@launch
+                    awaitingRealtimeReadingEnd = false
                     pauseReading()
                     showTransientFallbackNotice("朗读已暂停，请说「继续念」重试")
                 }
             }
         } else {
+            val activeReading = reading
             speakCascadedNotice(chunk) { played ->
-                if (played && callGeneration == generation && reading.state == VoiceReadingState.READING) {
-                    readingChunkFinished()
+                if (callGeneration == generation && reading === activeReading) {
+                    if (played) readingChunkFinished() else pauseReading()
                 }
             }
         }
@@ -1799,6 +1823,7 @@ class VoiceCallSessionManager(
             VoiceCallTransportCallbacks(
                 onAssistantTextDelta = { delta ->
                     if (activeTransport !== transport || callGeneration != generation) return@VoiceCallTransportCallbacks
+                    if (awaitingRealtimeReadingEnd) realtimeReadingStarted = true
                     realtimeOutputPending.value = true
                     controls.onRealtimeOutputStarted()
                     clearFallbackNotice()
@@ -1828,7 +1853,9 @@ class VoiceCallSessionManager(
                         realtimeOutputPending.value = false
                         controls.onRealtimeOutputFinished()
                         suppressRealtimeDelegationForUserTurn = false
-                        if (awaitingRealtimeReadingEnd && reading.state == VoiceReadingState.READING) {
+                        if (interruptedReadingOutput != null) {
+                            releaseInterruptedReading()
+                        } else if (awaitingRealtimeReadingEnd && realtimeReadingStarted) {
                             readingChunkFinished()
                         }
                     }
@@ -1836,6 +1863,11 @@ class VoiceCallSessionManager(
                 onAssistantTurnFailed = { message ->
                     if (activeTransport !== transport || callGeneration != generation) return@VoiceCallTransportCallbacks
                     realtimeOutputPending.value = false
+                    if (awaitingRealtimeReadingEnd) {
+                        awaitingRealtimeReadingEnd = false
+                        pauseReading()
+                    }
+                    releaseInterruptedReading()
                     realtimeSession.onAssistantTurnFailed()
                     if (!_uiState.value.phase.isConnecting && !realtimeSession.isDelegationInFlight) {
                         _uiState.update { it.copy(phase = VoiceCallPhase.LISTENING, activeStatusLine = null, liveAgentCaption = "") }
@@ -1883,6 +1915,8 @@ class VoiceCallSessionManager(
                                 else if (realtimeSession.isDelegationInFlight) VoiceCallPhase.ACTING else VoiceCallPhase.THINKING,
                         )
                     }
+                    pauseReading()
+                    releaseInterruptedReading()
                     val finalized = realtimeSession.onUserTurnCompleted(transcript, appendTranscript, updateTranscript)
                     val handledReading = handleReadingCommand(conversationId, finalized)
                     suppressRealtimeDelegationForUserTurn = handledReading || tryHandleVoicePendingInteraction(conversationId, finalized)
@@ -1910,6 +1944,7 @@ class VoiceCallSessionManager(
                 },
                 onAudioLevelsChanged = { inputLevel, outputLevel ->
                     if (activeTransport !== transport || callGeneration != generation) return@VoiceCallTransportCallbacks
+                    if (awaitingRealtimeReadingEnd && outputLevel > 0.04f) realtimeReadingStarted = true
                     controls.onRealtimeAudioLevel(outputLevel)
                     val current = _uiState.value
                     val effectiveInput = if (current.isMuted) 0f else inputLevel
@@ -1981,6 +2016,10 @@ class VoiceCallSessionManager(
         val delays = reconnectBackoffMs
         val totalAttempts = delays.size
 
+        awaitingRealtimeReadingEnd = false
+        pauseReading()
+        interruptedReadingOutput?.cancel()
+        interruptedReadingOutput = null
         pendingGeminiResumptionHandle = (activeTransport as? GeminiLiveVoiceTransport)?.latestResumptionHandle
         val carried = (activeTransport as? RealtimeDelegationTransport)?.takeDelegationForReconnect()
         if (carried != null) {
@@ -2151,6 +2190,7 @@ class VoiceCallSessionManager(
         ignoredBackchannel = (state.phase.canBeInterrupted || ignoredBackchannel) &&
             VoiceBargeInPolicy.isLightweightBackchannel(partial)
         if (ignoredBackchannel) return
+        if (!state.phase.canBeInterrupted && reading.state == VoiceReadingState.READING) pauseReading()
         if (state.phase.canBeInterrupted) {
             if (VoiceBargeInPolicy.isExplicitStopCommand(partial)) {
                 interruptAndListen()
@@ -2271,6 +2311,7 @@ class VoiceCallSessionManager(
         systemEndpoint.cancel()
         if (hasPendingApprovalInteraction) return
         val transport = activeTransport ?: return
+        pauseReading()
         recordCascadedTranscript(MessageRole.USER, utterance)
         cascadedAssistantBuffer.clear()
         _uiState.update {

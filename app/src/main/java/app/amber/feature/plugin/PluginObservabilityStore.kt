@@ -1,5 +1,6 @@
 package app.amber.feature.plugin
 
+import app.amber.feature.workspace.WorkspacePaths
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
@@ -78,17 +79,19 @@ class PluginObservabilityStore(
         durationMs: Long,
         errorCode: String? = null,
         parsedArgs: JsonElement? = null,
+        resolvedPluginId: String? = null,
     ) {
-        val safeCallId = callId.trim().ifEmpty { "call_${nowMs()}" }.take(128)
+        val safeCallId = callId.trim().takeIf { SAFE_CALL_ID.matches(it) && !SECRET.containsMatchIn(it) }
+            ?: "call_${java.util.UUID.randomUUID()}"
         val safeToolName = sanitizeIdentifier(toolName)
         val safeDuration = durationMs.coerceAtLeast(0L)
         val safeErrorCode = errorCode?.let(::sanitizeErrorCode)
         val ts = nowMs()
         val argsObj = parsedArgs as? JsonObject
 
-        val mutatingTargets = extractMutatingTargetKeys(safeToolName, argsObj)
+        val mutatingTargets = extractTargetKeys(safeToolName, argsObj, resolvedPluginId)
         val verifyingTargets = extractVerifyingTargetKeys(safeToolName, argsObj)
-        val isReadOnly = isPureReadTool(safeToolName) && mutatingTargets.isEmpty()
+        val isReadOnly = isPureReadTool(safeToolName)
 
         synchronized(lock) {
             val sequence = if (!runId.isNullOrBlank()) {
@@ -105,19 +108,23 @@ class PluginObservabilityStore(
 
             // Deterministic verification linking strictly within the same runId.
             var verifiedTargetCallId: String? = null
-            if (!runId.isNullOrBlank() && verifyingTargets.isNotEmpty()) {
+            if (!runId.isNullOrBlank() && verifyingTargets.isNotEmpty() &&
+                (status == CallStatus.SUCCEEDED || status == CallStatus.FAILED)
+            ) {
                 val target = executions.lastOrNull { prev ->
                     prev.runId == runId &&
-                        prev.callId != safeCallId &&
+                        prev.callId != safeCallId && prev.status == CallStatus.SUCCEEDED &&
                         prev.mutatingTargetKeys.isNotEmpty() &&
                         prev.mutatingTargetKeys.any { it in verifyingTargets }
                 }
                 if (target != null) {
                     verifiedTargetCallId = target.callId
-                    when (status) {
-                        CallStatus.SUCCEEDED -> target.verificationStatus = VerificationStatus.VERIFIED
-                        CallStatus.FAILED -> target.verificationStatus = VerificationStatus.VERIFICATION_FAILED
-                        else -> Unit
+                    if (target.verificationStatus != VerificationStatus.NOT_APPLICABLE) {
+                        target.verificationStatus = if (status == CallStatus.SUCCEEDED) {
+                            VerificationStatus.VERIFIED
+                        } else {
+                            VerificationStatus.VERIFICATION_FAILED
+                        }
                     }
                 }
             }
@@ -192,8 +199,8 @@ class PluginObservabilityStore(
         val slice = synchronized(lock) {
             executions
                 .filter { it.runId == currentRunId }
-                .sortedBy { it.sequence }
                 .takeLast(clampedLimit)
+                .map { it.copy() }
         }
         val array = buildJsonArray {
             slice.forEach { rec ->
@@ -221,8 +228,8 @@ class PluginObservabilityStore(
                 add(
                     buildJsonObject {
                         put("id", item.pkg.manifest.id)
-                        put("name", item.pkg.manifest.name)
-                        put("version", item.pkg.manifest.version)
+                        put("name", safeMetadata(item.pkg.manifest.name))
+                        put("version", safeMetadata(item.pkg.manifest.version))
                         put("enabled", item.isEnabled)
                         put(
                             "tools",
@@ -358,7 +365,7 @@ class PluginObservabilityStore(
         }.toString()
     }
 
-    private fun extractMutatingTargetKeys(toolName: String, args: JsonObject?): Set<String> {
+    private fun extractTargetKeys(toolName: String, args: JsonObject?, resolvedPluginId: String?): Set<String> {
         val keys = linkedSetOf<String>()
         when (toolName) {
             "file_write", "file_edit" -> {
@@ -376,21 +383,14 @@ class PluginObservabilityStore(
                     keys += "ws:$path"
                 }
             }
-            "plugin_import" -> {
-                normalizeWorkspacePath(args?.stringArg("workspace_directory"))?.let { dir ->
-                    keys += "plugindir:$dir"
-                    val guessedId = dir.substringAfterLast('/')
-                    if (PluginNames.isValidPluginId(guessedId)) keys += "plugin:$guessedId"
+            "plugin_validate", "plugin_import" -> {
+                normalizeWorkspacePath(args?.stringArg("workspace_directory"))?.let { keys += "plugindir:$it" }
+                normalizeWorkspacePath(args?.stringArg("archive_path"))?.let { keys += "archive:$it" }
+                resolvedPluginId?.takeIf(PluginNames::isValidPluginId)?.let {
+                    keys += "test:$it"
+                    if (toolName == "plugin_import") keys += "plugin:$it"
                 }
-                args?.stringArg("id")?.takeIf { PluginNames.isValidPluginId(it) }?.let { keys += "plugin:$it" }
-                keys += "plugin_inventory"
-            }
-            "plugin_enable", "plugin_disable", "plugin_delete" -> {
-                args?.stringArg("id")?.trim()?.takeIf { it.isNotEmpty() }?.let { keys += "plugin:$it" }
-                keys += "plugin_inventory"
-            }
-            in UI_MUTATING_TOOLS -> {
-                keys += "ui:screen"
+                if (toolName == "plugin_import") keys += "plugin_inventory"
             }
         }
         return keys
@@ -403,27 +403,25 @@ class PluginObservabilityStore(
                 normalizeWorkspacePath(args?.stringArg("path"))?.let { keys += "ws:$it" }
             }
             toolName == "file_list" || toolName == "file_search" -> {
-                val p = normalizeWorkspacePath(args?.stringArg("path") ?: ".") ?: "."
+                val p = normalizeWorkspacePath(args?.stringArg("path") ?: ".") ?: return emptySet()
                 keys += "ws:$p"
                 keys += "wsdir:$p"
             }
             toolName == "plugin_test" -> {
-                normalizeWorkspacePath(args?.stringArg("workspace_directory"))?.let { dir ->
-                    keys += "plugindir:$dir"
-                    val guessedId = dir.substringAfterLast('/')
-                    if (PluginNames.isValidPluginId(guessedId)) keys += "plugin:$guessedId"
+                val dir = args?.stringArg("workspace_directory")
+                val archive = args?.stringArg("archive_path")
+                when {
+                    dir != null && archive != null -> return emptySet()
+                    dir != null -> normalizeWorkspacePath(dir)?.let { keys += "plugindir:$it" }
+                    archive != null -> normalizeWorkspacePath(archive)?.let { keys += "archive:$it" }
+                    else -> (args?.stringArg("plugin_id") ?: args?.stringArg("id"))?.let { keys += "test:$it" }
                 }
-                args?.stringArg("plugin_id")?.trim()?.takeIf { it.isNotEmpty() }?.let { keys += "plugin:$it" }
-                args?.stringArg("id")?.trim()?.takeIf { it.isNotEmpty() }?.let { keys += "plugin:$it" }
             }
             toolName == "plugins_list" -> {
                 keys += "plugin_inventory"
             }
             PluginNames.isPluginToolName(toolName) -> {
                 PluginNames.pluginIdFromToolName(toolName)?.let { keys += "plugin:$it" }
-            }
-            toolName in UI_VERIFYING_TOOLS -> {
-                keys += "ui:screen"
             }
         }
         return keys
@@ -461,10 +459,6 @@ class PluginObservabilityStore(
             "screen_open_url", "screen_scroll_until", "screen_run_goal", "screen_run_flow",
         )
 
-        private val UI_VERIFYING_TOOLS = setOf(
-            "screen_read_ui", "screen_find_text", "screen_wait_for_text", "screen_screenshot",
-        )
-
         private val MUTATING_EXACT_TOOLS = setOf(
             "file_write", "file_edit", "file_move", "external_file_write", "external_file_delete",
             "plugin_import", "plugin_enable", "plugin_disable", "plugin_delete",
@@ -482,15 +476,7 @@ class PluginObservabilityStore(
 
         private fun normalizeWorkspacePath(raw: String?): String? {
             if (raw.isNullOrBlank()) return null
-            val cleaned = raw.trim()
-                .replace('\\', '/')
-                .removePrefix("/workspace/")
-                .removePrefix("workspace/")
-                .removePrefix("/")
-                .removeSuffix("/")
-                .ifEmpty { "." }
-            if (cleaned.contains("..")) return null
-            return cleaned
+            return runCatching { WorkspacePaths.normalize(raw) }.getOrNull()
         }
 
         private fun parentDirOf(normalizedPath: String): String? {
@@ -499,25 +485,28 @@ class PluginObservabilityStore(
             return if (idx <= 0) "." else normalizedPath.substring(0, idx)
         }
 
+        private val SAFE_CALL_ID = Regex("[A-Za-z0-9_.:-]{1,128}")
+        private val SAFE_ID = Regex("[A-Za-z0-9_.-]{1,128}")
+        private val SECRET = Regex("""(?i)\bbearer\s+|\bsk-[a-z0-9_-]+|(?:token|password|api[_-]?key)\s*[:=]""")
+
+        internal fun safeMetadata(raw: String): String =
+            if (SECRET.containsMatchIn(raw) || "://" in raw && ('?' in raw || '@' in raw)) "[redacted]" else raw
+
         private fun sanitizeIdentifier(raw: String): String =
-            raw.trim().replace(Regex("[^a-zA-Z0-9_.:/-]"), "_").take(80).ifEmpty { "unknown" }
+            raw.trim().takeIf { SAFE_ID.matches(it) && !SECRET.containsMatchIn(it) } ?: "unknown"
 
         private fun sanitizeTarget(raw: String): String {
-            // Strip query string / fragment / credentials if someone passed a URL-like target.
-            val withoutQuery = raw.trim().substringBefore('?').substringBefore('#')
-            val withoutCreds = if ("://" in withoutQuery) {
-                val scheme = withoutQuery.substringBefore("://")
-                val rest = withoutQuery.substringAfter("://")
-                val hostPart = rest.substringAfter('@').substringBefore('/')
-                "$scheme://$hostPart"
-            } else {
-                withoutQuery
+            val text = raw.trim()
+            if ("://" in text) {
+                val url = runCatching { java.net.URI(text) }.getOrNull() ?: return "unknown"
+                val host = url.host ?: return "unknown"
+                return "${url.scheme}://$host".take(80)
             }
-            return withoutCreds.replace(Regex("[\\r\\n\\t]+"), " ").trim().take(80).ifEmpty { "unknown" }
+            return text.take(80).takeUnless { it.isBlank() || SECRET.containsMatchIn(text) || '?' in text } ?: "unknown"
         }
 
         private fun sanitizeErrorCode(raw: String): String =
-            raw.trim().replace(Regex("[^a-zA-Z0-9_.-]"), "_").take(64).ifEmpty { "error" }
+            raw.trim().takeIf { it.length <= 64 && SAFE_ID.matches(it) && !SECRET.containsMatchIn(it) } ?: "error"
 
         private fun roundRate(numerator: Int, denominator: Int): Double {
             if (denominator <= 0) return 0.0

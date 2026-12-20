@@ -3,6 +3,18 @@ package app.amber.feature.plugin
 import app.amber.ai.core.InputSchema
 import app.amber.ai.core.Tool
 import app.amber.ai.ui.UIMessagePart
+import app.amber.feature.tools.ToolEffectClass
+import app.amber.feature.tools.effectClass
+import app.amber.feature.workspace.WorkspacePaths
+import kotlin.coroutines.AbstractCoroutineContextElement
+import kotlin.coroutines.ContinuationInterceptor
+import kotlin.coroutines.CoroutineContext
+import kotlin.coroutines.coroutineContext
+import kotlin.uuid.Uuid
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.runInterruptible
+import kotlinx.coroutines.withTimeout
 import app.amber.feature.tools.ToolRegistry
 import app.amber.feature.workspace.WorkspaceManager
 import kotlinx.coroutines.runBlocking
@@ -19,7 +31,6 @@ import kotlinx.serialization.json.encodeToJsonElement
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.put
 import java.io.File
-import java.util.Locale
 
 /**
  * Source loader bridging Android's SAF-backed [WorkspaceManager] (and local paths when given
@@ -36,12 +47,12 @@ class AndroidPluginSourceLoader(
 ) : PluginSourceLoader {
     override suspend fun loadDirectory(workspaceDirectory: String): Map<String, ByteArray> {
         val localDir = File(workspaceDirectory)
-        if (localDir.isAbsolute && localDir.exists() && localDir.isDirectory) {
+        if (workspaceManager == null && localDir.isAbsolute && localDir.exists() && localDir.isDirectory) {
             return store.readPackageFilesFromDirectory(localDir)
         }
         val wm = workspaceManager
             ?: throw PluginFileStoreException("missing", "未配置 Workspace，无法读取目录：$workspaceDirectory")
-        val relativeRoot = normalizeWorkspaceRelativePath(workspaceDirectory)
+        val relativeRoot = WorkspacePaths.normalize(workspaceDirectory)
         val files = linkedMapOf<String, ByteArray>()
         var totalBytes = 0
 
@@ -78,7 +89,8 @@ class AndroidPluginSourceLoader(
 
     override suspend fun loadArchive(archivePath: String): ByteArray {
         val localFile = File(archivePath)
-        if (localFile.isAbsolute && localFile.exists() && localFile.isFile) {
+        if (workspaceManager == null && localFile.isAbsolute && localFile.exists() && localFile.isFile) {
+            require(localFile.length() <= PluginLimits.MAX_PACKAGE_BYTES && !java.nio.file.Files.isSymbolicLink(localFile.toPath()))
             val bytes = localFile.readBytes()
             if (bytes.size > PluginLimits.MAX_PACKAGE_BYTES) {
                 throw PluginFileStoreException("file_budget_exceeded", "插件归档超过总大小上限。")
@@ -87,21 +99,23 @@ class AndroidPluginSourceLoader(
         }
         val wm = workspaceManager
             ?: throw PluginFileStoreException("missing", "未配置 Workspace，无法读取归档：$archivePath")
-        val relativePath = normalizeWorkspaceRelativePath(archivePath)
+        val relativePath = WorkspacePaths.normalize(archivePath)
         val bytes = wm.readBytesCapped(relativePath, PluginLimits.MAX_PACKAGE_BYTES + 1)
         if (bytes.size > PluginLimits.MAX_PACKAGE_BYTES) {
             throw PluginFileStoreException("file_budget_exceeded", "插件归档超过总大小上限。")
         }
         return bytes
     }
+}
 
-    private fun normalizeWorkspaceRelativePath(raw: String): String = raw.trim()
-        .replace('\\', '/')
-        .removePrefix("/workspace/")
-        .removePrefix("workspace/")
-        .removePrefix("/")
-        .removeSuffix("/")
-        .ifEmpty { "." }
+/** Supplied by the active dispatcher, never by script arguments or an installed plugin. */
+internal class PluginInvocation(
+    val runId: String?,
+    val dryRun: Boolean,
+    val allowedDomains: List<String>?,
+    val dispatch: suspend (UIMessagePart.Tool, Tool) -> UIMessagePart.Tool?,
+) : AbstractCoroutineContextElement(Key) {
+    companion object Key : CoroutineContext.Key<PluginInvocation>
 }
 
 /**
@@ -118,12 +132,13 @@ class PluginToolFactory(
 ) {
     fun createManagementTools(
         runId: String?,
+        catalogProvider: (() -> ToolRegistry)? = null,
         primitivesProvider: () -> ToolRegistry,
     ): List<Tool> = listOf(
         pluginsListTool(),
         pluginSdkTool(),
         pluginValidateTool(),
-        pluginTestTool(runId, primitivesProvider),
+        pluginTestTool(runId, catalogProvider, primitivesProvider),
         pluginImportTool(),
         pluginEnableTool(enable = true),
         pluginEnableTool(enable = false),
@@ -132,6 +147,7 @@ class PluginToolFactory(
 
     fun createDynamicPluginTools(
         runId: String?,
+        catalogProvider: (() -> ToolRegistry)? = null,
         primitivesProvider: () -> ToolRegistry,
     ): List<Tool> {
         val enabledPlugins = store.listEnabled()
@@ -141,6 +157,7 @@ class PluginToolFactory(
                     pkg = installed.pkg,
                     resolved = resolved,
                     runId = runId,
+                    catalogProvider = catalogProvider,
                     primitivesProvider = primitivesProvider,
                 )
             }
@@ -151,6 +168,7 @@ class PluginToolFactory(
         pkg: PluginPackage,
         resolved: PluginResolvedTool,
         runId: String?,
+        catalogProvider: (() -> ToolRegistry)? = null,
         primitivesProvider: () -> ToolRegistry,
     ): Tool {
         val jsHandler = resolved.handler as PluginToolHandler.JavaScript
@@ -165,12 +183,14 @@ class PluginToolFactory(
             allowsAutoApproval = !hasNetwork,
             mandatoryApproval = hasNetwork,
             execute = { input ->
-                val obj = input as? JsonObject ?: JsonObject(emptyMap())
+                store.requireEnabled(pkg)
+                val obj = input as? JsonObject ?: error("插件输入必须是 JSON 对象。")
                 val outputText = executePluginTool(
                     pkg = pkg,
                     resolved = resolved,
                     arguments = obj,
                     runId = runId,
+                    catalogProvider = catalogProvider,
                     primitivesProvider = primitivesProvider,
                     kvStore = store.kvStoreFor(pkg.manifest.id),
                 )
@@ -179,11 +199,12 @@ class PluginToolFactory(
         )
     }
 
-    internal fun executePluginTool(
+    internal suspend fun executePluginTool(
         pkg: PluginPackage,
         resolved: PluginResolvedTool,
         arguments: JsonObject,
         runId: String?,
+        catalogProvider: (() -> ToolRegistry)? = null,
         primitivesProvider: () -> ToolRegistry,
         kvStore: PluginKVStore,
     ): String {
@@ -195,6 +216,9 @@ class PluginToolFactory(
             ).toString()
         }
         val jsHandler = resolved.handler as PluginToolHandler.JavaScript
+        val caller = coroutineContext
+        val invocation = caller[PluginInvocation]
+        val activeRun = if (invocation == null) runId else invocation.runId
         val allowedDomains = pkg.manifest.capabilities.networkDomains
         val deadlineMs = System.currentTimeMillis() + resolved.timeoutMs
         val hostToolsAllowed = jsHandler.hostTools.toSet()
@@ -205,7 +229,7 @@ class PluginToolFactory(
                 if (name !in hostToolsAllowed) {
                     buildJsonObject { put("__error", "主机工具 $name 未在 host_tools 中声明。") }.toString()
                 } else {
-                    invokeDeclaredHostTool(name, argsJson, primitivesProvider)
+                    invokeDeclaredHostTool(name, argsJson, primitivesProvider, caller, deadlineMs)
                 }
             },
             kvStore = kvStore,
@@ -215,20 +239,21 @@ class PluginToolFactory(
                     optionsJson = optionsJson,
                     allowedDomains = allowedDomains,
                     deadlineMs = deadlineMs,
+                    runDomains = if (invocation == null) emptyList() else invocation.allowedDomains,
                 )
             },
-            catalogJson = { hostCatalogJson(primitivesProvider()) },
+            catalogJson = { hostCatalogJson((catalogProvider ?: primitivesProvider)()) },
             pluginsJson = { observabilityStore.pluginsJson(store.listInventory()) },
             executionHistoryJson = { scope, limit ->
                 observabilityStore.executionHistoryJson(
-                    currentRunId = runId,
+                    currentRunId = activeRun,
                     scope = scope,
                     limit = limit,
                 )
             },
             metricsJson = { scope, sinceMs ->
                 observabilityStore.metricsJson(
-                    currentRunId = runId,
+                    currentRunId = activeRun,
                     scope = scope,
                     sinceMs = sinceMs,
                 )
@@ -240,16 +265,19 @@ class PluginToolFactory(
                     sinceMs = sinceMs,
                 )
             },
-            isAborted = { System.currentTimeMillis() > deadlineMs },
+            isAborted = { !caller.isActive || System.currentTimeMillis() >= deadlineMs },
         )
 
-        return when (val outcome = jsEngine.evaluate(
-            scriptBody = jsHandler.source,
-            inputJson = arguments.toString(),
-            timeoutMs = resolved.timeoutMs,
-            maxOutputChars = resolved.maxOutputChars,
-            bridge = bridge,
-        )) {
+        val outcome = runInterruptible(Dispatchers.IO) {
+            jsEngine.evaluate(
+                scriptBody = jsHandler.source,
+                inputJson = arguments.toString(),
+                timeoutMs = resolved.timeoutMs,
+                maxOutputChars = resolved.maxOutputChars,
+                bridge = bridge,
+            )
+        }
+        return when (outcome) {
             is PluginJsEvalOutcome.Success -> {
                 val formatted = PluginOutputFormatter.formatSuccess(
                     tool = resolved,
@@ -274,11 +302,15 @@ class PluginToolFactory(
         }
     }
 
-    private fun invokeDeclaredHostTool(
+    internal fun invokeDeclaredHostTool(
         name: String,
         argsJson: String,
         primitivesProvider: () -> ToolRegistry,
+        caller: CoroutineContext,
+        deadlineMs: Long,
     ): String {
+        fun failed(message: String) = buildJsonObject { put("__error", message) }.toString()
+        val invocation = caller[PluginInvocation] ?: return failed("缺少宿主工具调度上下文。")
         val registry = primitivesProvider()
         val tool = registry.tools().firstOrNull { it.name == name }
             ?: return buildJsonObject { put("__error", "主机工具不存在或当前不可用：$name") }.toString()
@@ -287,13 +319,30 @@ class PluginToolFactory(
         }.getOrElse {
             return buildJsonObject { put("__error", "主机工具 $name 参数不是合法 JSON。") }.toString()
         }
-        return runCatching {
-            val parts = runBlocking { tool.execute(parsedArgs) }
-            val text = parts.filterIsInstance<UIMessagePart.Text>().joinToString("\n") { it.text }
-            text.ifBlank { "{}" }
-        }.getOrElse { err ->
-            buildJsonObject { put("__error", "主机工具 $name 执行失败：${err.message ?: err::class.simpleName}") }.toString()
+        if (parsedArgs !is JsonObject) return failed("主机工具参数必须是 JSON 对象。")
+        if (invocation.dryRun && tool.effectClass(argsJson) != ToolEffectClass.READ_ONLY) {
+            return failed("plugin_test 不能执行有副作用的工具。")
         }
+        val call = UIMessagePart.Tool(
+            toolCallId = "plugin:${Uuid.random()}",
+            toolName = name,
+            input = parsedArgs.toString(),
+        )
+        return runCatching {
+            // Only the QuickJS worker waits. Keep cancellation and conversation bindings,
+            // but never dispatch back to the thread waiting for the script to finish.
+            val result = runBlocking(caller.minusKey(ContinuationInterceptor).minusKey(PluginInvocation)) {
+                withTimeout(deadlineMs - System.currentTimeMillis()) { invocation.dispatch(call, tool) }
+            }
+            if (result == null || !result.isExecuted) return failed("主机工具 $name 需要单独审批，请直接调用该工具。")
+            val text = result.output.filterIsInstance<UIMessagePart.Text>().joinToString("\n") { it.text }
+            val payload = runCatching { PluginJsonCodec.parseToJsonElement(text) as? JsonObject }.getOrNull()
+            val status = (payload?.get("status") as? JsonPrimitive)?.contentOrNull
+            if (status in setOf("failed", "denied", "policy_denied", "approval_stale", "cancelled")) {
+                return failed("主机工具 $name 未执行成功（$status）。")
+            }
+            text.ifBlank { "{}" }
+        }.getOrElse { failed("主机工具 $name 执行失败或超时。") }
     }
 
     private fun pluginsListTool() = Tool(
@@ -405,6 +454,7 @@ class PluginToolFactory(
 
     private fun pluginTestTool(
         runId: String?,
+        catalogProvider: (() -> ToolRegistry)? = null,
         primitivesProvider: () -> ToolRegistry,
     ) = Tool(
         name = "plugin_test",
@@ -440,12 +490,14 @@ class PluginToolFactory(
             }
             val resolved = pkg.tools.firstOrNull { it.toolName == toolName || it.qualifiedName == toolName }
                 ?: error("插件 ${pkg.manifest.id} 中找不到工具：$toolName")
-            val inputsObj = (obj["inputs"] as? JsonObject) ?: JsonObject(emptyMap())
+            val inputsObj = obj["inputs"]?.let { it as? JsonObject ?: error("inputs 必须是 JSON 对象。") }
+                ?: JsonObject(emptyMap())
             val rawOutput = executePluginTool(
                 pkg = pkg,
                 resolved = resolved,
                 arguments = inputsObj,
                 runId = runId,
+                catalogProvider = catalogProvider,
                 primitivesProvider = primitivesProvider,
                 kvStore = PluginKVStore.ephemeral(),
             )
@@ -651,8 +703,8 @@ class PluginToolFactory(
                     add(
                         buildJsonObject {
                             put("name", tool.name)
-                            put("description", tool.description)
-                            put("parameters", paramsElement)
+                            put("description", PluginObservabilityStore.safeMetadata(tool.description))
+                            put("parameters", catalogParameters(paramsElement))
                             put("required", buildJsonArray { requiredList.forEach { add(JsonPrimitive(it)) } })
                             put("needsApproval", needsApproval)
                             put("source", source)
@@ -662,12 +714,23 @@ class PluginToolFactory(
             }.toString()
         }
 
+        private fun catalogParameters(value: JsonElement): JsonElement = when (value) {
+            is JsonObject -> JsonObject(value.filterKeys { it != "default" && it != "examples" }
+                .mapValues { (key, element) ->
+                    if (key == "properties" && element is JsonObject) {
+                        JsonObject(element.mapValues { catalogParameters(it.value) })
+                    } else catalogParameters(element)
+                })
+            is JsonArray -> JsonArray(value.map(::catalogParameters))
+            is JsonPrimitive -> if (value.isString) JsonPrimitive(PluginObservabilityStore.safeMetadata(value.content)) else value
+        }
+
         fun buildSdkDocumentationJson(): String = buildJsonObject {
             put("ok", true)
             put("schema", PluginLimits.SCHEMA_VERSION)
             put("workflow", buildJsonArray {
                 add(JsonPrimitive("先用 tool_search / plugins_list 检查已有能力。需要持久复用工具时，在 /workspace 下创建 plugin.json 和 scripts/*.js。"))
-                add(JsonPrimitive("plugin_validate 校验候选包，plugin_test 用样例输入试运行（使用独立内存 KV，不修改现网插件）。"))
+                add(JsonPrimitive("plugin_validate 校验候选包，plugin_test 用样例输入试运行（使用内存 KV，只允许只读宿主工具，不开放 http.fetch）。"))
                 add(JsonPrimitive("调用 plugin_import(workspace_directory) 一步安装并默认启用（enable 默认 true，expected_candidate_hash 可选），下一模型轮即可通过 tool_search 调用 plugin__<id>__<tool>。"))
                 add(JsonPrimitive("支持 plugin_enable / plugin_disable / plugin_delete 直接按 id 管理（expected_hash 可选）。"))
             })

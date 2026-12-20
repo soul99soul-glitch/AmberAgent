@@ -1,6 +1,11 @@
 package app.amber.feature.runtime
 
 import android.util.Log
+import app.amber.feature.plugin.PluginInvocation
+import app.amber.feature.plugin.PluginNames
+import app.amber.feature.tools.Capability
+import app.amber.feature.tools.CapabilityPolicy
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -362,7 +367,6 @@ class AgentToolDispatcher(
         )
         val tracedTool = tool.withPermissionTrace(decision.trace.toJson())
         val obsRunId = ledgerContext?.runId ?: permissionContext?.sessionId
-        val parsedArgsForObs = runCatching { json.parseToJsonElement(tool.input.ifBlank { "{}" }) }.getOrNull()
         return when (tool.approvalState) {
             is ToolApprovalState.Denied -> {
                 recordDeniedEffect(ledgerContext, tool)
@@ -373,7 +377,6 @@ class AgentToolDispatcher(
                     status = app.amber.feature.plugin.PluginObservabilityStore.CallStatus.DENIED,
                     durationMs = 0L,
                     errorCode = "user_denied",
-                    parsedArgs = parsedArgsForObs,
                 )
                 observabilityStore?.recordEvent(
                     kind = "approval",
@@ -430,7 +433,6 @@ class AgentToolDispatcher(
                     status = app.amber.feature.plugin.PluginObservabilityStore.CallStatus.DENIED,
                     durationMs = 0L,
                     errorCode = "permission_denied",
-                    parsedArgs = parsedArgsForObs,
                 )
                 observabilityStore?.recordEvent(
                     kind = "approval",
@@ -467,10 +469,39 @@ class AgentToolDispatcher(
                 executionPolicy = executionPolicy,
                 ledgerContext = ledgerContext,
                 decision = decision,
+                runId = obsRunId,
             ) ?: executeWithHooks(
                 turnTainted = turnTainted,
                 tool = tracedTool,
-                toolDef = toolDef,
+                toolDef = if (toolDef != null && (tool.toolName == "plugin_test" || PluginNames.isPluginToolName(tool.toolName))) {
+                    val network = Capability.NETWORK_CONNECT
+                    val networkAllowed = tool.toolName != "plugin_test" &&
+                        (tool.approvalState == ToolApprovalState.Approved || autoApproveHighRiskTools) &&
+                        executionPolicy.allowedSystemCapabilities?.contains(network) != false &&
+                        capabilityPermissions?.policyFor(network, permissionContext)?.policy != CapabilityPolicy.DISABLED
+                    val invocation = PluginInvocation(
+                        runId = obsRunId,
+                        dryRun = tool.toolName == "plugin_test",
+                        allowedDomains = if (networkAllowed) executionPolicy.allowedDomains else emptyList(),
+                    ) { call, primitive ->
+                        execute(
+                            tool = call,
+                            toolDef = primitive,
+                            autoApproveTools = autoApproveTools,
+                            autoApproveHighRiskTools = autoApproveHighRiskTools,
+                            autoApprovedToolNames = autoApprovedToolNames,
+                            invocationContext = invocationContext,
+                            ledgerContext = ledgerContext,
+                            capabilityPermissions = capabilityPermissions,
+                            approvalHistory = approvalHistory,
+                            permissionContext = permissionContext,
+                            executionPolicy = executionPolicy,
+                            turnTainted = turnTainted,
+                            smartRiskReviewEnabled = smartRiskReviewEnabled,
+                        )
+                    }
+                    toolDef.copy(execute = { args -> withContext(invocation) { toolDef.execute(args) } })
+                } else toolDef,
                 decision = decision,
                 invocationContext = invocationContext,
                 retrySetting = retrySetting,
@@ -496,6 +527,7 @@ class AgentToolDispatcher(
         executionPolicy: ExecutionPolicy,
         ledgerContext: ToolLedgerContext?,
         decision: PermissionDecision,
+        runId: String?,
     ): UIMessagePart.Tool? {
         val reason = ExecutionPolicyGate.denialReason(
             toolName = tool.toolName,
@@ -508,11 +540,10 @@ class AgentToolDispatcher(
         observabilityStore?.recordToolCall(
             callId = tool.toolCallId,
             toolName = tool.toolName,
-            runId = ledgerContext?.runId,
+            runId = runId,
             status = app.amber.feature.plugin.PluginObservabilityStore.CallStatus.DENIED,
             durationMs = 0L,
             errorCode = POLICY_DENIED_EFFECT_CATEGORY,
-            parsedArgs = runCatching { json.parseToJsonElement(tool.input.ifBlank { "{}" }) }.getOrNull(),
         )
         observabilityStore?.recordEvent(
             kind = "approval",
@@ -1118,25 +1149,29 @@ class AgentToolDispatcher(
         val durationMs = (System.currentTimeMillis() - startedAtMs).coerceAtLeast(0L)
         var status = app.amber.feature.plugin.PluginObservabilityStore.CallStatus.SUCCEEDED
         var errorCode: String? = null
+        var resolvedPluginId: String? = null
         val firstText = output.filterIsInstance<UIMessagePart.Text>().firstOrNull()?.text
         if (!firstText.isNullOrBlank()) {
             val payload = runCatching { json.parseToJsonElement(firstText) as? JsonObject }.getOrNull()
             if (payload != null) {
                 val okFalse = (payload["ok"] as? JsonPrimitive)?.contentOrNull == "false"
                 val rawStatus = (payload["status"] as? JsonPrimitive)?.contentOrNull?.lowercase()
-                val rawCode = (payload["code"] as? JsonPrimitive)?.contentOrNull
+                // Tool output may contain arbitrary user content, including in a field named "code".
+                if (tool.toolName == "plugin_import" || tool.toolName == "plugin_validate") {
+                    resolvedPluginId = (payload["id"] as? JsonPrimitive)?.contentOrNull
+                }
                 when {
                     rawStatus == "denied" || rawStatus == "policy_denied" -> {
                         status = app.amber.feature.plugin.PluginObservabilityStore.CallStatus.DENIED
-                        errorCode = rawCode ?: rawStatus
+                        errorCode = rawStatus
                     }
                     rawStatus == "cancelled" -> {
                         status = app.amber.feature.plugin.PluginObservabilityStore.CallStatus.CANCELLED
-                        errorCode = rawCode ?: "cancelled"
+                        errorCode = "cancelled"
                     }
                     okFalse || rawStatus in setOf("failed", "error", "timeout", "timed_out", "test_failed", "approval_stale") -> {
                         status = app.amber.feature.plugin.PluginObservabilityStore.CallStatus.FAILED
-                        errorCode = rawCode ?: rawStatus ?: "tool_failed"
+                        errorCode = "tool_failed"
                     }
                 }
             }
@@ -1149,6 +1184,7 @@ class AgentToolDispatcher(
             durationMs = durationMs,
             errorCode = errorCode,
             parsedArgs = parsedArgs,
+            resolvedPluginId = resolvedPluginId,
         )
     }
 

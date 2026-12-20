@@ -186,9 +186,8 @@ val dataSourceModule = module {
                 workspaceManager = get(),
                 store = store,
             ),
-            httpFetcher = app.amber.feature.plugin.PluginHttpFetcher(
-                okHttpClient = get(),
-            ),
+            // Keep plugin requests outside the host's credential and request logging interceptors.
+            httpFetcher = app.amber.feature.plugin.PluginHttpFetcher(okHttpClient = OkHttpClient()),
         )
     }
 

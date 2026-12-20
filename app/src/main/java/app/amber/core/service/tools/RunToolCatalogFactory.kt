@@ -133,6 +133,7 @@ class RunToolCatalogFactory(
         conversationId,
         runId,
         screenRunId = screenRunId,
+        excludedToolNames = if (crossDeviceRoundtrip) app.amber.core.service.ROUNDTRIP_EXCLUDED_TOOL_NAMES else emptySet(),
         casAuditEnabled = capabilityFlags?.isEnabled(
             app.amber.core.settings.Capability.CapabilityPermissions
         ) == true,
@@ -216,6 +217,7 @@ class RunToolCatalogFactory(
         conversationId: Uuid?,
         runId: String? = null,
         screenRunId: String? = runId,
+        excludedToolNames: Set<String> = emptySet(),
         casAuditEnabled: Boolean = false,
         conversationProvider: (() -> Conversation)? = null,
         conversationQueueTools: List<Tool> = emptyList(),
@@ -364,7 +366,8 @@ class RunToolCatalogFactory(
             }
             addAll(AgentTaskTools(agentTaskScheduler).tools())
         }
-        val profileFilter = ToolProfileFilter.filter(rawTools, AMBER_AGENT_TOOL_PROFILE)
+        // Apply turn exclusions before capturing the primitive registry for plugins and tool_search.
+        val profileFilter = ToolProfileFilter.filter(rawTools.filterNot { it.name in excludedToolNames }, AMBER_AGENT_TOOL_PROFILE)
         val profiledRawTools = profileFilter.tools
         val baseRegistry = ToolRegistry.from(profiledRawTools)
         val baseTools = baseRegistry.tools() +
@@ -439,10 +442,12 @@ class RunToolCatalogFactory(
             { emptyList() }
         }
         val recipeTools = recipeToolsProvider()
+        lateinit var visibleCatalog: () -> ToolRegistry
         val pluginManagementTools = if (pluginToolFactory != null) {
             ToolProfileFilter.filter(
                 pluginToolFactory.createManagementTools(
                     runId = runId,
+                    catalogProvider = { visibleCatalog() },
                     primitivesProvider = { registry },
                 ),
                 AMBER_AGENT_TOOL_PROFILE,
@@ -455,6 +460,7 @@ class RunToolCatalogFactory(
                 ToolProfileFilter.filter(
                     pluginToolFactory.createDynamicPluginTools(
                         runId = runId,
+                        catalogProvider = { visibleCatalog() },
                         primitivesProvider = { registry },
                     ),
                     AMBER_AGENT_TOOL_PROFILE,
@@ -464,15 +470,10 @@ class RunToolCatalogFactory(
             { emptyList() }
         }
         val dynamicPluginTools = dynamicPluginToolsProvider()
-        val finalRegistry = if (recipeTools.isEmpty() && pluginManagementTools.isEmpty() && dynamicPluginTools.isEmpty()) {
-            registry
-        } else {
-            ToolRegistry.from(finalRawTools + recipeTools + pluginManagementTools + dynamicPluginTools)
-        }
         // Provider 配置工具（provider_config_status / apply / refresh_models /
         // settings_set_model_slot）：仅前台 Chat 注册 —— conversationId != null
         // （createDebugRunTools 走 conversationId=null，smoke receiver 等后台路径
-        // 拿不到）；且刻意加在 finalRegistry 之后、不进入 profiledRawTools，
+        // 拿不到）；且不进入基础工具目录及 profiledRawTools，
         // 因此 SubAgent 的 parentTools（来自 profiledRawTools）与 allowlist
         // 校验都不可达这四把工具。但受限 toolProfile（MINIMAL / WEB_READ 等）
         // 同样会过滤这四把工具 —— provider_config_apply 等写工具不得绕过
@@ -494,13 +495,6 @@ class RunToolCatalogFactory(
         val profiledProviderConfigTools = ToolProfileFilter
             .filter(providerConfigTools, AMBER_AGENT_TOOL_PROFILE)
             .tools
-        val effectiveRegistry = if (profiledProviderConfigTools.isEmpty()) {
-            finalRegistry
-        } else {
-            ToolRegistry.from(
-                finalRawTools + recipeTools + pluginManagementTools + dynamicPluginTools + profiledProviderConfigTools
-            )
-        }
         // Keep theme tools at the same foreground-only boundary as provider
         // config tools: they must not enter profiledRawTools or SubAgent tools.
         val profiledThemePackTools = if (conversationId != null) {
@@ -534,39 +528,28 @@ class RunToolCatalogFactory(
             profiledThemePackTools +
             profiledMcpManagementTools +
             profiledGenUiTools
-        val foregroundRegistry = if (foregroundOnlyTools.isEmpty()) {
-            effectiveRegistry
-        } else {
-            ToolRegistry.from(
-                finalRawTools + recipeTools + pluginManagementTools + dynamicPluginTools + foregroundOnlyTools
-            )
-        }
+        fun catalogTools(recipes: List<Tool>, plugins: List<Tool>) =
+            finalRawTools + recipes + pluginManagementTools + plugins + foregroundOnlyTools
+        val foregroundRegistry = ToolRegistry.from(catalogTools(recipeTools, dynamicPluginTools))
         val combinedDynamicToolsProvider: (() -> List<Tool>)? =
             if (recipeContext != null || pluginToolFactory != null) {
-                { recipeToolsProvider() + dynamicPluginToolsProvider() }
+                {
+                    val plugins = ToolRegistry.from(dynamicPluginToolsProvider()).tools().scopedToConversation(conversationId)
+                    recipeToolsProvider() + plugins
+                }
             } else {
                 null
             }
+        fun currentTools() = catalogTools(recipeToolsProvider(), dynamicPluginToolsProvider())
         val toolSearch = createToolSearchTool(
             foregroundRegistry,
             profile = AMBER_AGENT_TOOL_PROFILE,
-            registryProvider = {
-                ToolRegistry.from(
-                    finalRawTools +
-                        recipeToolsProvider() +
-                        pluginManagementTools +
-                        dynamicPluginToolsProvider() +
-                        profiledProviderConfigTools +
-                        profiledThemePackTools +
-                        profiledMcpManagementTools +
-                        profiledGenUiTools
-                )
-            },
+            registryProvider = { ToolRegistry.from(currentTools()) },
             semanticSearch = jevToolSemanticSearch?.forRun(runId),
         ).copy(dynamicToolsProvider = combinedDynamicToolsProvider)
-        val tools = foregroundRegistry.tools() +
-            toolSearch +
-            localTools.registryIntrospectionTools(foregroundRegistry)
+        val discovery = listOf(toolSearch) + localTools.registryIntrospectionTools(foregroundRegistry)
+        visibleCatalog = { ToolRegistry.from(currentTools() + discovery) }
+        val tools = foregroundRegistry.tools() + discovery
         return tools.scopedToConversation(conversationId)
     }
 

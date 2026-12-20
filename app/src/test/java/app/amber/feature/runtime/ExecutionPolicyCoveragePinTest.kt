@@ -84,6 +84,7 @@ class ExecutionPolicyCoveragePinTest {
 
         /** Pinned snapshot of [ExecutionPolicyGate.FILE_PATH_ARGS] (path dimension). */
         private val EXPECTED_FILE_PATH_ARGS = setOf(
+            "plugin_validate", "plugin_test", "plugin_import",
             "file_list", "file_read", "file_write", "file_edit", "file_search", "file_move",
             "external_file_list", "external_file_read", "external_file_write", "external_file_delete",
             "archive_list", "archive_extract", "archive_create",

@@ -83,7 +83,8 @@ class PluginKVStore private constructor(
         if (live != null && (!live.exists() || Files.isSymbolicLink(live.toPath()))) {
             throw PluginFileStoreException("invalid_path", "插件目录不存在或不安全。")
         }
-        if (Files.isSymbolicLink(target.toPath())) {
+        val path = target.toPath()
+        if (Files.isSymbolicLink(path.parent) || Files.isSymbolicLink(path.parent.parent) || Files.isSymbolicLink(path)) {
             throw PluginFileStoreException("invalid_path", "插件数据文件不能是符号链接。")
         }
         if (!target.exists()) return emptyMap()
@@ -109,15 +110,17 @@ class PluginKVStore private constructor(
         val parent = target.parentFile ?: error("Missing KV parent directory")
         parent.mkdirs()
         val tmp = File(parent, ".${target.name}.${UUID.randomUUID()}.tmp")
-        tmp.writeBytes(encoded)
-        if (!tmp.renameTo(target)) {
-            target.writeBytes(encoded)
+        try {
+            tmp.writeBytes(encoded)
+            if (!tmp.renameTo(target)) throw PluginFileStoreException("io_error", "插件数据保存失败。")
+        } finally {
             tmp.delete()
         }
     }
 
     companion object {
         fun forInstalledPlugin(baseDirectory: File, pluginId: String): PluginKVStore {
+            require(PluginNames.isValidPluginId(pluginId))
             val pluginsDir = File(baseDirectory, "plugins")
             return PluginKVStore(
                 file = File(File(pluginsDir, ".data"), "$pluginId.json"),
@@ -182,6 +185,7 @@ class PluginFileStore(
                     }
                     out.write(buf, 0, read)
                 }
+                if (rawName in files) throw PluginFileStoreException("invalid_path", "归档包含重复文件：$rawName。")
                 files[rawName] = out.toByteArray()
                 zis.closeEntry()
             }
@@ -230,6 +234,9 @@ class PluginFileStore(
                         }
                         if (files.size >= PluginLimits.MAX_FILES) {
                             throw PluginFileStoreException("file_budget_exceeded", "插件包超过最大文件数上限。")
+                        }
+                        if (Files.size(realChild) > PluginLimits.MAX_FILE_BYTES) {
+                            throw PluginFileStoreException("file_budget_exceeded", "文件超过单文件大小上限：$relPath。")
                         }
                         val bytes = Files.readAllBytes(realChild)
                         totalBytes += bytes.size
@@ -295,30 +302,6 @@ class PluginFileStore(
 
         pluginsDirectory.mkdirs()
         val staging = File(pluginsDirectory, ".${candidate.manifest.id}-stage-${UUID.randomUUID()}")
-        try {
-            writePackage(candidate, staging)
-            val live = pluginDirectory(candidate.manifest.id)
-            if (live.exists()) {
-                val backup = File(pluginsDirectory, ".${candidate.manifest.id}-old-${UUID.randomUUID()}")
-                if (live.renameTo(backup)) {
-                    if (!staging.renameTo(live)) {
-                        backup.renameTo(live)
-                        throw PluginFileStoreException("io_error", "无法原子替换插件目录。")
-                    }
-                    backup.deleteRecursively()
-                } else {
-                    live.deleteRecursively()
-                    if (!staging.renameTo(live)) {
-                        throw PluginFileStoreException("io_error", "无法写入插件目录。")
-                    }
-                }
-            } else if (!staging.renameTo(live)) {
-                throw PluginFileStoreException("io_error", "无法移动暂存插件目录。")
-            }
-        } finally {
-            if (staging.exists()) staging.deleteRecursively()
-        }
-
         val updated = state.copy(
             plugins = state.plugins + (
                 candidate.manifest.id to PluginStateEntry(
@@ -328,7 +311,25 @@ class PluginFileStore(
                 )
             ),
         )
-        saveStateFile(updated)
+        val live = pluginDirectory(candidate.manifest.id)
+        val backup = File(pluginsDirectory, ".${candidate.manifest.id}-old-${UUID.randomUUID()}")
+        try {
+            writePackage(candidate, staging)
+            if (Files.isSymbolicLink(live.toPath()) || (live.exists() && !live.renameTo(backup))) {
+                throw PluginFileStoreException("io_error", "无法安全替换插件目录。")
+            }
+            try {
+                if (!staging.renameTo(live)) throw PluginFileStoreException("io_error", "无法移动暂存插件目录。")
+                saveStateFile(updated)
+            } catch (failure: Exception) {
+                if (!staging.exists()) live.renameTo(staging)
+                if (backup.exists()) backup.renameTo(live)
+                throw failure
+            }
+            if (backup.exists()) backup.deleteRecursively()
+        } finally {
+            if (staging.exists()) staging.deleteRecursively()
+        }
 
         PluginApplyReceipt(
             id = candidate.manifest.id,
@@ -339,7 +340,7 @@ class PluginFileStore(
         )
     }
 
-    fun readLivePlugin(id: String): PluginPackage {
+    fun readLivePlugin(id: String): PluginPackage = synchronized(mutationLock) {
         checkPluginsDirectory()
         if (!PluginNames.isValidPluginId(id)) {
             throw PluginFileStoreException("invalid_plugin_id", "插件 id 无效。")
@@ -348,12 +349,19 @@ class PluginFileStore(
         if (pkg.manifest.id != id) {
             throw PluginFileStoreException("invalid_manifest", "清单 id 与插件目录 $id 不一致。")
         }
-        return pkg
+        pkg
     }
 
-    fun listInventory(): PluginInventory {
+    fun requireEnabled(pkg: PluginPackage) = synchronized(mutationLock) {
+        val id = pkg.manifest.id
+        if (loadStateFile().plugins[id]?.enabled == false || readLivePlugin(id).hash != pkg.hash) {
+            throw PluginFileStoreException("plugin_changed", "插件已停用或更新，请重新搜索工具。")
+        }
+    }
+
+    fun listInventory(): PluginInventory = synchronized(mutationLock) {
         if (!pluginsDirectory.exists() || Files.isSymbolicLink(pluginsDirectory.toPath())) {
-            return PluginInventory(emptyList(), emptyList())
+            return@synchronized PluginInventory(emptyList(), emptyList())
         }
         val state = runCatching { loadStateFile() }.getOrNull()
         val entries = pluginsDirectory.listFiles()?.sortedBy { it.name }.orEmpty()
@@ -373,7 +381,7 @@ class PluginFileStore(
                     val record = state?.plugins?.get(name)
                     installed += InstalledPlugin(
                         pkg = pkg,
-                        isEnabled = record?.enabled ?: true,
+                        isEnabled = state != null && record?.enabled != false,
                         installedAtMs = record?.installedAtMs ?: 0L,
                         updatedAtMs = record?.updatedAtMs ?: 0L,
                     )
@@ -382,7 +390,7 @@ class PluginFileStore(
                     unreadable += UnreadablePlugin(id = name, reason = err.message ?: "无法读取插件。")
                 }
         }
-        return PluginInventory(installed = installed, unreadable = unreadable)
+        PluginInventory(installed = installed, unreadable = unreadable)
     }
 
     fun listInstalled(): List<InstalledPlugin> = listInventory().installed
@@ -442,7 +450,11 @@ class PluginFileStore(
             throw PluginFileStoreException("base_changed", "插件已发生变化，请刷新后再删除。")
         }
         if (existsOnDisk) {
-            liveDir.deleteRecursively()
+            if (Files.isSymbolicLink(liveDir.toPath())) {
+                Files.delete(liveDir.toPath())
+            } else if (!liveDir.deleteRecursively()) {
+                throw PluginFileStoreException("io_error", "无法删除插件目录。")
+            }
         }
         if (existsInState) {
             saveStateFile(state.copy(plugins = state.plugins - id))
@@ -480,7 +492,9 @@ class PluginFileStore(
         if (!PluginNames.isValidPluginId(manifest.id)) {
             throw PluginFileStoreException("invalid_plugin_id", "插件 id「${manifest.id}」无效。")
         }
-        files["plugin.json"] = manifest.canonicalJsonBytes()
+        // Canonicalize the original JSON so legacy extension fields survive a round trip.
+        val original = PluginJsonCodec.parseToJsonElement(manifestBytes.toString(Charsets.UTF_8))
+        files["plugin.json"] = canonicalJsonString(original).toByteArray(Charsets.UTF_8)
 
         val scripts = linkedMapOf<String, String>()
         for (path in files.keys.sorted()) {
@@ -537,9 +551,10 @@ class PluginFileStore(
         pluginsDirectory.mkdirs()
         val encoded = PluginJsonCodec.encodeToString(PluginStateFile.serializer(), state)
         val tmp = File(pluginsDirectory, ".state-${UUID.randomUUID()}.tmp")
-        tmp.writeText(encoded, Charsets.UTF_8)
-        if (!tmp.renameTo(stateFile)) {
-            stateFile.writeText(encoded, Charsets.UTF_8)
+        try {
+            tmp.writeText(encoded, Charsets.UTF_8)
+            if (!tmp.renameTo(stateFile)) throw PluginFileStoreException("io_error", "插件状态保存失败。")
+        } finally {
             tmp.delete()
         }
     }

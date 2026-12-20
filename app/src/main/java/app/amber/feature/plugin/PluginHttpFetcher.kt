@@ -9,6 +9,7 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.doubleOrNull
 import kotlinx.serialization.json.put
+import okhttp3.Dns
 import okhttp3.Headers
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
@@ -18,6 +19,8 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import java.io.ByteArrayOutputStream
 import java.net.InetAddress
+import java.net.Proxy
+import java.net.UnknownHostException
 import java.util.Locale
 import java.util.concurrent.TimeUnit
 
@@ -58,6 +61,7 @@ class PluginHttpFetcher(
         optionsJson: String,
         allowedDomains: List<String>,
         deadlineMs: Long,
+        runDomains: List<String>? = null,
     ): String {
         val normalizedDomains = allowedDomains
             .map { it.trim().lowercase(Locale.ROOT) }
@@ -82,7 +86,7 @@ class PluginHttpFetcher(
         }
         val requestedTimeoutMs = (options["timeoutMs"] as? JsonPrimitive)?.doubleOrNull?.toLong()
             ?: DEFAULT_REQUEST_TIMEOUT_MS
-        val timeoutMs = requestedTimeoutMs.coerceIn(100L, remainingMs)
+        val requestDeadline = System.currentTimeMillis() + requestedTimeoutMs.coerceIn(1L, remainingMs)
 
         val headers = linkedMapOf<String, String>()
         (options["headers"] as? JsonObject)?.forEach { (key, value) ->
@@ -119,19 +123,15 @@ class PluginHttpFetcher(
 
         var currentMethod = method
         var currentBody = bodyBytes
-        val effectiveTransport = transport ?: buildOkHttpTransport()
 
         return try {
             var response: PluginHttpResponse? = null
             for (hop in 0..MAX_REDIRECTS) {
-                // Verify public IP resolution when using live network (no custom test transport).
-                if (transport == null) {
-                    val addresses = resolveHost(currentUrl.host)
-                    if (addresses.isEmpty() || addresses.any { it.isPrivateNetworkAddress() }) {
-                        return errorJson("http.fetch 拒绝访问非公网地址：${currentUrl.host}")
-                    }
+                if (runDomains != null && !isHostAllowed(currentUrl.host, runDomains)) {
+                    return errorJson("http.fetch 目标域名不在当前任务允许的范围内。")
                 }
-                val hopRemaining = deadlineMs - System.currentTimeMillis()
+                val effectiveTransport = transport ?: buildOkHttpTransport(currentUrl.host)
+                val hopRemaining = minOf(requestDeadline, deadlineMs) - System.currentTimeMillis()
                 if (hopRemaining <= 0L) {
                     return errorJson("http.fetch 已超时。")
                 }
@@ -140,7 +140,7 @@ class PluginHttpFetcher(
                     method = currentMethod,
                     headers = headers,
                     body = currentBody,
-                    timeoutMs = minOf(timeoutMs, hopRemaining),
+                    timeoutMs = hopRemaining,
                 )
                 if (hopResponse.statusCode in REDIRECT_STATUS_CODES && !hopResponse.redirectLocation.isNullOrBlank()) {
                     if (hop == MAX_REDIRECTS) {
@@ -151,10 +151,9 @@ class PluginHttpFetcher(
                     if (!isUrlAuthorized(nextUrl, normalizedDomains)) {
                         return errorJson("http.fetch 重定向被拒绝：目标 ${nextUrl.scheme}://${nextUrl.host} 不符合 HTTPS 与域名白名单。")
                     }
-                    if (!nextUrl.host.equals(currentUrl.host, ignoreCase = true)) {
-                        headers.keys.removeAll {
-                            it.equals("Authorization", ignoreCase = true) || it.equals("Cookie", ignoreCase = true)
-                        }
+                    if (nextUrl.host != currentUrl.host || nextUrl.port != currentUrl.port) {
+                        // Custom API key headers are just as sensitive as Authorization.
+                        headers.keys.removeAll { it.lowercase(Locale.ROOT) !in SAFE_REDIRECT_HEADERS }
                     }
                     if (hopResponse.statusCode == 303 ||
                         ((hopResponse.statusCode == 301 || hopResponse.statusCode == 302) && currentMethod == "POST")
@@ -198,43 +197,57 @@ class PluginHttpFetcher(
         }
     }
 
-    private fun buildOkHttpTransport(): PluginHttpTransport = PluginHttpTransport { url, method, headers, body, timeoutMs ->
-        val baseClient = okHttpClient ?: OkHttpClient()
-        val client = baseClient.newBuilder()
-            .followRedirects(false)
-            .followSslRedirects(false)
-            .connectTimeout(timeoutMs, TimeUnit.MILLISECONDS)
-            .readTimeout(timeoutMs, TimeUnit.MILLISECONDS)
-            .writeTimeout(timeoutMs, TimeUnit.MILLISECONDS)
-            .callTimeout(timeoutMs, TimeUnit.MILLISECONDS)
-            .build()
-
-        val reqBuilder = Request.Builder().url(url)
-        val headerBuilder = Headers.Builder()
-        headers.forEach { (k, v) -> headerBuilder.add(k, v) }
-        reqBuilder.headers(headerBuilder.build())
-
-        val contentType = headers.entries.firstOrNull { it.key.equals("Content-Type", ignoreCase = true) }?.value
-        val requestBody = when {
-            body != null -> body.toRequestBody(contentType?.toMediaTypeOrNull())
-            method in METHODS_REQUIRING_BODY -> ByteArray(0).toRequestBody(contentType?.toMediaTypeOrNull())
-            else -> null
+    private fun buildOkHttpTransport(host: String): PluginHttpTransport {
+        // Resolve once per hop, including literal IPs. Connect only to these checked addresses.
+        val addresses = resolveHost(host)
+        if (addresses.isEmpty() || addresses.any { it.isPrivateNetworkAddress() || it.isMulticastAddress }) {
+            throw UnknownHostException("拒绝访问非公网地址：$host")
         }
-        reqBuilder.method(method, requestBody)
-
-        client.newCall(reqBuilder.build()).execute().use { resp ->
-            val respHeaders = linkedMapOf<String, String>()
-            for (i in 0 until resp.headers.size) {
-                respHeaders[resp.headers.name(i).lowercase(Locale.ROOT)] = resp.headers.value(i)
+        val pinnedDns = object : Dns {
+            override fun lookup(hostname: String): List<InetAddress> {
+                if (hostname != host) throw UnknownHostException(hostname)
+                return addresses
             }
-            val location = resp.header("Location")
-            val bytes = readBoundedBytes(resp.body?.byteStream(), PluginLimits.MAX_HTTP_RESPONSE_BYTES)
-            PluginHttpResponse(
-                statusCode = resp.code,
-                headers = respHeaders,
-                body = bytes,
-                redirectLocation = location,
-            )
+        }
+        return PluginHttpTransport { url, method, headers, body, timeoutMs ->
+            val client = (okHttpClient ?: OkHttpClient()).newBuilder()
+                .proxy(Proxy.NO_PROXY)
+                .dns(pinnedDns)
+                .followRedirects(false)
+                .followSslRedirects(false)
+                .connectTimeout(timeoutMs, TimeUnit.MILLISECONDS)
+                .readTimeout(timeoutMs, TimeUnit.MILLISECONDS)
+                .writeTimeout(timeoutMs, TimeUnit.MILLISECONDS)
+                .callTimeout(timeoutMs, TimeUnit.MILLISECONDS)
+                .build()
+
+            val reqBuilder = Request.Builder().url(url)
+            val headerBuilder = Headers.Builder()
+            headers.forEach { (k, v) -> headerBuilder.add(k, v) }
+            reqBuilder.headers(headerBuilder.build())
+
+            val contentType = headers.entries.firstOrNull { it.key.equals("Content-Type", ignoreCase = true) }?.value
+            val requestBody = when {
+                body != null -> body.toRequestBody(contentType?.toMediaTypeOrNull())
+                method in METHODS_REQUIRING_BODY -> ByteArray(0).toRequestBody(contentType?.toMediaTypeOrNull())
+                else -> null
+            }
+            reqBuilder.method(method, requestBody)
+
+            client.newCall(reqBuilder.build()).execute().use { resp ->
+                val respHeaders = linkedMapOf<String, String>()
+                for (i in 0 until resp.headers.size) {
+                    respHeaders[resp.headers.name(i).lowercase(Locale.ROOT)] = resp.headers.value(i)
+                }
+                val location = resp.header("Location")
+                val bytes = readBoundedBytes(resp.body.byteStream(), PluginLimits.MAX_HTTP_RESPONSE_BYTES)
+                PluginHttpResponse(
+                    statusCode = resp.code,
+                    headers = respHeaders,
+                    body = bytes,
+                    redirectLocation = location,
+                )
+            }
         }
     }
 
@@ -258,6 +271,7 @@ class PluginHttpFetcher(
     companion object {
         private const val DEFAULT_REQUEST_TIMEOUT_MS = 10_000L
         private const val MAX_REDIRECTS = 5
+        private val SAFE_REDIRECT_HEADERS = setOf("accept", "accept-language", "content-type", "user-agent")
         private val ALLOWED_METHODS = setOf("GET", "HEAD", "POST", "PUT", "PATCH", "DELETE")
         private val METHODS_REQUIRING_BODY = setOf("POST", "PUT", "PATCH")
         private val REDIRECT_STATUS_CODES = setOf(301, 302, 303, 307, 308)
@@ -271,7 +285,7 @@ class PluginHttpFetcher(
         }
 
         private fun isUrlAuthorized(url: HttpUrl, normalizedDomains: List<String>): Boolean =
-            url.scheme.equals("https", ignoreCase = true) && isHostAllowed(url.host, normalizedDomains)
+            url.isHttps && url.username.isEmpty() && url.password.isEmpty() && isHostAllowed(url.host, normalizedDomains)
 
         private fun parseAndAuthorizeUrl(rawUrl: String, normalizedDomains: List<String>): HttpUrl? {
             val parsed = rawUrl.trim().toHttpUrlOrNull() ?: return null

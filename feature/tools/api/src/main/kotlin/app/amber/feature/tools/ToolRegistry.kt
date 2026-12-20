@@ -355,7 +355,7 @@ fun Tool.invocationPolicy(input: JsonElement?): ToolInvocationPolicy {
         (baseMutates && name !in APPROVAL_FREE_MUTATION_TOOLS) ||
         baseRisk == ToolRisk.High
     var autoApprovable = !mandatoryApprovalEffective && !externalMcpCall && allowsAutoApproval && baseRisk != ToolRisk.High
-    var concurrencySafe = concurrencySafe()
+    var concurrencySafe = concurrencySafe() && !name.startsWith("plugin__")
 
     when (name) {
         VOICE_CALL_TOOL_NAME -> {
@@ -719,7 +719,7 @@ internal fun Tool.category(): String = when {
     name == "leave_note" -> "notes"
     name.startsWith("model_council_") -> "model_council"
     name.startsWith("skill") || name == "use_skill" -> "skill"
-    name == "plugins_list" || name.startsWith("plugin_") || name.startsWith("plugin__") -> "plugin"
+    name == "plugins_list" || name.startsWith("plugin_") -> "plugin"
     name.startsWith("mcp_") || name.startsWith("mcp__") -> "mcp"
     else -> "utility"
 }
@@ -1075,7 +1075,8 @@ fun Tool.effectClass(input: String? = null): ToolEffectClass = when {
     // provider request. Its existing approval UX is independent from ledger
     // recovery semantics, so classify it explicitly without changing
     // mutatesState()/approval policy.
-    name == "generate_image" -> ToolEffectClass.NON_IDEMPOTENT_WRITE
+    // Even a local-only script can change persistent KV. Never replay it as a read.
+    name == "generate_image" || name.startsWith("plugin__") -> ToolEffectClass.NON_IDEMPOTENT_WRITE
     // HTTP tools support both reads and writes. Recovery needs the actual
     // invocation method; without args, static metadata cannot promise a read.
     name == "http_request" || name == "wm_signed_fetch" -> if (input != null && !invocationPolicy(input).mutates) {

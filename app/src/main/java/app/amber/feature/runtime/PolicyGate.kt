@@ -45,6 +45,11 @@ internal object ExecutionPolicyGate {
 
     private val WORKSPACE_ROOT = ExecutionPaths.WORKSPACE_ROOT
 
+    private val PLUGIN_SOURCES = listOf(
+        PathArg("workspace_directory", optional = true),
+        PathArg("archive_path", optional = true),
+    )
+
     private val OFFICEPRO_WORKSPACE_PATHS =
         listOf(PathArg("workspace_paths", optional = true, array = true))
 
@@ -84,6 +89,9 @@ internal object ExecutionPolicyGate {
      * ExecutionPolicyCoveragePinTest can pin the key set against silent edits.
      */
     internal val FILE_PATH_ARGS: Map<String, List<PathArg>> = mapOf(
+        "plugin_validate" to PLUGIN_SOURCES,
+        "plugin_test" to PLUGIN_SOURCES,
+        "plugin_import" to PLUGIN_SOURCES,
         "file_list" to listOf(PathArg("path", optional = true, defaultRoot = WORKSPACE_ROOT)),
         "file_read" to listOf(PathArg("path")),
         "file_write" to listOf(PathArg("path")),
@@ -306,6 +314,7 @@ internal object ExecutionPolicyGate {
         val canonicalRoots = roots.mapNotNull(ExecutionPaths::canonicalRoot)
         for (arg in pathArgs) {
             val element = args[arg.key]?.takeUnless { arg.mediaSource && arg.optional && it == JsonNull }
+            if (pathArgs == PLUGIN_SOURCES && (element as? JsonPrimitive)?.contentOrNull?.isBlank() == true) continue
             val rawValues: List<String?> = when {
                 element == null && arg.optional -> {
                     // Absent optional argument: verify the schema's default

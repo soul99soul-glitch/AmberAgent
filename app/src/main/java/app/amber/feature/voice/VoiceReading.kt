@@ -116,7 +116,7 @@ data class VoiceReading(
 
         companion object {
             private val TEXT_READING_EXTENSIONS = setOf("md", "markdown", "txt")
-            private const val MAX_READING_FILE_BYTES = 16L * 1024 * 1024
+            internal const val MAX_READING_FILE_BYTES = 16L * 1024 * 1024
 
             fun fromMessage(message: UIMessage): Source? {
                 val doc = message.parts.filterIsInstance<UIMessagePart.Document>().lastOrNull { part ->
@@ -148,18 +148,15 @@ data class VoiceReading(
                 val fields = text.substring(fieldsStart, bodyStart).split('\n')
                 val fileName = fields.firstOrNull()?.trim().orEmpty()
                 if (fileName.isEmpty()) return null
-                val path = fields.firstOrNull { it.startsWith("原始文件路径：") }
-                    ?.removePrefix("原始文件路径：")
-                    ?.trim()
-                    ?.ifEmpty { null }
+                // Chat text is not a selection grant. Only a Document or the picker can reopen an upload.
                 val preview = text.substring(contentStart, endStart)
-                val source = Source(name = fileName, preview = preview, path = path)
+                val source = Source(name = fileName, preview = preview)
                 return source.takeIf { it.isText }
             }
 
             internal fun readValidatedAttachmentText(rawPath: String, allowedAttachmentRoot: File): String? {
                 return runCatching {
-                    if (!allowedAttachmentRoot.exists() || !allowedAttachmentRoot.isDirectory) return null
+                    if (!allowedAttachmentRoot.isDirectory || Files.isSymbolicLink(allowedAttachmentRoot.toPath())) return null
                     val canonicalRoot = allowedAttachmentRoot.toPath().toRealPath()
                     val candidateFile = when {
                         rawPath.startsWith("file://") -> File(URI(rawPath))
@@ -171,6 +168,7 @@ data class VoiceReading(
                     if (!Files.isRegularFile(candidatePath, LinkOption.NOFOLLOW_LINKS)) return null
                     val canonicalFile = candidatePath.toRealPath()
                     if (!canonicalFile.startsWith(canonicalRoot) || canonicalFile == canonicalRoot) return null
+                    if (canonicalFile.toFile().extension.lowercase(Locale.ROOT) !in TEXT_READING_EXTENSIONS) return null
                     if (Files.size(canonicalFile) > MAX_READING_FILE_BYTES) return null
                     Files.readAllBytes(canonicalFile).toString(Charsets.UTF_8)
                 }.getOrNull()
@@ -249,16 +247,15 @@ data class VoiceReading(
                     chunk.append("\n\n")
                 }
                 val sentence = StringBuilder()
+                var ending = false
                 for (ch in paragraph) {
-                    val last = if (sentence.isNotEmpty()) sentence[sentence.length - 1] else null
-                    if (last != null &&
-                        (last in SENTENCE_ENDINGS || (last == '.' && ch.isWhitespace())) &&
-                        ch !in CLOSING_PUNCTUATION
-                    ) {
+                    if ((ending && ch !in CLOSING_PUNCTUATION) || (sentence.lastOrNull() == '.' && ch.isWhitespace())) {
                         add(sentence.toString())
                         sentence.setLength(0)
+                        ending = false
                     }
                     sentence.append(ch)
+                    if (ch in SENTENCE_ENDINGS) ending = true
                 }
                 add(sentence.toString())
                 if (chunk.length >= CHUNK_SOFT_TARGET) {

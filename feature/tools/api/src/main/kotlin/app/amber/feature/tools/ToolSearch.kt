@@ -466,7 +466,8 @@ class ToolExposureState private constructor(
     private val dynamicProviders: List<() -> List<Tool>>,
 ) {
     private var toolsByName = allTools.associateBy { it.name }
-    private var lastDynamicNames: Set<String> = emptySet()
+    private var lastDynamicNames: Set<String> =
+        allTools.map { it.name }.filterTo(mutableSetOf()) { it.startsWith("plugin__") }
     private val exposedNames = initialExposedNames.toMutableSet()
 
     val enabled: Boolean
@@ -503,6 +504,9 @@ class ToolExposureState private constructor(
         val expandedNames = executedTools
             .filter { it.toolName == TOOL_SEARCH_TOOL_NAME }
             .flatMap { it.expandedToolNames() }
+        // An import and search can share a single batch. Only a real definition returned
+        // by the next round's provider can make a discovered plugin callable.
+        expandedNames.filterTo(exposedNames) { it.startsWith("plugin__") }
         exposeToolNames(expandedNames)
     }
 

@@ -304,7 +304,7 @@ fun VoiceCallTalkBar(
                 },
                 onSend = {
                     val textToSend = draftText.trim()
-                    if (textToSend.isNotEmpty() && onSubmitCallText?.invoke(textToSend, null) == true) {
+                    if (textToSend.isNotEmpty() && onSubmitCallText(textToSend, null)) {
                         draftText = ""
                         photoMenuExpanded = false
                         isTypingMode = false
@@ -1436,21 +1436,31 @@ internal fun rememberVoiceCallVisualLaunchers(
         scope.launch {
             try {
                 if (callManager.visualShareGeneration(conversationId) != generation) return@launch
-                val displayName = filesManager.getFileNameFromUri(uri) ?: "document.md"
-                val mimeType = filesManager.getFileMimeType(uri) ?: "text/markdown"
+                val displayName = filesManager.getFileNameFromUri(uri).orEmpty()
+                if (!VoiceReading.Source(displayName, "").isText) {
+                    reportError(generation, "请选择 Markdown 或 TXT 文档")
+                    return@launch
+                }
+                val mimeType = filesManager.getFileMimeType(uri) ?: "text/plain"
                 val saved = filesManager.saveUploadFromUri(uri, displayName = displayName, mimeType = mimeType)
                 val savedFile = filesManager.getFile(saved)
-                val preview = withContext(Dispatchers.IO) {
-                    runCatching { savedFile.readText(Charsets.UTF_8).take(4_000) }.getOrDefault("")
+                val savedUri = Uri.fromFile(savedFile)
+                if (callManager.visualShareGeneration(conversationId) != generation ||
+                    saved.sizeBytes > VoiceReading.Source.MAX_READING_FILE_BYTES
+                ) {
+                    filesManager.deleteChatFiles(listOf(savedUri))
+                    reportError(generation, "朗读文档不能超过 16 MiB")
+                    return@launch
                 }
                 val attachment = VoiceCallTextAttachment(
                     fileName = saved.displayName,
                     mimeType = saved.mimeType,
-                    fileUriString = Uri.fromFile(savedFile).toString(),
+                    fileUriString = savedUri.toString(),
                     localFilePath = savedFile.absolutePath,
-                    preview = preview,
                 )
-                callManager.submitCallText(conversationId, "", attachment)
+                if (!callManager.submitCallText(conversationId, "", attachment)) {
+                    filesManager.deleteChatFiles(listOf(savedUri))
+                }
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Exception) {
