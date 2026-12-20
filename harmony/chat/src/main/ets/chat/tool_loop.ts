@@ -494,11 +494,8 @@ const runToolLoopCore = async (
     : Math.max(rawSteps, 0);
   const dispatcher: AgentToolDispatcher = loop.dispatcher
     ?? new DefaultDispatcher({ hooks: defaultToolInvocationHooks() });
-  if (loop.observability !== undefined) {
-    dispatcher.setObservability(loop.observability);
-  } else if (dispatcher.getObservability() === null) {
-    dispatcher.setObservability(new RunExecutionObserver(sharedRuntimeObservability));
-  }
+  // A dispatcher can outlive a run. Only an explicitly supplied run observer may span continuations.
+  dispatcher.setObservability(loop.observability ?? new RunExecutionObserver(sharedRuntimeObservability));
   let autoApproveHighRiskTools: boolean = loop.autoApproveHighRiskTools ?? false;
   let autoApproveTools: boolean = (loop.autoApproveTools ?? false) || autoApproveHighRiskTools;
   const autoApprovedToolNames: string[] = loop.autoApprovedToolNames ?? [];

@@ -241,12 +241,18 @@ test('test/import mixed batch is human-gated; refreshed wrappers keep MCP identi
     for (const schemas of model.state.schemas.slice(4)) assert.equal(schemas.some((schema) => schema.name === wrapperName), false);
     assert.equal(result(partOf(conv, 'disabled'))['status'], 'failed'); assert.equal(result(partOf(conv, 'deleted'))['status'], 'failed');
     assert.deepEqual(result(partOf(conv, 'search-deleted'))['expanded_tools'], []); assert.equal(f.state.successes, 1); assert.equal(f.state.failures, 0);
+    const history = loop.dispatcher!.getObservability()!.executionHistory();
+    assert.equal(history.find(item => item.callId === 'installed')?.verificationOf, 'import');
+    assert.equal(history.find(item => item.callId === 'import')?.verificationStatus, 'verified');
+    assert.equal(history.find(item => item.callId === 'disabled')?.status, 'failed');
+    assert.equal(history.find(item => item.callId === 'deleted')?.status, 'failed');
     const scoped = scripted([[call('scope-denied', wrapperName, { amount: 24 })], [{ type: 'text', text: 'Scope complete', metadata: null }]]);
     const scopedConv = await runChatTurnWithTools(makeConversation('scoped'), 'Call unavailable plugin', deps(scoped.provider, f.conversations), {
       tools: primitives, pluginAdapter: createPluginLoopAdapter(runtime(f.store, [f.entry(true)], primitives, unusedJS)),
-      dispatcher: new AgentToolDispatcher({ hooks: [] }), makeProviderForStep: scoped.factory,
+      dispatcher: loop.dispatcher, makeProviderForStep: scoped.factory,
     });
     assert.equal(result(partOf(scopedConv, 'scope-denied'))['status'], 'failed'); assert.equal(remoteCalls.length, 2);
+    assert.deepEqual(loop.dispatcher!.getObservability()!.executionHistory().map(item => item.callId), ['scope-denied']);
     const childPrimitives = primitives.filter((tool) => tool.mcpTarget?.serverId === 'demo_server' || tool.name === 'file_read');
     const member = clone(pkg.manifest.tools[0]!) as unknown as JsonObject;
     const expanded = await packageOf([member, { ...member, name: 'outside' }], childPrimitives);
@@ -277,4 +283,16 @@ test('test/import mixed batch is human-gated; refreshed wrappers keep MCP identi
     assert.deepEqual(refreshed.map((tool) => tool.name).sort(), [...childPrimitives.map((tool) => tool.name), childRecipe.name, report.name, 'tool_search'].sort());
     assert.equal(refreshed.find((tool) => tool.name === report.name), report); assert.equal(observed.length, 2); assert.equal(remoteCalls.length, 2);
   } finally { manager.dispose(); }
+});
+
+test('preserves the full plugin schema through registration and provider conversion', async () => {
+  const schema = { type: 'object', properties: { tags: { type: 'array', minItems: 1, maxItems: 2,
+    items: { type: 'string', minLength: 2 }, default: ['ok'] } }, additionalProperties: false, default: {} };
+  const pkg = await packageOf({ name: 'run', script: 'scripts/run.js', input_schema: schema }, [],
+    { 'scripts/run.js': 'return input;' });
+  const f = persisted(pkg, true);
+  const tools = createPluginTools({ installed: f.state.installed, primitives: [], store: f.store });
+  const wrapper = tools.find(tool => tool.name === 'plugin__sample__run')!;
+  assert.deepEqual(chatDomain.toChatToolDefinition(wrapper).parameters, schema);
+  assert.equal(chatDomain.buildHostCatalogSnapshot([wrapper])[0]!.parameters?.['additionalProperties'], false);
 });

@@ -25,7 +25,7 @@ export struct VoiceCallTalkBar {
   private submitCallDraft(): void {
     const text: string = this.draftText;
     this.controller.sendCallText(text).then((sent: boolean): void => {
-      if (sent) {
+      if (sent && this.draftText === text) {
         this.draftText = '';
         this.typingMode = false;
       }
@@ -471,8 +471,8 @@ export struct VoiceCallTalkBar {
               .border({ width: 0.75, color: LINE })
               .alignItems(VerticalAlign.Center)
               .onClick((): void => {
-                this.controller.pickDocumentDuringCall().then((): void => {
-                  if (this.controller.pendingCallDocName.length > 0) {
+                this.controller.pickDocumentDuringCall().then((picked: boolean): void => {
+                  if (picked) {
                     this.controller.sendCallText('').catch((): void => {});
                   }
                 }).catch((): void => {});

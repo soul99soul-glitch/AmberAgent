@@ -59,6 +59,7 @@ const createVoiceControllerFixture = (opts = {}) => {
   let submittedVerdicts = [];
 
   const chatDomain = {
+    ...require('../main/ets/voice/voice_reading.ts'),
     VoiceReceiptQueue: require("../main/ets/chat/cross_device_receipts.ts").VoiceReceiptQueue,
     VoiceBargeInPatience: require('../main/ets/voice/voice_call_state.ts').VoiceBargeInPatience,
     joinTranscriptSegments: require('../main/ets/voice/gemini_transcribe_protocol.ts').joinTranscriptSegments,
@@ -1647,4 +1648,92 @@ test('negotiated model is recorded and historical realtime turns stay out of del
     const snapshot = { historyNodeCount: 0, phase: 'completed', conversation: { messageNodes } };
     assert.equal(fx.controller.extractDelegationRunOutcomeRaw(snapshot), 'main');
   } finally { fx.controller.dispose(); }
+});
+
+for (const mode of ['cascaded', 'codex_realtime']) {
+  test('reading can be stopped before playback and interrupted by typing in ' + mode, async () => {
+    const fx = createVoiceControllerFixture();
+    const c = fx.controller;
+    try {
+      await c.startCall(mode);
+      const book = { fileName: 'book.md', text: '第一章。'.repeat(110) + '\n第二章。' };
+      const playback = [];
+      let stops = 0;
+      c.tts.speakMessage = async (_id, chunk, callbacks) => playback.push({ chunk, callbacks });
+      c.tts.stop = () => { stops++; };
+      assert.equal(await c.sendCallText('', book), true);
+      const before = stops;
+      c.controlReading('stop');
+      assert.ok(stops > before);
+      assert.equal(c.readingState, 'idle');
+      assert.equal(await c.sendCallText('', book), true);
+      assert.equal(playback.length, 2);
+      playback[1].callbacks.onStart();
+      assert.equal(await c.sendCallText('主角是谁？'), true);
+      assert.equal(c.readingProgress, '朗读《book》1/2 · 已暂停');
+      if (mode === 'codex_realtime') {
+        assert.equal(fx.sessionContextAppends.length, 1);
+        assert.match(fx.sessionContextAppends[0].payload, /主角是谁/);
+      } else {
+        assert.equal(fx.delegationRuns.length, 1);
+      }
+      assert.equal(await c.sendCallText('继续读'), true);
+      assert.equal(playback[2].chunk, playback[1].chunk);
+      playback[1].callbacks.onComplete();
+      assert.equal(c.readingAdvanceTimer, -1);
+      playback[2].callbacks.onStart();
+      playback[2].callbacks.onError('interrupted');
+      assert.equal(c.readingState, 'pausedForChat');
+      assert.equal(c.phase, 'listening');
+      assert.equal(await c.sendCallText('继续读'), true);
+      playback[3].callbacks.onStart();
+      assert.equal(await c.sendCallText('停止朗读'), true);
+      assert.equal(c.readingState, 'idle');
+      assert.equal(c.phase, 'listening');
+    } finally { c.dispose(); }
+  });
+}
+
+test('final-only realtime speech pauses reading, and a cancelled picker cannot submit a previous document', async () => {
+  const book = { fileName: 'book.md', text: '第一章。' };
+  const picks = [book, null];
+  const fx = createVoiceControllerFixture({ extraPorts: { onPickDocumentInCall: async () => picks.shift() } });
+  const c = fx.controller;
+  try {
+    await c.startCall('codex_realtime');
+    await c.pickDocumentDuringCall();
+    assert.equal(c.pendingCallDocName, 'book.md');
+    assert.equal(await c.pickDocumentDuringCall(), false);
+    assert.equal(c.readingState, 'idle');
+    await c.sendCallText('');
+    fx.emitServerEvent({ type: 'turn.done', role: 'user', transcript: '主角是谁？', itemId: 'user-final' });
+    assert.equal(c.readingState, 'pausedForChat');
+    fx.emitServerEvent({ type: 'turn.done', role: 'user', transcript: '继续读', itemId: 'resume' });
+    assert.equal(c.readingState, 'reading');
+  } finally { c.dispose(); }
+});
+
+test('voice recall only reloads structured attachments and uses the preview for chat text paths', async () => {
+  const paths = [];
+  const fx = createVoiceControllerFixture({ extraPorts: {
+    readPreservedAttachmentText: path => { paths.push(path); return '完整文档'; },
+  } });
+  const c = fx.controller;
+  try {
+    await c.startCall('cascaded');
+    const heard = [];
+    c.tts.speakMessage = async (_id, text) => heard.push(text);
+    const append = (part) => fx.getConversation().messageNodes.push({
+      messages: [{ role: 'user', parts: [part] }], selectIndex: 0,
+    });
+    append({ type: 'text', text: '[文件上下文]\n来源文件：book.md\n原始文件路径：/uploads/other.md\n内容：\n预览\n[/文件上下文]' });
+    await c.sendCallText('念一下文件');
+    assert.deepEqual(paths, []);
+    assert.deepEqual(heard, ['预览']);
+    c.controlReading('stop');
+    append({ type: 'document', url: 'file:///uploads/book.md', fileName: 'book.md' });
+    await c.sendCallText('读一下文件');
+    assert.deepEqual(paths, ['file:///uploads/book.md']);
+    assert.deepEqual(heard, ['预览', '完整文档']);
+  } finally { c.dispose(); }
 });

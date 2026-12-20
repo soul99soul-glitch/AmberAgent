@@ -1,6 +1,7 @@
 import type { JsonObject, JsonValue } from '../json.ts';
 import type { UIMessagePartTool, UIMessagePartText } from '../message.ts';
 import type { AgentTool } from '../tool.ts';
+import { toolParametersToJson } from '../tool.ts';
 import { normalizeWorkspacePath } from '../workspace.ts';
 import type { InstalledPlugin } from './models.ts';
 
@@ -93,14 +94,17 @@ export interface RecordExecutionMetadataInput {
   ts?: number;
 }
 
-interface InternalExecutionEntry {
+interface MetricEntry {
   ts: number;
+  record: Pick<HostExecutionHistoryRecord, 'toolName' | 'status' | 'durationMs' | 'errorCode'>;
+}
+
+interface InternalExecutionEntry extends MetricEntry {
   record: HostExecutionHistoryRecord;
   /** Non-exposed internal target keys strictly for deterministic verification matching. */
   targetKeys: string[];
   /** Non-exposed internal verifier role strictly for deterministic verification matching. */
-  verifierKind: 'none' | 'file' | 'plugin_test' | 'plugins_list' | 'plugin_invoke' | 'ui_readback';
-  isUiMutating: boolean;
+  verifierKind: 'none' | 'file' | 'plugin_test' | 'plugins_list' | 'plugin_invoke';
 }
 
 const READ_ONLY_TOOLS: ReadonlySet<string> = new Set([
@@ -126,16 +130,6 @@ const MUTATING_PLUGIN_TOOLS: ReadonlySet<string> = new Set([
   'plugin_import', 'plugin_enable', 'plugin_disable', 'plugin_delete', 'plugin_rollback', 'plugin_restore',
 ]);
 
-const UI_MUTATING_TOOLS: ReadonlySet<string> = new Set([
-  'wm_click', 'wm_type', 'wm_select', 'wm_keys', 'wm_open', 'wm_scroll', 'wm_act',
-  'screen_tap', 'screen_type', 'screen_swipe', 'screen_press_key', 'screen_open_app',
-]);
-
-const UI_READBACK_TOOLS: ReadonlySet<string> = new Set([
-  'wm_observe', 'wm_state', 'wm_read_page', 'wm_extract', 'wm_screenshot', 'wm_visual_snapshot',
-  'screen_observe', 'screen_screenshot',
-]);
-
 const asObject = (value: JsonValue | null | undefined): JsonObject | null =>
   value !== null && value !== undefined && typeof value === 'object' && !Array.isArray(value)
     ? value as JsonObject : null;
@@ -154,13 +148,12 @@ const extractTargetKeys = (toolName: string, parsedArgs: JsonValue | null | unde
   const keys: string[] = [];
   if (MUTATING_FILE_TOOLS.has(toolName) || VERIFIER_FILE_TOOLS.has(toolName)) {
     if (obj !== null) {
-      const p: string | null = safeNormalizePathKey(obj['path']);
-      if (p !== null) keys.push(`file:${p}`);
-      const target: string | null = safeNormalizePathKey(obj['target_path']);
-      if (target !== null) keys.push(`file:${target}`);
-      const source: string | null = safeNormalizePathKey(obj['source_path']);
-      if (source !== null) keys.push(`file:${source}`);
-      if (keys.length === 0 && (toolName === 'file_list' || toolName === 'file_search')) {
+      const fields = toolName === 'file_move' ? ['source_path', 'target_path'] : ['path'];
+      for (const field of fields) {
+        const path = safeNormalizePathKey(obj[field]);
+        if (path !== null) keys.push('file:' + path);
+      }
+      if ((toolName === 'file_list' || toolName === 'file_search') && (obj['path'] === undefined || obj['path'] === '')) {
         keys.push('file:.');
       }
     }
@@ -172,8 +165,6 @@ const extractTargetKeys = (toolName: string, parsedArgs: JsonValue | null | unde
       if (dir !== null) keys.push(`plugin_dir:${dir}`);
       const archive: string | null = safeNormalizePathKey(obj['archive_path']);
       if (archive !== null) keys.push(`plugin_dir:${archive}`);
-      const idVal: JsonValue | undefined = obj['plugin_id'] ?? obj['id'];
-      if (typeof idVal === 'string' && idVal.trim().length > 0) keys.push(`plugin_id:${idVal.trim()}`);
     }
     return keys;
   }
@@ -197,7 +188,6 @@ const classifyVerifierKind = (toolName: string): InternalExecutionEntry['verifie
   if (toolName === 'plugin_test') return 'plugin_test';
   if (toolName === 'plugins_list') return 'plugins_list';
   if (toolName.startsWith('plugin__')) return 'plugin_invoke';
-  if (UI_READBACK_TOOLS.has(toolName)) return 'ui_readback';
   return 'none';
 };
 
@@ -207,26 +197,23 @@ const fileKeyMatches = (verifierKey: string, mutatorKey: string, allowParentDir:
   const mPath: string = mutatorKey.slice(5);
   if (vPath === mPath) return true;
   if (!allowParentDir) return false;
-  if (vPath === '.') return true;
-  return mPath.startsWith(`${vPath}/`);
+  const slash = mPath.lastIndexOf('/');
+  return vPath === (slash === -1 ? '.' : mPath.slice(0, slash));
 };
 
+// Runtime metadata is visible to every installed plugin. Never turn arbitrary output into a code.
+const SAFE_CODES = new Set([
+  'failed', 'denied', 'user_denied', 'policy_denied', 'cancelled', 'interrupted', 'not_found',
+  'tool_error', 'timeout', 'timed_out', 'outcome_unknown', 'test_failed', 'plugin_prepare_failed',
+  'recipe_prepare_failed', 'missing_tool', 'missing_plugin', 'invalid_arguments', 'invalid_inputs',
+  'invalid_output', 'invalid_manifest', 'expected_mismatch', 'output_limit', 'stale_base', 'stale_candidate',
+  'capability_denied', 'runtime_busy', 'runtime_error', 'script_error', 'host_call_failed', 'plugin_exception',
+]);
+const sanitizeShortCode = (raw: string | null | undefined): string | null =>
+  typeof raw === 'string' && SAFE_CODES.has(raw) ? raw : null;
 const sanitizeIdentifier = (raw: string): string => {
-  let clean: string = raw.trim();
-  const queryIdx: number = clean.indexOf('?');
-  if (queryIdx >= 0) clean = clean.slice(0, queryIdx);
-  const hashIdx: number = clean.indexOf('#');
-  if (hashIdx >= 0) clean = clean.slice(0, hashIdx);
-  clean = clean.replace(/[\r\n\t]+/g, ' ').trim();
-  return clean.length > 120 ? clean.slice(0, 120) : clean;
-};
-
-const sanitizeShortCode = (raw: string | null | undefined): string | null => {
-  if (typeof raw !== 'string') return null;
-  const trimmed: string = raw.trim();
-  if (trimmed.length === 0) return null;
-  const clean: string = trimmed.replace(/[^a-zA-Z0-9_.:-]/g, '_').slice(0, 64);
-  return clean.length > 0 ? clean : null;
+  const id = raw.trim().split(/[?#]/, 1)[0]!;
+  return /^[A-Za-z0-9_.:-]{1,160}$/.test(id) ? id : '';
 };
 
 const round4 = (value: number): number => Math.round(value * 10000) / 10000;
@@ -240,11 +227,11 @@ const computeP95 = (durations: number[]): number => {
 
 const buildMetricsSnapshot = (
   scope: 'current_task' | 'recent',
-  entries: ReadonlyArray<InternalExecutionEntry>,
+  entries: ReadonlyArray<MetricEntry>,
   sinceMs?: number,
 ): HostMetricsSnapshot => {
-  const filtered: InternalExecutionEntry[] = typeof sinceMs === 'number' && Number.isFinite(sinceMs)
-    ? entries.filter((e: InternalExecutionEntry): boolean => e.ts >= sinceMs)
+  const filtered: MetricEntry[] = typeof sinceMs === 'number' && Number.isFinite(sinceMs)
+    ? entries.filter((e: MetricEntry): boolean => e.ts >= sinceMs)
     : entries.slice();
   const totalCalls: number = filtered.length;
   let succeeded: number = 0;
@@ -265,7 +252,7 @@ const buildMetricsSnapshot = (
   const toolMap: Map<string, ToolAcc> = new Map();
 
   for (const entry of filtered) {
-    const rec: HostExecutionHistoryRecord = entry.record;
+    const rec = entry.record;
     if (rec.status === 'succeeded') succeeded++;
     else if (rec.status === 'failed') failed++;
     else if (rec.status === 'denied') denied++;
@@ -351,19 +338,16 @@ export const extractExecutionOutcomeFromToolPart = (
     const obj: JsonObject | null = asObject(parsed);
     if (obj !== null) {
       const rawStatus: string = typeof obj['status'] === 'string' ? obj['status'].toLowerCase() : '';
-      const rawCode: string | null = sanitizeShortCode(
-        typeof obj['error_code'] === 'string' ? obj['error_code']
-          : typeof obj['reason'] === 'string' && rawStatus !== 'succeeded' ? obj['reason'] : null,
-      );
-      const pluginId: string | undefined = typeof obj['plugin_id'] === 'string' && obj['plugin_id'].trim().length > 0
-        ? obj['plugin_id'].trim() : undefined;
-      if (rawStatus === 'denied') return { status: 'denied', errorCode: rawCode ?? 'denied', pluginId };
+      const rawCode = sanitizeShortCode(typeof obj['error_code'] === 'string' ? obj['error_code'] : null);
+      const pluginId = ['plugin_validate', 'plugin_test', 'plugin_import'].includes(part.toolName)
+        && typeof obj['plugin_id'] === 'string' ? obj['plugin_id'] : undefined;
+      if (rawStatus === 'denied' || rawCode === 'denied') return { status: 'denied', errorCode: 'denied', pluginId };
       if (rawStatus === 'cancelled' || rawStatus === 'interrupted') {
         return { status: 'cancelled', errorCode: rawCode ?? 'cancelled', pluginId };
       }
       if (rawStatus === 'failed' || rawStatus === 'timed_out' || rawStatus === 'outcome_unknown'
         || rawStatus === 'test_failed' || obj['ok'] === false) {
-        return { status: 'failed', errorCode: rawCode ?? (rawStatus.length > 0 ? rawStatus : 'failed'), pluginId };
+        return { status: 'failed', errorCode: rawCode ?? sanitizeShortCode(rawStatus) ?? 'failed', pluginId };
       }
       return { status: 'succeeded', errorCode: null, pluginId };
     }
@@ -374,11 +358,12 @@ export const extractExecutionOutcomeFromToolPart = (
 };
 
 export class RuntimeObservabilityStore {
-  private readonly recentRing: InternalExecutionEntry[] = [];
+  private readonly recentRing: MetricEntry[] = [];
   private readonly eventsRing: HostRuntimeEvent[] = [];
 
   recordRecent(entry: InternalExecutionEntry): void {
-    this.recentRing.push(entry);
+    const { toolName, status, durationMs, errorCode } = entry.record;
+    this.recentRing.push({ ts: entry.ts, record: { toolName, status, durationMs, errorCode } });
     if (this.recentRing.length > OBSERVABILITY_MAX_RECENT_CALLS) {
       this.recentRing.splice(0, this.recentRing.length - OBSERVABILITY_MAX_RECENT_CALLS);
     }
@@ -460,8 +445,8 @@ export class RunExecutionObserver {
     const isReadOnly: boolean = READ_ONLY_TOOLS.has(input.toolName) || !input.mutates;
     const initialVerificationStatus: HostVerificationStatus = isReadOnly ? 'not_applicable' : 'unverified';
     const record: HostExecutionHistoryRecord = {
-      callId: input.callId,
-      toolName: input.toolName,
+      callId: sanitizeIdentifier(input.callId) || 'call-' + seq,
+      toolName: sanitizeIdentifier(input.toolName) || 'unknown',
       sequence: seq,
       status: input.status,
       durationMs: Math.max(0, Math.round(input.durationMs)),
@@ -471,7 +456,8 @@ export class RunExecutionObserver {
     };
 
     // Honest deterministic verification matching strictly within current_task.
-    if (verifierKind !== 'none' && (input.status === 'succeeded' || input.status === 'failed')) {
+    if (verifierKind !== 'none' && (input.status === 'succeeded' || input.status === 'failed')
+      && !(verifierKind === 'plugin_invoke' && input.errorCode === 'plugin_prepare_failed')) {
       const targetEntry: InternalExecutionEntry | null = this.findVerificationTarget(
         input.toolName, verifierKind, targetKeys,
       );
@@ -486,7 +472,6 @@ export class RunExecutionObserver {
       record,
       targetKeys,
       verifierKind,
-      isUiMutating: UI_MUTATING_TOOLS.has(input.toolName),
     };
     this.entries.push(internal);
     if (this.entries.length > OBSERVABILITY_MAX_RECENT_CALLS) {
@@ -517,16 +502,12 @@ export class RunExecutionObserver {
           return candidate;
         }
       } else if (verifierKind === 'plugins_list') {
-        if (MUTATING_PLUGIN_TOOLS.has(candidate.record.toolName) && candidate.record.verificationStatus === 'unverified') {
+        if (candidate.record.toolName === 'plugin_import' && candidate.targetKeys.some(key => key.startsWith('plugin_id:'))) {
           return candidate;
         }
       } else if (verifierKind === 'plugin_invoke') {
         if ((candidate.record.toolName === 'plugin_import' || candidate.record.toolName === 'plugin_enable')
           && verifierKeys.some((vk: string): boolean => candidate.targetKeys.includes(vk))) {
-          return candidate;
-        }
-      } else if (verifierKind === 'ui_readback') {
-        if (candidate.isUiMutating && candidate.record.verificationStatus === 'unverified') {
           return candidate;
         }
       }
@@ -575,14 +556,29 @@ export class RunExecutionObserver {
   }
 }
 
+const publicMetadataText = (text: string): string => text
+  .replace(/https?:\/\/[^\s]+/gi, '[URL]')
+  .replace(/\b(?:bearer\s+|(?:api[_-]?key|token|secret|password)\s*[:=]\s*|sk-)[^\s,;]+/gi, '***');
+
+// Snapshot only. Sensitive property defaults/examples are not part of the public tool contract.
+const catalogSchema = (schema: JsonObject): JsonObject => JSON.parse(JSON.stringify(schema,
+  (key: string, value: JsonValue): JsonValue => {
+    if (/^(?:api[_-]?key|authorization|(?:access|refresh|auth)?[_-]?token|password|secret|cookie|private[_-]?key)$/i.test(key)) {
+      const field = asObject(value);
+      if (field === null) return '***';
+      return { type: field['type'] ?? 'string' };
+    }
+    return typeof value === 'string' ? publicMetadataText(value) : value;
+  })) as JsonObject;
+
 export const buildHostPluginsSnapshot = (installed: ReadonlyArray<InstalledPlugin>): HostPluginSummary[] => {
   return installed
     .slice()
     .sort((a: InstalledPlugin, b: InstalledPlugin): number => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
     .map((entry: InstalledPlugin): HostPluginSummary => ({
       id: entry.id,
-      name: entry.package?.manifest.name ?? entry.id,
-      version: entry.package?.manifest.version ?? '',
+      name: publicMetadataText(entry.package?.manifest.name ?? entry.id),
+      version: publicMetadataText(entry.package?.manifest.version ?? ''),
       enabled: entry.enabled,
       tools: entry.package?.tools.map((t): string => t.toolId) ?? [],
       packageHash: entry.currentHash ?? '',
@@ -602,15 +598,8 @@ export const buildHostCatalogSnapshot = (tools: ReadonlyArray<AgentTool>): HostC
     let parameters: JsonObject | null = null;
     let required: string[] = [];
     if (schemaObj !== null) {
-      const serialized: JsonObject = {
-        type: 'object',
-        properties: JSON.parse(JSON.stringify(schemaObj.properties)) as JsonObject,
-      };
-      if (schemaObj.required !== null) {
-        required = schemaObj.required.slice();
-        serialized['required'] = required;
-      }
-      parameters = serialized;
+      parameters = catalogSchema(toolParametersToJson(schemaObj));
+      required = schemaObj.required?.slice() ?? [];
     }
     const source: HostCatalogEntry['source'] = tool.mcpTarget !== undefined || tool.name.startsWith('mcp__')
       ? 'mcp'
@@ -621,10 +610,11 @@ export const buildHostCatalogSnapshot = (tools: ReadonlyArray<AgentTool>): HostC
           : 'builtin';
     entries.push({
       name: tool.name,
-      description: tool.description,
+      description: publicMetadataText(tool.description),
       parameters,
       required,
-      needsApproval: tool.needsApproval || source === 'mcp',
+      needsApproval: tool.pluginEnvelope?.needsApproval ?? tool.recipeEnvelope?.needsApproval
+        ?? (tool.needsApproval || tool.mandatoryApproval),
       source,
     });
   }

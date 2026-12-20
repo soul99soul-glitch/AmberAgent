@@ -13,7 +13,7 @@ import type { common } from '@kit.AbilityKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import type {
   Conversation, KeyValueStore, MemoryRecord, MessageChunk, PersonalTodoItem, PersonalTodoState, UIMessage,
-  UIMessagePartDocument, VoiceCallRecapResult, VoiceHostAvailability, VoiceHostTarget,
+  VoiceCallRecapResult, VoiceHostAvailability, VoiceHostTarget,
   PendingApprovalItem, ApprovalResolveDecision, ApprovalResolveResponse,
 } from '@amber/chat-domain';
 import {
@@ -41,7 +41,7 @@ import {
   type CloudDialogueReceipt, type MacGatewayConnection, type MacGatewayStatus,
 } from '../MacGatewayClient.ets';
 import type { VoiceCallRecapPersistOutcome, VoiceCallTextDocument } from './VoiceCallController.ets';
-import { materializeDocumentAttachment, MAX_DOCUMENT_ATTACHMENT_BYTES } from '../DocumentAttachmentSupport.ets';
+import { MAX_DOCUMENT_ATTACHMENT_BYTES } from '../DocumentAttachmentSupport.ets';
 
 const DOMAIN: number = 0x0001;
 const TAG: string = 'Amber.VoiceHost';
@@ -172,24 +172,7 @@ export const pickVoiceDocumentInCall = async (
   }
   const bytes: Uint8Array = readBoundedBytesFromUri(uri, MAX_DOCUMENT_ATTACHMENT_BYTES);
   const text: string = util.TextDecoder.create('utf-8', { fatal: false }).decodeToString(bytes);
-  const mime: string = fileName.toLowerCase().endsWith('.txt') ? 'text/plain' : 'text/markdown';
-  const b64: string = new util.Base64Helper().encodeToStringSync(bytes);
-  let preservedPath: string | null = null;
-  try {
-    const materialized: UIMessagePartDocument = await materializeDocumentAttachment({
-      type: 'document',
-      url: `data:${mime};base64,${b64}`,
-      fileName,
-      mime,
-      metadata: null,
-    });
-    if (materialized.url.startsWith('file://')) {
-      preservedPath = materialized.url.slice('file://'.length);
-    }
-  } catch (err) {
-    hilog.warn(DOMAIN, TAG, 'voice doc materialize failed: %{public}s', err instanceof Error ? err.message : String(err));
-  }
-  return { fileName, text, preservedPath, mime };
+  return { fileName, text };
 };
 
 export const readPreservedVoiceAttachmentText = (
@@ -198,8 +181,10 @@ export const readPreservedVoiceAttachmentText = (
 ): string | null => {
   const cleanedPath: string = rawPath.startsWith('file://') ? rawPath.slice('file://'.length) : rawPath;
   const allowedRoot: string = `${abilityContext.filesDir}/${FILE_FOLDERS_UPLOAD}`;
-  if (!isPathWithinPreservedAttachmentDir(cleanedPath, allowedRoot)) return null;
+  if (!isPathWithinPreservedAttachmentDir(cleanedPath, allowedRoot) || !isVoiceReadableTextFileName(cleanedPath)) return null;
   try {
+    // DocumentAttachmentSupport writes direct children only. Never follow a directory link.
+    if (cleanedPath.slice(allowedRoot.length + 1).includes('/') || !fileIo.lstatSync(allowedRoot).isDirectory()) return null;
     const stat: fileIo.Stat = fileIo.lstatSync(cleanedPath);
     if (stat.isSymbolicLink() || !stat.isFile() || stat.size > MAX_DOCUMENT_ATTACHMENT_BYTES) return null;
     const bytes: Uint8Array = readBoundedBytesFromUri(cleanedPath, MAX_DOCUMENT_ATTACHMENT_BYTES);

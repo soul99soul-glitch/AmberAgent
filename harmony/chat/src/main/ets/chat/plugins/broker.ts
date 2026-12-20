@@ -89,7 +89,11 @@ export const validatePluginFetchRequest = (
         throw new PluginBrokerError('http.fetch does not allow overriding host or pseudo-headers.');
       }
       const v: JsonValue | undefined = (rawHeaders as JsonObject)[key];
-      headers[name] = typeof v === 'string' ? v : JSON.stringify(v);
+      const value = typeof v === 'string' ? v : JSON.stringify(v);
+      if (!/^[!#$%&'*+.^_|\x60~0-9A-Za-z-]+$/.test(name) || /[\r\n\0]/.test(value)) {
+        throw new PluginBrokerError('http.fetch invalid header.');
+      }
+      headers[name] = value;
     }
   }
   let body: string | null = null;

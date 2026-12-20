@@ -1,7 +1,7 @@
 import { rcp } from '@kit.RemoteCommunicationKit';
 import { url, util } from '@kit.ArkTS';
 import type { AbortSignalLike } from '@amber/deepread-domain';
-import { PluginHttpError } from '@amber/chat-domain';
+import { PluginHttpError, PLUGIN_HTTP_FETCH_MAX_RESPONSE_BYTES } from '@amber/chat-domain';
 import type {
   JsonObject, JsonValue, PluginHttpRequest, PluginHttpResult, PluginHttpPort,
   PluginJsHttpFetchRequest, PluginJsHttpFetchResult,
@@ -32,7 +32,7 @@ const queryValue = (value: JsonValue): string => typeof value === 'string' ? val
 
 const fetchHop = (
   session: rcp.Session, target: string, method: rcp.HttpMethod, headers: rcp.RequestHeaders,
-  content: string | undefined, deadline: number, maxOutputChars: number, mutating: boolean,
+  content: string | undefined, deadline: number, maxBytes: number, mutating: boolean,
   signal?: AbortSignalLike,
 ): Promise<HopResponse> => new Promise<HopResponse>((resolve, reject): void => {
   let settled: boolean = false;
@@ -63,7 +63,7 @@ const fetchHop = (
     tracing: { httpEventsHandler: {
       onDataReceive: (data: ArrayBuffer): number => {
         if (settled) return 0;
-        if (bytes + data.byteLength > maxOutputChars * 4) { fail('output_limit'); return 0; }
+        if (bytes + data.byteLength > maxBytes) { fail('output_limit'); return 0; }
         bytes += data.byteLength;
         chunks.push(new Uint8Array(data).slice());
         return data.byteLength;
@@ -85,7 +85,6 @@ const fetchHop = (
     let text: string;
     try { text = util.TextDecoder.create('utf-8', { fatal: true }).decodeToString(data); }
     catch { fail('remote_invalid_utf8'); return; }
-    if (text.length > maxOutputChars) { fail('output_limit'); return; }
     settled = true;
     cleanup();
     resolve({ status: response.statusCode, headers: response.headers, text });
@@ -118,8 +117,9 @@ const executeHttp = async (
     for (let hop: number = 0; ; hop++) {
       target = checkedUrl(target, networkDomains).href;
       const response: HopResponse = await fetchHop(session, target, method, headers, content,
-        deadline, maxOutputChars, mutating, signal);
+        deadline, maxOutputChars * 4, mutating, signal);
       sent = true;
+      if (response.text.length > maxOutputChars) throw new PluginHttpError('output_limit', 'output_limit', mutating);
       if ([301, 302, 303, 307, 308].includes(response.status)) {
         const location: string | undefined = response.headers['location'];
         if (hop >= MAX_REDIRECTS) throw new PluginHttpError('redirect_limit', '插件远端重定向超过三跳。', mutating);
@@ -148,7 +148,7 @@ const fetchJsHttp = async (
   request: PluginJsHttpFetchRequest,
   signal?: AbortSignalLike,
 ): Promise<PluginJsHttpFetchResult> => {
-  const method: string = request.method;
+  const method: rcp.HttpMethod = request.method;
   if (!['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE'].includes(method)) {
     throw new PluginHttpError('remote_method_invalid', 'http.fetch 不支持的 HTTP 方法。', false);
   }
@@ -165,7 +165,7 @@ const fetchJsHttp = async (
   if (content !== undefined && util.TextEncoder.create('utf-8').encodeInto(content).byteLength > MAX_REQUEST_BYTES) {
     throw new PluginHttpError('request_too_large', 'http.fetch 请求体超过 256 KiB。', false);
   }
-  const maxBytes: number = Math.min(Math.max(request.maxResponseBytes, 1024), 512 * 1024);
+  const maxBytes: number = Math.min(request.maxResponseBytes, PLUGIN_HTTP_FETCH_MAX_RESPONSE_BYTES);
   const deadline: number = Date.now() + Math.max(request.timeoutMs, 100);
   const session: rcp.Session = rcp.createSession();
   let target: string = parsed.href;

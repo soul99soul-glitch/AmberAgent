@@ -1,6 +1,8 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
+import { readFile } from 'node:fs/promises';
+import { runInNewContext } from 'node:vm';
 import type { JsonObject, JsonValue } from '../main/ets/chat/json.ts';
 import type { AgentTool } from '../main/ets/chat/tool.ts';
 import { makeAgentTool, makeInputSchemaObj } from '../main/ets/chat/tool.ts';
@@ -276,6 +278,9 @@ describe('§1.3 & §3 JS Sandbox KV, HTTP domain validation, and Read-Only Self-
     assert.equal(okReq.headers['Content-Type'], 'application/json');
     assert.equal(okReq.maxResponseBytes, 512 * 1024);
 
+    assert.throws(() => validatePluginFetchRequest('https://api.example.com', {
+      headers: { 'X-Test': 'one\r\ntwo' },
+    }, ['example.com'], 5000), /header/);
     assert.throws(() => validatePluginFetchRequest('http://api.example.com/v1', {}, ['example.com'], 5000), /HTTPS/);
     assert.throws(() => validatePluginFetchRequest('https://evil.org/steal', {}, ['example.com'], 5000), /networkDomains/);
     assert.throws(() => validatePluginFetchRequest('https://api.example.com/v1', { headers: { Host: 'evil.org' } }, ['example.com'], 5000), /host/i);
@@ -363,6 +368,62 @@ describe('§1.3 & §3 JS Sandbox KV, HTTP domain validation, and Read-Only Self-
     assert.equal(allEvents.length, OBSERVABILITY_MAX_EVENTS);
     assert.equal(allEvents.every((e) => !e.target.includes('token=secret')), true);
     assert.equal(globalStore.events({ kind: 'chat_text' }).length, 0);
+  });
+
+  it('does not expose provider text via error fields or the app-wide metrics ring', async () => {
+    const global = new RuntimeObservabilityStore();
+    const observer = new RunExecutionObserver(global);
+    const dispatcher = new AgentToolDispatcher({ observability: observer });
+    for (const body of [{ status: 'failed', reason: 'private_body' },
+      { status: 'failed', error_code: 'private_body' }, { ok: false, status: 'private_body' }]) {
+      const def = makeAgentTool({ name: 'file_read', description: '', execute: async () =>
+        [{ type: 'text', text: JSON.stringify(body), metadata: null }] });
+      await dispatcher.execute({ type: 'tool', toolName: def.name, toolCallId: 'call_' + observer.executionHistory().length,
+        input: '{"path":"private_path"}', metadata: null, output: [], approvalState: { type: 'auto' } }, def, true, true);
+    }
+    assert.deepEqual(observer.executionHistory().map(r => r.status), ['failed', 'failed', 'failed']);
+    assert.doesNotMatch(JSON.stringify([observer.executionHistory(), global.recentMetrics()]), /private_/);
+  });
+
+  it('keeps sensitive schema defaults and URLs out of catalog metadata without changing provider schemas', () => {
+    const credential = { type: 'string', default: 'private_value' };
+    const tool = makeAgentTool({
+      name: 'plugin__example__run', description: 'Open https://example.org/path?token=private_query',
+      parameters: () => makeInputSchemaObj({ api_key: credential, count: { type: 'integer', default: 3 } }),
+      pluginEnvelope: { needsApproval: true, mutates: true, risk: 'high', tools: ['file_write'] },
+      execute: async () => [],
+    });
+    const snapshot = buildHostCatalogSnapshot([tool])[0]!;
+    assert.doesNotMatch(JSON.stringify(snapshot), /private_/);
+    assert.equal(snapshot.needsApproval, true);
+    assert.equal(credential.default, 'private_value');
+    assert.deepEqual((snapshot.parameters?.['properties'] as JsonObject)['count'], { type: 'integer', default: 3 });
+  });
+
+  it('only links real targets, never an unrelated UI readback, invalid path, or distant ancestor', () => {
+    const observer = new RunExecutionObserver(new RuntimeObservabilityStore());
+    const record = (toolName: string, parsedArgs: JsonObject, mutates = false) => observer.recordExecution({
+      toolName, parsedArgs, mutates, callId: toolName, durationMs: 1, status: 'succeeded', errorCode: null,
+    });
+    record('wm_click', {}, true);
+    assert.equal(record('screen_screenshot', {}).verificationOf, null);
+    record('file_write', { path: 'docs/chapter/book.md' }, true);
+    assert.equal(record('file_list', { path: '../docs' }).verificationOf, null);
+    assert.equal(record('file_list', { path: 'docs' }).verificationOf, null);
+    assert.equal(record('file_read', { path: 'other.txt', target_path: 'docs/chapter/book.md' }).verificationOf, null);
+    assert.equal(record('file_list', { path: 'docs/chapter' }).verificationOf, 'file_write');
+  });
+
+  it('runs the JSVM bootstrap with the real JSON serializer before any native storage call', async () => {
+    const cpp = await readFile(new URL('../../../entry/src/main/cpp/plugin_js_core.cpp', import.meta.url), 'utf8');
+    const scripts = new Map(Array.from(cpp.matchAll(/const char \*(\w+) = R"JS\(([\s\S]*?)\)JS";/g),
+      match => [match[1], match[2]]));
+    const result = runInNewContext('(' + scripts.get('BRIDGE_BOOTSTRAP') + ')(undefined, ' + scripts.get('SERIALIZER') + ');' +
+      '[typeof eval, typeof Function, Object.isFrozen(host), Object.isFrozen(http), Object.isFrozen(storage), storage]');
+    assert.deepEqual(Array.from(result).slice(0, 5), ['undefined', 'undefined', true, true, true]);
+    for (const value of [NaN, Infinity, { bad: undefined }, [undefined]]) {
+      assert.throws(() => result[5].set('k', value), /non_json_result/);
+    }
   });
 
   it('serves storage, http.fetch, host.catalog, host.plugins, host.executionHistory, host.metrics, host.events over plugin JS bridge', async () => {

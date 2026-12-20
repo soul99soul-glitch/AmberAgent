@@ -1,7 +1,7 @@
 import type { AgentTool } from './tool.ts';
 import type { UIMessagePartTool } from './message.ts';
 import { isUntrustedToolResult, TURN_TAINT_KEY } from './taint_gate.ts';
-import type { JsonObject } from './json.ts';
+import type { JsonObject, JsonValue } from './json.ts';
 import type { AbortSignalLike } from '@amber/deepread-domain';
 import type { AgentToolDispatcher, ToolBatchResultPair } from './tool_dispatcher.ts';
 import type { ToolInvocationContext, PermissionDecision } from './tool_permission.ts';
@@ -74,6 +74,19 @@ export const executeRecipeBatch = async (
       const definition: AgentTool | null = definitions.get(current.toolName) ?? null;
       const decision: PermissionDecision = options.dispatcher.resolveDecision(definition, current,
         options.autoApproveTools, options.autoApproveHighRiskTools, [], options.invocationContext);
+      const startedAtMs = Date.now();
+      const recordResult = (part: UIMessagePartTool): void => {
+        const obs = options.dispatcher.getObservability();
+        if (obs === null || part.output.length === 0) return;
+        const outcome = extractExecutionOutcomeFromToolPart(part);
+        let parsedArgs: JsonValue | null = null;
+        try { parsedArgs = JSON.parse(part.input || '{}') as JsonValue; } catch { /* malformed tool input */ }
+        obs.recordExecution({
+          callId: part.toolCallId, toolName: part.toolName, status: outcome.status,
+          durationMs: Math.max(0, Date.now() - startedAtMs), errorCode: outcome.errorCode,
+          mutates: decision.trace.policy?.mutates === true || part.toolName === 'plugin_import', parsedArgs,
+        }, outcome.pluginId === undefined ? [] : ['plugin_id:' + outcome.pluginId]);
+      };
       if (decision.source === 'tool_disabled') {
         adapter.cancel?.(current);
         clearSecretToolPart(current);
@@ -81,11 +94,11 @@ export const executeRecipeBatch = async (
           metadata: { ...current.metadata, permission_trace: permissionDecisionTraceToJson(decision.trace) },
           output: [{ type: 'text', metadata: null,
             text: JSON.stringify({ status: 'denied', message: decision.reason }) }] });
+        recordResult(current);
         pairs.push({ input: original, result: current });
         continue;
       }
       try {
-        const startedAtMs: number = Date.now();
         if (current.metadata?.[checkpointKey] === undefined && definition === null) {
           throw new Error('Package tool is unavailable in this tool scope.');
         }
@@ -109,24 +122,6 @@ export const executeRecipeBatch = async (
         };
         const result = await adapter.advance(current, port, options.signal);
         if (result !== current && result !== lastSavedInput) await save(result);
-        if (current.output.length > 0) {
-          const obs: RunExecutionObserver | null = options.dispatcher.getObservability();
-          if (obs !== null) {
-            const outcome = extractExecutionOutcomeFromToolPart(current);
-            let parsedArgs: import('./json.ts').JsonValue | null = null;
-            try { parsedArgs = JSON.parse(current.input || '{}') as import('./json.ts').JsonValue; } catch { parsedArgs = null; }
-            const extraKeys: string[] = outcome.pluginId !== undefined ? [`plugin_id:${outcome.pluginId}`] : [];
-            obs.recordExecution({
-              callId: current.toolCallId,
-              toolName: current.toolName,
-              status: outcome.status,
-              durationMs: Math.max(0, Date.now() - startedAtMs),
-              errorCode: outcome.errorCode,
-              mutates: decision.trace.policy?.mutates === true || current.toolName === 'plugin_import',
-              parsedArgs,
-            }, extraKeys);
-          }
-        }
       } catch (error) {
         // A started checkpoint was already saved before dispatch. Never replace
         // it with a fresh plan or retry the primitive after an interrupted save.
@@ -135,6 +130,7 @@ export const executeRecipeBatch = async (
           text: JSON.stringify({ status: 'failed', error_code: checkpointKey === 'plugin_v1' ? 'plugin_prepare_failed' : 'recipe_prepare_failed',
             message: error instanceof Error ? error.message : String(error) }) }] });
       }
+      recordResult(current);
     } else {
       const secretCaptured = captureSecretToolInput(current.toolName, current.toolCallId, current.input);
       if (secretCaptured.input !== current.input) {

@@ -65,8 +65,8 @@ const readBytes = (path: string, limit: number): Uint8Array => {
     return new Uint8Array(buffer.slice(0, count));
   } finally { fileIo.closeSync(file); }
 };
-const walkPackage = (root: string): PluginFile[] => {
-  requireDirectory(root);
+const walkPackage = (root: string, workspaceRoot: boolean = false): PluginFile[] => {
+  if (!workspaceRoot) requireDirectory(root);
   const files: PluginFile[] = [];
   let total: number = 0; let visited: number = 0;
   const visit = (directory: string, prefix: string, depth: number): void => {
@@ -215,7 +215,7 @@ class EntryPluginStore implements PluginStore {
   private requireBase(id: string, hash?: string | null): PluginPointer {
     const pointer: PluginPointer | null = this.pointer(id);
     if (pointer === null) throw new PluginStoreError('missing_plugin');
-    if (hash !== undefined && hash !== null && hash.trim().length > 0 && pointer.hash !== hash) {
+    if (hash !== undefined && hash !== null && pointer.hash !== hash) {
       throw new PluginStoreError('stale_base');
     }
     return pointer;
@@ -253,11 +253,11 @@ class EntryPluginStore implements PluginStore {
     const segments: string[] = relative === '.' ? [] : relative.split('/');
     for (let index: number = 0; index < segments.length; index++) {
       path += `/${segments[index]}`;
-      if (index < segments.length - 1) requireRootDirectory(path);
+      if (index < segments.length - 1) requireDirectory(path);
     }
     const read: PluginReadResult = source.kind === 'archive'
       ? await this.archive.decode(readBytes(path, 2 * 1024 * 1024), primitives)
-      : { candidate: await preparePluginPackage(walkPackage(path), primitives, pluginHashPort), trust: unsignedTrust() };
+      : { candidate: await preparePluginPackage(walkPackage(path, path === root), primitives, pluginHashPort), trust: unsignedTrust() };
     read.trust = await this.trustFor(read.trust, read.candidate.hash); return read;
   }
   private prunePackages(id: string, pointer: PluginPointer): void {
@@ -321,14 +321,14 @@ class EntryPluginStore implements PluginStore {
   }
   setEnabled(id: string, expectedHash: string | null | undefined, enabled: boolean): Promise<void> {
     return sharedKvMutex.withLock(this.directory(id), async (): Promise<void> => {
-      const pointer: PluginPointer = this.requireBase(id, expectedHash);
+      const pointer: PluginPointer = this.requireBase(id, expectedHash?.trim() || null);
       await this.packageFor(id, pointer, await this.primitives()); pointer.enabled = enabled;
       await this.writePointer(id, pointer);
     });
   }
   remove(id: string, expectedHash?: string | null): Promise<void> {
     return sharedKvMutex.withLock(this.directory(id), async (): Promise<void> => {
-      this.requireBase(id, expectedHash); fileIo.rmdirSync(this.directory(id));
+      this.requireBase(id, expectedHash?.trim() || null); fileIo.rmdirSync(this.directory(id));
       for (const key of this.healthCache.keys()) if (key.startsWith(`${id}/`)) this.healthCache.delete(key);
     });
   }

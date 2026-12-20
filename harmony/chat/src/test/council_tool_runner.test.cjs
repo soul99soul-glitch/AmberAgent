@@ -32,6 +32,7 @@ test('Council seats persist each approval/effect and feed actual search results 
     './ArtifactPorts.ets': { createArtifactHttpPort: () => ({}), createArtifactImagePort: () => ({}), createDeflateRawPort: () => unavailable },
     './EntryDocumentParser.ets': { inflateRawEntry: unavailable, createEntryXmlPull: unavailable },
     './NativePluginJsTransport.ets': { createNativePluginJsTransport: () => ({ start: unavailable, reply: unavailable, reject: unavailable, cancel: () => {}, hasSession: () => false }) },
+    './PluginKvStore.ets': { getEntryPluginKvStore: () => new chat.InMemoryPluginKvStore() },
     './PluginHttpPort.ets': { createEntryPluginHttpPort: () => ({ execute: unavailable }) },
     './PluginWebMountGate.ets': { createEntryPluginWebMountPort: () => ({ withScope: unavailable }) },
     './WebMountSession.ets': { getWebMountSession: () => null } };

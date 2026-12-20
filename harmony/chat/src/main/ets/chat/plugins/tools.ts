@@ -125,7 +125,7 @@ export const createPluginTools = (deps: PluginToolDeps): AgentTool[] => {
       }) }));
   }
   for (const name of ['plugin_rollback', 'plugin_restore', 'plugin_export']) {
-    tools.push(makeAgentTool({ name, description: 'Apply ' + name + ' to the installed plugin id (expected_hash optional if single current hash).',
+    tools.push(makeAgentTool({ name, description: 'Apply ' + name + ' to the installed plugin id (expected_hash required).',
       needsApproval: true, allowsAutoApproval: false, parameters: () => makeInputSchemaObj({ id: stringProperty, expected_hash: stringProperty }, ['id', 'expected_hash']),
       execute: guarded(async (input) => {
         const id = stringInput(input, 'id'), hash = stringInput(input, 'expected_hash');
@@ -146,8 +146,11 @@ export const createPluginTools = (deps: PluginToolDeps): AgentTool[] => {
       tools.push(makeAgentTool({ name: descriptor.toolId, description: descriptor.description +
         ' (plugin ' + descriptor.pluginId + ', version ' + descriptor.version + ', hash ' + descriptor.packageHash + '). Each host call uses its current approval.',
         pluginEnvelope: descriptor.envelope, allowsAutoApproval: false,
-        parameters: () => makeInputSchemaObj((descriptor.inputSchema['properties'] ?? {}) as JsonObject,
-          Array.isArray(descriptor.inputSchema['required']) ? descriptor.inputSchema['required'] as string[] : null), execute: adapterRequired }));
+        parameters: () => ({
+          type: 'object', properties: (descriptor.inputSchema['properties'] ?? {}) as JsonObject,
+          required: Array.isArray(descriptor.inputSchema['required']) ? descriptor.inputSchema['required'] as string[] : null,
+          jsonSchema: descriptor.inputSchema,
+        }), execute: adapterRequired }));
     }
   }
   return tools;

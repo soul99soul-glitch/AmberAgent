@@ -9,7 +9,8 @@
 namespace amber::pluginjs {
 namespace {
 using Clock = std::chrono::steady_clock;
-constexpr size_t JSON_BYTES = 1536 * 1024;
+constexpr size_t JSON_BYTES = 64 * 1024;
+constexpr size_t BRIDGE_BYTES = 1536 * 1024;
 constexpr size_t LOG_BYTES = 8 * 1024;
 struct Session;
 struct ProcessSlot {
@@ -69,7 +70,7 @@ constexpr const char *SERIALIZER = R"JS((() => {
 })())JS";
 
 // Bootstrap storage, http.fetch, and frozen read-only host.* over the private native bridge.
-constexpr const char *BRIDGE_BOOTSTRAP = R"JS((function(nativeCall) {
+constexpr const char *BRIDGE_BOOTSTRAP = R"JS((function(nativeCall, serialize) {
   'use strict';
   const stringify = JSON.stringify;
   const parse = JSON.parse;
@@ -99,8 +100,7 @@ constexpr const char *BRIDGE_BOOTSTRAP = R"JS((function(nativeCall) {
     },
     set: function(key, value) {
       if (typeof key !== 'string' || key.length === 0) throw new ErrorType('storage.set: key must be a non-empty string');
-      const encoded = stringify(value);
-      if (typeof encoded !== 'string') throw new ErrorType('storage.set: value must be JSON-serializable');
+      const encoded = serialize(value, 1024 * 1024);
       invoke('storage_set', { key: key, valueJson: encoded });
     },
     delete: function(key) {
@@ -135,6 +135,12 @@ constexpr const char *BRIDGE_BOOTSTRAP = R"JS((function(nativeCall) {
       return deepFreeze(invoke('host_events', { options: opts }));
     }
   });
+  // Lock down code generation before evaluating any part of the supplied function body.
+  for (const fn of [function(){}, async function(){}, function*(){}, async function*(){}]) {
+    Object.defineProperty(Object.getPrototypeOf(fn), 'constructor', { value: undefined, writable: false, configurable: false });
+  }
+  globalThis.eval = undefined;
+  globalThis.Function = undefined;
   Object.defineProperty(globalThis, 'storage', { value: storage, writable: false, configurable: false, enumerable: true });
   Object.defineProperty(globalThis, 'http', { value: http, writable: false, configurable: false, enumerable: true });
   Object.defineProperty(globalThis, 'host', { value: host, writable: false, configurable: false, enumerable: true });
@@ -327,7 +333,7 @@ JSVM_Value InternalBridgeCall(JSVM_Env env, JSVM_CallbackInfo info) {
         owner = static_cast<Session *>(data);
         if (!owner->HostOpen()) throw Exception("cancelled", "JavaScript host gate is closed");
         std::string op = Text(env, args[0], 128);
-        std::string payload = Text(env, args[1], JSON_BYTES);
+        std::string payload = Text(env, args[1], BRIDGE_BYTES);
         std::string json = owner->CallHost("__amber_internal:" + op, std::move(payload));
         return String(env, json);
     } catch (const Exception &error) {
@@ -413,8 +419,8 @@ void Execute(const std::shared_ptr<Session> &session) {
             JSVM_Value bootstrapFn = Evaluate(runtime.env, BRIDGE_BOOTSTRAP, "runtime_error");
             JSVM_Value bootstrapReceiver, sandboxGlobals;
             Check(OH_JSVM_GetUndefined(runtime.env, &bootstrapReceiver));
-            JSVM_Value bootstrapArgs[] = {bridgeFunction};
-            Check(OH_JSVM_CallFunction(runtime.env, bootstrapReceiver, bootstrapFn, 1, bootstrapArgs, &sandboxGlobals), "runtime_error");
+            JSVM_Value bootstrapArgs[] = {bridgeFunction, session->serializer};
+            Check(OH_JSVM_CallFunction(runtime.env, bootstrapReceiver, bootstrapFn, 2, bootstrapArgs, &sandboxGlobals), "runtime_error");
             JSVM_Value storageObj, httpObj, hostObj;
             Check(OH_JSVM_GetNamedProperty(runtime.env, sandboxGlobals, "storage", &storageObj));
             Check(OH_JSVM_GetNamedProperty(runtime.env, sandboxGlobals, "http", &httpObj));
@@ -422,7 +428,6 @@ void Execute(const std::shared_ptr<Session> &session) {
             JSVM_Value input; Check(OH_JSVM_JsonParse(runtime.env, String(runtime.env, session->options.inputJson), &input), "invalid_arguments");
             JSVM_Value function = Evaluate(runtime.env,
                 "(function(input, tools, console, storage, http, host) { 'use strict';\n" + session->options.source + "\n})", "script_error");
-            Evaluate(runtime.env, "globalThis.eval = undefined; globalThis.Function = undefined;", "runtime_error");
             if (!session->Open()) throw Exception("cancelled", "JavaScript host gate is closed");
             JSVM_Value receiver, result; Check(OH_JSVM_GetUndefined(runtime.env, &receiver));
             JSVM_Value args[] = {input, tools, console, storageObj, httpObj, hostObj};
@@ -485,7 +490,7 @@ void Runtime::Start(Options options, Complete done) {
     }
 }
 void Runtime::Reply(const std::string &id, const std::string &call, std::string json, Complete done) {
-    if (json.empty() || json.size() > JSON_BYTES) throw Exception("invalid_host_result", "Host result exceeds JSON limit");
+    if (json.empty() || json.size() > BRIDGE_BYTES) throw Exception("invalid_host_result", "Host result exceeds JSON limit");
     std::shared_ptr<Session> session;
     { std::lock_guard<std::mutex> lock(impl_->mutex); session = impl_->session; }
     if (!session || session->options.executionId != id) throw Exception("session_not_found", "JavaScript session is absent");

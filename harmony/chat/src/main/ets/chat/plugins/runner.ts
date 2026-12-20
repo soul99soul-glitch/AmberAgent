@@ -434,7 +434,7 @@ export const createPluginLoopAdapter = (deps: PluginLoopAdapterDeps): PluginLoop
       }
       const descriptor = installed.filter((entry) => entry.enabled && entry.package !== null)
         .flatMap((entry) => entry.package!.tools).find((d) => d.toolId === parent.toolName);
-      if (!descriptor) throw new PluginRunError('missing_plugin', 'Plugin is disabled, quarantined or unavailable.');
+      if (!descriptor) throw new PluginRunError('missing_plugin', 'Plugin is disabled or unavailable.');
       return withCheckpoint(parent, createPluginRun(descriptor, input));
     },
     advance: async (parent, port, signal): Promise<UIMessagePartTool> => {
@@ -456,8 +456,10 @@ export const createPluginLoopAdapter = (deps: PluginLoopAdapterDeps): PluginLoop
         }
         let receipt: JsonValue;
         try {
-          const primitives = checkpoint.preview.candidate.tools.flatMap((d) => d.primitiveTools)
-            .map((name) => port.primitive(name)).filter((tool): tool is AgentTool => tool !== null);
+          // Upgrade compares both packages. The previous version may use primitives the candidate removed.
+          const primitives = port.catalogTools?.().filter(tool => !tool.pluginEnvelope && !tool.recipeEnvelope)
+            ?? checkpoint.preview.candidate.tools.flatMap((d) => d.primitiveTools)
+              .map((name) => port.primitive(name)).filter((tool): tool is AgentTool => tool !== null);
           receipt = copy(await deps.store.applyImport(checkpoint.preview, primitives)) as unknown as JsonValue;
         } catch (error) { return finish(parent, checkpoint, port, failure(error as Error)); }
         return finish(parent, checkpoint, port, null, receipt);
