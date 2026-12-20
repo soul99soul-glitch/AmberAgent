@@ -34,7 +34,7 @@ val workspaceModule = module {
 
     single { AgentCapabilitySnapshotBuilder(get()) }
 
-    single { ConversationContextEngine(get(), get(), get(), get(), get(), get(), get(), get()) }
+    single { ConversationContextEngine(get(), get(), get(), get(), get(), get(), get(), get(), pluginEvents = get()) }
 
     single { WorkspaceArtifactTools(get(), get(), get()) }
 

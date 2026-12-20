@@ -473,10 +473,11 @@ class AgentToolDispatcher(
             ) ?: executeWithHooks(
                 turnTainted = turnTainted,
                 tool = tracedTool,
-                toolDef = if (toolDef != null && (tool.toolName == "plugin_test" || PluginNames.isPluginToolName(tool.toolName))) {
+                toolDef = if (toolDef != null && (tool.toolName == "plugin_test" || tool.toolName == "plugin_trigger_control" || PluginNames.isPluginToolName(tool.toolName))) {
                     val network = Capability.NETWORK_CONNECT
                     val networkAllowed = tool.toolName != "plugin_test" &&
-                        (tool.approvalState == ToolApprovalState.Approved || autoApproveHighRiskTools) &&
+                        (tool.toolName == "plugin_trigger_control" ||
+                            tool.approvalState == ToolApprovalState.Approved || autoApproveHighRiskTools) &&
                         executionPolicy.allowedSystemCapabilities?.contains(network) != false &&
                         capabilityPermissions?.policyFor(network, permissionContext)?.policy != CapabilityPolicy.DISABLED
                     val invocation = PluginInvocation(

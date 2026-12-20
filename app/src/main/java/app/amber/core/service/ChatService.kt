@@ -336,8 +336,8 @@ class ChatService(
         onStatus = onStatus,
     )
 
-    internal suspend fun startTaskMessage(conversationId: Uuid, content: List<UIMessagePart>): ChatTaskRun =
-        runCoordinator.startTaskMessage(conversationId, content)
+    internal suspend fun startTaskMessage(conversationId: Uuid, content: List<UIMessagePart>, disableTools: Boolean = false): ChatTaskRun =
+        runCoordinator.startTaskMessage(conversationId, content, disableTools)
 
     fun getActiveKernelRunFlow(conversationId: Uuid, scope: CoroutineScope): StateFlow<app.amber.core.agent.runtime.AgentRunId?> =
         runCoordinator.getActiveKernelRunFlow(conversationId, scope)

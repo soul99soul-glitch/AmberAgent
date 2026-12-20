@@ -1,5 +1,7 @@
 package app.amber.feature.plugin
 
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
@@ -23,6 +25,8 @@ private data class PluginStateEntry(
     val enabled: Boolean,
     val installedAtMs: Long,
     val updatedAtMs: Long,
+    val events: Map<String, PluginEventState> = emptyMap(),
+    val historyGrantHash: String? = null,
 )
 
 @Serializable
@@ -41,6 +45,7 @@ class PluginKVStore private constructor(
     private val file: File?,
     private val pluginLiveDir: File?,
     private val lock: Any,
+    private val isCurrent: (() -> Boolean)? = null,
 ) {
     private val memory = linkedMapOf<String, JsonElement>()
 
@@ -79,6 +84,8 @@ class PluginKVStore private constructor(
 
     private fun loadLocked(): Map<String, JsonElement> {
         val target = file ?: return memory
+        // Same lock as package replacement: a stale event cannot overwrite the new snapshot.
+        if (isCurrent?.invoke() == false) throw PluginFileStoreException("plugin_changed", "插件已停用或更新。")
         val live = pluginLiveDir
         if (live != null && (!live.exists() || Files.isSymbolicLink(live.toPath()))) {
             throw PluginFileStoreException("invalid_path", "插件目录不存在或不安全。")
@@ -119,13 +126,14 @@ class PluginKVStore private constructor(
     }
 
     companion object {
-        fun forInstalledPlugin(baseDirectory: File, pluginId: String): PluginKVStore {
+        fun forInstalledPlugin(baseDirectory: File, pluginId: String, isCurrent: (() -> Boolean)? = null): PluginKVStore {
             require(PluginNames.isValidPluginId(pluginId))
             val pluginsDir = File(baseDirectory, "plugins")
             return PluginKVStore(
                 file = File(File(pluginsDir, ".data"), "$pluginId.json"),
                 pluginLiveDir = File(pluginsDir, pluginId),
                 lock = PluginFileStore.mutationLock,
+                isCurrent = isCurrent,
             )
         }
 
@@ -147,6 +155,9 @@ class PluginKVStore private constructor(
 class PluginFileStore(
     val baseDirectory: File,
 ) {
+    private val changes = MutableStateFlow(0L)
+    internal val revision = changes.asStateFlow()
+
     val pluginsDirectory: File get() = File(baseDirectory, "plugins")
     val stateFile: File get() = File(pluginsDirectory, "state.json")
     val dataDirectory: File get() = File(pluginsDirectory, ".data")
@@ -275,42 +286,40 @@ class PluginFileStore(
         val state = loadStateFile()
         val existingEntry = state.plugins[candidate.manifest.id]
         val wasEnabled = existingEntry?.enabled ?: false
-        val expanded = base == null || permissionsExpanded(base, candidate)
+        val grant = candidate.hash.takeIf { candidate.manifest.capabilities.historyRead }
+        val newGrant = grant != null && existingEntry?.historyGrantHash != grant
+        val expanded = base == null || permissionsExpanded(base, candidate) || newGrant
 
+        val events = candidate.manifest.events.associate { spec ->
+            val previous = base?.manifest?.events?.find { it.id == spec.id }
+            val saved = existingEntry?.events?.get(spec.id)?.takeIf {
+                previous?.kind == spec.kind && previous?.event == spec.event
+            } ?: PluginEventState()
+            spec.id to saved.reset().scheduled(spec, nowMs)
+        }
+        val updated = state.copy(
+            plugins = state.plugins + (candidate.manifest.id to PluginStateEntry(
+                enabled = enable,
+                installedAtMs = existingEntry?.installedAtMs ?: nowMs,
+                updatedAtMs = maxOf(nowMs, (existingEntry?.updatedAtMs ?: 0L) + 1),
+                events = events,
+                historyGrantHash = grant,
+            )),
+        )
         if (base?.hash == candidate.hash) {
-            val changed = wasEnabled != enable || existingEntry == null
-            if (changed) {
-                val updated = state.copy(
-                    plugins = state.plugins + (
-                        candidate.manifest.id to PluginStateEntry(
-                            enabled = enable,
-                            installedAtMs = existingEntry?.installedAtMs ?: nowMs,
-                            updatedAtMs = nowMs,
-                        )
-                    ),
-                )
-                saveStateFile(updated)
-            }
+            val changed = wasEnabled != enable || existingEntry == null || existingEntry.events != events || newGrant
+            if (changed || events.isNotEmpty()) saveStateFile(updated)
             return@synchronized PluginApplyReceipt(
                 id = candidate.manifest.id,
                 hash = candidate.hash,
                 changed = changed,
                 enabled = enable,
-                permissionExpanded = false,
+                permissionExpanded = newGrant,
             )
         }
 
         pluginsDirectory.mkdirs()
         val staging = File(pluginsDirectory, ".${candidate.manifest.id}-stage-${UUID.randomUUID()}")
-        val updated = state.copy(
-            plugins = state.plugins + (
-                candidate.manifest.id to PluginStateEntry(
-                    enabled = enable,
-                    installedAtMs = existingEntry?.installedAtMs ?: nowMs,
-                    updatedAtMs = nowMs,
-                )
-            ),
-        )
         val live = pluginDirectory(candidate.manifest.id)
         val backup = File(pluginsDirectory, ".${candidate.manifest.id}-old-${UUID.randomUUID()}")
         try {
@@ -352,6 +361,14 @@ class PluginFileStore(
         pkg
     }
 
+    // A workspace candidate cannot borrow an installed plugin's grant by reusing its id.
+    internal fun canReadHistory(pkg: PluginPackage): Boolean = synchronized(mutationLock) {
+        if (!pkg.manifest.capabilities.historyRead) return false
+        val id = pkg.manifest.id
+        val entry = loadStateFile().plugins[id] ?: return false
+        entry.enabled && entry.historyGrantHash == pkg.hash && readLivePlugin(id).hash == pkg.hash
+    }
+
     fun requireEnabled(pkg: PluginPackage) = synchronized(mutationLock) {
         val id = pkg.manifest.id
         if (loadStateFile().plugins[id]?.enabled == false || readLivePlugin(id).hash != pkg.hash) {
@@ -384,6 +401,9 @@ class PluginFileStore(
                         isEnabled = state != null && record?.enabled != false,
                         installedAtMs = record?.installedAtMs ?: 0L,
                         updatedAtMs = record?.updatedAtMs ?: 0L,
+                        eventStates = record?.events.orEmpty(),
+                        historyGranted = record?.enabled == true && record.historyGrantHash == pkg.hash &&
+                            pkg.manifest.capabilities.historyRead,
                     )
                 }
                 .onFailure { err ->
@@ -396,6 +416,36 @@ class PluginFileStore(
     fun listInstalled(): List<InstalledPlugin> = listInventory().installed
 
     fun listEnabled(): List<InstalledPlugin> = listInstalled().filter { it.isEnabled }
+
+    internal fun isCurrent(plugin: InstalledPlugin, id: String): Boolean = synchronized(mutationLock) {
+        checkPluginsDirectory()
+        val state = loadStateFile().plugins[plugin.pkg.manifest.id] ?: return false
+        state.enabled && state.updatedAtMs == plugin.updatedAtMs && state.events[id] == plugin.eventStates[id]
+    }
+
+    // Ignore late JS results after replacement, disable, deletion or a concurrent control change.
+    internal fun saveEvent(plugin: InstalledPlugin, id: String, value: PluginEventState): Boolean =
+        synchronized(mutationLock) {
+            checkPluginsDirectory()
+            val key = plugin.pkg.manifest.id
+            val file = loadStateFile()
+            val current = file.plugins[key] ?: return false
+            if (current.updatedAtMs != plugin.updatedAtMs || current.events[id] != plugin.eventStates[id]) return false
+            val updated = current.copy(events = current.events + (id to value))
+            saveStateFile(file.copy(plugins = file.plugins + (key to updated)))
+            true
+        }
+
+    fun setHistoryGranted(id: String, granted: Boolean) = synchronized(mutationLock) {
+        val live = readLivePlugin(id)
+        val state = loadStateFile()
+        val current = state.plugins[id] ?: throw PluginFileStoreException("missing", "插件状态不存在：$id。")
+        val updated = current.copy(
+            historyGrantHash = if (granted && live.manifest.capabilities.historyRead) live.hash else null,
+            updatedAtMs = maxOf(System.currentTimeMillis(), current.updatedAtMs + 1),
+        )
+        saveStateFile(state.copy(plugins = state.plugins + (id to updated)))
+    }
 
     fun setPluginEnabled(
         id: String,
@@ -420,7 +470,12 @@ class PluginFileStore(
                     id to PluginStateEntry(
                         enabled = enabled,
                         installedAtMs = existing?.installedAtMs ?: nowMs,
-                        updatedAtMs = nowMs,
+                        updatedAtMs = maxOf(nowMs, (existing?.updatedAtMs ?: 0L) + 1),
+                        historyGrantHash = existing?.historyGrantHash,
+                        events = live.manifest.events.associate { spec ->
+                            val saved = existing?.events?.get(spec.id) ?: PluginEventState()
+                            spec.id to if (enabled) saved.reset().scheduled(spec, nowMs) else saved
+                        },
                     )
                 ),
             )
@@ -494,11 +549,16 @@ class PluginFileStore(
         }
         // Canonicalize the original JSON so legacy extension fields survive a round trip.
         val original = PluginJsonCodec.parseToJsonElement(manifestBytes.toString(Charsets.UTF_8))
+        val historyRead = ((original as? JsonObject)?.get("capabilities") as? JsonObject)?.get("historyRead")
+        if (historyRead != null && historyRead != kotlinx.serialization.json.JsonPrimitive(true) &&
+            historyRead != kotlinx.serialization.json.JsonPrimitive(false)) {
+            throw PluginFileStoreException("invalid_manifest", "plugin.json.capabilities.historyRead 必须为布尔值")
+        }
         files["plugin.json"] = canonicalJsonString(original).toByteArray(Charsets.UTF_8)
 
         val scripts = linkedMapOf<String, String>()
         for (path in files.keys.sorted()) {
-            if (path.startsWith("scripts/")) {
+            if (path.endsWith(".js")) {
                 scripts[path] = files.getValue(path).toString(Charsets.UTF_8)
             }
         }
@@ -554,6 +614,7 @@ class PluginFileStore(
         try {
             tmp.writeText(encoded, Charsets.UTF_8)
             if (!tmp.renameTo(stateFile)) throw PluginFileStoreException("io_error", "插件状态保存失败。")
+            changes.value++
         } finally {
             tmp.delete()
         }

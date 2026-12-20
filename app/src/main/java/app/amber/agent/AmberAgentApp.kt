@@ -43,6 +43,8 @@ import app.amber.core.di.workspaceModule
 import app.amber.core.files.FilesManager
 import app.amber.core.files.SkillManager
 import app.amber.feature.cron.AgentCronManager
+import app.amber.feature.plugin.PluginEventRuntime
+import app.amber.feature.plugin.observeSchedule
 import app.amber.feature.macgateway.MacGatewayRepository
 import app.amber.feature.proactive.heartbeat.LocalHeartbeatScheduler
 import app.amber.feature.reminder.ReminderScheduler
@@ -134,6 +136,9 @@ class AmberAgentApp : Application() {
 
         // Attach best-effort app-level cleanup for singleton services that own process lifecycle observers.
         registerChatServiceCleanup()
+        get<AppScope>().launch(Dispatchers.IO) {
+            get<PluginEventRuntime>().observeSchedule(this@AmberAgentApp)
+        }
 
         // Non-first-frame warmups and background schedulers run once after the first
         // drawn frame, with a bounded fallback so non-Activity process launches
@@ -275,6 +280,15 @@ class AmberAgentApp : Application() {
     private fun registerChatServiceCleanup() {
         ProcessLifecycleOwner.get().lifecycle.addObserver(
             LifecycleEventObserver { _, event ->
+                if (event == Lifecycle.Event.ON_START) {
+                    get<AppScope>().launch(Dispatchers.IO) {
+                        runCatching {
+                            val events = get<PluginEventRuntime>()
+                            events.dispatch("on_foreground")
+                            events.dispatch()
+                        }.onFailure { Log.w(TAG, "Plugin foreground dispatch failed", it) }
+                    }
+                }
                 if (event == Lifecycle.Event.ON_DESTROY) {
                     cleanupChatService()
                 }

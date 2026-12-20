@@ -80,6 +80,8 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.datetime.TimeZone
 import kotlinx.datetime.toLocalDateTime
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 
 private const val TAG = "ChatRunCoordinator"
 
@@ -210,6 +212,8 @@ class ChatRunCoordinator(
     private val personaLivingStatusGenerator: PersonaLivingStatusGenerator = PersonaLivingStatusGenerator(),
     private val immediateAckGenerator: ImmediateAckGenerator = ImmediateAckGenerator(),
     private val agentSoulStore: app.amber.feature.prompts.AgentSoulStore? = null,
+    private val pluginEvents: app.amber.feature.plugin.PluginEventRuntime? = null,
+    private val mainSession: app.amber.agent.PersonalAgentMainSessionStore? = null,
 ) {
     internal var localScreenTasks: LocalAsyncTaskCoordinator? = null
     internal var onRoundtripReplyReadyToReturn: ((PendingRoundtripReply) -> Unit)? = null
@@ -581,6 +585,7 @@ class ChatRunCoordinator(
     internal suspend fun startTaskMessage(
         conversationId: Uuid,
         content: List<UIMessagePart>,
+        disableTools: Boolean = false,
     ): ChatTaskRun = admitChatTaskRun {
         require(!content.isEmptyInputMessage()) { "Task message cannot be empty" }
         val runner = requireNotNull(agentRunner) { "Agent runtime is unavailable" }
@@ -605,7 +610,7 @@ class ChatRunCoordinator(
         )
         val launchedRun = CompletableDeferred<AgentRunHandle>()
         val dispatchJob = checkNotNull(
-            launchViaKernel(conversationId, firstMessage = message, firstRunLaunch = launchedRun)
+            launchViaKernel(conversationId, firstMessage = message, firstRunLaunch = launchedRun, disableTaskTools = disableTools)
         ) { "Chat generation did not start" }
         ChatTaskRun(
             launchedRun,
@@ -677,6 +682,7 @@ class ChatRunCoordinator(
         expectedPausedRunId: app.amber.core.agent.runtime.AgentRunId? = null,
         expectedRestoreEpoch: Long? = restoreWriteGate?.currentEpoch(),
         firstRunLaunch: CompletableDeferred<AgentRunHandle>? = null,
+        disableTaskTools: Boolean = false,
     ): Job? {
         val runner = agentRunner ?: return null
         val session = getOrCreateSession(conversationId)
@@ -713,6 +719,7 @@ class ChatRunCoordinator(
                 messageRange = messageRange,
                 expectedPausedRunId = expectedPausedRunId,
                 firstRunLaunch = firstRunLaunch,
+                disableTaskTools = disableTaskTools,
             )
         }
         session.setJob(job)
@@ -744,6 +751,7 @@ class ChatRunCoordinator(
         messageRange: ClosedRange<Int>? = null,
         expectedPausedRunId: app.amber.core.agent.runtime.AgentRunId? = null,
         firstRunLaunch: CompletableDeferred<AgentRunHandle>? = null,
+        disableTaskTools: Boolean = false,
     ) {
         var pendingResume = resumeFirst
         var pendingReceipt = receiptSummary
@@ -866,6 +874,7 @@ class ChatRunCoordinator(
                                 copy = PendingUserMessageDisplayCopy.from(context),
                             ),
                             taskLaunch = taskLaunch,
+                            disableTools = taskLaunch != null && disableTaskTools,
                         )
                         _generationDoneFlow.emit(conversationId)
                     }
@@ -1341,6 +1350,22 @@ class ChatRunCoordinator(
                 }
             } else {
                 _lastRunOutcomes.update { it + (conversationId to status) }
+                if (pluginEvents != null && transientInternalUserPrompt == null) {
+                    val artifact = endedSnapshot.artifact as? app.amber.feature.chat.api.ChatTurnArtifact
+                    val turn = app.amber.feature.plugin.PluginTurn(
+                        handle.runId.value, artifact?.toolCallsCount ?: 0, status != RunStatus.COMPLETED,
+                    )
+                    appScope.launch(Dispatchers.IO) {
+                        runCatching {
+                            if (mainSession?.localMainConversationId() == conversationId.toString()) {
+                                pluginEvents.dispatch(
+                                    "after_turn", turn, proactive = taskLaunch != null,
+                                    metadata = buildJsonObject { put("conversationId", conversationId.toString()) },
+                                )
+                            }
+                        }.onFailure { android.util.Log.w(TAG, "Plugin after_turn failed", it) }
+                    }
+                }
             }
             turnOutcome = KernelTurnOutcome(status = status, paused = status.isPause)
         } catch (cancelled: CancellationException) {

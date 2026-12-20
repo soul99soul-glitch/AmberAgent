@@ -48,7 +48,8 @@ object PluginNames {
 
     fun isAllowedPackagePath(path: String): Boolean =
         path == "plugin.json" ||
-            path == "README.md" ||
+            path == "README.md" || path == "index.js" ||
+            ((path.startsWith("triggers/") || path.startsWith("hooks/")) && path.endsWith(".js")) ||
             (path.startsWith("recipes/") && path.endsWith(".json")) ||
             (path.startsWith("scripts/") && path.substringAfterLast('.', "").lowercase(Locale.ROOT) in setOf("js", "sh", "py")) ||
             path.startsWith("assets/")
@@ -61,6 +62,8 @@ data class PluginCapabilities(
     val networkDomains: List<String> = emptyList(),
     val webMountActions: List<String> = emptyList(),
     val localRuntimes: List<String> = emptyList(),
+    val historyRead: Boolean = false,
+    val excludeConversationIds: List<String> = emptyList(),
 )
 
 @Serializable
@@ -92,8 +95,12 @@ data class PluginManifest(
     val description: String = "",
     val backgroundAllowed: Boolean = false,
     val capabilities: PluginCapabilities = PluginCapabilities(),
-    val tools: List<PluginToolManifest>,
+    val tools: List<PluginToolManifest> = emptyList(),
+    val triggers: List<PluginEvent> = emptyList(),
+    val hooks: List<PluginEvent> = emptyList(),
 ) {
+    val events get() = triggers + hooks
+
     fun canonicalJsonBytes(): ByteArray {
         val element = PluginJsonCodec.encodeToJsonElement(serializer(), this)
         return canonicalJsonString(element).toByteArray(Charsets.UTF_8)
@@ -140,6 +147,8 @@ data class InstalledPlugin(
     val isEnabled: Boolean,
     val installedAtMs: Long,
     val updatedAtMs: Long,
+    val eventStates: Map<String, PluginEventState> = emptyMap(),
+    val historyGranted: Boolean = false,
 )
 
 data class UnreadablePlugin(
@@ -196,8 +205,8 @@ object PluginValidator {
         if (manifest.name.isBlank()) {
             issues += "plugin.json.name 不能为空。"
         }
-        if (manifest.tools.isEmpty()) {
-            issues += "plugin.json.tools 不能为空。"
+        if (manifest.tools.isEmpty() && manifest.events.isEmpty()) {
+            issues += "plugin.json.tools/triggers/hooks 至少一项非空。"
         }
         manifest.capabilities.networkDomains.forEach { domain ->
             val normalized = domain.trim().lowercase(Locale.ROOT)
@@ -297,6 +306,7 @@ object PluginValidator {
             }
         }
 
+        issues += manifest.eventIssues(scripts)
         return ValidationResult(
             issues = issues,
             tools = resolved,

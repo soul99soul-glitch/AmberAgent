@@ -358,6 +358,15 @@ fun Tool.invocationPolicy(input: JsonElement?): ToolInvocationPolicy {
     var concurrencySafe = concurrencySafe() && !name.startsWith("plugin__")
 
     when (name) {
+        "plugin_trigger_control" -> {
+            if (input.stringValue("action") == "status") {
+                mutates = false
+                risk = ToolRisk.Normal
+                needsApproval = false
+                autoApprovable = true
+                concurrencySafe = true
+            }
+        }
         VOICE_CALL_TOOL_NAME -> {
             mutates = input.stringValue("action") != "status"
             risk = ToolRisk.Normal
@@ -775,7 +784,7 @@ private fun Tool.mutatesState(): Boolean {
     // Provider config writers: apply writes credentials/endpoints, refresh
     // models merges a fetched catalog, set_model_slot rewrites a settings
     // slot. provider_config_status stays read-only (its name carries "status").
-    if (name in setOf("plugins_list", "plugin_sdk", "plugin_validate", "plugin_test")) return false
+    if (name in setOf("plugins_list", "plugin_sdk", "plugin_validate", "plugin_test", "plugin_read")) return false
     if (name.startsWith("plugin__")) return needsApproval
     if (name in setOf(
             "provider_config_apply",
@@ -786,6 +795,7 @@ private fun Tool.mutatesState(): Boolean {
             "recipe_rollback",
             "recipe_delete",
             "plugin_import",
+            "plugin_trigger_control",
             "plugin_enable",
             "plugin_disable",
             "plugin_delete",
@@ -844,9 +854,9 @@ private fun Tool.riskProfile(): RiskProfile = when {
         RiskProfile(ToolRisk.High, explicit = true)
     name in setOf("theme_pack_import", "recipe_import", "recipe_rollback", "recipe_delete", "plugin_import", "plugin_delete") ->
         RiskProfile(ToolRisk.High, explicit = true)
-    name in setOf("plugin_enable", "plugin_disable") ->
+    name in setOf("plugin_enable", "plugin_disable", "plugin_trigger_control") ->
         RiskProfile(ToolRisk.Sensitive, explicit = true)
-    name in setOf("plugins_list", "plugin_sdk", "plugin_validate", "plugin_test") ->
+    name in setOf("plugins_list", "plugin_sdk", "plugin_validate", "plugin_test", "plugin_read") ->
         RiskProfile(ToolRisk.Normal, explicit = true)
     name.startsWith("plugin__") ->
         RiskProfile(if (mandatoryApproval) ToolRisk.High else if (needsApproval) ToolRisk.Sensitive else ToolRisk.Normal, explicit = true)
@@ -1066,7 +1076,7 @@ private const val SUB_AGENT_TOOL_OUTPUT_BUDGET_CHARS =
  *    that cannot be safely retried. This is the safety default.
  */
 fun Tool.effectClass(input: String? = null): ToolEffectClass = when {
-    name == VOICE_CALL_TOOL_NAME -> if (input != null && !invocationPolicy(input).mutates) {
+    name == VOICE_CALL_TOOL_NAME || name == "plugin_trigger_control" -> if (input != null && !invocationPolicy(input).mutates) {
         ToolEffectClass.READ_ONLY
     } else {
         ToolEffectClass.NON_IDEMPOTENT_WRITE

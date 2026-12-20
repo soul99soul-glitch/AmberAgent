@@ -60,6 +60,7 @@ class ConversationContextEngine(
     // Jev 长工具结果语义投影；null 保持纯确定性准备路径。
     private val toolOutputProjector: app.amber.core.jev.JevToolOutputProjector? = null,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val pluginEvents: app.amber.feature.plugin.PluginEventRuntime? = null,
 ) {
     private val compactMutex = Mutex()
     private val scheduledArchives = ConcurrentHashMap.newKeySet<Uuid>()
@@ -490,6 +491,17 @@ class ConversationContextEngine(
                     currentArchiveSource(sourceMessages)
                 }) {
                     return@runCatching CompactResult(status = "skipped", error = "Archive source changed")
+                }
+                pluginEvents?.let { events ->
+                    val metadata = buildJsonObject {
+                        put("conversationId", compact.conversationId)
+                        put("episodeId", compact.id)
+                        put("messageCount", compact.sourceMessageIds.size)
+                    }
+                    appScope.launch(ioDispatcher) {
+                        runCatching { events.dispatch("conversation.archived", metadata = metadata) }
+                            .onFailure { Log.w(TAG, "Archive hook failed", it) }
+                    }
                 }
                 recordCompactEvent(conversation.id, reason, compact.id, "Compacted ${plan.sourceMessageCount} messages")
                 if (archivePlan == null) {

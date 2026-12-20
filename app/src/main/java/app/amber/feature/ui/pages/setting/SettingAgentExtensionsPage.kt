@@ -13,6 +13,16 @@ import app.amber.feature.ui.components.ui.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.produceState
+import androidx.compose.runtime.rememberCoroutineScope
+import app.amber.feature.plugin.InstalledPlugin
+import app.amber.feature.plugin.PluginEventRuntime
+import app.amber.feature.plugin.control
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.input.nestedscroll.nestedScroll
@@ -351,6 +361,7 @@ fun SettingCronTasksPage() {
                     navController.navigate(Screen.Chat(conversationId))
                 },
             )
+            item(key = "plugin_events") { PluginEventSettings() }
             item(key = "proactive_center_shortcut") {
                 SettingCardGroup(
                     title = stringResource(R.string.proactive_section_cloud_group),
@@ -378,4 +389,83 @@ fun SettingCronTasksPage() {
 private fun formatEpochMillis(value: Long?): String {
     if (value == null) return "-"
     return DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT).format(Date(value))
+}
+
+@Composable
+private fun PluginEventSettings(runtime: PluginEventRuntime = koinInject()) {
+    val scope = rememberCoroutineScope()
+    val plugins by produceState<List<InstalledPlugin>>(emptyList(), runtime) {
+        runtime.store.revision.collect {
+            value = withContext(Dispatchers.IO) {
+                runtime.store.listInstalled().filter { it.pkg.manifest.events.isNotEmpty() || it.pkg.manifest.capabilities.historyRead }
+            }
+        }
+    }
+    Column {
+        for (plugin in plugins) {
+            val manifest = plugin.pkg.manifest
+            SettingCardGroup(title = manifest.name) {
+                if (manifest.capabilities.historyRead) {
+                    item(
+                        modifier = Modifier.settingSingleLine(),
+                        headlineContent = { Text("会话历史 · 只读", maxLines = 1) },
+                        trailingContent = {
+                            Switch(
+                                enabled = plugin.isEnabled,
+                                checked = plugin.historyGranted,
+                                onCheckedChange = { granted ->
+                                    scope.launch(Dispatchers.IO) {
+                                        runCatching { runtime.store.setHistoryGranted(manifest.id, granted) }
+                                            .onFailure { android.util.Log.w("PluginEvents", "History permission change failed", it) }
+                                    }
+                                },
+                            )
+                        },
+                    )
+                }
+                for (spec in manifest.events) {
+                    val state = plugin.eventStates[spec.id] ?: continue
+                    val event = state.effective(spec)
+                    val last = when (state.lastResult) {
+                        "silent" -> "无变化"
+                        "woke" -> if (state.lastWakeMode == "subagent") "后台已处理" else "已提醒"
+                        "suppressed" -> "已静默"
+                        "failed" -> "运行失败"
+                        else -> "未运行"
+                    }
+                    val schedule = when (event.event ?: event.kind) {
+                        "after_turn" -> "对话后"
+                        "on_foreground" -> "回到前台"
+                        "conversation.archived" -> "归档后"
+                        "voice_call.ended" -> "通话后"
+                        "cron" -> event.cron
+                        else -> "每 ${event.intervalMinutes ?: 30} 分钟"
+                    }
+                    item(
+                        modifier = Modifier.settingSingleLine(),
+                        headlineContent = {
+                            Text("${event.id} · $schedule · $last", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        },
+                        trailingContent = {
+                            Switch(
+                                enabled = plugin.isEnabled,
+                                checked = plugin.isEnabled && event.enabled,
+                                onCheckedChange = { enabled ->
+                                    scope.launch(Dispatchers.IO) {
+                                        runCatching {
+                                            runtime.control(buildJsonObject {
+                                                put("action", if (enabled) "enable" else "disable")
+                                                put("plugin_id", manifest.id)
+                                                put(if (event.event == null) "trigger_id" else "hook_id", event.id)
+                                            })
+                                        }.onFailure { android.util.Log.w("PluginEvents", "Toggle failed", it) }
+                                    }
+                                },
+                            )
+                        },
+                    )
+                }
+            }
+        }
+    }
 }

@@ -220,6 +220,7 @@ val appModule = module {
 
     single {
         VoiceCallSessionManager(
+            pluginEvents = get(),
             context = get<Context>(),
             okHttpClient = get<OkHttpClient>(),
             settingsStore = get(),

@@ -195,6 +195,23 @@ class ChatRunCoordinatorTest : DurableRuntimeTestBase() {
     }
 
     @Test
+    fun `plugin wake disables tools only for its own task turn`() = runBlocking {
+        withTimeout(15_000) {
+            val fixture = fixture(durable = false)
+            for ((index, disable) in listOf(true, false).withIndex()) {
+                val run = fixture.coordinator.startTaskMessage(
+                    Uuid.random(), listOf(UIMessagePart.Text("Check in")), disableTools = disable,
+                )
+                if (index == 0) fixture.runner.firstLaunched.await() else fixture.runner.secondLaunched.await()
+                assertEquals(disable, fixture.runner.turns[index].disableTools)
+                fixture.runner.publish(index, RunStatus.COMPLETED)
+                fixture.runner.firstSettled.complete(Unit)
+                assertEquals(RunStatus.COMPLETED, run.awaitTerminal().status)
+            }
+        }
+    }
+
+    @Test
     fun `cold task waits for persisted settings and explains a missing chat model before dispatch`() = runBlocking {
         withTimeout(15_000) {
             val fixture = fixture(durable = false)
