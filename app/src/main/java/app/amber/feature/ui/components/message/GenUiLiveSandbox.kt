@@ -158,6 +158,7 @@ data class GenUiLivePreparedDocument(
     val contentSecurityPolicy: String,
     val responseHeaders: Map<String, String>,
     val declaredRuntimes: List<String>,
+    val media: Map<String, GenUiLocalImage> = emptyMap(),
 )
 
 data class GenUiLiveValidationOutcome(
@@ -170,7 +171,7 @@ data class GenUiLiveValidationOutcome(
  * Strict zero-network offline sandbox for GenUI 2.0 Live widgets on Android.
  *
  * Uses AndroidX `WebViewAssetLoader` scoped to an isolated host (`live.amberagent.local`) serving
- * ONLY the registered main document and bundled local runtimes (`three`, `motion`, `lucide`),
+ * ONLY the registered document, its declared runtimes and its granted local images,
  * with strict intersecting CSP response headers + per-document cryptographic nonce + `blockNetworkLoads = true`.
  */
 object GenUiLiveSandbox {
@@ -179,14 +180,21 @@ object GenUiLiveSandbox {
     const val LIVE_RUNTIME_BASE: String = "$LIVE_ORIGIN/runtime/"
     const val LIVE_DOC_PREFIX: String = "/doc/"
     const val LIVE_RUNTIME_PREFIX: String = "/runtime/"
+    const val LIVE_MEDIA_PREFIX = "/media/"
+    private val mediaPath = Regex("/media/[a-zA-Z0-9_-]{22}")
+    private val mediaAttribute = Regex("""\bdata-media-ref\s*=\s*(["'])(image[1-9][0-9]*)\1""")
+    private val kitCss by lazy {
+        requireNotNull(javaClass.getResourceAsStream("/amber-live-kit.css")).bufferedReader().use { it.readText() }
+    }
     const val MAX_LIVE_BYTES: Int = 64 * 1024
-    const val DEFAULT_MAX_LIVE_CHARS: Int = 12_000
+    const val DEFAULT_MAX_LIVE_CHARS: Int = app.amber.core.ai.generative.GenUiNativeContract.DEFAULT_MAX_LIVE_CHARS
     const val NONCE_LENGTH: Int = 22
 
     fun supportsMessageChannel(): Boolean = WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)
 
     private val secureRandom = SecureRandom()
     private val runtimeAssetPaths: Map<String, String> = mapOf(
+        "vchart" to "generative-libs/vchart.min.js",
         "three" to GuizangHtmlDeckValidator.THREE_ASSET_PATH,
         "motion" to GuizangHtmlDeckValidator.MOTION_ASSET_PATH,
         "lucide" to GuizangHtmlDeckValidator.LUCIDE_ASSET_PATH,
@@ -198,7 +206,7 @@ object GenUiLiveSandbox {
 
     fun contentSecurityPolicy(nonce: String): String =
         "default-src 'none'; script-src 'nonce-$nonce' $LIVE_RUNTIME_BASE; style-src 'unsafe-inline'; " +
-            "img-src data:; font-src data:; connect-src 'none'; frame-src 'none'; worker-src 'none'; " +
+            "img-src data: $LIVE_ORIGIN$LIVE_MEDIA_PREFIX; font-src data:; connect-src 'none'; frame-src 'none'; worker-src 'none'; " +
             "object-src 'none'; base-uri 'none'; form-action 'none'"
 
     fun responseHeaders(nonce: String): Map<String, String> = linkedMapOf(
@@ -225,6 +233,7 @@ object GenUiLiveSandbox {
     fun runtimeAssetPath(name: String): String? = runtimeAssetPaths[name.lowercase()]
 
     fun runtimeFileNameToKey(fileName: String): String? = when (fileName.lowercase()) {
+        "vchart.min.js" -> "vchart"
         "three.min.js" -> "three"
         "motion.min.js" -> "motion"
         "lucide.min.js" -> "lucide"
@@ -234,7 +243,7 @@ object GenUiLiveSandbox {
     /**
      * Builds an AndroidX `WebViewAssetLoader` strictly locked to `live.amberagent.local`:
      * - `/doc/<docId>.html` -> exact active prepared document with CSP + `sandbox allow-scripts` + `X-DNS-Prefetch-Control: off`
-     * - `/runtime/{three,motion,lucide}.min.js` -> bundled app assets only
+     * - `/runtime/{three,motion,lucide,vchart}.min.js` -> bundled app assets only
      * - Anything else -> explicit HTTP 403 empty response (never falls back to network).
      */
     fun createAssetLoader(
@@ -262,6 +271,17 @@ object GenUiLiveSandbox {
                 doc.responseHeaders,
                 ByteArrayInputStream(doc.html.toByteArray(Charsets.UTF_8)),
             )
+        }
+        .addPathHandler(LIVE_MEDIA_PREFIX) { token ->
+            val image = allowedDocId()?.let(activeDocuments::get)?.media?.get(token)
+                ?: return@addPathHandler forbiddenResponse("Media not authorized")
+            val stream = runCatching {
+                require(image.file.canonicalFile == image.file && image.file.isFile)
+                image.file.inputStream()
+            }.getOrNull() ?: return@addPathHandler forbiddenResponse("Media expired")
+            WebResourceResponse(image.mime, null, 200, "OK", mapOf(
+                "X-Content-Type-Options" to "nosniff", "Cache-Control" to "no-store",
+            ), stream)
         }
         .addPathHandler(LIVE_RUNTIME_PREFIX) { path ->
             val key = runtimeFileNameToKey(path.trimStart('/'))
@@ -299,9 +319,10 @@ object GenUiLiveSandbox {
         request: WebResourceRequest?,
     ): WebResourceResponse {
         val uri = request?.url ?: return forbiddenResponse("Missing request URL")
-        if (request.isRedirect || request.method != "GET" || uri.query != null || !isControlledLiveUri(uri) ||
+        if (request.isRedirect || request.method != "GET" || uri.encodedQuery != null || uri.fragment != null || !isControlledLiveUri(uri) ||
             (request.isForMainFrame && !uri.path.orEmpty().startsWith(LIVE_DOC_PREFIX)) ||
-            (!request.isForMainFrame && !uri.path.orEmpty().startsWith(LIVE_RUNTIME_PREFIX))
+            (!request.isForMainFrame && !uri.encodedPath.orEmpty().startsWith(LIVE_RUNTIME_PREFIX) &&
+                !mediaPath.matches(uri.encodedPath.orEmpty()))
         ) {
             return forbiddenResponse("External requests are blocked in offline Live sandbox")
         }
@@ -334,6 +355,7 @@ object GenUiLiveSandbox {
         displayMode: String = "inline",
         channelToken: String,
         maxChars: Int = DEFAULT_MAX_LIVE_CHARS,
+        media: Map<String, GenUiLocalImage> = emptyMap(),
         assetAvailable: (String) -> Boolean = { true },
     ): GenUiLiveValidationOutcome {
         val trimmed = rawHtml.trim()
@@ -351,6 +373,9 @@ object GenUiLiveSandbox {
             return GenUiLiveValidationOutcome(valid = false, reason = "live html exceeds 64 KiB cap")
         }
 
+        if (runtimes.any { runtimeAssetPath(it.trim()) == null }) {
+            return GenUiLiveValidationOutcome(valid = false, reason = "unsupported runtime")
+        }
         val normalizedRuntimes = normalizeRuntimes(runtimes)
         val rewritten = rewriteAllowedLocalRuntimeUrls(trimmed)
         validateOfflineContent(rewritten, normalizedRuntimes, assetAvailable)?.let { reason ->
@@ -363,7 +388,14 @@ object GenUiLiveSandbox {
         val docId = generateNonce()
         val docUrl = "$LIVE_ORIGIN$LIVE_DOC_PREFIX$docId.html"
 
-        val noncedHtml = injectNonceIntoScripts(rewritten, nonce)
+        val granted = mutableMapOf<String, GenUiLocalImage>()
+        val localized = mediaAttribute.replace(rewritten) { match ->
+            val image = media[match.groupValues[2]] ?: return@replace ""
+            val token = generateNonce()
+            granted[token] = image
+            """src="$LIVE_ORIGIN$LIVE_MEDIA_PREFIX$token" """
+        }
+        val noncedHtml = injectNonceIntoScripts(localized, nonce)
         val runtimeTags = buildMissingRuntimeScriptTags(noncedHtml, normalizedRuntimes, nonce)
         val cspMeta = """<meta http-equiv="Content-Security-Policy" content="${escapeAttr(csp)}">"""
         val scriptSourceMeta = """<meta http-equiv="Content-Security-Policy" content="${escapeAttr(SCRIPT_SOURCE_POLICY)}">"""
@@ -382,6 +414,7 @@ object GenUiLiveSandbox {
             appendLine(viewportMeta)
             appendLine(hardenScript)
             appendLine(themeStyle)
+            appendLine("""<style id="amber-live-kit">$kitCss</style>""")
             appendLine(pageBootstrap)
             if (runtimeTags.isNotEmpty()) appendLine(runtimeTags)
         }.trimEnd()
@@ -396,9 +429,8 @@ object GenUiLiveSandbox {
                 nonce = nonce,
                 contentSecurityPolicy = csp,
                 responseHeaders = headers,
-                declaredRuntimes = (normalizedRuntimes + runtimeAssetPaths.keys.filter {
-                    "$LIVE_RUNTIME_BASE$it.min.js" in rewritten
-                }).distinct(),
+                declaredRuntimes = normalizedRuntimes,
+                media = granted,
             ),
         )
     }
@@ -424,6 +456,9 @@ object GenUiLiveSandbox {
         }
         if (RESIDUAL_REMOTE_URL_REGEX.containsMatchIn(rewrittenHtml)) {
             return "external network URL is not allowed in offline live widget"
+        }
+        for (name in runtimeAssetPaths.keys) {
+            if ("$LIVE_RUNTIME_BASE$name.min.js" in rewrittenHtml && name !in runtimes) return "undeclared runtime: $name"
         }
         return validateScriptsAndImports(rewrittenHtml, assetAvailable)
     }
@@ -466,7 +501,7 @@ object GenUiLiveSandbox {
 
     internal fun rewriteAllowedLocalRuntimeUrls(html: String): String {
         var out = html
-        for (name in listOf("three", "motion", "lucide")) {
+        for (name in runtimeAssetPaths.keys) {
             val target = "$LIVE_RUNTIME_BASE$name.min.js"
             out = out
                 .replace("amber-full-html://runtime/$name.min.js", target, ignoreCase = true)
@@ -534,7 +569,7 @@ object GenUiLiveSandbox {
             .replace(">", "&gt;")
 
     private val RESIDUAL_REMOTE_URL_REGEX = Regex(
-        """(?i)(?:https?|wss?|ftp)://(?!live\.amberagent\.local/runtime/(?:three|motion|lucide)\.min\.js\b)[^\s"'<>`)]+""",
+        """(?i)(?:https?|wss?|ftp)://(?!live\.amberagent\.local/runtime/(?:three|motion|lucide|vchart)\.min\.js\b)[^\s"'<>`)]+""",
     )
     private val SCRIPT_SRC_REGEX = Regex(
         """<script\b[^>]*\bsrc\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))""",

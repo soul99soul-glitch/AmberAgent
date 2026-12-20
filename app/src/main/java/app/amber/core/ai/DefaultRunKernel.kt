@@ -490,6 +490,12 @@ class DefaultRunKernel(
                     extraSystemPrompt = session.extraSystemPrompt,
                     useConversationContinuity = session.useConversationContinuity,
                 )
+                val nativePreview = if (genUiArbiter.checkpoint().winnerKind == null) {
+                    app.amber.core.ai.generative.GenUiStreamingPreview(
+                        fences = allowsGenUiFence,
+                        tools = toolsInternal.any { it.name == GenUiNativeContract.RENDER_NATIVE_UI_TOOL_NAME },
+                    )
+                } else null
                 val transformRoundUpdate: suspend (GenerationUpdate) -> GenerationChunk.Messages = { update ->
                     messages = update.messages.transforms(
                         transformers = outputTransformers,
@@ -522,9 +528,10 @@ class DefaultRunKernel(
                                 "messages=${visualMessages.size} elapsedMs=${String.format(Locale.US, "%.2f", elapsedMs)}",
                         )
                     }
+                    val projected = nativePreview?.project(visualMessages) ?: visualMessages
                     GenerationChunk.Messages(
-                        messages = visualMessages,
-                        update = update.withMessages(visualMessages),
+                        messages = projected,
+                        update = update.withMessages(projected),
                     )
                 }
                 // A local proposal replaces model selection only. Approval, ledger, cancellation,

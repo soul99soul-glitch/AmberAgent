@@ -79,6 +79,7 @@ internal fun GenUiLiveSurface(
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
+    val currentTurn = LocalGenUiMedia.current()
     val density = LocalDensity.current
     val tokens = LocalAmberTokens.current
     val chatTheme = LocalChatTheme.current
@@ -86,12 +87,12 @@ internal fun GenUiLiveSurface(
     val eventSubmitter = LocalGenUiEventSubmitter.current
     val isDark = isSystemInDarkTheme()
 
-    val slotId = remember(snapshot.sourceMessageId, snapshot.surfaceId, snapshot.revision) {
-        "live:${snapshot.sourceMessageId}:${snapshot.surfaceId}:${snapshot.revision}"
+    val slotId = remember(currentTurn.conversationId, snapshot.sourceMessageId, snapshot.surfaceId, snapshot.revision) {
+        "live:${currentTurn.conversationId}:${snapshot.sourceMessageId}:${snapshot.surfaceId}:${snapshot.revision}"
     }
-    val stateKey = remember(snapshot.sourceMessageId, snapshot.surfaceId, snapshot.revision) {
+    val stateKey = remember(currentTurn.conversationId, snapshot.sourceMessageId, snapshot.surfaceId, snapshot.revision) {
         GenUiLiveStateKey(
-            conversationId = "",
+            conversationId = currentTurn.conversationId,
             branchNodeId = "main",
             sourceMessageId = snapshot.sourceMessageId,
             surfaceId = snapshot.surfaceId,
@@ -168,7 +169,11 @@ internal fun GenUiLiveSurface(
         }
         if ((!isVisibleInViewport && !isExpanded) || hostInstance != null) return@LaunchedEffect
         val channelToken = GenUiLiveSandbox.generateNonce()
+        val media = if ("data-media-ref" in rawHtml) {
+            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { currentTurn.resolve(context.filesDir) }
+        } else emptyMap()
         val prepared = GenUiLiveSandbox.prepareInlineDocument(
+            media = media,
             rawHtml = rawHtml,
             runtimes = declaredRuntimes,
             theme = liveTheme,
@@ -365,7 +370,7 @@ internal fun GenUiLiveSurface(
                         Icon(
                             imageVector = Lucide.Maximize2,
                             contentDescription = "全屏",
-                            modifier = Modifier.size(13.dp),
+                            modifier = Modifier.size(17.dp),
                         )
                         Spacer(modifier = Modifier.width(4.dp))
                         Text(text = "全屏", style = MaterialTheme.typography.labelSmall)

@@ -38,6 +38,8 @@ import app.amber.core.service.ConversationTimelineLoadState
 import app.amber.core.service.PendingUserMessage
 import app.amber.feature.ui.components.message.ChatMessage
 import app.amber.feature.ui.components.message.ChatMessageVirtualItemContent
+import app.amber.feature.ui.components.message.LocalGenUiMedia
+import app.amber.feature.ui.components.message.GenUiTurnImages
 import app.amber.feature.ui.components.message.ProcessScreenshotCard
 import app.amber.feature.ui.components.message.groupMessageParts
 import app.amber.feature.ui.components.message.hasVisibleChatMessageContent
@@ -368,6 +370,9 @@ internal fun LazyListScope.chatTimelineItems(
                             }
                         }
                         CompositionLocalProvider(
+                            LocalGenUiMedia provides {
+                                GenUiTurnImages.current(conversationId, index) { conversation.messageNodes[it].currentMessage }
+                            },
                             LocalStreamingTextVisualActivity provides visualActivity,
                             LocalStreamingPresentationHandover provides
                                 (streamingHandover ?: ImmediateStreamingPresentationHandover),
@@ -530,30 +535,34 @@ internal fun LazyListScope.chatTimelineItems(
                         val onToggleFavoriteVirtualRow = remember(node, onToggleFavorite) {
                             { onToggleFavorite?.invoke(node); Unit }
                         }
-                        ChatMessageVirtualItemContent(
-                            node = node,
-                            item = virtualItem,
-                            model = messageModel,
-                            regexes = chatRegexes,
-                            loading = isLoadingMessage,
-                            onRegenerate = onRegenerateVirtualRow,
-                            onEdit = onEditVirtualRow,
-                            onQuote = onQuote,
-                            onFork = onForkVirtualRow,
-                            onDelete = onDeleteVirtualRow,
-                            onShare = onShareVirtualRow,
-                            onUpdate = onUpdateMessage,
-                            isFavorite = node.isFavorite,
-                            onToggleFavorite = onToggleFavoriteVirtualRow,
-                            onSaveToWorkspace = onSaveToWorkspace,
-                            onToolApproval = onToolApproval,
-                            onToolAnswer = onToolAnswer,
-                            onOpenWorkspaceFile = onOpenWorkspaceFile,
-                            themeTryOnCardTarget = themeTryOnCardTarget,
-                            onGenerativeWidgetAction = onGenerativeWidgetAction,
-                            onMiniAppModify = onMiniAppModify,
-                            lastMessage = isLastMessage,
-                        )
+                        CompositionLocalProvider(LocalGenUiMedia provides {
+                            GenUiTurnImages.current(conversationId, index) { conversation.messageNodes[it].currentMessage }
+                        }) {
+                            ChatMessageVirtualItemContent(
+                                node = node,
+                                item = virtualItem,
+                                model = messageModel,
+                                regexes = chatRegexes,
+                                loading = isLoadingMessage,
+                                onRegenerate = onRegenerateVirtualRow,
+                                onEdit = onEditVirtualRow,
+                                onQuote = onQuote,
+                                onFork = onForkVirtualRow,
+                                onDelete = onDeleteVirtualRow,
+                                onShare = onShareVirtualRow,
+                                onUpdate = onUpdateMessage,
+                                isFavorite = node.isFavorite,
+                                onToggleFavorite = onToggleFavoriteVirtualRow,
+                                onSaveToWorkspace = onSaveToWorkspace,
+                                onToolApproval = onToolApproval,
+                                onToolAnswer = onToolAnswer,
+                                onOpenWorkspaceFile = onOpenWorkspaceFile,
+                                themeTryOnCardTarget = themeTryOnCardTarget,
+                                onGenerativeWidgetAction = onGenerativeWidgetAction,
+                                onMiniAppModify = onMiniAppModify,
+                                lastMessage = isLastMessage,
+                            )
+                        }
                     }
                 }
             }

@@ -18,7 +18,7 @@ enum class GenUiSegmentedFenceTag(val tag: String) {
     GENERATIVE_UI("generative-ui");
 
     val supportsInlineStreamingPreview: Boolean
-        get() = this != GENUI
+        get() = true
 
     companion object {
         fun fromTag(raw: String): GenUiSegmentedFenceTag? = when (raw) {
@@ -59,8 +59,10 @@ object GenUiFenceClassifier {
         val bodyStart: Int,
         val lastCompleteLineEnd: Int,
     ) {
-        val streamsInlinePreview: Boolean
-            get() = tag.supportsInlineStreamingPreview
+        val streamsInlinePreview: Boolean get() = tag.supportsInlineStreamingPreview
+        val streamsInMarkdown: Boolean
+            // Native nodes travel separately from the prose prefix so JSONL never enters Markdown.
+            get() = streamsInlinePreview && tag != GenUiSegmentedFenceTag.GENUI
     }
 
     data class FenceMatch(
@@ -162,7 +164,7 @@ object GenUiFenceClassifier {
                 ) {
                     open = null
                     if (active.genUiTag == GenUiSegmentedFenceTag.GENUI) {
-                        output.append("界面暂不可用。\n\n")
+                        if (!streaming) output.append("界面暂不可用。\n\n")
                         copyFrom = next
                     }
                 }

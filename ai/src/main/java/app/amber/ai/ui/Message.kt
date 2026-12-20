@@ -122,6 +122,8 @@ data class UIMessage(
     /** Private work stays in the run transcript. Only its result and pending decisions project into chat. */
     val virtualScreenRunId: String? = null,
     val virtualScreenResult: Boolean = false,
+    /** Visual projection of a pending native card. Never persisted or sent to providers. */
+    @kotlinx.serialization.Transient val nativePreviewJson: String? = null,
 ) {
     private fun appendChunk(chunk: MessageChunk): UIMessage {
         val choice = chunk.choices.getOrNull(0)

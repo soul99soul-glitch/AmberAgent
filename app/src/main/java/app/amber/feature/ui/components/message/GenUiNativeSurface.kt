@@ -1,7 +1,15 @@
 package app.amber.feature.ui.components.message
 
 import android.app.DatePickerDialog
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
+import coil3.compose.AsyncImage
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.border
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -68,11 +76,33 @@ import app.amber.core.ai.generative.GenUiSurfaceSnapshot
 import app.amber.core.utils.openUrl
 import app.amber.feature.ui.pages.chat.LocalChatTheme
 import app.amber.feature.ui.theme.LocalAmberTokens
+import com.composables.icons.lucide.BookOpen
 import com.composables.icons.lucide.Calendar
+import com.composables.icons.lucide.ChartColumn
 import com.composables.icons.lucide.Check
+import com.composables.icons.lucide.ChevronDown
+import com.composables.icons.lucide.ChevronUp
+import com.composables.icons.lucide.Clock
 import com.composables.icons.lucide.ExternalLink
+import com.composables.icons.lucide.Flame
+import com.composables.icons.lucide.Heart
+import com.composables.icons.lucide.Info
+import com.composables.icons.lucide.List
 import com.composables.icons.lucide.Lucide
+import com.composables.icons.lucide.MapPin
+import com.composables.icons.lucide.Minus
+import com.composables.icons.lucide.Plus
 import com.composables.icons.lucide.RotateCcw
+import com.composables.icons.lucide.Shield
+import com.composables.icons.lucide.SlidersHorizontal
+import com.composables.icons.lucide.Sparkles
+import com.composables.icons.lucide.Star
+import com.composables.icons.lucide.Tag
+import com.composables.icons.lucide.TrendingDown
+import com.composables.icons.lucide.TrendingUp
+import com.composables.icons.lucide.TriangleAlert
+import com.composables.icons.lucide.Wallet
+import com.composables.icons.lucide.Zap
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
@@ -84,7 +114,14 @@ import kotlinx.serialization.json.intOrNull
 import java.time.LocalDate
 import java.util.Locale
 import java.util.UUID
+import kotlin.math.PI
 import kotlin.math.abs
+import kotlin.math.atan2
+import kotlin.math.cos
+import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.roundToInt
+import kotlin.math.sin
 import kotlin.math.round
 
 /**
@@ -110,10 +147,14 @@ internal object GenUiDraftStore {
     data class DraftState(
         val overrides: LinkedHashMap<String, JsonElement> = LinkedHashMap(),
         val tabSelections: LinkedHashMap<String, String> = LinkedHashMap(),
+        val expanded: MutableMap<String, Boolean> = linkedMapOf(),
         var pendingEventId: String = newEventId(),
         val submittedAskEventIds: LinkedHashSet<String> = LinkedHashSet(),
         var localSubmitted: Boolean = false,
-    )
+    ) {
+        fun merge(data: Map<String, JsonElement>): Map<String, JsonElement> =
+            data.mapValues { (key, original) -> overrides[key] ?: original }
+    }
 
     private val entries = object : LinkedHashMap<String, DraftState>(32, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, DraftState>?): Boolean =
@@ -128,6 +169,7 @@ internal object GenUiDraftStore {
         val state = obtain(key)
         state.overrides.clear()
         state.tabSelections.clear()
+        state.expanded.clear()
         state.pendingEventId = newEventId()
     }
 
@@ -216,13 +258,14 @@ internal fun GenUiLiveFallbackCard(
 }
 
 /**
- * Native Jetpack Compose renderer for all 16 GenUI 2.0 primitives with local reactive formula
+ * Native Jetpack Compose renderer for all 23 GenUI 2.1 primitives with local reactive formula
  * evaluation, per-surface draft isolation, and branch-aware receipt locking.
  */
 @Composable
 internal fun GenUiNativeSurface(
     snapshot: GenUiSurfaceSnapshot,
     modifier: Modifier = Modifier,
+    preview: Boolean = false,
 ) {
     val draftKey = remember(snapshot.sourceMessageId, snapshot.surfaceId, snapshot.revision) {
         "${snapshot.sourceMessageId}|${snapshot.surfaceId}|${snapshot.revision}"
@@ -244,18 +287,14 @@ internal fun GenUiNativeSurface(
     }
 
     // Merge defaults with user draft overrides (draft always wins over late snapshot updates).
-    val effectiveData: Map<String, JsonElement> = remember(snapshot.data, draftVersion) {
-        LinkedHashMap<String, JsonElement>(snapshot.data).apply {
-            for ((k, v) in draftState.overrides) {
-                put(k, v)
-            }
-        }
+    val effectiveData: Map<String, JsonElement> = remember(draftKey, snapshot.data, draftVersion) {
+        draftState.merge(snapshot.data)
     }
 
     // Incremental dependency-driven formula evaluation.
-    var lastEval by remember(draftKey) { mutableStateOf<GenUiEvaluationResult?>(null) }
+    var lastEval by remember(draftKey, snapshot.data, snapshot.computed) { mutableStateOf<GenUiEvaluationResult?>(null) }
     var lastChangedKeys by remember(draftKey) { mutableStateOf<Set<String>?>(null) }
-    val evalResult: GenUiEvaluationResult = remember(effectiveData, snapshot.computed, draftVersion) {
+    val evalResult: GenUiEvaluationResult = remember(draftKey, effectiveData, snapshot.computed, draftVersion) {
         val prev = lastEval
         val changed = if (prev == null) null else lastChangedKeys
         val next = GenUiFormulaEngine.evaluate(
@@ -292,7 +331,7 @@ internal fun GenUiNativeSurface(
     }
 
     val visibleSnapshot = remember(snapshot, effectiveData, draftVersion) {
-        GenUiAndroidRuntime.visibleSnapshot(snapshot, effectiveData, draftState.tabSelections)
+        GenUiAndroidRuntime.visibleSnapshot(snapshot, effectiveData, draftState.tabSelections, draftState.expanded, evalResult)
     }
     val onAction: (action: String, label: String, fields: List<String>) -> Unit = remember(
         snapshot,
@@ -362,7 +401,14 @@ internal fun GenUiNativeSurface(
         snapshot = snapshot,
         data = effectiveData,
         evalResult = evalResult,
-        tabSelections = draftState.tabSelections,
+        tabSelections = draftState.tabSelections.toMap(),
+        expanded = draftState.expanded.toMap(),
+        onExpand = { id, open ->
+            draftState.expanded[id] = open
+            draftState.pendingEventId = GenUiDraftStore.newEventId()
+            draftVersion++
+        },
+        preview = preview,
         isSubmitLocked = isSubmitLocked,
         onUpdateData = onUpdateData,
         onSelectTab = onSelectTab,
@@ -385,12 +431,21 @@ private data class GenUiRenderContext(
     val data: Map<String, JsonElement>,
     val evalResult: GenUiEvaluationResult,
     val tabSelections: Map<String, String>,
+    val expanded: Map<String, Boolean>,
+    val onExpand: (String, Boolean) -> Unit,
+    val preview: Boolean,
+    val enabled: Boolean = true,
     val isSubmitLocked: Boolean,
     val onUpdateData: (String, JsonElement) -> Unit,
     val onSelectTab: (String, String, String?) -> Unit,
     val onAction: (action: String, label: String, fields: List<String>) -> Unit,
     val hasDisplayedFormulaError: Boolean,
 ) {
+    fun visible(id: String): Boolean {
+        val node = snapshot.nodes[id] ?: return false
+        return GenUiFormulaEngine.condition(node["visibleWhen"], data, evalResult, true)
+    }
+
     fun resolveBind(bind: String?): Pair<JsonElement?, Boolean> {
         if (bind == null) return null to false
         return when {
@@ -420,7 +475,36 @@ private fun GenUiNodeRenderer(
     val node = ctx.snapshot.nodes[nodeId] ?: return
     val primitive = GenUiPrimitiveType.fromWireName(node.str("type")) ?: return
 
+    if (!ctx.visible(nodeId)) return
+    val disabled = GenUiFormulaEngine.condition(node["disabledWhen"], ctx.data, ctx.evalResult, false)
+    val effective = if (disabled) ctx.copy(enabled = false) else ctx
+    val variant = node.str("variant")
+    val tone = node.tone()
+    val shape = RoundedCornerShape(12.dp)
+    val modifier = when {
+        primitive in setOf(GenUiPrimitiveType.CARD, GenUiPrimitiveType.METRIC, GenUiPrimitiveType.CALLOUT) -> Modifier
+        variant == "outline" -> Modifier.border(1.dp, tone.copy(alpha = .4f), shape).padding(10.dp)
+        variant == "tinted" -> Modifier.background(tone.copy(alpha = .09f), shape).padding(10.dp)
+        else -> Modifier
+    }
+    androidx.compose.runtime.key(nodeId) {
+        Row(modifier.fillMaxWidth().alpha(if (disabled) .5f else 1f), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            SemanticIcon(node.str("icon"), tone)
+            Column(Modifier.weight(1f)) { GenUiNodeContent(nodeId, node, primitive, effective, depth) }
+        }
+    }
+}
+
+@Composable
+private fun GenUiNodeContent(nodeId: String, node: JsonObject, primitive: GenUiPrimitiveType, ctx: GenUiRenderContext, depth: Int) {
     when (primitive) {
+        GenUiPrimitiveType.CALLOUT -> GenUiCallout(node, ctx, depth)
+        GenUiPrimitiveType.BADGE_ROW -> GenUiBadges(node, ctx)
+        GenUiPrimitiveType.PROGRESS -> GenUiProgress(node, ctx)
+        GenUiPrimitiveType.ACCORDION -> GenUiAccordion(nodeId, node, ctx, depth)
+        GenUiPrimitiveType.FILTER_CHIPS -> GenUiChips(node, ctx)
+        GenUiPrimitiveType.STEPPER -> GenUiStepper(node, ctx)
+        GenUiPrimitiveType.MEDIA_IMAGE -> GenUiImage(node, ctx)
         GenUiPrimitiveType.CARD -> GenUiCardNode(node, ctx, depth)
         GenUiPrimitiveType.STACK -> GenUiStackNode(node, ctx, depth)
         GenUiPrimitiveType.GRID -> GenUiGridNode(node, ctx, depth)
@@ -448,21 +532,21 @@ private fun GenUiCardNode(node: JsonObject, ctx: GenUiRenderContext, depth: Int)
     val borderColor = chatTheme.surfaceEdge.takeIf { it.isSpecified } ?: tokens.line
     val title = node.str("title")
     val subtitle = node.str("subtitle")
-    val children = node.stringList("children")
+    val children = node.stringList("children").filter(ctx::visible)
 
     Surface(
         modifier = Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(16.dp),
-        color = cardBg,
-        contentColor = tokens.ink,
-        border = BorderStroke(1.dp, borderColor),
+        color = node.variantColor(cardBg),
+        contentColor = node.tone(),
+        border = node.variantBorder(borderColor),
         tonalElevation = 0.dp,
         shadowElevation = 0.dp,
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(14.dp),
+                .padding(if (node.str("variant") == "inline") 0.dp else 14.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             if (!title.isNullOrBlank() || !subtitle.isNullOrBlank()) {
@@ -470,8 +554,8 @@ private fun GenUiCardNode(node: JsonObject, ctx: GenUiRenderContext, depth: Int)
                     if (!title.isNullOrBlank()) {
                         Text(
                             text = title,
-                            style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
-                            color = tokens.ink,
+                            style = node.font(MaterialTheme.typography.titleSmall).copy(fontWeight = FontWeight.SemiBold),
+                            color = node.tone(),
                         )
                     }
                     if (!subtitle.isNullOrBlank()) {
@@ -493,7 +577,7 @@ private fun GenUiCardNode(node: JsonObject, ctx: GenUiRenderContext, depth: Int)
 @Composable
 private fun GenUiStackNode(node: JsonObject, ctx: GenUiRenderContext, depth: Int) {
     val axis = node.str("axis") ?: "vertical"
-    val children = node.stringList("children")
+    val children = node.stringList("children").filter(ctx::visible)
     if (axis == "horizontal") {
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -521,7 +605,7 @@ private fun GenUiStackNode(node: JsonObject, ctx: GenUiRenderContext, depth: Int
 @Composable
 private fun GenUiGridNode(node: JsonObject, ctx: GenUiRenderContext, depth: Int) {
     val columns = (node.intVal("columns") ?: 2).coerceIn(1, 3)
-    val children = node.stringList("children")
+    val children = node.stringList("children").filter(ctx::visible)
     Column(
         modifier = Modifier.fillMaxWidth(),
         verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -559,11 +643,11 @@ private fun GenUiTextNode(node: JsonObject, ctx: GenUiRenderContext) {
     val isMuted = node.str("style") == "muted"
     Text(
         text = displayText,
-        style = if (isMuted) MaterialTheme.typography.bodySmall else MaterialTheme.typography.bodyMedium,
+        style = node.font(if (isMuted) MaterialTheme.typography.bodySmall else MaterialTheme.typography.bodyMedium),
         color = when {
             hasErr -> MaterialTheme.colorScheme.error
             isMuted -> tokens.ink3
-            else -> tokens.ink
+            else -> node.tone()
         },
     )
 }
@@ -583,8 +667,8 @@ private fun GenUiMetricNode(node: JsonObject, ctx: GenUiRenderContext) {
     Surface(
         modifier = Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(12.dp),
-        color = tokens.surface2,
-        border = BorderStroke(0.5.dp, tokens.line),
+        color = node.variantColor(tokens.surface2),
+        border = node.variantBorder(tokens.line),
     ) {
         Column(
             modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
@@ -601,8 +685,8 @@ private fun GenUiMetricNode(node: JsonObject, ctx: GenUiRenderContext) {
             }
             Text(
                 text = valueText,
-                style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
-                color = if (hasErr) MaterialTheme.colorScheme.error else tokens.ink,
+                style = node.font(MaterialTheme.typography.titleMedium).copy(fontWeight = FontWeight.SemiBold),
+                color = if (hasErr) MaterialTheme.colorScheme.error else node.tone(),
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
@@ -620,7 +704,7 @@ private fun GenUiChartBasicNode(node: JsonObject, ctx: GenUiRenderContext) {
     val points = remember(boundVal) {
         (boundVal as? JsonArray)?.mapNotNull { el ->
             val obj = el as? JsonObject ?: return@mapNotNull null
-            val x = obj.str("x") ?: obj.str("label") ?: return@mapNotNull null
+            val x = obj.str("x") ?: obj.str("label").orEmpty()
             val y = obj.doubleVal("y") ?: obj.doubleVal("value") ?: return@mapNotNull null
             if (!y.isFinite()) return@mapNotNull null
             x to y
@@ -641,72 +725,100 @@ private fun GenUiChartBasicNode(node: JsonObject, ctx: GenUiRenderContext) {
             )
             return
         }
-        val accent = chatTheme.accent
-        val gridLineColor = tokens.line
-        val minY = points.minOf { it.second }.coerceAtMost(0.0)
-        val maxY = points.maxOf { it.second }.let { if (it <= minY) minY + 1.0 else it }
-        Surface(
-            modifier = Modifier.fillMaxWidth(),
-            shape = RoundedCornerShape(12.dp),
-            color = tokens.surface2,
-            border = BorderStroke(0.5.dp, tokens.line),
-        ) {
-            Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Canvas(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(112.dp),
-                ) {
-                    val w = size.width
-                    val h = size.height
-                    drawLine(gridLineColor, Offset(0f, h - 1f), Offset(w, h - 1f), strokeWidth = 1.dp.toPx())
-                    if (kind == "line") {
-                        val path = Path()
-                        val stepX = if (points.size > 1) w / (points.size - 1) else w / 2f
-                        points.forEachIndexed { idx, (_, y) ->
-                            val px = if (points.size == 1) w / 2f else idx * stepX
-                            val norm = ((y - minY) / (maxY - minY)).toFloat().coerceIn(0f, 1f)
-                            val py = h - 8.dp.toPx() - norm * (h - 16.dp.toPx())
-                            if (idx == 0) path.moveTo(px, py) else path.lineTo(px, py)
-                            drawCircle(color = accent, radius = 3.5.dp.toPx(), center = Offset(px, py))
-                        }
-                        drawPath(path, color = accent, style = Stroke(width = 2.2.dp.toPx(), cap = StrokeCap.Round))
-                    } else {
-                        val slot = w / points.size
-                        val barW = (slot * 0.56f).coerceIn(8.dp.toPx(), 36.dp.toPx())
-                        points.forEachIndexed { idx, (_, y) ->
-                            val norm = ((y - minY) / (maxY - minY)).toFloat().coerceIn(0.04f, 1f)
-                            val barH = norm * (h - 10.dp.toPx())
-                            val left = idx * slot + (slot - barW) / 2f
-                            drawRoundRect(
-                                color = accent,
-                                topLeft = Offset(left, h - barH),
-                                size = Size(barW, barH),
-                                cornerRadius = CornerRadius(4.dp.toPx(), 4.dp.toPx()),
-                            )
-                        }
+        val ink = node.tone(chatTheme.accent)
+        val polar = kind == "donut" || kind == "radar"
+        val n = points.size
+        val total = points.sumOf { it.second.coerceAtLeast(0.0) }
+        val low = min(0.0, points.minOf { it.second })
+        val high = max(0.0, points.maxOf { it.second })
+        val range = (high - low).takeIf { it > 0 && it.isFinite() } ?: 1.0
+        val fractions = points.map { ((it.second - low) / range).coerceIn(0.0, 1.0).toFloat() }
+        val shares = points.map { if (total > 0) (it.second.coerceAtLeast(0.0) / total).toFloat() else 0f }
+        var selected by remember(points, kind) { mutableIntStateOf(-1) }
+        fun shade(i: Int) = ink.copy(alpha = if (i == selected) 1f else .45f + .5f * (i % 5) / 4)
+        fun reading(i: Int) = points[i].first + "  " + formatCompactNumber(points[i].second) + node.str("unit").orEmpty()
+        Canvas(Modifier.fillMaxWidth().height(when {
+            polar -> 164.dp
+            kind == "sparkline" -> 52.dp
+            else -> 122.dp
+        }).pointerInput(points, kind, ctx.enabled) {
+            if (ctx.enabled) detectTapGestures { tap ->
+                val angle = (atan2(tap.y - size.height / 2, tap.x - size.width / 2) / (2 * PI) + 1.25) % 1
+                selected = when (kind) {
+                    "donut" -> {
+                        var end = 0f
+                        shares.indexOfFirst { end += it; angle < end }
+                    }
+                    "radar" -> (angle * n).roundToInt() % n
+                    else -> (tap.x * n / size.width).toInt().coerceIn(0, n - 1)
+                }
+            }
+        }) {
+            val radius = size.minDimension * .42f
+            val width = size.width / n
+            val h = size.height * .88f
+            val base = size.height * .94f
+            val zero = base - (-low / range).toFloat() * h
+            fun point(i: Int, fraction: Float = fractions[i]): Offset {
+                if (!polar) return Offset(width * (i + .5f), base - h * fraction)
+                val a = i * 2 * PI / n
+                return center + Offset(sin(a).toFloat(), -cos(a).toFloat()) * (radius * fraction)
+            }
+            when (kind) {
+                "donut" -> {
+                    val stroke = Stroke(radius * .32f)
+                    drawCircle(tokens.line, radius, style = stroke)
+                    var start = -90f
+                    shares.forEachIndexed { i, share ->
+                        val sweep = share * 360f
+                        if (sweep > 0) drawArc(shade(i), start, sweep - min(1.2f, sweep * .1f), false,
+                            center - Offset(radius, radius), Size(radius * 2, radius * 2), style = stroke)
+                        start += sweep
                     }
                 }
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                ) {
-                    points.take(7).forEach { (x, y) ->
-                        Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = formatCompactNumber(y),
-                                style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
-                                color = tokens.ink2,
-                                maxLines = 1,
-                            )
-                            Text(
-                                text = x,
-                                style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
-                                color = tokens.ink3,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
+                "bar" -> {
+                    drawLine(tokens.line, Offset(0f, zero), Offset(size.width, zero))
+                    points.indices.forEach { i ->
+                        val p = point(i)
+                        drawRoundRect(if (selected == i) ink else ink.copy(alpha = .73f),
+                            Offset(p.x - width * .34f, min(p.y, zero)), Size(width * .68f, abs(p.y - zero)),
+                            CornerRadius(min(width * .15f, 4.dp.toPx())))
+                    }
+                }
+                else -> {
+                    if (polar) {
+                        for (scale in listOf(.33f, .67f, 1f)) drawCircle(tokens.line, radius * scale, style = Stroke(1.dp.toPx()))
+                        points.indices.forEach { drawLine(tokens.line, center, point(it, 1f)) }
+                    }
+                    val curve = Path()
+                    points.indices.forEach { i ->
+                        val p = point(i)
+                        if (i == 0) curve.moveTo(p.x, p.y) else curve.lineTo(p.x, p.y)
+                    }
+                    if (polar) curve.close()
+                    drawPath(curve, ink, style = Stroke(2.dp.toPx(), cap = StrokeCap.Round))
+                    if (kind == "area" || polar) {
+                        if (!polar) {
+                            curve.lineTo(point(n - 1).x, zero)
+                            curve.lineTo(point(0).x, zero)
+                            curve.close()
                         }
+                        drawPath(curve, ink.copy(alpha = .13f))
+                    }
+                    if (n <= 20 && (kind != "sparkline" || n == 1)) {
+                        points.indices.forEach { drawCircle(ink, 3.dp.toPx(), point(it)) }
+                    }
+                    if (selected >= 0) drawCircle(ink, 5.dp.toPx(), point(selected))
+                }
+            }
+        }
+        if (selected >= 0) Text(reading(selected), color = ink, style = node.font())
+        if ((node["showValues"] as? JsonPrimitive)?.booleanOrNull ?: (kind == "bar" || kind == "donut")) {
+            Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                points.indices.forEach { i ->
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Box(Modifier.size(7.dp).background(if (kind == "donut") shade(i) else ink, CircleShape))
+                        Text(reading(i), style = MaterialTheme.typography.labelSmall, color = tokens.ink2)
                     }
                 }
             }
@@ -879,7 +991,7 @@ private fun GenUiPickerNode(node: JsonObject, ctx: GenUiRenderContext) {
                 Surface(
                     modifier = Modifier
                         .clip(RoundedCornerShape(12.dp))
-                        .clickable { ctx.onUpdateData(dataKey, JsonPrimitive(opt.id)) },
+                        .clickable(enabled = ctx.enabled) { ctx.onUpdateData(dataKey, JsonPrimitive(opt.id)) },
                     shape = RoundedCornerShape(12.dp),
                     color = if (selected) chatTheme.accentSoft else tokens.surface2,
                     border = BorderStroke(
@@ -957,7 +1069,7 @@ private fun GenUiChecklistNode(node: JsonObject, ctx: GenUiRenderContext) {
                     modifier = Modifier
                         .fillMaxWidth()
                         .clip(RoundedCornerShape(10.dp))
-                        .clickable { toggleItem() },
+                        .clickable(enabled = ctx.enabled) { toggleItem() },
                     shape = RoundedCornerShape(10.dp),
                     color = if (checked) chatTheme.accentSoft.copy(alpha = 0.55f) else tokens.surface2,
                     border = BorderStroke(0.5.dp, if (checked) chatTheme.accent else tokens.line),
@@ -969,7 +1081,7 @@ private fun GenUiChecklistNode(node: JsonObject, ctx: GenUiRenderContext) {
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
-                        Checkbox(checked = checked, onCheckedChange = { toggleItem() })
+                        Checkbox(enabled = ctx.enabled, checked = checked, onCheckedChange = { toggleItem() })
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
                                 text = opt.label,
@@ -992,6 +1104,7 @@ private fun GenUiChecklistNode(node: JsonObject, ctx: GenUiRenderContext) {
                             (opt.url.startsWith("https://") || opt.url.startsWith("http://"))
                         ) {
                             IconButton(
+                                enabled = ctx.enabled && !ctx.preview,
                                 onClick = { context.openUrl(opt.url) },
                                 modifier = Modifier.size(32.dp),
                             ) {
@@ -1031,6 +1144,7 @@ private fun GenUiToggleNode(node: JsonObject, ctx: GenUiRenderContext) {
             modifier = Modifier.weight(1f),
         )
         Switch(
+            enabled = ctx.enabled,
             checked = checked,
             onCheckedChange = { ctx.onUpdateData(dataKey, JsonPrimitive(it)) },
         )
@@ -1071,6 +1185,7 @@ private fun GenUiSliderNode(node: JsonObject, ctx: GenUiRenderContext) {
             )
         }
         Slider(
+            enabled = ctx.enabled,
             value = currentVal.toFloat(),
             onValueChange = { raw ->
                 val snapped = if (stepVal != null) {
@@ -1103,6 +1218,7 @@ private fun GenUiInputNode(node: JsonObject, ctx: GenUiRenderContext) {
     val value = (ctx.data[dataKey] as? JsonPrimitive)?.contentOrNull.orEmpty()
 
     OutlinedTextField(
+        enabled = ctx.enabled,
         value = value,
         onValueChange = { next ->
             val capped = if (maxLength != null) next.take(maxLength) else next
@@ -1130,6 +1246,7 @@ private fun GenUiDateNode(node: JsonObject, ctx: GenUiRenderContext) {
         horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         OutlinedTextField(
+            enabled = ctx.enabled,
             value = currentIso,
             onValueChange = { next -> ctx.onUpdateData(dataKey, JsonPrimitive(next.take(10))) },
             modifier = Modifier.weight(1f),
@@ -1138,6 +1255,7 @@ private fun GenUiDateNode(node: JsonObject, ctx: GenUiRenderContext) {
             singleLine = true,
         )
         Surface(
+            enabled = ctx.enabled,
             onClick = {
                 val seed = runCatching { LocalDate.parse(currentIso) }.getOrElse { LocalDate.now() }
                 DatePickerDialog(
@@ -1210,7 +1328,7 @@ private fun GenUiTabsNode(
                     modifier = Modifier
                         .weight(1f)
                         .clip(RoundedCornerShape(8.dp))
-                        .clickable { ctx.onSelectTab(nodeId, tabId, optionalBind) },
+                        .clickable(enabled = ctx.enabled) { ctx.onSelectTab(nodeId, tabId, optionalBind) },
                     shape = RoundedCornerShape(8.dp),
                     color = if (selected) tokens.surface else Color.Transparent,
                     shadowElevation = 0.dp,
@@ -1245,6 +1363,7 @@ private fun GenUiActionBarNode(node: JsonObject, ctx: GenUiRenderContext) {
     when (action) {
         "reset" -> {
             OutlinedButton(
+                enabled = ctx.enabled,
                 onClick = { ctx.onAction("reset", label, emptyList()) },
                 shape = RoundedCornerShape(10.dp),
                 border = BorderStroke(0.75.dp, tokens.line),
@@ -1260,7 +1379,7 @@ private fun GenUiActionBarNode(node: JsonObject, ctx: GenUiRenderContext) {
         }
         "submit", "ask" -> {
             val locked = action == "submit" && ctx.isSubmitLocked
-            val enabled = !locked && !hasFormulaError
+            val enabled = ctx.enabled && !ctx.preview && !locked && !hasFormulaError
             Button(
                 onClick = { ctx.onAction(action, label, fields) },
                 enabled = enabled,
@@ -1352,4 +1471,235 @@ private fun formatCompactNumber(value: Double): String {
     } else {
         String.format(Locale.US, "%.2f", value).trimEnd('0').trimEnd('.')
     }
+}
+
+@Composable
+private fun JsonObject.tone(fallback: Color = LocalAmberTokens.current.ink): Color {
+    val tokens = LocalAmberTokens.current
+    return when (str("tone")) {
+        "accent" -> tokens.accent
+        "positive" -> tokens.signal
+        "warning" -> tokens.accentLabel
+        "danger" -> MaterialTheme.colorScheme.error
+        "neutral" -> tokens.ink
+        else -> fallback
+    }
+}
+
+@Composable
+private fun JsonObject.font(default: androidx.compose.ui.text.TextStyle = MaterialTheme.typography.bodyMedium) =
+    when (str("emphasis")) {
+        "hero" -> MaterialTheme.typography.headlineMedium
+        "title" -> MaterialTheme.typography.titleMedium
+        "caption" -> MaterialTheme.typography.bodySmall
+        "body" -> MaterialTheme.typography.bodyMedium
+        else -> default
+    }
+
+@Composable
+private fun JsonObject.variantColor(surface: Color) = when (str("variant")) {
+    "inline", "outline" -> Color.Transparent
+    "tinted" -> tone().copy(alpha = .09f)
+    else -> surface
+}
+
+@Composable
+private fun JsonObject.variantBorder(line: Color): BorderStroke? = when (str("variant")) {
+    "inline", "tinted" -> null
+    "outline" -> BorderStroke(1.dp, tone().copy(alpha = .45f))
+    else -> BorderStroke(.5.dp, line)
+}
+
+@Composable
+private fun SemanticIcon(name: String?, color: Color) {
+    val vector = when (name) {
+        "spark" -> Lucide.Sparkles
+        "check" -> Lucide.Check
+        "warning" -> Lucide.TriangleAlert
+        "info" -> Lucide.Info
+        "trend_up" -> Lucide.TrendingUp
+        "trend_down" -> Lucide.TrendingDown
+        "calendar" -> Lucide.Calendar
+        "clock" -> Lucide.Clock
+        "wallet" -> Lucide.Wallet
+        "heart" -> Lucide.Heart
+        "star" -> Lucide.Star
+        "flame" -> Lucide.Flame
+        "bolt" -> Lucide.Zap
+        "map" -> Lucide.MapPin
+        "book" -> Lucide.BookOpen
+        "list" -> Lucide.List
+        "sliders" -> Lucide.SlidersHorizontal
+        "chart" -> Lucide.ChartColumn
+        "shield" -> Lucide.Shield
+        "tag" -> Lucide.Tag
+        else -> return
+    }
+    Icon(vector, contentDescription = null, modifier = Modifier.size(17.dp), tint = color)
+}
+
+@Composable
+private fun GenUiCallout(node: JsonObject, ctx: GenUiRenderContext, depth: Int) {
+    val tone = node.tone(LocalAmberTokens.current.accent)
+    Surface(
+        shape = RoundedCornerShape(10.dp),
+        color = node.variantColor(tone.copy(alpha = .08f)),
+        border = if (node.str("variant") == "outline") BorderStroke(1.dp, tone) else null,
+    ) {
+        Column(
+            Modifier.fillMaxWidth().drawBehind { drawRect(tone, size = Size(3.dp.toPx(), size.height)) }.padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            node.str("title")?.let { Text(it, color = tone, style = MaterialTheme.typography.titleSmall) }
+            if ("text" in node || "bind" in node) GenUiTextNode(node, ctx)
+            node.stringList("children").forEach { GenUiNodeRenderer(it, ctx, depth + 1) }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun GenUiBadges(node: JsonObject, ctx: GenUiRenderContext) {
+    val (bound, error) = ctx.resolveBind(node.str("bind"))
+    if (error) return Text(GenUiNativeContract.FORMULA_ERROR_DISPLAY_TEXT)
+    val items = (bound ?: node["items"]) as? JsonArray ?: return
+    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
+        items.forEach { item ->
+            val obj = item as? JsonObject
+            val text = obj?.str("label") ?: (item as? JsonPrimitive)?.contentOrNull ?: return@forEach
+            val ink = obj?.tone(node.tone()) ?: node.tone()
+            Row(
+                Modifier.background(ink.copy(alpha = .09f), CircleShape).padding(horizontal = 9.dp, vertical = 5.dp),
+                verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                SemanticIcon(obj?.str("icon"), ink)
+                Text(text, style = node.font(MaterialTheme.typography.labelMedium), color = ink)
+            }
+        }
+    }
+}
+
+@Composable
+private fun GenUiProgress(node: JsonObject, ctx: GenUiRenderContext) {
+    val (value, error) = ctx.resolveBind(node.str("bind"))
+    val number = (value as? JsonPrimitive)?.doubleOrNull?.takeIf { it.isFinite() }
+    val fraction = ((number ?: 0.0) / (node.doubleVal("max") ?: 100.0)).coerceIn(0.0, 1.0).toFloat()
+    val color = node.tone(LocalAmberTokens.current.accent)
+    val track = LocalAmberTokens.current.line
+    val ring = node.str("style") == "ring"
+    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+        if (ring) Canvas(Modifier.size(42.dp)) {
+            val stroke = Stroke(4.dp.toPx(), cap = StrokeCap.Round)
+            drawCircle(track, style = stroke)
+            drawArc(color, -90f, 360f * fraction, false, style = stroke)
+        }
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(node.str("label").orEmpty(), Modifier.weight(1f), style = node.font())
+                Text(when {
+                    error -> GenUiNativeContract.FORMULA_ERROR_DISPLAY_TEXT
+                    number == null -> "—"
+                    else -> formatJsonValue(value, node.str("format"), node.str("unit"))
+                }, color = color, style = MaterialTheme.typography.labelLarge)
+            }
+            if (!ring) Box(Modifier.fillMaxWidth().height(7.dp).clip(CircleShape).background(track)) {
+                Box(Modifier.fillMaxWidth(fraction).height(7.dp).background(color, CircleShape))
+            }
+        }
+    }
+}
+
+@Composable
+private fun GenUiAccordion(id: String, node: JsonObject, ctx: GenUiRenderContext, depth: Int) {
+    val open = ctx.expanded[id] ?: (node.str("defaultExpanded") == "true")
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Row(
+            Modifier.fillMaxWidth().clickable(enabled = ctx.enabled) { ctx.onExpand(id, !open) }.padding(vertical = 9.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(Modifier.weight(1f)) {
+                Text(node.str("title").orEmpty(), style = node.font(MaterialTheme.typography.titleSmall), color = node.tone())
+                node.str("subtitle")?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = LocalAmberTokens.current.ink3) }
+            }
+            Icon(if (open) Lucide.ChevronUp else Lucide.ChevronDown, if (open) "收起" else "展开", Modifier.size(18.dp))
+        }
+        if (open) node.stringList("children").forEach { GenUiNodeRenderer(it, ctx, depth + 1) }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun GenUiChips(node: JsonObject, ctx: GenUiRenderContext) {
+    val key = node.str("bind")?.removePrefix("/data/") ?: return
+    val multi = node.str("multiSelect") == "true"
+    val value = ctx.data[key]
+    val selected = (value as? JsonArray).orEmpty().filterIsInstance<JsonPrimitive>().map { it.content }
+    val ink = node.tone(LocalAmberTokens.current.accent)
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        node.str("label")?.let { Text(it, style = node.font()) }
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            (node["options"] as? JsonArray).orEmpty().filterIsInstance<JsonObject>().forEach { option ->
+                val id = option.str("id") ?: return@forEach
+                val active = if (multi) id in selected else (value as? JsonPrimitive)?.content == id
+                Surface(
+                    onClick = {
+                        val next = if (active) selected - id else selected + id
+                        ctx.onUpdateData(key, if (multi) JsonArray(next.map(::JsonPrimitive)) else JsonPrimitive(id))
+                    },
+                    enabled = ctx.enabled, shape = CircleShape,
+                    color = if (active) ink.copy(alpha = .13f) else LocalAmberTokens.current.surface,
+                    border = BorderStroke(.75.dp, if (active) ink else LocalAmberTokens.current.line),
+                ) {
+                    Row(Modifier.padding(horizontal = 12.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                        SemanticIcon(if (active) "check" else option.str("icon"), ink)
+                        Column {
+                            Text(option.str("label").orEmpty(), color = if (active) ink else LocalAmberTokens.current.ink,
+                                style = MaterialTheme.typography.labelLarge)
+                            option.str("detail")?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun GenUiStepper(node: JsonObject, ctx: GenUiRenderContext) {
+    val key = node.str("bind")?.removePrefix("/data/") ?: return
+    val lo = node.doubleVal("min") ?: return
+    val hi = node.doubleVal("max") ?: return
+    val step = node.doubleVal("step") ?: 1.0
+    val value = ((ctx.data[key] as? JsonPrimitive)?.doubleOrNull ?: lo).coerceIn(lo, hi)
+    fun adjust(delta: Double) {
+        val next = value.toBigDecimal().add(delta.toBigDecimal()).toDouble().coerceIn(lo, hi)
+        ctx.onUpdateData(key, JsonPrimitive(next))
+    }
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        Text(node.str("label").orEmpty(), Modifier.weight(1f), style = node.font())
+        IconButton(onClick = { adjust(-step) }, enabled = ctx.enabled && value > lo) {
+            Icon(Lucide.Minus, "减少", Modifier.size(18.dp))
+        }
+        Text(formatCompactNumber(value) + node.str("unit").orEmpty(), color = node.tone(), style = MaterialTheme.typography.titleSmall)
+        IconButton(onClick = { adjust(step) }, enabled = ctx.enabled && value < hi) {
+            Icon(Lucide.Plus, "增加", Modifier.size(18.dp))
+        }
+    }
+}
+
+@Composable
+private fun GenUiImage(node: JsonObject, ctx: GenUiRenderContext) {
+    val ref = node.str("mediaRef") ?: (ctx.resolveBind(node.str("bind")).first as? JsonPrimitive)?.contentOrNull
+    val turn = LocalGenUiMedia.current()
+    val filesDir = LocalContext.current.filesDir
+    val image by androidx.compose.runtime.produceState<GenUiLocalImage?>(null, turn, ref) {
+        value = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { turn.resolve(filesDir)[ref] }
+    }
+    val caption = node.str("caption")
+    image?.let {
+        AsyncImage(model = it.file, contentDescription = caption, contentScale = ContentScale.Fit,
+            modifier = Modifier.fillMaxWidth().aspectRatio((node.doubleVal("aspectRatio") ?: 1.6).toFloat()).clip(RoundedCornerShape(12.dp)))
+    }
+    caption?.let { Text(it, style = node.font(MaterialTheme.typography.bodySmall), color = node.tone(LocalAmberTokens.current.ink3)) }
 }

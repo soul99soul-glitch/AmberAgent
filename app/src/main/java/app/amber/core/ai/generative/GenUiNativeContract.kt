@@ -53,7 +53,7 @@ object GenUiNativeContract {
     const val MAX_DEPTH: Int = 8
     const val MAX_NATIVE_BYTES: Int = 64 * 1024
     const val MAX_LIVE_BYTES: Int = 64 * 1024
-    const val DEFAULT_MAX_LIVE_CHARS: Int = 12_000
+    const val DEFAULT_MAX_LIVE_CHARS: Int = 28_000
     const val MAX_LINE_BYTES: Int = 16 * 1024
     const val MAX_PATCH_OPS: Int = 32
     const val MAX_FORMULA_DEPTH: Int = 6
@@ -65,10 +65,18 @@ object GenUiNativeContract {
     val FORBIDDEN_KEYS: Set<String> = setOf("__proto__", "constructor", "prototype")
     val ALLOWED_FORMULA_FUNCTIONS: Set<String> = setOf(
         "add", "sub", "mul", "div", "min", "max", "round", "count", "if", "eq",
+        "neq", "gt", "gte", "lt", "lte", "and", "or", "not", "sum", "avg", "clamp", "percent",
     )
     val ALLOWED_ACTIONS: Set<String> = setOf("submit", "ask", "reset")
-    val ALLOWED_CHART_KINDS: Set<String> = setOf("line", "bar")
-    val ALLOWED_LIVE_RUNTIMES: Set<String> = setOf("three", "motion", "lucide")
+    val ALLOWED_CHART_KINDS: Set<String> = setOf("line", "bar", "area", "donut", "radar", "sparkline")
+    val VISUAL_OPTIONS = mapOf(
+        "tone" to setOf("neutral", "accent", "positive", "warning", "danger"),
+        "emphasis" to setOf("hero", "title", "body", "caption"),
+        "variant" to setOf("inline", "surface", "tinted", "outline"),
+        "icon" to setOf("spark", "check", "warning", "info", "trend_up", "trend_down", "calendar",
+            "clock", "wallet", "heart", "star", "flame", "bolt", "map", "book", "list", "sliders", "chart", "shield", "tag"),
+    )
+    val ALLOWED_LIVE_RUNTIMES: Set<String> = setOf("three", "motion", "lucide", "vchart")
 
     internal val VALID_ID_REGEX = Regex("^[A-Za-z][A-Za-z0-9_-]{0,47}$")
 
@@ -99,7 +107,7 @@ enum class GenUiPrimitiveCategory {
 }
 
 /**
- * The 16 Native UI primitives defined in blueprint §2.2.
+ * Native UI v2.1 primitives.
  */
 enum class GenUiPrimitiveType(
     val wireName: String,
@@ -122,6 +130,13 @@ enum class GenUiPrimitiveType(
     INPUT("Input", GenUiPrimitiveCategory.INPUT, GenUiBindDirection.READ_WRITE),
     DATE("Date", GenUiPrimitiveCategory.INPUT, GenUiBindDirection.READ_WRITE),
     TABS("Tabs", GenUiPrimitiveCategory.CONTAINER, GenUiBindDirection.READ_WRITE, hasChildren = true),
+    CALLOUT("Callout", GenUiPrimitiveCategory.DISPLAY, GenUiBindDirection.READ_ONLY, hasChildren = true),
+    BADGE_ROW("BadgeRow", GenUiPrimitiveCategory.DISPLAY, GenUiBindDirection.READ_ONLY),
+    PROGRESS("Progress", GenUiPrimitiveCategory.DISPLAY, GenUiBindDirection.READ_ONLY),
+    ACCORDION("Accordion", GenUiPrimitiveCategory.CONTAINER, GenUiBindDirection.NONE, hasChildren = true),
+    FILTER_CHIPS("FilterChips", GenUiPrimitiveCategory.INPUT, GenUiBindDirection.READ_WRITE),
+    STEPPER("Stepper", GenUiPrimitiveCategory.INPUT, GenUiBindDirection.READ_WRITE),
+    MEDIA_IMAGE("MediaImage", GenUiPrimitiveCategory.DISPLAY, GenUiBindDirection.READ_ONLY),
     ACTION_BAR("ActionBar", GenUiPrimitiveCategory.ACTION, GenUiBindDirection.NONE),
     ;
 
@@ -139,6 +154,11 @@ object GenUiCatalog {
     fun supportedRenderKeys(): List<String> = GenUiPrimitiveType.entries.map { it.wireName }
 
     fun renderNativeUiInputSchema(): InputSchema.Obj = nativeInputSchema
+
+    private fun choices(values: Set<String>) = buildJsonObject {
+        put("type", "string")
+        put("enum", JsonArray(values.map(::JsonPrimitive)))
+    }
 
     private val nativeInputSchema: InputSchema.Obj by lazy {
         val typeEnum = buildJsonArray {
@@ -214,7 +234,28 @@ object GenUiCatalog {
                                     put("axis", buildJsonObject { put("type", "string"); put("enum", buildJsonArray { add(JsonPrimitive("vertical")); add(JsonPrimitive("horizontal")) }) })
                                     put("format", buildJsonObject { put("type", "string") })
                                     put("unit", buildJsonObject { put("type", "string") })
-                                    put("kind", buildJsonObject { put("type", "string"); put("enum", buildJsonArray { add(JsonPrimitive("line")); add(JsonPrimitive("bar")) }) })
+                                    for ((name, allowed) in GenUiNativeContract.VISUAL_OPTIONS) put(name, choices(allowed))
+                                    put("kind", choices(GenUiNativeContract.ALLOWED_CHART_KINDS))
+                                    put("style", choices(setOf("bar", "ring", "muted")))
+                                    for (key in listOf("multiSelect", "showValues", "defaultExpanded")) {
+                                        put(key, buildJsonObject { put("type", "boolean") })
+                                    }
+                                    for (key in listOf("visibleWhen", "disabledWhen")) {
+                                        put(key, buildJsonObject { put("description", "Non-root condition, expression string or {fn,args}/{ref}.") })
+                                    }
+                                    put("items", buildJsonObject {
+                                        put("type", "array")
+                                        put("items", buildJsonObject {
+                                            put("type", "object")
+                                            put("properties", buildJsonObject {
+                                                put("label", buildJsonObject { put("type", "string") })
+                                                for (key in listOf("tone", "icon")) put(key, choices(GenUiNativeContract.VISUAL_OPTIONS.getValue(key)))
+                                            })
+                                        })
+                                    })
+                                    put("mediaRef", buildJsonObject { put("type", "string"); put("description", "Current turn image ID, e.g. image1. No URL or path.") })
+                                    put("caption", buildJsonObject { put("type", "string") })
+                                    put("aspectRatio", buildJsonObject { put("type", "number") })
                                     put("min", buildJsonObject { put("type", "number") })
                                     put("max", buildJsonObject { put("type", "number") })
                                     put("step", buildJsonObject { put("type", "number") })
@@ -241,6 +282,7 @@ object GenUiCatalog {
                                                         buildJsonObject {
                                                             put("id", buildJsonObject { put("type", "string") })
                                                             put("label", buildJsonObject { put("type", "string") })
+                                                            put("icon", choices(GenUiNativeContract.VISUAL_OPTIONS.getValue("icon")))
                                                             put("detail", buildJsonObject { put("type", "string") })
                                                         },
                                                     )
@@ -288,7 +330,7 @@ object GenUiCatalog {
                 "computed",
                 buildJsonObject {
                     put("type", "object")
-                    put("description", "Optional read-only formulas using {fn,args}, {ref:\"/data/...\"}, and finite constants. Allowed fn: add,sub,mul,div,min,max,round,count,if,eq.")
+                    put("description", "Expressions like price * qty, or {fn,args}/{ref}. Functions: ${GenUiNativeContract.ALLOWED_FORMULA_FUNCTIONS.joinToString(",")}.")
                 },
             )
         }
@@ -352,14 +394,14 @@ object GenUiCatalog {
                 buildJsonObject {
                     put("type", "string")
                     put("minLength", 1)
-                    put("description", "Self-contained offline HTML/CSS/JS document using CSS theme vars (--bg,--fg,--surface,--primary) and optional local runtimes. No remote URLs, fetch, iframes, or inline event attributes.")
+                    put("description", "Self-contained offline HTML/CSS/JS document using CSS theme vars (--bg,--fg,--surface,--primary) and .a-card/.a-fullscreen-only. Use <img data-media-ref=\"image1\"> for current turn images. No remote URLs, fetch, iframes, or inline event attributes.")
                 },
             )
             put(
                 "runtime",
                 buildJsonObject {
                     put("type", "array")
-                    put("description", "Optional local bundled runtimes required by the widget (e.g. [\"three\"]).")
+                    put("description", "Declare every required local runtime here. The host adds the bundled scripts.")
                     put(
                         "items",
                         buildJsonObject {
@@ -383,7 +425,7 @@ object GenUiCatalog {
 
     fun renderLiveWidgetToolDeclaration(): Tool = Tool(
         name = GenUiNativeContract.RENDER_LIVE_WIDGET_TOOL_NAME,
-        description = "Render one strictly offline inline interactive live widget (continuous curve, free dragging, physics simulator, or 3D) ONLY when native controls cannot express it. Never use for tables, basic charts, forms, or progress indicators.",
+        description = "Render one strictly offline inline interactive live widget (advanced charts, free dragging, physics simulator, or 3D) ONLY when native controls cannot express it. Never use for tables, basic charts, forms, or progress indicators.",
         parameters = { renderLiveWidgetInputSchema() },
         needsApproval = false,
         allowsAutoApproval = true,
@@ -391,7 +433,7 @@ object GenUiCatalog {
     )
 
     /**
-     * Shortest model-facing guidance derived from the single 16-primitive catalog (§4.1).
+     * Shortest model-facing guidance derived from the single 23-primitive catalog (§4.1).
      * Never dual-injects legacy v1 `task-ui` syntax.
      */
     fun buildPromptGuidance(
@@ -411,15 +453,18 @@ object GenUiCatalog {
                 appendLine("用户需要选择、比较、填参、多方案取舍时，可用独占行 `genui` JSONL 围栏（首行 `{\"v\":2,\"op\":\"open\",\"mode\":\"native\",\"fallback\":\"...\"}`，后续 `patch` 仅操作 `/nodes/{id}`、`/data/{key}`、`/computed/{key}`，末行 `{\"op\":\"seal\"}`）。")
             }
             if (hasLiveTool) {
-                appendLine("表单、预算滑块和分栏选择，即使要求更精美，也优先用原生卡片。只有交互本身需要原生控件无法表达的连续推演、自由拖动、物理模拟器或 3D，才用 `${GenUiNativeContract.RENDER_LIVE_WIDGET_TOOL_NAME}`（纯离线 HTML，严禁外网/CDN/inline 事件属性，可选本地 runtime: [\"three\"]）。")
+                appendLine("表单、预算滑块和分栏选择，即使要求更精美，也优先用原生卡片。只有交互本身需要原生控件无法表达的高级图表、连续推演、自由拖动、物理模拟器或 3D，才用 `${GenUiNativeContract.RENDER_LIVE_WIDGET_TOOL_NAME}`（纯离线 HTML，严禁外网/CDN/inline 事件属性，高级图表可用 vchart）。")
             } else if (allowLiveFence) {
-                appendLine("只有连续推演、自由拖动、模拟器或 3D 且原生控件无法表达时，可用 `genui` 围栏 `mode:\"live\"`（仅整项 `add /live/html` 与可选 `add /live/runtime`，末行 `seal`）。")
+                appendLine("只有高级图表、连续推演、自由拖动、模拟器或 3D 且原生控件无法表达时，可用 `genui` 围栏 `mode:\"live\"`（仅整项 `add /live/html` 与可选 `add /live/runtime`，末行 `seal`）。")
             }
             appendLine("每轮最多选一个主交互面，绝不把等待进度做成卡。")
+            if (hasLiveTool || allowLiveFence) {
+                appendLine("Live runtime 可选 three/motion/lucide/vchart。用 .a-shell .a-card .a-row .a-kpi .a-btn，.a-inline-only 预览，.a-fullscreen-only 展开。本轮图片用 <img data-media-ref='image1'>。")
+            }
             if (hasNativeTool || allowFenceFallback) {
-                appendLine("可用原语（共 16 个）：$primitiveList。根节点固定 id=\"root\"，提供非空 fallback，ActionBar 仅允许 submit/ask/reset 并显式声明 fields。")
+                appendLine("可用原语（共 23 个）：$primitiveList。根节点固定 id=\"root\"，提供非空 fallback，ActionBar 仅允许 submit/ask/reset 并显式声明 fields。")
                 appendLine("可编辑控件写入 /data/<key>，只读公式结果从 /computed/<key> 读取。例如 Slider 绑定 /data/people，显示 computed.total 的 Metric 绑定 /computed/total。")
-                appendLine("本地公式仅支持结构化树 {fn,args} / {ref:\"/data/...\"} / 常量，函数限 add/sub/mul/div/min/max/round/count/if/eq。")
+                appendLine("排版克制，tone/emphasis/variant/icon 只用枚举，图片 mediaRef=image1（本轮第1张）。computed 支持 {fn,args}/{ref} 或 price * qty，非根可写 visibleWhen=\"plan == 'pro'\"、disabledWhen=\"qty < 1\"。")
             }
             if (hasNativeTool || hasLiveTool) {
                 appendLine("工具返回失败时，按错误提示修正参数再调用。只有本次调用生成卡片后，才告诉用户卡片已生成。若本轮已有卡片，不要再生成第二张。")
@@ -531,12 +576,13 @@ object GenUiFormulaEngine {
             return GenUiEvaluationResult()
         }
 
+        val formulas = computed.mapValues { (_, expr) -> compile(expr, data.keys, computed.keys) ?: JsonNull }
         val analyses = LinkedHashMap<String, FormulaAnalysis>(computed.size)
         val computedDeps = LinkedHashMap<String, Set<String>>(computed.size)
         val reverseDataDeps = mutableMapOf<String, MutableSet<String>>()
         val reverseComputedDeps = mutableMapOf<String, MutableSet<String>>()
 
-        for ((key, expr) in computed) {
+        for ((key, expr) in formulas) {
             val analysis = analyze(expr, depth = 1)
             analyses[key] = analysis
             val cDeps = mutableSetOf<String>()
@@ -596,7 +642,7 @@ object GenUiFormulaEngine {
                 outErrors[key] = GenUiNativeContract.FORMULA_ERROR_DISPLAY_TEXT
                 continue
             }
-            val expr = computed[key]!!
+            val expr = formulas.getValue(key)
             val evalValue = evalNode(expr, data, outValues, outErrors)
             if (evalValue == null) {
                 outValues.remove(key)
@@ -743,13 +789,33 @@ object GenUiFormulaEngine {
     }
 
     private fun isValidArity(fn: String, count: Int): Boolean = when (fn) {
-        "add", "mul", "min", "max" -> count >= 1
-        "sub", "div", "eq" -> count == 2
+        "add", "mul", "min", "max", "sum", "avg", "and", "or" -> count >= 1
+        "sub", "div", "eq", "neq", "gt", "gte", "lt", "lte", "percent" -> count == 2
         "round" -> count in 1..2
-        "count" -> count == 1
-        "if" -> count == 3
+        "count", "not" -> count == 1
+        "if", "clamp" -> count == 3
         else -> false
     }
+
+    internal fun compile(expr: JsonElement, data: Set<String>, computed: Set<String>): JsonElement? =
+        if (expr is JsonPrimitive && expr.isString) GenUiExpression(expr.content, data, computed).parse() else expr
+
+    internal fun validCondition(ast: JsonElement, data: Set<String>, computed: Set<String>): Boolean {
+        val analysis = analyze(ast, 1)
+        return analysis.error == null && analysis.dependencies.all { ref ->
+            if (ref.startsWith("/data/")) ref.removePrefix("/data/") in data else ref.removePrefix("/computed/") in computed
+        }
+    }
+
+    private fun truthy(value: JsonElement): Boolean = when {
+        value is JsonNull -> false
+        value !is JsonPrimitive -> true
+        value.isString -> value.content.isNotEmpty()
+        else -> value.booleanOrNull ?: (value.doubleOrNull != 0.0)
+    }
+
+    fun condition(expr: JsonElement?, data: Map<String, JsonElement>, result: GenUiEvaluationResult, default: Boolean): Boolean =
+        expr?.let { evalNode(it, data, result.values, result.errors) }?.let(::truthy) ?: default
 
     private fun evalNode(
         expr: JsonElement,
@@ -841,14 +907,51 @@ object GenUiFormulaEngine {
                             is JsonPrimitive -> if (target.isString) JsonPrimitive(target.content.length) else null
                         }
                     }
-                    "eq" -> {
+                    "and", "or", "not" -> {
+                        for (arg in args) {
+                            val flag = truthy(evalNode(arg, data, computedValues, computedErrors) ?: return null)
+                            if (fn == "not") return JsonPrimitive(!flag)
+                            if (flag == (fn == "or")) return JsonPrimitive(flag)
+                        }
+                        JsonPrimitive(fn == "and")
+                    }
+                    "sum", "avg" -> {
+                        var total = 0.0
+                        var count = 0
+                        for (arg in args) {
+                            val value = evalNode(arg, data, computedValues, computedErrors) ?: return null
+                            for (item in (value as? JsonArray ?: listOf(value))) {
+                                val number = (item as? JsonPrimitive)?.takeUnless { it.isString }?.doubleOrNull ?: return null
+                                total += number
+                                if (normalizeNumber(total) == null) return null
+                                count++
+                            }
+                        }
+                        normalizeNumber(if (fn == "avg" && count > 0) total / count else total)
+                    }
+                    "gt", "gte", "lt", "lte", "percent", "clamp" -> {
+                        val a = evalNumber(args[0], data, computedValues, computedErrors) ?: return null
+                        val b = evalNumber(args[1], data, computedValues, computedErrors) ?: return null
+                        when (fn) {
+                            "gt" -> JsonPrimitive(a > b)
+                            "gte" -> JsonPrimitive(a >= b)
+                            "lt" -> JsonPrimitive(a < b)
+                            "lte" -> JsonPrimitive(a <= b)
+                            "percent" -> normalizeNumber(if (b == 0.0) 0.0 else a / b * 100)
+                            else -> {
+                                val hi = evalNumber(args[2], data, computedValues, computedErrors) ?: return null
+                                if (b > hi) null else normalizeNumber(a.coerceIn(b, hi))
+                            }
+                        }
+                    }
+                    "eq", "neq" -> {
                         val a = evalNode(args[0], data, computedValues, computedErrors) ?: return null
                         val b = evalNode(args[1], data, computedValues, computedErrors) ?: return null
-                        JsonPrimitive(elementsEqual(a, b))
+                        JsonPrimitive(elementsEqual(a, b) xor (fn == "neq"))
                     }
                     "if" -> {
                         val cond = evalNode(args[0], data, computedValues, computedErrors) ?: return null
-                        val truthy = (cond as? JsonPrimitive)?.booleanOrNull ?: return null
+                        val truthy = truthy(cond)
                         evalNode(if (truthy) args[1] else args[2], data, computedValues, computedErrors)
                     }
                     else -> null
@@ -869,7 +972,7 @@ object GenUiFormulaEngine {
                 val key = path.removePrefix("/data/")
                 val raw = data[key] ?: return null
                 when {
-                    raw is JsonNull -> null
+                    raw is JsonNull -> JsonNull
                     raw is JsonPrimitive && !raw.isString && raw.booleanOrNull == null ->
                         raw.doubleOrNull?.let(::normalizeNumber)
                     else -> raw

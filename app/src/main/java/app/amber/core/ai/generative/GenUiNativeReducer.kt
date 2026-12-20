@@ -231,6 +231,7 @@ object GenUiValidator {
         Regex("""<form\b|<input\b[^>]*\btype\s*=\s*["']file["']""", RegexOption.IGNORE_CASE) to "live_forbidden_form",
         Regex("""<meta\b[^>]*http-equiv\s*=\s*["']?refresh\b""", RegexOption.IGNORE_CASE) to "live_forbidden_meta_refresh",
         Regex("""\bfetch\s*\(""", RegexOption.IGNORE_CASE) to "live_forbidden_fetch",
+        Regex("""\bsendBeacon\b|@import\b""", RegexOption.IGNORE_CASE) to "live_forbidden_network",
         Regex("""\bXMLHttpRequest\b""", RegexOption.IGNORE_CASE) to "live_forbidden_xhr",
         Regex("""\bWebSocket\s*\(""", RegexOption.IGNORE_CASE) to "live_forbidden_websocket",
         Regex("""\bEventSource\s*\(""", RegexOption.IGNORE_CASE) to "live_forbidden_eventsource",
@@ -244,7 +245,7 @@ object GenUiValidator {
     )
 
     private val LIVE_REMOTE_URL_REGEX = Regex(
-        """(?i)(?:https?|wss?|ftp)://(?!amberagent\.local/(?:full-html|guizang)/(?:motion|lucide|three)\.min\.js\b)[^\s"'<>`)]+""",
+        """(?i)(?:https?|wss?|ftp)://(?!amberagent\.local/(?:full-html|guizang)/(?:motion|lucide|three|vchart)\.min\.js\b)[^\s"'<>`)]+""",
     )
 
     fun validateAndAutoFix(
@@ -320,16 +321,20 @@ object GenUiValidator {
                 return degrade(fallback, listOf("invalid_data_key"), byteCount, fixCount, mark.elapsedNow().inWholeMilliseconds)
             }
         }
+        val formulas = linkedMapOf<String, JsonElement>()
         for ((key, expr) in snapshot.computed) {
             if (!GenUiNativeContract.isValidIdentifier(key) || key in FORBIDDEN_PERMISSION_FIELDS) {
                 return degrade(fallback, listOf("invalid_computed_key"), byteCount, fixCount, mark.elapsedNow().inWholeMilliseconds)
             }
-            val err = GenUiFormulaEngine.validateFormula(expr)
-            if (err != null) {
-                return degrade(fallback, listOf(err), byteCount, fixCount, mark.elapsedNow().inWholeMilliseconds)
-            }
+            val ast = GenUiFormulaEngine.compile(expr, snapshot.data.keys, snapshot.computed.keys)
+            val err = ast?.let { GenUiFormulaEngine.validateFormula(it) }
+            if (ast == null || err != null) {
+                codes.add(err ?: "invalid_expression")
+                fixCount++
+                formulas[key] = JsonNull // deterministic error on this key, including after reload
+            } else formulas[key] = ast
         }
-        if (GenUiFormulaEngine.hasCycle(snapshot.computed)) {
+        if (GenUiFormulaEngine.hasCycle(formulas)) {
             return degrade(fallback, listOf("computed_cycle"), byteCount, fixCount, mark.elapsedNow().inWholeMilliseconds)
         }
 
@@ -344,8 +349,7 @@ object GenUiValidator {
             val typeStr = (rawNode["type"] as? JsonPrimitive)?.contentOrNull
             val primitive = GenUiPrimitiveType.fromWireName(typeStr)
             if (primitive == null) {
-                if (!isSealed) {
-                    // Reject unknown node immediately if not display-convertible
+                if (nodeId == snapshot.root) {
                     return degrade(fallback, listOf("unknown_node_type"), byteCount, fixCount, mark.elapsedNow().inWholeMilliseconds)
                 }
                 // §2.3: unknown display-like node with plain text converts to Text; unknown input degrades
@@ -361,7 +365,8 @@ object GenUiValidator {
                     codes.add("converted_unknown_display_to_text")
                     fixCount++
                 } else {
-                    return degrade(fallback, listOf("unknown_interactive_node"), byteCount, fixCount, mark.elapsedNow().inWholeMilliseconds)
+                    codes.add("pruned_unknown_node")
+                    fixCount++
                 }
                 continue
             }
@@ -375,11 +380,22 @@ object GenUiValidator {
                 isSealed = isSealed,
                 codes = codes,
                 onFix = { fixCount++ },
-            ) ?: return degrade(
-                fallback, codes.ifEmpty { listOf("invalid_node") }, byteCount, fixCount,
-                mark.elapsedNow().inWholeMilliseconds,
-                bindingErrorDetail(codes.lastOrNull(), nodeId, rawNode, primitive.bindDirection),
             )
+            if (normalized == null) {
+                // A missing total on a confirmation form must still trigger the v2 binding repair path.
+                val critical = primitive == GenUiPrimitiveType.METRIC && codes.lastOrNull() == "missing_bound_reference" &&
+                    snapshot.nodes.values.any { (it["action"] as? JsonPrimitive)?.content == "submit" }
+                if (nodeId != snapshot.root && !critical) {
+                    codes.add("pruned_invalid_node")
+                    fixCount++
+                    continue
+                }
+                return degrade(
+                    fallback, codes.ifEmpty { listOf("invalid_node") }, byteCount, fixCount,
+                    mark.elapsedNow().inWholeMilliseconds,
+                    bindingErrorDetail(codes.lastOrNull(), nodeId, rawNode, primitive.bindDirection),
+                )
+            }
             cleanedNodes[nodeId] = normalized
         }
 
@@ -393,6 +409,7 @@ object GenUiValidator {
             val cleanSnap = snapshot.copy(
                 fallback = fallback,
                 nodes = cleanedNodes,
+                computed = formulas,
             )
             return GenUiValidationOutcome(
                 snapshot = cleanSnap,
@@ -420,11 +437,18 @@ object GenUiValidator {
                 var mutated = false
                 for (childId in rawChildren) {
                     if (!GenUiNativeContract.isValidIdentifier(childId)) {
-                        return "invalid_child_id"
+                        codes.add("pruned_invalid_child_id")
+                        fixCount++
+                        mutated = true
+                        continue
                     }
                     if (!seenLocal.add(childId)) {
                         codes.add("deduplicated_child_ref")
                         fixCount++
+                        mutated = true
+                        continue
+                    }
+                    if (!isSealed && childId !in cleanedNodes) {
                         mutated = true
                         continue
                     }
@@ -448,7 +472,7 @@ object GenUiValidator {
                 }
                 if (mutated) {
                     val repaired = replaceChildren(node, deduped, cleanedNodes.keys, isSealed)
-                    if ((repaired["type"] as? JsonPrimitive)?.contentOrNull == GenUiPrimitiveType.TABS.wireName &&
+                    if (isSealed && (repaired["type"] as? JsonPrimitive)?.contentOrNull == GenUiPrimitiveType.TABS.wireName &&
                         (repaired["tabs"] as? JsonArray).isNullOrEmpty()
                     ) {
                         return "missing_tabs"
@@ -481,24 +505,7 @@ object GenUiValidator {
             cleanedNodes
         }
 
-        // Validate ActionBar explicit fields whitelist on seal
         if (isSealed) {
-            for ((_, node) in finalNodes) {
-                val type = GenUiPrimitiveType.fromWireName((node["type"] as? JsonPrimitive)?.contentOrNull)
-                if (type == GenUiPrimitiveType.ACTION_BAR) {
-                    val action = (node["action"] as? JsonPrimitive)?.contentOrNull
-                    if (action == "submit" || action == "ask") {
-                        val fields = node["fields"] as? JsonArray
-                        if (fields == null || fields.any { field ->
-                                val key = (field as? JsonPrimitive)?.takeIf { it.isString }?.content
-                                key == null || key !in snapshot.data
-                            }
-                        ) {
-                            return degrade(fallback, codes + "invalid_action_field", byteCount, fixCount, mark.elapsedNow().inWholeMilliseconds)
-                        }
-                    }
-                }
-            }
             // Verify root container still has usable content
             val rootType = GenUiPrimitiveType.fromWireName((finalNodes[GenUiNativeContract.ROOT_NODE_ID]?.get("type") as? JsonPrimitive)?.contentOrNull)
             if (rootType != null && rootType.isContainer) {
@@ -512,11 +519,14 @@ object GenUiValidator {
 
         val clampedHeight = snapshot.initialHeight?.coerceIn(80, 1200)
         val clampedRatio = snapshot.aspectRatio?.takeIf { it.isFinite() && it in 0.25..4.0 }
+        if (clampedHeight != snapshot.initialHeight) { codes.add("clamped_initialHeight"); fixCount++ }
+        if (clampedRatio != snapshot.aspectRatio) { codes.add("defaulted_aspectRatio"); fixCount++ }
         val finalSnapshot = snapshot.copy(
             fallback = fallback,
             initialHeight = clampedHeight,
             aspectRatio = clampedRatio,
             nodes = finalNodes,
+            computed = formulas,
         )
         return GenUiValidationOutcome(
             snapshot = finalSnapshot,
@@ -548,9 +558,40 @@ object GenUiValidator {
             onFix()
         }
 
+        fun cleanVisuals(target: MutableMap<String, JsonElement>) {
+            for ((key, allowed) in GenUiNativeContract.VISUAL_OPTIONS) {
+                if (key in target && (target[key] as? JsonPrimitive)?.contentOrNull !in allowed) {
+                    target.remove(key)
+                    codes.add("defaulted_$key")
+                    onFix()
+                }
+            }
+        }
+        cleanVisuals(entries)
+        for (key in listOf("options", "items")) {
+            val list = entries[key] as? JsonArray ?: continue
+            entries[key] = JsonArray(list.map { if (it is JsonObject) JsonObject(it.toMutableMap().also(::cleanVisuals)) else it })
+        }
+        for (key in listOf("visibleWhen", "disabledWhen")) {
+            val expr = entries[key] ?: continue
+            val ast = GenUiFormulaEngine.compile(expr, data.keys, computed.keys)
+            if (nodeId == GenUiNativeContract.ROOT_NODE_ID || ast == null ||
+                !GenUiFormulaEngine.validCondition(ast, data.keys, computed.keys)) {
+                entries.remove(key)
+                codes.add("defaulted_$key")
+                onFix()
+            } else entries[key] = ast
+        }
+        if ("aspectRatio" in entries && (entries["aspectRatio"] as? JsonPrimitive)?.doubleOrNull?.let { it in 0.25..4.0 } != true) {
+            entries.remove("aspectRatio")
+            codes.add("defaulted_aspectRatio")
+            onFix()
+        }
+        if (!primitive.hasChildren) entries.remove("children")
+        if (primitive != GenUiPrimitiveType.TABS) entries.remove("tabs")
         // Resolve shorthand only when the final data model identifies one allowed target.
         var bind = (entries["bind"] as? JsonPrimitive)?.contentOrNull
-        if (isSealed && bind != null && primitive.bindDirection != GenUiBindDirection.NONE) {
+        if (bind != null && primitive.bindDirection != GenUiBindDirection.NONE) {
             val key = bind.removePrefix("/data/")
             if (GenUiNativeContract.isValidIdentifier(key)) {
                 val bare = bind == key
@@ -601,7 +642,7 @@ object GenUiValidator {
                             put("text", if (label.isNotEmpty()) "$label：暂无图表数据" else "暂无图表数据")
                         }
                     }
-                    if (primitive.isInput || primitive == GenUiPrimitiveType.METRIC ||
+                    if (primitive.isInput || primitive == GenUiPrimitiveType.PROGRESS || primitive == GenUiPrimitiveType.METRIC ||
                         primitive == GenUiPrimitiveType.COMPARE_TABLE || primitive == GenUiPrimitiveType.TIMELINE
                     ) {
                         codes.add("missing_bound_reference")
@@ -611,7 +652,7 @@ object GenUiValidator {
             }
         } else {
             // Controls that require bind on seal
-            if (isSealed && (primitive.isInput || primitive == GenUiPrimitiveType.METRIC ||
+            if (isSealed && (primitive.isInput || primitive == GenUiPrimitiveType.PROGRESS || primitive == GenUiPrimitiveType.METRIC ||
                     primitive == GenUiPrimitiveType.CHART_BASIC ||
                     primitive == GenUiPrimitiveType.COMPARE_TABLE ||
                     primitive == GenUiPrimitiveType.TIMELINE)
@@ -622,9 +663,41 @@ object GenUiValidator {
         }
 
         when (primitive) {
+            GenUiPrimitiveType.TEXT -> if (bind == null && (entries["text"] as? JsonPrimitive)?.contentOrNull.isNullOrBlank()) {
+                codes.add("empty_text")
+                return null
+            }
+            GenUiPrimitiveType.PROGRESS -> {
+                val max = (entries["max"] as? JsonPrimitive)?.doubleOrNull
+                if (max == null || !max.isFinite() || max <= 0) {
+                    if ("max" in entries) { codes.add("defaulted_max"); onFix() }
+                    entries["max"] = JsonPrimitive(100)
+                }
+                if ((entries["style"] as? JsonPrimitive)?.content !in setOf("bar", "ring")) {
+                    if ("style" in entries) { codes.add("defaulted_style"); onFix() }
+                    entries["style"] = JsonPrimitive("bar")
+                }
+            }
+            GenUiPrimitiveType.BADGE_ROW -> if (bind == null && (entries["items"] as? JsonArray).isNullOrEmpty()) {
+                codes.add("missing_items")
+                return null
+            }
+            GenUiPrimitiveType.MEDIA_IMAGE -> {
+                val ref = (entries["mediaRef"] as? JsonPrimitive)?.contentOrNull
+                if (ref != null && !Regex("[a-zA-Z0-9_-]{1,80}").matches(ref)) {
+                    entries.remove("mediaRef")
+                    codes.add("defaulted_mediaRef")
+                    onFix()
+                }
+                if (bind == null && "mediaRef" !in entries && "caption" !in entries) {
+                    codes.add("missing_media")
+                    return null
+                }
+            }
             GenUiPrimitiveType.GRID -> {
-                val cols = (entries["columns"] as? JsonPrimitive)?.intOrNull
+                val cols = (entries["columns"] as? JsonPrimitive)?.takeUnless { it.isString }?.intOrNull
                 if (cols == null) {
+                    if ("columns" in entries) codes.add("defaulted_columns")
                     entries["columns"] = JsonPrimitive(2)
                     onFix()
                 } else if (cols !in 1..3) {
@@ -641,10 +714,11 @@ object GenUiValidator {
                     onFix()
                 }
             }
-            GenUiPrimitiveType.SLIDER -> {
+            GenUiPrimitiveType.STEPPER, GenUiPrimitiveType.SLIDER -> {
                 val minVal = (entries["min"] as? JsonPrimitive)?.doubleOrNull
                 val maxVal = (entries["max"] as? JsonPrimitive)?.doubleOrNull
                 val stepVal = (entries["step"] as? JsonPrimitive)?.doubleOrNull
+                if (primitive == GenUiPrimitiveType.STEPPER && stepVal == null) entries["step"] = JsonPrimitive(1)
                 if (minVal == null || maxVal == null || !minVal.isFinite() || !maxVal.isFinite() || maxVal <= minVal) {
                     codes.add("invalid_slider_range")
                     return null
@@ -654,7 +728,7 @@ object GenUiValidator {
                     return null
                 }
             }
-            GenUiPrimitiveType.PICKER, GenUiPrimitiveType.CHECKLIST -> {
+            GenUiPrimitiveType.FILTER_CHIPS, GenUiPrimitiveType.PICKER, GenUiPrimitiveType.CHECKLIST -> {
                 val options = entries["options"] as? JsonArray
                 if (options == null || options.isEmpty()) {
                     codes.add("missing_options")
@@ -676,27 +750,10 @@ object GenUiValidator {
             }
             GenUiPrimitiveType.CHART_BASIC -> {
                 val kind = (entries["kind"] as? JsonPrimitive)?.contentOrNull
-                if (kind == null) {
+                if (kind !in GenUiNativeContract.ALLOWED_CHART_KINDS) {
+                    if ("kind" in entries) codes.add("defaulted_kind")
                     entries["kind"] = JsonPrimitive("bar")
                     onFix()
-                } else if (kind !in GenUiNativeContract.ALLOWED_CHART_KINDS) {
-                    // Invalid chart kind degrades to data summary Text on seal (§2.3)
-                    if (isSealed) {
-                        val summary = summarizeChartData(
-                            label = (entries["label"] as? JsonPrimitive)?.contentOrNull,
-                            bind = bind,
-                            data = data,
-                        )
-                        codes.add("degraded_chart_to_text")
-                        onFix()
-                        return buildJsonObject {
-                            put("type", GenUiPrimitiveType.TEXT.wireName)
-                            put("text", summary)
-                        }
-                    } else {
-                        codes.add("invalid_chart_kind")
-                        return null
-                    }
                 }
                 if (isSealed && bind != null && bind.startsWith("/data/")) {
                     val points = data[bind.removePrefix("/data/")] as? JsonArray
@@ -746,6 +803,15 @@ object GenUiValidator {
                 if (action == null || action !in GenUiNativeContract.ALLOWED_ACTIONS) {
                     codes.add("invalid_action_type")
                     return null
+                }
+                if (isSealed && action != "reset") {
+                    val fields = entries["fields"] as? JsonArray
+                    if (fields == null || fields.any { field ->
+                            (field as? JsonPrimitive)?.takeIf { it.isString }?.content !in data
+                        }) {
+                        codes.add("invalid_action_field")
+                        return null
+                    }
                 }
                 val label = (entries["label"] as? JsonPrimitive)?.contentOrNull?.trim()
                 if (label.isNullOrEmpty()) {
@@ -870,6 +936,8 @@ object GenUiValidator {
         val effectiveCharCap = maxLiveChars.coerceIn(1_000, GenUiNativeContract.MAX_LIVE_BYTES)
         val clampedHeight = snapshot.initialHeight?.coerceIn(96, 720)
         val clampedRatio = snapshot.aspectRatio?.takeIf { it.isFinite() && it in 0.25..4.0 }
+        if (clampedHeight != snapshot.initialHeight) { codes.add("clamped_initialHeight"); fixCount++ }
+        if (clampedRatio != snapshot.aspectRatio) { codes.add("defaulted_aspectRatio"); fixCount++ }
 
         if (!isSealed) {
             // Live mode MUST never publish or execute half-received HTML before seal (§2.1).
@@ -1267,8 +1335,10 @@ class GenUiStreamReducer(
                     diagnosticCodes.add("invalid_root_id")
                     return
                 }
-                val h = (obj["initialHeight"] as? JsonPrimitive)?.intOrNull
-                val ar = (obj["aspectRatio"] as? JsonPrimitive)?.doubleOrNull?.takeIf { it.isFinite() }
+                val h = (obj["initialHeight"] as? JsonPrimitive)?.takeUnless { it.isString }?.intOrNull
+                val ar = (obj["aspectRatio"] as? JsonPrimitive)?.takeUnless { it.isString }?.doubleOrNull?.takeIf { it.isFinite() }
+                if ("initialHeight" in obj && h == null) { diagnosticCodes.add("defaulted_initialHeight"); fixCount++ }
+                if ("aspectRatio" in obj && ar == null) { diagnosticCodes.add("defaulted_aspectRatio"); fixCount++ }
 
                 mode = openMode
                 fallback = openFallback
@@ -1358,9 +1428,11 @@ class GenUiStreamReducer(
                     return // Atomic rollback
                 }
 
-                nodes = LinkedHashMap(validation.snapshot.nodes)
-                data = LinkedHashMap(validation.snapshot.data)
-                computed = LinkedHashMap(validation.snapshot.computed)
+                // Keep unresolved references and expressions in the working set for the next patch.
+                nodes = draftNodes
+                data = draftData
+                computed = draftComputed
+                diagnosticCodes.addAll(validation.diagnostics.codes)
                 publishedSnapshot = validation.snapshot
                 fixCount += validation.diagnostics.fixCount
                 acceptedBySeq[effectiveSeq] = canonicalBody
@@ -1489,16 +1561,12 @@ class GenUiStreamReducer(
             "computed" -> {
                 when (op) {
                     "add" -> {
-                        val err = GenUiFormulaEngine.validateFormula(value!!)
-                        if (err != null) return err
-                        draftComputed[key] = value
+                        draftComputed[key] = value!!
                         null
                     }
                     "replace" -> {
                         if (key !in draftComputed) return "replace_missing_computed"
-                        val err = GenUiFormulaEngine.validateFormula(value!!)
-                        if (err != null) return err
-                        draftComputed[key] = value
+                        draftComputed[key] = value!!
                         null
                     }
                     "remove" -> {
@@ -1583,6 +1651,7 @@ class GenUiStreamReducer(
             sourceMessageId: String = "",
             sourceToolCallId: String? = null,
             revision: Int = 1,
+            isSealed: Boolean = true,
         ): GenUiValidationOutcome {
             val raw = toolInputJson.trim()
             val byteCount = raw.encodeToByteArray().size
@@ -1616,14 +1685,13 @@ class GenUiStreamReducer(
             val fallback = (obj["fallback"] as? JsonPrimitive)?.takeIf { it.isString }?.content?.trim().orEmpty()
             val safeFallback = fallback.ifEmpty { "界面暂不可用。" }
             val nodesArray = obj["nodes"] as? JsonArray
-            val dataObj = obj["data"] as? JsonObject
+            val dataObj = (obj["data"] as? JsonObject) ?: if (!isSealed) JsonObject(emptyMap()) else null
             val computedObj = obj["computed"] as? JsonObject
             val initialHeight = (obj["initialHeight"] as? JsonPrimitive)?.takeUnless { it.isString }?.intOrNull
             val aspectRatio = (obj["aspectRatio"] as? JsonPrimitive)?.takeUnless { it.isString }?.doubleOrNull
-            if (fallback.isEmpty() || nodesArray == null || dataObj == null ||
+            if ((isSealed && fallback.isEmpty()) || nodesArray == null || dataObj == null ||
                 obj.keys.any { it !in GenUiCatalog.renderNativeUiInputSchema().properties } ||
-                ("computed" in obj && computedObj == null) || ("initialHeight" in obj && initialHeight == null) ||
-                ("aspectRatio" in obj && aspectRatio == null)
+                ("computed" in obj && computedObj == null)
             ) {
                 return GenUiValidationOutcome(
                     snapshot = null,
@@ -1661,7 +1729,7 @@ class GenUiStreamReducer(
                 revision = revision,
                 sourceMessageId = sourceMessageId,
                 sourceToolCallId = sourceToolCallId,
-                fallback = fallback,
+                fallback = safeFallback,
                 initialHeight = initialHeight,
                 aspectRatio = aspectRatio,
                 root = GenUiNativeContract.ROOT_NODE_ID,
@@ -1669,7 +1737,7 @@ class GenUiStreamReducer(
                 data = LinkedHashMap(dataObj),
                 computed = computedObj?.let { LinkedHashMap(it) } ?: emptyMap(),
             )
-            return GenUiValidator.validateAndAutoFix(snapshot = snapshot, isSealed = true, byteCount = byteCount)
+            return GenUiValidator.validateAndAutoFix(snapshot, isSealed, byteCount).withHintDiagnostics(obj, snapshot)
         }
 
         /**
@@ -1721,9 +1789,7 @@ class GenUiStreamReducer(
             val aspectRatio = (obj["aspectRatio"] as? JsonPrimitive)?.takeUnless { it.isString }?.doubleOrNull
             if (fallback.isEmpty() || html.isNullOrEmpty() ||
                 obj.keys.any { it !in GenUiCatalog.renderLiveWidgetInputSchema().properties } ||
-                ("runtime" in obj && runtimeArr == null) ||
-                ("initialHeight" in obj && initialHeight == null) ||
-                ("aspectRatio" in obj && aspectRatio == null)
+                ("runtime" in obj && runtimeArr == null)
             ) {
                 return GenUiValidationOutcome(
                     snapshot = null,
@@ -1760,7 +1826,15 @@ class GenUiStreamReducer(
                 isSealed = true,
                 byteCount = byteCount,
                 maxLiveChars = maxLiveChars,
-            )
+            ).withHintDiagnostics(obj, snapshot)
+        }
+
+        private fun GenUiValidationOutcome.withHintDiagnostics(obj: JsonObject, snapshot: GenUiSurfaceSnapshot): GenUiValidationOutcome {
+            val extra = buildList {
+                if ("initialHeight" in obj && snapshot.initialHeight == null) add("defaulted_initialHeight")
+                if ("aspectRatio" in obj && snapshot.aspectRatio == null) add("defaulted_aspectRatio")
+            }
+            return copy(diagnostics = diagnostics.copy(codes = diagnostics.codes + extra, fixCount = diagnostics.fixCount + extra.size))
         }
     }
 }

@@ -21,6 +21,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Assert.assertFalse
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
@@ -120,7 +121,12 @@ class GenUiWave2KernelTest {
             ),
         ).toList()
 
+        val previews = chunks.filterIsInstance<GenerationChunk.Messages>()
+            .mapNotNull { it.messages.lastOrNull()?.nativePreviewJson?.let(GenUiSurfaceSnapshot::fromJsonString) }
+        assertTrue(previews.any { it.surfaceId == "native_call_good" })
+        assertFalse(previews.any { it.surfaceId == "native_call_second" })
         val finalMessages = (chunks.last() as GenerationChunk.Messages).messages
+        assertNull(finalMessages.last().nativePreviewJson)
         val allTools = finalMessages.flatMap { it.getTools() }
         val badTool = allTools.first { it.toolCallId == "call_bad" }
         val goodTool = allTools.first { it.toolCallId == "call_good" }
@@ -254,11 +260,15 @@ class GenUiWave2KernelTest {
         ).toList()
 
         val assistant = (chunks.last() as GenerationChunk.Messages).messages.last()
+        val preview = chunks.filterIsInstance<GenerationChunk.Messages>()
+            .firstNotNullOf { it.messages.lastOrNull()?.nativePreviewJson }
         val textParts = assistant.parts.filterIsInstance<UIMessagePart.Text>()
         assertEquals(3, textParts.size)
         assertEquals("先给你两晚预算方案：", textParts[0].text)
         assertEquals("两晚预算 1820 元", textParts[1].text)
         assertNotNull(GenUiAndroidRuntime.textSurfaceJson(textParts[1]))
+        assertEquals(GenUiSurfaceSnapshot.fromJsonString(preview)?.surfaceId,
+            GenUiSurfaceSnapshot.fromJsonString(GenUiAndroidRuntime.textSurfaceJson(textParts[1])!!)?.surfaceId)
         assertEquals("可以拖动调整。", textParts[2].text)
     }
 }

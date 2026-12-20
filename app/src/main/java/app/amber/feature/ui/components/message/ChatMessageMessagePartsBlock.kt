@@ -1354,7 +1354,7 @@ internal fun evaluateSegmentedReplyCommit(
         val lineBreak = GenUiFenceClassifier.findLineBreak(text, lineStart)
         if (!lineBreak.hasNewline) {
             val active = activeGenUiFence
-            if (active != null && active.streamsInlinePreview) {
+            if (active != null && active.streamsInMarkdown) {
                 val trailingSlice = text.subSequence(lineStart, lineBreak.contentEnd)
                 if (!GenUiFenceClassifier.trailingLineMayBecomeClosingFence(trailingSlice, active.marker)) {
                     committedEnd = lineBreak.contentEnd
@@ -1380,7 +1380,7 @@ internal fun evaluateSegmentedReplyCommit(
                 fenceLen = 0
                 activeGenUiFence = null
                 if (closedGenUi != null) {
-                    committedEnd = if (closedGenUi.streamsInlinePreview) lineContentEnd else lineEnd
+                    committedEnd = if (closedGenUi.streamsInMarkdown) lineContentEnd else lineEnd
                     hasUncommittedBlockContent = false
                 } else if (trimmed.isNotEmpty()) {
                     lastNonBlankContentEnd = lineContentEnd
@@ -1390,7 +1390,7 @@ internal fun evaluateSegmentedReplyCommit(
                 val active = activeGenUiFence
                 if (active != null) {
                     activeGenUiFence = active.copy(lastCompleteLineEnd = lineContentEnd)
-                    if (active.streamsInlinePreview) {
+                    if (active.streamsInMarkdown) {
                         committedEnd = lineEnd
                         hasUncommittedBlockContent = false
                     }
@@ -1452,7 +1452,7 @@ internal fun evaluateSegmentedReplyCommit(
                     lastCompleteLineEnd = lineEnd,
                 )
                 activeGenUiFence = active
-                if (active.streamsInlinePreview) {
+                if (active.streamsInMarkdown) {
                     committedEnd = lineEnd
                     hasUncommittedBlockContent = false
                 } else {
@@ -1488,7 +1488,7 @@ internal fun evaluateSegmentedReplyCommit(
     }
 
     val isolatedFenceCap = activeGenUiFence
-        ?.takeIf { !it.streamsInlinePreview }
+        ?.takeIf { !it.streamsInMarkdown }
         ?.fenceStart
         ?: text.length
     val boundedPrevious = safePrevious.coerceAtMost(isolatedFenceCap)

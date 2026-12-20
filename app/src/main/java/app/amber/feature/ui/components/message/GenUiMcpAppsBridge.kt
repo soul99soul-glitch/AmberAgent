@@ -432,6 +432,9 @@ class GenUiMcpAppsBridgeController(
         if (bytes > GenUiMcpAppsBridgeScript.MAX_INBOUND_PAYLOAD_BYTES) {
             return rpcError(null, -32602, "payload exceeds 32 KiB limit").toString()
         }
+        if (app.amber.core.ai.generative.GenUiJsonSafetyScanner.check(rawJson) != null) {
+            return rpcError(null, -32600, "invalid JSON envelope").toString()
+        }
         val parsed = runCatching { bridgeJson.parseToJsonElement(rawJson) as? JsonObject }.getOrNull()
             ?: return rpcError(null, -32600, "invalid json-rpc 2.0 envelope").toString()
         return handleInboundMessage(parsed, fromGeneration)?.toString()

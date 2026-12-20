@@ -798,7 +798,7 @@ object GenUiAndroidRuntime {
     private const val ANDROID_LEGACY_DEFAULT_MAX_CHARS = 20_000
 
     /**
-     * Contract W3: keep Android legacy default 20,000 for v1 widgets; v2 Live defaults to K's 12,000
+     * Contract W3: keep Android legacy default 20,000 for v1 widgets; v2 Live defaults to 28,000
      * unless the user explicitly configured a different cap (clamped to 1,000..65,536).
      */
     fun effectiveLiveMaxChars(setting: app.amber.core.settings.GenerativeUiSetting): Int {
@@ -1360,11 +1360,17 @@ object GenUiAndroidRuntime {
         snapshot: GenUiSurfaceSnapshot,
         data: Map<String, JsonElement>,
         tabSelections: Map<String, String>,
+        expanded: Map<String, Boolean> = emptyMap(),
+        result: GenUiEvaluationResult = GenUiFormulaEngine.evaluate(data, snapshot.computed),
     ): GenUiSurfaceSnapshot {
         val visible = LinkedHashMap<String, JsonObject>()
         fun visit(nodeId: String) {
             val node = snapshot.nodes[nodeId] ?: return
+            if (!GenUiFormulaEngine.condition(node["visibleWhen"], data, result, true) ||
+                GenUiFormulaEngine.condition(node["disabledWhen"], data, result, false)) return
             visible[nodeId] = node
+            if ((node["type"] as? JsonPrimitive)?.content == "Accordion" &&
+                !(expanded[nodeId] ?: ((node["defaultExpanded"] as? JsonPrimitive)?.content == "true"))) return
             val tabs = (node["tabs"] as? JsonArray).orEmpty().filterIsInstance<JsonObject>()
             if (tabs.isNotEmpty()) {
                 val boundTab = (node["bind"] as? JsonPrimitive)?.contentOrNull

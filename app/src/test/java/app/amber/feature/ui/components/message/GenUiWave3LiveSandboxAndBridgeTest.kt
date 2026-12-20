@@ -178,8 +178,9 @@ class GenUiWave3LiveSandboxAndBridgeTest {
     }
 
     @Test
-    fun liveCharCapMapsLegacyAndroidDefaultToContract12000AndRespectsExplicitOverride() {
-        assertEquals(12_000, GenUiAndroidRuntime.effectiveLiveMaxChars(GenerativeUiSetting()))
+    fun liveCharCapMapsLegacyAndroidDefaultToContract28000AndRespectsExplicitOverride() {
+        assertEquals(28_000, GenUiAndroidRuntime.effectiveLiveMaxChars(GenerativeUiSetting()))
+        assertEquals(12_000, GenUiAndroidRuntime.effectiveLiveMaxChars(GenerativeUiSetting(maxWidgetCodeChars = 12_000)))
         assertEquals(8_000, GenUiAndroidRuntime.effectiveLiveMaxChars(GenerativeUiSetting(maxWidgetCodeChars = 8_000)))
         assertEquals(1_000, GenUiAndroidRuntime.effectiveLiveMaxChars(GenerativeUiSetting(maxWidgetCodeChars = 100)))
         assertEquals(65_536, GenUiAndroidRuntime.effectiveLiveMaxChars(GenerativeUiSetting(maxWidgetCodeChars = 999_999)))

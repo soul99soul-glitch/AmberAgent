@@ -299,6 +299,12 @@ fun ChatMessage(
                     processScreenshotPolicy = processScreenshotPolicy,
                     precomputedGroupedParts = groupedParts,
                 )
+                if (loading && message.role == MessageRole.ASSISTANT) {
+                    message.nativePreviewJson?.let { json ->
+                        remember(json) { app.amber.core.ai.generative.GenUiSurfaceSnapshot.fromJsonString(json) }
+                            ?.let { GenUiNativeSurface(it, preview = true) }
+                    }
+                }
             }
         }
 
