@@ -30,6 +30,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
@@ -88,6 +89,7 @@ fun SettingProviderDetailPage(id: Uuid, vm: SettingVM = koinViewModel()) {
     val context = LocalContext.current
     val shareSheetState = rememberShareSheetState()
     var fetchedCandidates by remember(provider.id) { mutableStateOf<ProviderModelCandidates?>(null) }
+    var showModelPicker by rememberSaveable(provider.id.toString()) { mutableStateOf(false) }
     var modelListRefreshKey by remember(provider.id) { mutableIntStateOf(0) }
     fun invalidateModelCandidates() {
         fetchedCandidates = null
@@ -291,6 +293,10 @@ fun SettingProviderDetailPage(id: Uuid, vm: SettingVM = koinViewModel()) {
                         MagpieEditor(vm, provider, magpie) { candidates ->
                             invalidateModelCandidates()
                             fetchedCandidates = candidates
+                            if (candidates != null) {
+                                showModelPicker = true
+                                scope.launch { pager.animateScrollToPage(1) }
+                            }
                         }
                     } else SettingProviderConfigPage(
                         internalProvider = internalProvider,
@@ -315,8 +321,19 @@ fun SettingProviderDetailPage(id: Uuid, vm: SettingVM = koinViewModel()) {
 
                 1 -> {
                     SettingProviderModelPage(
-                        provider = provider,
-                        onEdit = onEdit,
+                        providerSetting = provider,
+                        onUpdateProvider = onEdit,
+                        showPicker = showModelPicker,
+                        onShowPicker = { showModelPicker = it },
+                        hiddenIds = settings.hiddenModelIds[id.toString()].orEmpty(),
+                        onSetHidden = { ids, hide ->
+                            vm.updateSettings { current ->
+                                val key = id.toString()
+                                val hidden = current.hiddenModelIds[key].orEmpty()
+                                val updated = if (hide) hidden + ids else hidden - ids
+                                current.copy(hiddenModelIds = current.hiddenModelIds + (key to updated))
+                            }
+                        },
                         fetchedCandidates = fetchedCandidates,
                         modelListRefreshKey = modelListRefreshKey,
                         onRefetch = ::invalidateModelCandidates,

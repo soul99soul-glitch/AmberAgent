@@ -1,6 +1,7 @@
 package app.amber.agent.data.sync
 
 import app.amber.ai.provider.ProviderSetting
+import app.amber.ai.provider.Model
 import app.amber.ai.provider.CustomHeader
 import app.amber.ai.provider.magpie.MagpieRoute
 import app.amber.core.ai.mcp.McpCommonOptions
@@ -116,6 +117,22 @@ class SecretBackupExportTest {
         assertFalse(json.contains("mcp-export-token"))
         assertFalse(json.contains("dav-export-pass"))
         assertFalse(json.contains("s3-export-secret"))
+    }
+
+    @Test
+    fun hiddenModelIdsSurviveSyncAndDefaultToEmptyForOlderArchives() {
+        val model = Model(modelId = "group/main")
+        val provider = ProviderSetting.OpenAI(models = listOf(model))
+        val hidden = mapOf(provider.id.toString() to setOf(model.modelId))
+        val settings = Settings(providers = listOf(provider), hiddenModelIds = hidden)
+        val sync = SyncRedactor(JsonInstant)
+        for (mode in listOf(SyncMode.STANDARD, SyncMode.FULL)) {
+            val archive = exportedSettingsJson(settings, mode)
+            val restored = sync.decodeSettingsForRestore(archive, mode, Settings())
+            assertEquals(hidden, restored.hiddenModelIds)
+            val legacy = JsonObject(JsonInstant.parseToJsonElement(archive).jsonObject - "hiddenModelIds")
+            assertTrue(sync.decodeSettingsForRestore(legacy.toString(), mode, settings).hiddenModelIds.isEmpty())
+        }
     }
 
     @Test

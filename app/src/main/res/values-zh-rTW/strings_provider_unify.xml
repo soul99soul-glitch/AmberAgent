@@ -49,4 +49,13 @@
     <string name="provider_model_count_headers">%1$d 個 Header</string>
     <string name="provider_model_count_bodies">%1$d 個 Body 欄位</string>
     <string name="provider_model_override_remove">移除覆寫</string>
+    <string name="provider_model_routes">路由組</string>
+    <string name="provider_model_auto">智慧路由</string>
+    <string name="provider_model_other">其他</string>
+    <string name="provider_model_hide">隱藏</string>
+    <string name="provider_model_show">顯示</string>
+    <string name="provider_model_remove_group">移除「%2$s」中的 %1$d 個模型？</string>
+    <string name="provider_model_select_group">全選本組</string>
+    <string name="provider_model_deselect_group">取消全選本組</string>
+    <string name="provider_model_search">搜尋 %1$d 個模型</string>
 </resources>

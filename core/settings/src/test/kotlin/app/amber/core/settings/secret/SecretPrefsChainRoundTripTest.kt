@@ -6,6 +6,7 @@ import androidx.datastore.preferences.core.PreferenceDataStoreFactory
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.edit
 import app.amber.ai.provider.ProviderSetting
+import app.amber.ai.provider.Model
 import app.amber.ai.provider.magpie.MagpieRoute
 import app.amber.ai.provider.CustomHeader
 import app.amber.core.ai.mcp.McpCommonOptions
@@ -141,6 +142,26 @@ class SecretPrefsChainRoundTripTest {
         assertTrue(failure is IllegalStateException)
         assertNull(dataStore.data.first()[PreferencesKeys.PROVIDERS])
         assertNull(dataStore.data.first()[PreferencesKeys.MAGPIE_ROUTES])
+    }
+
+    @Test
+    fun hiddenModelsRoundTripAndFollowModelAndProviderDeletion() = runBlocking {
+        val store = buildAggregator()
+        store.settingsFlow.awaitUntil { !it.init }
+        assertTrue(store.settingsFlow.value.hiddenModelIds.isEmpty())
+        val first = Model(modelId = "group/first")
+        val second = Model(modelId = "auto/second")
+        val provider = ProviderSetting.OpenAI(models = listOf(first, second))
+        val id = provider.id.toString()
+        val hidden = mapOf(id to setOf(first.modelId, second.modelId))
+        store.update { it.copy(providers = listOf(provider), hiddenModelIds = hidden) }
+        assertEquals(hidden, store.settingsFlow.value.hiddenModelIds)
+        assertEquals(hidden, ProviderPrefs(dataStore, scope, secretStore).readFrom(dataStore.data.first()).hiddenModelIds)
+        store.update { it.copy(providers = listOf(provider.copy(models = listOf(second)))) }
+        assertEquals(mapOf(id to setOf(second.modelId)), store.settingsFlow.value.hiddenModelIds)
+        store.update { it.copy(providers = emptyList()) }
+        assertTrue(store.settingsFlow.value.hiddenModelIds.isEmpty())
+        assertNull(dataStore.data.first()[PreferencesKeys.HIDDEN_MODEL_IDS])
     }
 
     @Test

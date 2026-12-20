@@ -109,7 +109,6 @@ import app.amber.feature.runtime.AgentToolActivityStore
 import app.amber.feature.runtime.ToolActivityStatus
 import app.amber.feature.ui.components.ai.AgentSoulSheet
 import app.amber.feature.ui.components.ai.ModelPickerSheet
-import app.amber.feature.ui.components.ai.pickerModelsByProvider
 import app.amber.core.settings.Settings
 import app.amber.core.settings.findProvider
 import app.amber.core.context.ActiveCompactBoundary
@@ -2952,14 +2951,9 @@ internal fun ChatPageScaffold(
                     },
                 )
             } else if (modelPickerOpen) {
-                val providers = setting.providers.filter { it.enabled }
-                val availableModels = remember(providers) {
-                    providers.pickerModelsByProvider(ModelType.CHAT, preferredInputModality = null)
-                }
-                val hasModels = availableModels.values.any { it.isNotEmpty() }
                 ModelPickerSheet(
-                    modelId = setting.chatModelId.takeIf { currentChatModel != null },
-                    providers = providers,
+                    modelId = currentChatModel?.id,
+                    providers = setting.providers,
                     type = ModelType.CHAT,
                     allowPartialExpansion = true,
                     onSelect = { model ->
@@ -2975,21 +2969,19 @@ internal fun ChatPageScaffold(
                             pendingRestoreKeyboard = true
                         }
                     },
-                    header = if (!hasModels) {
-                        {
-                            TextButton(
-                                onClick = {
-                                    restoreKeyboardAfterModelPicker = false
-                                    modelSelectedDuringPicker = false
-                                    modelPickerOpen = false
-                                    navController.navigate(Screen.SettingProvider)
-                                },
-                                modifier = Modifier.padding(horizontal = 16.dp),
-                            ) {
-                                Text(stringResource(R.string.chat_setup_configure))
-                            }
+                    emptyHeader = {
+                        TextButton(
+                            onClick = {
+                                restoreKeyboardAfterModelPicker = false
+                                modelSelectedDuringPicker = false
+                                modelPickerOpen = false
+                                navController.navigate(Screen.SettingProvider)
+                            },
+                            modifier = Modifier.padding(horizontal = 16.dp),
+                        ) {
+                            Text(stringResource(R.string.chat_setup_configure))
                         }
-                    } else null,
+                    },
                 )
             }
 

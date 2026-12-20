@@ -329,6 +329,7 @@ fun SettingProviderPage(vm: SettingVM = koinViewModel()) {
     }
 
     var magpieDraft by remember { mutableStateOf<ProviderSetting.OpenAI?>(null) }
+    var newMagpieCandidates by remember { mutableStateOf<ProviderModelCandidates?>(null) }
     magpieDraft?.let { draft ->
         ModalBottomSheet(
             onDismissRequest = { magpieDraft = null },
@@ -337,7 +338,30 @@ fun SettingProviderPage(vm: SettingVM = koinViewModel()) {
             dragHandle = { ProviderSheetGrabber() },
         ) {
             ProviderSheetHeader("Magpie 网关")
-            MagpieEditor(vm, draft, route = null) { magpieDraft = null }
+            MagpieEditor(vm, draft, route = null) { candidates ->
+                magpieDraft = null
+                newMagpieCandidates = candidates
+            }
+        }
+    }
+
+    newMagpieCandidates?.let { candidates ->
+        val saved = settings.providers.firstOrNull { it.modelListRequestKey() == candidates.requestKey }
+        if (saved != null) {
+            ModelPickerSheet(
+                models = candidates.models,
+                selectedModels = saved.models,
+                parentProvider = saved,
+                preserveMetadata = true,
+                onApplyModels = { models ->
+                    vm.updateSettings { current ->
+                        current.copy(providers = current.providers.map {
+                            if (it.modelListRequestKey() == candidates.requestKey) it.copyProvider(models = models) else it
+                        })
+                    }
+                },
+                onDismiss = { newMagpieCandidates = null },
+            )
         }
     }
 

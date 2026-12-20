@@ -10,6 +10,20 @@ import app.amber.ai.provider.ProviderSetting
 import app.amber.ai.provider.providers.isCodexOAuthReviewModel
 import kotlin.uuid.Uuid
 
+// Filter before building the favorites index as well as the per-provider rows.
+// The exception is the exact local selection, not every model with the same API name.
+internal fun List<ProviderSetting>.visibleForPicker(
+    hiddenModelIds: Map<String, Set<String>>,
+    currentModel: Uuid?,
+): List<ProviderSetting> {
+    if (hiddenModelIds.isEmpty()) return this
+    return map { provider ->
+        val hidden = hiddenModelIds[provider.id.toString()] ?: return@map provider
+        provider.copyProvider(models = provider.models.filter { it.id == currentModel || it.modelId !in hidden })
+    }
+}
+
+
 private fun List<Model>.prioritizeInputModality(modality: Modality?): List<Model> =
     if (modality == null) {
         this

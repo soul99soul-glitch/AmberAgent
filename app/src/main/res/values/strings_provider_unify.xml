@@ -49,4 +49,13 @@
     <string name="provider_model_count_headers">%1$d headers</string>
     <string name="provider_model_count_bodies">%1$d body fields</string>
     <string name="provider_model_override_remove">Remove override</string>
+    <string name="provider_model_routes">Route groups</string>
+    <string name="provider_model_auto">Smart routing</string>
+    <string name="provider_model_other">Other</string>
+    <string name="provider_model_hide">Hide</string>
+    <string name="provider_model_show">Show</string>
+    <string name="provider_model_remove_group">Remove %1$d models from %2$s?</string>
+    <string name="provider_model_select_group">Select group</string>
+    <string name="provider_model_deselect_group">Deselect group</string>
+    <string name="provider_model_search">Search %1$d models</string>
 </resources>

@@ -25,6 +25,7 @@ import app.amber.core.settings.toMutableStateFlow
 data class ProviderPrefsData(
     val providers: List<ProviderSetting> = DEFAULT_PROVIDERS,
     val magpieRoutes: Map<String, MagpieRoute> = emptyMap(),
+    val hiddenModelIds: Map<String, Set<String>> = emptyMap(),
     val imageModelsSeededVersion: Int = 0,
 )
 
@@ -64,6 +65,7 @@ class ProviderPrefs(
                 }
             } ?: DEFAULT_PROVIDERS,
             magpieRoutes = p[PreferencesKeys.MAGPIE_ROUTES]?.decodeJsonOrNull<Map<String, MagpieRoute>>().orEmpty(),
+            hiddenModelIds = p[PreferencesKeys.HIDDEN_MODEL_IDS]?.decodeJsonOrNull<Map<String, Set<String>>>().orEmpty(),
             imageModelsSeededVersion = if (p[PreferencesKeys.SEEDED_IMAGE_MODELS_V1] == true) 1 else 0,
         )
     }
@@ -72,6 +74,7 @@ class ProviderPrefs(
         // P1-01: redaction 由 SettingsAggregator.writeSettings 统一执行
         p[PreferencesKeys.PROVIDERS] = JsonInstant.encodeToString(data.providers)
         p.writeMagpieRoutes(data.providers, data.magpieRoutes)
+        p.writeHiddenModelIds(data.providers, data.hiddenModelIds)
         if (data.imageModelsSeededVersion > 0) {
             p[PreferencesKeys.SEEDED_IMAGE_MODELS_V1] = true
         }
@@ -82,4 +85,20 @@ internal fun MutablePreferences.writeMagpieRoutes(providers: List<ProviderSettin
     val active = routes.filterKeys { id -> providers.any { it is ProviderSetting.OpenAI && it.id.toString() == id } }
     if (active.isEmpty()) remove(PreferencesKeys.MAGPIE_ROUTES)
     else this[PreferencesKeys.MAGPIE_ROUTES] = JsonInstant.encodeToString(active)
+}
+
+internal fun MutablePreferences.writeHiddenModelIds(
+    providers: List<ProviderSetting>,
+    hidden: Map<String, Set<String>>,
+) {
+    val active = buildMap {
+        for (provider in providers) {
+            val key = provider.id.toString()
+            val ids = hidden[key] ?: continue
+            val kept = provider.models.mapNotNullTo(mutableSetOf()) { it.modelId.takeIf(ids::contains) }
+            if (kept.isNotEmpty()) put(key, kept)
+        }
+    }
+    if (active.isEmpty()) remove(PreferencesKeys.HIDDEN_MODEL_IDS)
+    else this[PreferencesKeys.HIDDEN_MODEL_IDS] = JsonInstant.encodeToString(active)
 }

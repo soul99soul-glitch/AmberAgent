@@ -82,6 +82,7 @@ data class Settings(
     val modelGroupSessionDefaults: List<ModelGroupSessionDefault> = emptyList(),
     val providers: List<ProviderSetting> = DEFAULT_PROVIDERS,
     val magpieRoutes: Map<String, MagpieRoute> = emptyMap(),
+    val hiddenModelIds: Map<String, Set<String>> = emptyMap(),
     // The single Amber runtime configuration is persisted as direct Settings
     // fields. LegacyAssistantProfile remains a legacy decoder only for one-time migration.
     val systemPrompt: String = DEFAULT_AMBER_SYSTEM_PROMPT,

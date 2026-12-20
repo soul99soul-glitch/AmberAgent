@@ -144,6 +144,7 @@ class SettingsAggregator(
 
             p[PreferencesKeys.PROVIDERS] = JsonInstant.encodeToString(redacted.providers)
             p.writeMagpieRoutes(redacted.providers, settingsForWrite.magpieRoutes)
+            p.writeHiddenModelIds(redacted.providers, settingsForWrite.hiddenModelIds)
 
             p[PreferencesKeys.AMBER_SYSTEM_PROMPT] = settingsForWrite.systemPrompt
             settingsForWrite.temperature?.let { p[PreferencesKeys.AMBER_TEMPERATURE] = it.toString() }
@@ -338,6 +339,7 @@ internal fun composeRawSettings(
 
     providers = provider.providers,
     magpieRoutes = provider.magpieRoutes,
+    hiddenModelIds = provider.hiddenModelIds,
     imageModelsSeededVersion = provider.imageModelsSeededVersion,
     systemPrompt = chat.systemPrompt,
     temperature = chat.temperature,

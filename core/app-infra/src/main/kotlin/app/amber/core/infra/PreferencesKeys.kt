@@ -38,6 +38,7 @@ object PreferencesKeys {
 
     // 提供商
     val MAGPIE_ROUTES = stringPreferencesKey("magpie_routes")
+    val HIDDEN_MODEL_IDS = stringPreferencesKey("hidden_model_ids")
     val PROVIDERS = stringPreferencesKey("providers")
 
     // Single Amber runtime settings. The legacy AMBER_PROFILE/list keys below are

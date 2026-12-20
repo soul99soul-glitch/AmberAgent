@@ -58,7 +58,8 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.compose.ui.util.fastFilter
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.TextButton
 import kotlinx.coroutines.CancellationException
 import app.amber.ai.provider.Model
 import app.amber.ai.provider.ModelType
@@ -102,29 +103,10 @@ import kotlin.uuid.Uuid
 
 @Composable
 internal fun SettingProviderModelPage(
-    provider: ProviderSetting,
-    onEdit: (ProviderSetting) -> Unit,
-    fetchedCandidates: ProviderModelCandidates? = null,
-    modelListRefreshKey: Int = 0,
-    onRefetch: () -> Unit,
-    currentModelId: Uuid? = null,
-    onSetCurrent: (Model) -> Unit = {},
-    onRestoreModel: ((Model, Int) -> Unit)? = null,
-) {
-    ModelList(
-        onRestoreModel = onRestoreModel,
-        providerSetting = provider,
-        onUpdateProvider = onEdit,
-        fetchedCandidates = fetchedCandidates,
-        modelListRefreshKey = modelListRefreshKey,
-        onRefetch = onRefetch,
-        currentModelId = currentModelId,
-        onSetCurrent = onSetCurrent,
-    )
-}
-
-@Composable
-private fun ModelList(
+    showPicker: Boolean,
+    onShowPicker: (Boolean) -> Unit,
+    hiddenIds: Set<String>,
+    onSetHidden: (Set<String>, Boolean) -> Unit,
     onRestoreModel: ((Model, Int) -> Unit)?,
     providerSetting: ProviderSetting,
     onUpdateProvider: (ProviderSetting) -> Unit,
@@ -190,17 +172,20 @@ private fun ModelList(
             onUpdateProvider(providerSetting.copy(models = filtered))
         }
     }
-    var showPicker by rememberSaveable { mutableStateOf(false) }
+    var query by rememberSaveable(providerSetting.id.toString()) { mutableStateOf("") }
+    var pendingRemoval by remember { mutableStateOf<ProviderModelGroup?>(null) }
+    var toggled by remember(query) { mutableStateOf(emptySet<String>()) }
     val editState = useEditState<Model> { onUpdateProvider(providerSetting.editModel(it)) }
     val blankState = useEditState<Model> { onUpdateProvider(providerSetting.addModel(it)) }
     val lazyListState = rememberLazyListState()
-    val modelItemOffset = 1
     // Drag reorders a local overlay only; the store is written once on drag stop
     // instead of on every onMove frame (each write re-persisted all models).
     // The overlay is kept until the store write publishes the new models —
     // clearing it here would flash the stale order for a few frames.
     var dragOrder by remember(providerSetting.models) { mutableStateOf<List<Model>?>(null) }
     val displayModels = dragOrder ?: providerSetting.models
+    val groups = rememberProviderGroups(displayModels)
+    val matches = remember(groups, query) { groups.matchingModels(query) }
     fun commitDragOrder() {
         val order = dragOrder
         if (order != null) {
@@ -208,10 +193,13 @@ private fun ModelList(
         }
     }
     val reorderableLazyListState = rememberReorderableLazyListState(lazyListState) { from, to ->
-        val fromModelIndex = from.index - modelItemOffset
-        val toModelIndex = to.index - modelItemOffset
+        // Headers, collapsed sections and search results have no fixed list offset.
         val base = dragOrder ?: providerSetting.models
-        if (fromModelIndex in base.indices && toModelIndex in base.indices) {
+        val fromModelIndex = base.indexOfFirst { it.id == from.key }
+        val toModelIndex = base.indexOfFirst { it.id == to.key }
+        if (fromModelIndex >= 0 && toModelIndex >= 0 &&
+            base[fromModelIndex].vendorPrefix() == base[toModelIndex].vendorPrefix()
+        ) {
             dragOrder = base.toMutableList().apply {
                 add(toModelIndex, removeAt(fromModelIndex))
             }
@@ -259,9 +247,16 @@ private fun ModelList(
             horizontalAlignment = Alignment.Start,
             state = lazyListState
         ) {
-            // Exactly one item precedes the models: keeps modelItemOffset = 1 valid for reorder.
             item("enabled_models_label") {
                 ProviderSectionLabel(stringResource(R.string.setting_provider_page_enabled_models))
+                if (displayModels.size > 8 || groups.size > 1 || query.isNotEmpty()) {
+                    ProviderSearchField(
+                        value = query,
+                        onValueChange = { query = it },
+                        placeholder = stringResource(R.string.provider_model_search, displayModels.size),
+                        modifier = Modifier.padding(bottom = 6.dp),
+                    )
+                }
             }
             if (providerSetting.models.isEmpty()) {
                 item("models_empty") {
@@ -278,7 +273,7 @@ private fun ModelList(
                             imageVector = Lucide.RefreshCw,
                             onClick = {
                                 if (loadState is ModelListLoadState.Failed) onRefetch()
-                                showPicker = true
+                                onShowPicker(true)
                             },
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -287,40 +282,68 @@ private fun ModelList(
                     }
                 }
             } else {
-                val lastIndex = displayModels.lastIndex
-                itemsIndexed(displayModels, key = { _, model -> model.id }) { index, item ->
-                    ReorderableItem(
-                        state = reorderableLazyListState,
-                        key = item.id
-                    ) { isDragging ->
-                        ProviderGroupSegment(
-                            first = index == 0,
-                            last = index == lastIndex,
-                            modifier = Modifier.fillMaxWidth(),
-                        ) {
-                            if (index > 0) ProviderRowDivider(inset = 62.dp)
-                            ProviderModelRow(
-                                model = item,
-                                isCurrent = item.type == ModelType.CHAT && item.id == currentModelId,
-                                preferDisplayName = magpie || providerSetting is ProviderSetting.OpenAI &&
-                                    providerSetting.authMode == OpenAIAuthMode.CHATGPT_SIWC,
-                                onSetCurrent = { onSetCurrent(item) },
-                                onDelete = { deleteWithUndo(item) },
-                                onOpenEditor = { editState.open(item.copy()) },
-                                modifier = Modifier
-                                    .longPressDraggableHandle(
-                                        onDragStopped = { commitDragOrder() },
-                                    )
-                                    .graphicsLayer {
-                                        if (isDragging) {
-                                            scaleX = 1.05f
-                                            scaleY = 1.05f
-                                        } else {
-                                            scaleX = 1f
-                                            scaleY = 1f
-                                        }
-                                    },
-                            )
+                if (matches.isEmpty()) {
+                    item("no_matches") { ModelListStatusRow(stringResource(R.string.model_list_no_matches)) }
+                }
+                matches.forEach { group ->
+                    val expanded = group.expanded(query, toggled)
+                    group.prefix?.let { prefix ->
+                        item("group:$prefix") {
+                            val visible = group.models.count { it.modelId !in hiddenIds }
+                            ProviderModelGroupHeader(group, visible, expanded, {
+                                toggled = if (prefix in toggled) toggled - prefix else toggled + prefix
+                            }) {
+                                ModelVisibilityButton(hidden = visible == 0) {
+                                    onSetHidden(group.models.map { it.modelId }.toSet(), visible > 0)
+                                }
+                                ProviderIconButton(
+                                    imageVector = Lucide.Trash2,
+                                    contentDescription = stringResource(R.string.delete),
+                                    size = 40.dp,
+                                    iconSize = 18.dp,
+                                    tint = providerDangerColor(),
+                                    onClick = { pendingRemoval = group },
+                                )
+                            }
+                        }
+                    }
+                    if (!expanded) return@forEach
+                    itemsIndexed(group.models, key = { _, model -> model.id }) { index, item ->
+                        ReorderableItem(
+                            state = reorderableLazyListState,
+                            key = item.id
+                        ) { isDragging ->
+                            ProviderGroupSegment(
+                                first = index == 0,
+                                last = index == group.models.lastIndex,
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                if (index > 0) ProviderRowDivider(inset = 62.dp)
+                                ProviderModelRow(
+                                    model = item,
+                                    hidden = item.modelId in hiddenIds,
+                                    onToggleHidden = { onSetHidden(setOf(item.modelId), item.modelId !in hiddenIds) },
+                                    isCurrent = item.type == ModelType.CHAT && item.id == currentModelId,
+                                    preferDisplayName = magpie || providerSetting is ProviderSetting.OpenAI &&
+                                        providerSetting.authMode == OpenAIAuthMode.CHATGPT_SIWC,
+                                    onSetCurrent = { onSetCurrent(item) },
+                                    onDelete = { deleteWithUndo(item) },
+                                    onOpenEditor = { editState.open(item.copy()) },
+                                    modifier = Modifier
+                                        .longPressDraggableHandle(
+                                            onDragStopped = { commitDragOrder() },
+                                        )
+                                        .graphicsLayer {
+                                            if (isDragging) {
+                                                scaleX = 1.05f
+                                                scaleY = 1.05f
+                                            } else {
+                                                scaleX = 1f
+                                                scaleY = 1f
+                                            }
+                                        },
+                                )
+                            }
                         }
                     }
                 }
@@ -350,7 +373,7 @@ private fun ModelList(
         ExtendedFloatingActionButton(
             text = { Text(stringResource(R.string.setting_provider_page_add_model), color = t.accentInk, style = LocalAmberType.current.body.copy(fontSize = 15.sp, fontWeight = FontWeight.SemiBold)) },
             icon = { Icon(Lucide.Plus, contentDescription = null) },
-            onClick = { showPicker = true },
+            onClick = { onShowPicker(true) },
             expanded = fabExpanded,
             shape = RoundedCornerShape(18.dp),
             containerColor = t.accent,
@@ -358,6 +381,23 @@ private fun ModelList(
             modifier = Modifier
                 .align(Alignment.BottomEnd)
                 .padding(16.dp),
+        )
+    }
+
+    pendingRemoval?.let { group ->
+        AlertDialog(
+            onDismissRequest = { pendingRemoval = null },
+            title = { Text(stringResource(R.string.provider_model_remove_group, group.models.size, group.title)) },
+            confirmButton = {
+                TextButton(onClick = {
+                    pendingRemoval = null
+                    val ids = group.models.map { it.id }.toSet()
+                    onUpdateProvider(providerSetting.copyProvider(models = providerSetting.models.filterNot { it.id in ids }))
+                }) { Text(stringResource(R.string.delete), color = providerDangerColor()) }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingRemoval = null }) { Text(stringResource(R.string.cancel)) }
+            },
         )
     }
 
@@ -369,10 +409,10 @@ private fun ModelList(
             parentProvider = providerSetting,
             onApplyModels = { models -> onUpdateProvider(providerSetting.copyProvider(models = models)) },
             onCreateBlank = {
-                showPicker = false
+                onShowPicker(false)
                 blankState.open(Model())
             },
-            onDismiss = { showPicker = false },
+            onDismiss = { onShowPicker(false) },
             onRefetch = onRefetch,
             isLoading = loadState is ModelListLoadState.Loading,
         )
@@ -523,6 +563,8 @@ internal fun ProviderModelRow(
     model: Model,
     modifier: Modifier = Modifier,
     isCurrent: Boolean,
+    hidden: Boolean = false,
+    onToggleHidden: (() -> Unit)? = null,
     preferDisplayName: Boolean = false,
     onSetCurrent: () -> Unit,
     onDelete: () -> Unit,
@@ -576,6 +618,7 @@ internal fun ProviderModelRow(
         val rowTitle = if (preferDisplayName) model.displayName.ifBlank { model.modelId } else model.modelId
         ProviderListRow(
             title = rowTitle,
+            dimmed = hidden,
             titleMono = !preferDisplayName,
             minHeight = 66.dp,
             onClick = onOpenEditor,
@@ -601,6 +644,7 @@ internal fun ProviderModelRow(
             },
             subtitle = { ProviderCapFlags(model.providerCapFlags()) },
             trailing = {
+                if (onToggleHidden != null) ModelVisibilityButton(hidden, onToggleHidden)
                 Box {
                     ProviderIconButton(
                         imageVector = Lucide.EllipsisVertical,
@@ -661,7 +705,7 @@ internal fun ModelPickerSheet(
     selectedModels: List<Model>,
     parentProvider: ProviderSetting,
     onApplyModels: (List<Model>) -> Unit,
-    onCreateBlank: () -> Unit,
+    onCreateBlank: (() -> Unit)? = null,
     onDismiss: () -> Unit,
     onRefetch: (() -> Unit)? = null,
     isLoading: Boolean = false,
@@ -679,19 +723,12 @@ internal fun ModelPickerSheet(
         var filterText by remember { mutableStateOf("") }
         val initialIds = remember(selectedModels) { selectedModels.map { it.modelId }.toSet() }
         var draftIds by remember { mutableStateOf(initialIds) }
-        val filterKeywords = filterText.split(" ").filter { it.isNotBlank() }
-        val filteredModels = models.fastFilter {
-            if (filterKeywords.isEmpty()) {
-                true
-            } else {
-                filterKeywords.all { keyword ->
-                    it.modelId.contains(keyword, ignoreCase = true) ||
-                        it.displayName.contains(keyword, ignoreCase = true)
-                }
-            }
-        }
-        val allSelected = filteredModels.isNotEmpty() && filteredModels.all { it.modelId in draftIds }
-        val pickedCount = draftIds.count { id -> models.any { it.modelId == id } }
+        val groups = rememberProviderGroups(models)
+        val matches = remember(groups, filterText) { groups.matchingModels(filterText) }
+        var toggled by remember(filterText) { mutableStateOf(emptySet<String>()) }
+        val filteredIds = remember(matches) { matches.flatMap { it.models }.map { it.modelId }.toSet() }
+        val allSelected = filteredIds.isNotEmpty() && draftIds.containsAll(filteredIds)
+        val pickedCount = models.count { it.modelId in draftIds }
 
         Column(
             modifier = Modifier
@@ -714,13 +751,15 @@ internal fun ModelPickerSheet(
                 },
             )
 
-            ProviderSearchField(
-                value = filterText,
-                onValueChange = { filterText = it },
-                placeholder = stringResource(R.string.provider_model_filter_hint, models.size),
-                containerColor = t.surface2,
-                modifier = Modifier.padding(horizontal = 20.dp, vertical = 6.dp),
-            )
+            if (models.size > 8 || groups.size > 1 || filterText.isNotEmpty()) {
+                ProviderSearchField(
+                    value = filterText,
+                    onValueChange = { filterText = it },
+                    placeholder = stringResource(R.string.provider_model_filter_hint, models.size),
+                    containerColor = t.surface2,
+                    modifier = Modifier.padding(horizontal = 20.dp, vertical = 6.dp),
+                )
+            }
 
             Row(
                 modifier = Modifier
@@ -742,10 +781,9 @@ internal fun ModelPickerSheet(
                     text = if (allSelected) {
                         stringResource(R.string.setting_provider_page_deselect_models)
                     } else {
-                        stringResource(R.string.setting_provider_page_select_all, filteredModels.size)
+                        stringResource(R.string.setting_provider_page_select_all, filteredIds.size)
                     },
                     onClick = {
-                        val filteredIds = filteredModels.map { it.modelId }.toSet()
                         draftIds = if (allSelected) draftIds - filteredIds else draftIds + filteredIds
                     },
                 )
@@ -756,7 +794,7 @@ internal fun ModelPickerSheet(
                     .fillMaxWidth()
                     .weight(1f),
             ) {
-                if (filteredModels.isEmpty()) {
+                if (matches.isEmpty()) {
                     item("no_matches") {
                         Text(
                             text = stringResource(
@@ -772,70 +810,99 @@ internal fun ModelPickerSheet(
                         )
                     }
                 }
-                itemsIndexed(filteredModels) { index, model ->
-                    val on = model.modelId in draftIds
-                    val modelMeta = remember(model, preserveMetadata) { if (preserveMetadata) model else model.withRegistryMetadata() }
-                    Column {
-                        if (index > 0) ProviderRowDivider(inset = 20.dp)
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .heightIn(min = 60.dp)
-                                .pressable(onClick = {
-                                    draftIds = if (on) {
-                                        draftIds - model.modelId
-                                    } else {
-                                        draftIds + model.modelId
-                                    }
-                                })
-                                .padding(horizontal = 20.dp, vertical = 9.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(12.dp),
-                        ) {
-                            Column(
-                                modifier = Modifier.weight(1f),
-                                verticalArrangement = Arrangement.spacedBy(2.dp),
-                            ) {
-                                val preferDisplayName = preserveMetadata || parentProvider is ProviderSetting.OpenAI &&
-                                    parentProvider.authMode == OpenAIAuthMode.CHATGPT_SIWC
-                                Text(
-                                    text = if (preferDisplayName) {
-                                        model.displayName.ifBlank { model.modelId }
-                                    } else model.modelId,
-                                    style = if (preferDisplayName) {
-                                        type.body.copy(
-                                            fontSize = 14.5.sp,
-                                            fontWeight = FontWeight.SemiBold,
-                                        )
-                                    } else {
-                                        type.meta.copy(
-                                            fontSize = 13.5.sp,
-                                            fontWeight = FontWeight.SemiBold,
-                                        )
-                                    },
-                                    color = if (on) t.accent else t.ink,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                                ProviderCapFlags(modelMeta.providerCapFlags())
+                matches.forEach { group ->
+                    val expanded = group.expanded(filterText, toggled)
+                    group.prefix?.let { prefix ->
+                        item("group:$prefix") {
+                            val count = group.models.count { it.modelId in draftIds }
+                            val selected = count == group.models.size
+                            Box(Modifier.padding(start = 20.dp, end = 12.dp)) {
+                                ProviderModelGroupHeader(group, count, expanded, {
+                                    toggled = if (prefix in toggled) toggled - prefix else toggled + prefix
+                                }) {
+                                    ProviderIconButton(
+                                        imageVector = if (selected) Lucide.Check else Lucide.Plus,
+                                        contentDescription = stringResource(
+                                            if (selected) R.string.provider_model_deselect_group
+                                            else R.string.provider_model_select_group,
+                                        ),
+                                        onClick = {
+                                            val ids = group.models.map { it.modelId }.toSet()
+                                            draftIds = if (selected) draftIds - ids else draftIds + ids
+                                        },
+                                        tint = t.accent,
+                                        size = 44.dp,
+                                    )
+                                }
                             }
-                            if (on) {
-                                ProviderStatusChip(
-                                    text = stringResource(R.string.setting_provider_page_model_added),
-                                    tone = ProviderTone.Neutral,
-                                    icon = Lucide.Check,
-                                )
-                            } else {
-                                ProviderStatusChip(
-                                    text = stringResource(R.string.add),
-                                    tone = ProviderTone.Accent,
-                                    icon = Lucide.Plus,
-                                )
+                        }
+                    }
+                    if (!expanded) return@forEach
+                    itemsIndexed(group.models) { index, model ->
+                        val on = model.modelId in draftIds
+                        val modelMeta = remember(model, preserveMetadata) { if (preserveMetadata) model else model.withRegistryMetadata() }
+                        Column {
+                            if (index > 0) ProviderRowDivider(inset = 20.dp)
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 60.dp)
+                                    .pressable(onClick = {
+                                        draftIds = if (on) {
+                                            draftIds - model.modelId
+                                        } else {
+                                            draftIds + model.modelId
+                                        }
+                                    })
+                                    .padding(horizontal = 20.dp, vertical = 9.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                            ) {
+                                Column(
+                                    modifier = Modifier.weight(1f),
+                                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                                ) {
+                                    val preferDisplayName = preserveMetadata || parentProvider is ProviderSetting.OpenAI &&
+                                        parentProvider.authMode == OpenAIAuthMode.CHATGPT_SIWC
+                                    Text(
+                                        text = if (preferDisplayName) {
+                                            model.displayName.ifBlank { model.modelId }
+                                        } else model.modelId,
+                                        style = if (preferDisplayName) {
+                                            type.body.copy(
+                                                fontSize = 14.5.sp,
+                                                fontWeight = FontWeight.SemiBold,
+                                            )
+                                        } else {
+                                            type.meta.copy(
+                                                fontSize = 13.5.sp,
+                                                fontWeight = FontWeight.SemiBold,
+                                            )
+                                        },
+                                        color = if (on) t.accent else t.ink,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    ProviderCapFlags(modelMeta.providerCapFlags())
+                                }
+                                if (on) {
+                                    ProviderStatusChip(
+                                        text = stringResource(R.string.setting_provider_page_model_added),
+                                        tone = ProviderTone.Neutral,
+                                        icon = Lucide.Check,
+                                    )
+                                } else {
+                                    ProviderStatusChip(
+                                        text = stringResource(R.string.add),
+                                        tone = ProviderTone.Accent,
+                                        icon = Lucide.Plus,
+                                    )
+                                }
                             }
                         }
                     }
                 }
-                item("manual_input") {
+                if (onCreateBlank != null) item("manual_input") {
                     Column {
                         ProviderRowDivider(inset = 20.dp)
                         ProviderListRow(

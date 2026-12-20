@@ -104,6 +104,7 @@ import app.amber.feature.proactive.heartbeat.LocalHeartbeatStore
 import app.amber.feature.proactive.heartbeat.formatMinutesAsHHmm
 import app.amber.feature.proactive.heartbeat.parseHHmmToMinutes
 import app.amber.feature.ui.components.ai.pickerModelsByProvider
+import app.amber.feature.ui.components.ai.visibleForPicker
 import app.amber.feature.ui.components.ui.CardGroup
 import app.amber.feature.ui.components.ui.SubAgentAvatar
 import app.amber.feature.ui.components.ui.Switch
@@ -430,8 +431,8 @@ internal fun LocalScheduledTasksSection(
 @Composable
 internal fun LocalProactiveModelSetup(settings: AgentSettings) {
     if (settings.init || settings.getCurrentChatModel() != null) return
-    val canChooseModel = remember(settings.providers) {
-        settings.providers.filter { it.enabled }
+    val canChooseModel = remember(settings.providers, settings.hiddenModelIds) {
+        settings.providers.filter { it.enabled }.visibleForPicker(settings.hiddenModelIds, null)
             .pickerModelsByProvider(ModelType.CHAT, preferredInputModality = null)
             .values.any { it.isNotEmpty() }
     }

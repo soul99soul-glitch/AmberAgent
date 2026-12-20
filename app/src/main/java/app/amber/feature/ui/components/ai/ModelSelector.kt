@@ -299,7 +299,7 @@ internal fun ModelPickerSheet(
     onDismiss: () -> Unit,
     preferredInputModality: Modality? = null,
     allowPartialExpansion: Boolean = false,
-    header: (@Composable () -> Unit)? = null,
+    emptyHeader: (@Composable () -> Unit)? = null,
     footer: (@Composable () -> Unit)? = null,
 ) {
     val settingsStore: SettingsAggregator = koinInject()
@@ -308,8 +308,8 @@ internal fun ModelPickerSheet(
     val scope = rememberCoroutineScope()
     val chatTheme = app.amber.feature.ui.pages.chat.LocalChatTheme.current
     val tokens = LocalAmberTokens.current
-    val availableProviders = remember(providers, type) {
-        val enabledProviders = providers.filter { it.enabled }
+    val availableProviders = remember(providers, type, settings.hiddenModelIds, modelId) {
+        val enabledProviders = providers.filter { it.enabled }.visibleForPicker(settings.hiddenModelIds, modelId)
         val visibleModels = enabledProviders.pickerModelsByProvider(type, preferredInputModality = null)
         enabledProviders.filter { visibleModels[it.id].orEmpty().isNotEmpty() }
     }
@@ -405,7 +405,7 @@ internal fun ModelPickerSheet(
                 }
             }
             HorizontalDivider(thickness = 0.5.dp, color = tokens.line)
-            header?.invoke()
+            if (availableProviders.isEmpty()) emptyHeader?.invoke()
             ModelList(
                 currentModel = modelId,
                 providers = availableProviders,

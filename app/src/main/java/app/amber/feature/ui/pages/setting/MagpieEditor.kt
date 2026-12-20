@@ -67,7 +67,7 @@ internal fun MagpieEditor(
                         Line.BACKUP -> "局域网备节点"
                         Line.TUNNEL -> "公网隧道"
                     }
-                    "已通过${line}同步 ${result.models.size} 个模型"
+                    "已通过${line}获取 ${result.models.size} 个候选模型"
                 }
                 toaster.show(message, type = ToastType.Success)
                 onSaved(result?.let { ProviderModelCandidates(ready.modelListRequestKey(), it.models) })

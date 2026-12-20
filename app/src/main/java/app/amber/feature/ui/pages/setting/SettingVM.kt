@@ -33,21 +33,7 @@ class SettingVM(
         settingsStore.update { current ->
             val existing = current.providers.find { it.id == draft.id } as? ProviderSetting.OpenAI
             check(adding == (existing == null))
-            val previous = existing?.models.orEmpty()
-            val byId = previous.groupBy { it.modelId }
-            val refreshed = fetched.orEmpty().flatMap { model ->
-                byId[model.modelId]?.map { old ->
-                    old.copy(
-                        displayName = model.displayName,
-                        inputModalities = model.inputModalities,
-                        abilities = model.abilities,
-                        contextWindowTokens = model.contextWindowTokens,
-                        supportedReasoningLevels = model.supportedReasoningLevels,
-                    )
-                } ?: listOf(model)
-            }
-            val received = refreshed.mapTo(mutableSetOf()) { it.modelId }
-            val saved = draft.copy(models = refreshed + previous.filterNot { it.modelId in received })
+            val saved = draft.copy(models = refreshMagpieSelection(existing?.models.orEmpty(), fetched.orEmpty()))
             current.copy(
                 providers = if (adding) listOf(saved) + current.providers
                     else current.providers.map { if (it.id == draft.id) saved else it },
@@ -64,5 +50,19 @@ class SettingVM(
 
     suspend fun importMcpServers(configs: List<McpServerConfig>) {
         settingsStore.publishMcpImport(configs)
+    }
+}
+
+internal fun refreshMagpieSelection(previous: List<Model>, fetched: List<Model>): List<Model> {
+    val catalog = fetched.associateBy { it.modelId }
+    return previous.map { old ->
+        val model = catalog[old.modelId] ?: return@map old
+        old.copy(
+            displayName = model.displayName,
+            inputModalities = model.inputModalities,
+            abilities = model.abilities,
+            contextWindowTokens = model.contextWindowTokens,
+            supportedReasoningLevels = model.supportedReasoningLevels,
+        )
     }
 }

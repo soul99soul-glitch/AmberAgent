@@ -533,7 +533,11 @@ class SyncArchiveManager(
             RestoreScope.EVERYTHING ->
                 decodedSettings.copy(syncSettings = currentSettings.syncSettings)
             RestoreScope.CONFIG_ONLY ->
-                currentSettings.copy(providers = decodedSettings.providers, magpieRoutes = decodedSettings.magpieRoutes)
+                currentSettings.copy(
+                    providers = decodedSettings.providers,
+                    magpieRoutes = decodedSettings.magpieRoutes,
+                    hiddenModelIds = decodedSettings.hiddenModelIds,
+                )
         }
 
         when (scope) {
