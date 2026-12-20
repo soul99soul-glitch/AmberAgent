@@ -1,5 +1,6 @@
 package app.amber.ai.provider
 
+import app.amber.ai.provider.magpie.MagpieGateway
 import app.amber.ai.provider.providers.ClaudeProvider
 import app.amber.ai.provider.providers.GoogleProvider
 import app.amber.ai.provider.providers.OpenAIProvider
@@ -13,6 +14,7 @@ class ProviderCatalog(
     private val grokOAuthClient: GrokOAuthClient? = null,
     private val openAITextGateway: TextModelGateway<ProviderSetting.OpenAI> = openAIProvider,
     private val openAIImageGateway: ImageModelGateway<ProviderSetting.OpenAI> = openAIProvider,
+    private val magpie: MagpieGateway? = null,
 ) {
     /** Grok 模型目录必须走 OAuth client；聊天仍复用 OpenAIProvider。 */
     suspend fun listModels(setting: ProviderSetting.OpenAI): List<Model> =
@@ -21,7 +23,7 @@ class ProviderCatalog(
         } else text(setting).listModels(setting)
     @Suppress("UNCHECKED_CAST")
     fun <T : ProviderSetting> text(setting: T): TextModelGateway<T> = when (setting) {
-        is ProviderSetting.OpenAI -> openAITextGateway
+        is ProviderSetting.OpenAI -> magpie?.forProvider(setting) ?: openAITextGateway
         is ProviderSetting.Google -> googleProvider
         is ProviderSetting.Claude -> claudeProvider
     } as TextModelGateway<T>

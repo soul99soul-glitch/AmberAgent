@@ -203,11 +203,15 @@ class SecretRedactor private constructor(
         providers: List<ProviderSetting>,
         existingRefs: Map<String, SecretReference>,
         out: MutableMap<String, SecretReference>,
+        requireStoredProviderKeys: Set<String> = emptySet(),
     ): List<ProviderSetting> = providers.map { provider ->
         val ownerId = provider.id.toString()
         when (provider) {
             is ProviderSetting.OpenAI -> provider.copy(
-                apiKey = redactSecret("provider", ownerId, "apiKey", provider.apiKey, existingRefs, out),
+                apiKey = redactSecret(
+                    "provider", ownerId, "apiKey", provider.apiKey, existingRefs, out,
+                    failOnWriteFailure = ownerId in requireStoredProviderKeys,
+                ),
                 models = provider.models.redactModelHeaders("provider", ownerId, existingRefs, out),
             )
 
@@ -529,10 +533,11 @@ class SecretRedactor private constructor(
         webDavConfig: WebDavConfig,
         s3Config: S3Config,
         existingRefs: Map<String, SecretReference>,
+        requireStoredProviderKeys: Set<String> = emptySet(),
     ): RedactedSettings {
         val out = mutableMapOf<String, SecretReference>()
         return RedactedSettings(
-            providers = redactProviders(providers, existingRefs, out),
+            providers = redactProviders(providers, existingRefs, out, requireStoredProviderKeys),
             customHeaders = redactCustomHeaders(customHeaders, existingRefs, out),
             searchServices = redactSearchServices(searchServices, existingRefs, out),
             mcpServers = redactMcpServers(mcpServers, existingRefs, out),

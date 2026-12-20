@@ -1,5 +1,6 @@
 package app.amber.ai.provider
 
+import app.amber.ai.core.ReasoningLevel
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlin.uuid.Uuid
@@ -18,6 +19,7 @@ data class Model(
     val tools: Set<BuiltInTools> = emptySet(),
     val contextWindowTokens: Int? = null,
     val providerOverwrite: ProviderSetting? = null,
+    val supportedReasoningLevels: List<ReasoningLevel> = emptyList(),
 )
 
 @Serializable

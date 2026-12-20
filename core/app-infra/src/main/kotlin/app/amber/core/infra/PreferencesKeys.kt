@@ -37,6 +37,7 @@ object PreferencesKeys {
     val MODEL_GROUP_SESSION_DEFAULTS = stringPreferencesKey("model_group_session_defaults")
 
     // 提供商
+    val MAGPIE_ROUTES = stringPreferencesKey("magpie_routes")
     val PROVIDERS = stringPreferencesKey("providers")
 
     // Single Amber runtime settings. The legacy AMBER_PROFILE/list keys below are

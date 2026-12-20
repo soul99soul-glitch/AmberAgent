@@ -81,6 +81,7 @@ fun SettingProviderDetailPage(id: Uuid, vm: SettingVM = koinViewModel()) {
     val settings by vm.settings.collectAsStateWithLifecycle()
     val navController = LocalNavController.current
     val provider = settings.providers.find { it.id == id } ?: return
+    val magpie = settings.magpieRoutes[id.toString()]?.takeIf { it.isMagpieGateway && provider is ProviderSetting.OpenAI }
     val pager = rememberPagerState { 2 }
     val scope = rememberCoroutineScope()
     val toaster = LocalToaster.current
@@ -132,7 +133,7 @@ fun SettingProviderDetailPage(id: Uuid, vm: SettingVM = koinViewModel()) {
     val latestSavedProvider by rememberUpdatedState(provider)
     val persistDirtyDraft = {
         val draft = latestDraftProvider
-        if (draft != latestSavedProvider) {
+        if (magpie == null && draft != latestSavedProvider) {
             onEdit(draft)
         }
     }
@@ -198,7 +199,7 @@ fun SettingProviderDetailPage(id: Uuid, vm: SettingVM = koinViewModel()) {
                             expanded = showMenu,
                             onDismissRequest = { showMenu = false },
                         ) {
-                            DropdownMenuItem(
+                            if (magpie == null) DropdownMenuItem(
                                 text = { Text(stringResource(R.string.setting_model_page_reset_to_default)) },
                                 enabled = !internalProvider.isUsingDefaultBaseUrl(),
                                 onClick = {
@@ -249,7 +250,7 @@ fun SettingProviderDetailPage(id: Uuid, vm: SettingVM = koinViewModel()) {
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                             )
-                            val (statusLabel, statusTone) = provider.statusChip(rememberOAuthSignedIn(provider))
+                            val (statusLabel, statusTone) = provider.statusChip(rememberOAuthSignedIn(provider), magpie)
                             ProviderStatusChip(text = stringResource(statusLabel), tone = statusTone)
                         }
                     }
@@ -286,7 +287,12 @@ fun SettingProviderDetailPage(id: Uuid, vm: SettingVM = koinViewModel()) {
         ) { page ->
             when (page) {
                 0 -> {
-                    SettingProviderConfigPage(
+                    if (magpie != null && provider is ProviderSetting.OpenAI) {
+                        MagpieEditor(vm, provider, magpie) { candidates ->
+                            invalidateModelCandidates()
+                            fetchedCandidates = candidates
+                        }
+                    } else SettingProviderConfigPage(
                         internalProvider = internalProvider,
                         onInternalChange = { internalProvider = it },
                         onEdit = {

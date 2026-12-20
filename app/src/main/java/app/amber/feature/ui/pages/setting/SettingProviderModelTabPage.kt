@@ -65,6 +65,7 @@ import app.amber.ai.provider.ModelType
 import app.amber.ai.provider.OpenAIAuthMode
 import app.amber.ai.provider.ProviderCatalog
 import app.amber.ai.provider.ProviderSetting
+import app.amber.ai.provider.magpie.isMagpie
 import app.amber.ai.provider.providers.isCodexOAuthReviewModel
 import app.amber.ai.registry.ModelRegistry
 import app.amber.agent.R
@@ -134,6 +135,7 @@ private fun ModelList(
     onSetCurrent: (Model) -> Unit,
 ) {
     val providerCatalog = koinInject<ProviderCatalog>()
+    val magpie = providerCatalog.text(providerSetting).isMagpie
     val requestKey = remember(providerSetting) { providerSetting.modelListRequestKey() }
     val externalCandidates = fetchedCandidates
         ?.takeIf { it.requestKey == requestKey }
@@ -157,7 +159,7 @@ private fun ModelList(
             } else {
                 providerCatalog.text(providerSetting).listModels(providerSetting)
             }
-            val keepServerOrder = providerSetting is ProviderSetting.OpenAI && providerSetting.authMode == OpenAIAuthMode.CHATGPT_SIWC
+            val keepServerOrder = magpie || providerSetting is ProviderSetting.OpenAI && providerSetting.authMode == OpenAIAuthMode.CHATGPT_SIWC
             value = ModelListLoadState.Loaded(if (keepServerOrder) models else models.sortedBy { it.modelId })
         } catch (error: CancellationException) {
             throw error
@@ -300,7 +302,7 @@ private fun ModelList(
                             ProviderModelRow(
                                 model = item,
                                 isCurrent = item.type == ModelType.CHAT && item.id == currentModelId,
-                                preferDisplayName = providerSetting is ProviderSetting.OpenAI &&
+                                preferDisplayName = magpie || providerSetting is ProviderSetting.OpenAI &&
                                     providerSetting.authMode == OpenAIAuthMode.CHATGPT_SIWC,
                                 onSetCurrent = { onSetCurrent(item) },
                                 onDelete = { deleteWithUndo(item) },
@@ -362,6 +364,7 @@ private fun ModelList(
     if (showPicker) {
         ModelPickerSheet(
             models = modelList,
+            preserveMetadata = magpie,
             selectedModels = providerSetting.models,
             parentProvider = providerSetting,
             onApplyModels = { models -> onUpdateProvider(providerSetting.copyProvider(models = models)) },
@@ -662,6 +665,7 @@ internal fun ModelPickerSheet(
     onDismiss: () -> Unit,
     onRefetch: (() -> Unit)? = null,
     isLoading: Boolean = false,
+    preserveMetadata: Boolean = false,
 ) {
     val t = LocalAmberTokens.current
     val type = LocalAmberType.current
@@ -770,7 +774,7 @@ internal fun ModelPickerSheet(
                 }
                 itemsIndexed(filteredModels) { index, model ->
                     val on = model.modelId in draftIds
-                    val modelMeta = remember(model) { model.withRegistryMetadata() }
+                    val modelMeta = remember(model, preserveMetadata) { if (preserveMetadata) model else model.withRegistryMetadata() }
                     Column {
                         if (index > 0) ProviderRowDivider(inset = 20.dp)
                         Row(
@@ -792,13 +796,13 @@ internal fun ModelPickerSheet(
                                 modifier = Modifier.weight(1f),
                                 verticalArrangement = Arrangement.spacedBy(2.dp),
                             ) {
-                                val isSiwc = parentProvider is ProviderSetting.OpenAI &&
+                                val preferDisplayName = preserveMetadata || parentProvider is ProviderSetting.OpenAI &&
                                     parentProvider.authMode == OpenAIAuthMode.CHATGPT_SIWC
                                 Text(
-                                    text = if (isSiwc) {
+                                    text = if (preferDisplayName) {
                                         model.displayName.ifBlank { model.modelId }
                                     } else model.modelId,
-                                    style = if (isSiwc) {
+                                    style = if (preferDisplayName) {
                                         type.body.copy(
                                             fontSize = 14.5.sp,
                                             fontWeight = FontWeight.SemiBold,
@@ -861,7 +865,7 @@ internal fun ModelPickerSheet(
                     val addedModels = models
                         .filter { it.modelId in draftIds && it.modelId !in initialIds }
                         .filterNot { isCodex && it.isCodexOAuthReviewModel() }
-                        .map { it.withRegistryMetadata() }
+                        .map { if (preserveMetadata) it else it.withRegistryMetadata() }
                     val finalModels = buildList {
                         addAll(selectedModels.filter { it.modelId in draftIds })
                         addAll(addedModels)

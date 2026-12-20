@@ -7,8 +7,10 @@ import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.decodeFromJsonElement
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import app.amber.ai.provider.magpie.MagpieRoute
 import app.amber.core.settings.Settings
 import app.amber.core.settings.prefs.decodeSettingsDroppingLegacySearchService
 
@@ -36,7 +38,18 @@ class SyncRedactor(private val json: Json) {
     ): Settings {
         val exported = json.parseToJsonElement(settingsJson)
         val merged = if (mode == SyncMode.STANDARD) {
-            val local = json.parseToJsonElement(json.encodeToString(localSettings)).jsonObject
+            // baseUrl alone cannot identify every destination that receives the provider key.
+            // Exclude mismatches before the generic array matcher restores any masked fields.
+            val routes = exported.jsonObject["magpieRoutes"]?.let {
+                json.decodeFromJsonElement<Map<String, MagpieRoute>>(it)
+            }.orEmpty()
+            val trustedProviders = localSettings.providers.filter { provider ->
+                val id = provider.id.toString()
+                routes[id]?.takeIf { it.isMagpieGateway } ==
+                    localSettings.magpieRoutes[id]?.takeIf { it.isMagpieGateway }
+            }
+            val trustedSettings = localSettings.copy(providers = trustedProviders)
+            val local = json.parseToJsonElement(json.encodeToString(trustedSettings)).jsonObject
             restoreLocalSecrets(
                 exported = exported,
                 local = local.legacyAssistantRestoreShape(exported),

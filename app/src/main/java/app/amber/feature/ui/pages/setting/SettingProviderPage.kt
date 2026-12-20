@@ -65,6 +65,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.dokar.sonner.ToastType
 import io.github.g00fy2.quickie.QRResult
 import io.github.g00fy2.quickie.ScanQRCode
+import app.amber.ai.provider.magpie.MagpieRoute
 import app.amber.ai.provider.GoogleAuthMode
 import app.amber.ai.provider.OpenAIAuthMode
 import app.amber.ai.provider.ProviderSetting
@@ -291,6 +292,7 @@ fun SettingProviderPage(vm: SettingVM = koinViewModel()) {
                             key = "results",
                             label = { stringResource(R.string.provider_section_results) },
                             providers = filteredProviders,
+                            routes = settings.magpieRoutes,
                             onClick = openProvider,
                         )
                     }
@@ -311,12 +313,14 @@ fun SettingProviderPage(vm: SettingVM = koinViewModel()) {
                         key = "enabled",
                         label = { stringResource(R.string.setting_provider_page_enabled) },
                         providers = enabledProviders,
+                        routes = settings.magpieRoutes,
                         onClick = openProvider,
                     )
                     providerGroup(
                         key = "disabled",
                         label = { stringResource(R.string.setting_provider_page_disabled) },
                         providers = disabledProviders,
+                        routes = settings.magpieRoutes,
                         onClick = openProvider,
                     )
                 }
@@ -324,7 +328,24 @@ fun SettingProviderPage(vm: SettingVM = koinViewModel()) {
         }
     }
 
+    var magpieDraft by remember { mutableStateOf<ProviderSetting.OpenAI?>(null) }
+    magpieDraft?.let { draft ->
+        ModalBottomSheet(
+            onDismissRequest = { magpieDraft = null },
+            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+            containerColor = t.raised,
+            dragHandle = { ProviderSheetGrabber() },
+        ) {
+            ProviderSheetHeader("Magpie 网关")
+            MagpieEditor(vm, draft, route = null) { magpieDraft = null }
+        }
+    }
+
     AddProviderFlow(
+        onMagpie = {
+            showAddPicker = false
+            magpieDraft = ProviderSetting.OpenAI(name = "Magpie 网关", baseUrl = "")
+        },
         showPicker = showAddPicker,
         onShowPickerChange = { showAddPicker = it },
         startCodexOAuth = startCodexOAuth,
@@ -343,6 +364,7 @@ private fun LazyListScope.providerGroup(
     key: String,
     label: @Composable () -> String,
     providers: List<ProviderSetting>,
+    routes: Map<String, MagpieRoute>,
     onClick: (ProviderSetting) -> Unit,
 ) {
     if (providers.isEmpty()) return
@@ -361,6 +383,7 @@ private fun LazyListScope.providerGroup(
             if (index > 0) ProviderRowDivider(inset = ProviderRowDividerInset)
             ProviderItem(
                 provider = provider,
+                route = routes[provider.id.toString()],
                 onEdit = { onClick(provider) },
             )
         }
@@ -406,7 +429,7 @@ private fun ProviderEmptyCard(
 }
 
 /** List-row status: one chip vocabulary, cheap (no token-store reads). */
-internal fun ProviderSetting.statusChip(oauthSignedIn: Boolean? = null): Pair<Int, ProviderTone> {
+internal fun ProviderSetting.statusChip(oauthSignedIn: Boolean? = null, route: MagpieRoute? = null): Pair<Int, ProviderTone> {
     if (!enabled) return R.string.setting_provider_page_disabled to ProviderTone.Neutral
     if (isOAuthMode()) {
         return when (oauthSignedIn) {
@@ -415,7 +438,8 @@ internal fun ProviderSetting.statusChip(oauthSignedIn: Boolean? = null): Pair<In
         }
     }
     return when {
-        hasUsableAuth() -> R.string.provider_status_configured to ProviderTone.Ok
+        hasUsableAuth() || (route?.isMagpieGateway == true && runCatching { route.normalized("") }.isSuccess) ->
+            R.string.provider_status_configured to ProviderTone.Ok
         else -> R.string.provider_status_missing_key to ProviderTone.Neutral
     }
 }
@@ -760,6 +784,7 @@ private fun ProviderEditorSheet(
 /** Template picker -> editor sheet -> [onAdd]; opened by the FAB or the empty-state shortcuts. */
 @Composable
 private fun AddProviderFlow(
+    onMagpie: () -> Unit,
     showPicker: Boolean,
     onShowPickerChange: (Boolean) -> Unit,
     startCodexOAuth: Boolean,
@@ -780,6 +805,7 @@ private fun AddProviderFlow(
 
     if (showPicker) {
         ProviderTemplatePickerSheet(
+            onMagpie = onMagpie,
             existingProviderIds = existingProviderIds,
             onDismiss = { onShowPickerChange(false) },
             onPick = { initial, requestAutoStart ->
@@ -813,12 +839,13 @@ private fun AddProviderFlow(
 @Composable
 private fun ProviderItem(
     provider: ProviderSetting,
+    route: MagpieRoute?,
     modifier: Modifier = Modifier,
     onEdit: () -> Unit,
 ) {
     val t = LocalAmberTokens.current
     val type = LocalAmberType.current
-    val (statusRes, tone) = provider.statusChip(rememberOAuthSignedIn(provider))
+    val (statusRes, tone) = provider.statusChip(rememberOAuthSignedIn(provider), route)
     val modelCount = stringResource(R.string.setting_provider_page_model_count, provider.models.size)
     val host = provider.providerHostLabel()
     ProviderListRow(

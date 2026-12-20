@@ -47,6 +47,7 @@ import kotlin.uuid.Uuid
 fun ProviderTemplatePickerSheet(
     existingProviderIds: Set<Uuid>,
     onDismiss: () -> Unit,
+    onMagpie: () -> Unit,
     onPick: (initial: ProviderSetting, autoStartOAuth: Boolean) -> Unit,
 ) {
     val t = LocalAmberTokens.current
@@ -112,6 +113,24 @@ fun ProviderTemplatePickerSheet(
                             monogram = "Gemi",
                             tagText = "oauth",
                             onClick = { closeAndPick(buildGeminiOAuthInitial(), true) },
+                        )
+                    }
+                }
+
+                item("magpie") {
+                    ProviderCard(modifier = Modifier.fillMaxWidth().padding(top = 12.dp)) {
+                        ProviderTemplateRow(
+                            name = "Magpie 网关",
+                            monogram = "MP",
+                            onClick = {
+                                if (!picking) {
+                                    picking = true
+                                    scope.launch {
+                                        sheetState.hide()
+                                        onMagpie()
+                                    }
+                                }
+                            },
                         )
                     }
                 }

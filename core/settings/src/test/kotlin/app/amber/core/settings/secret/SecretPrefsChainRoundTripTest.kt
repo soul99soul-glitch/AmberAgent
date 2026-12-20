@@ -6,6 +6,7 @@ import androidx.datastore.preferences.core.PreferenceDataStoreFactory
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.edit
 import app.amber.ai.provider.ProviderSetting
+import app.amber.ai.provider.magpie.MagpieRoute
 import app.amber.ai.provider.CustomHeader
 import app.amber.core.ai.mcp.McpCommonOptions
 import app.amber.core.ai.mcp.McpOAuthState
@@ -121,6 +122,46 @@ class SecretPrefsChainRoundTripTest {
         scope = scope,
         secretRedactor = secretRedactor,
     )
+
+    @Test
+    fun magpieVaultFailureDoesNotWritePlaintext() = runBlocking {
+        secretStore = SecretStore(inMemoryBackend(), object : SecretCipher by CountingCipher() {
+            override fun encrypt(plaintext: String): String = error("vault unavailable")
+        })
+        secretRedactor = SecretRedactor(secretStore)
+        val store = buildAggregator()
+        store.settingsFlow.awaitUntil { !it.init }
+        val provider = ProviderSetting.OpenAI(apiKey = "test-gateway-key", baseUrl = "https://gateway.example/v1")
+        val failure = runCatching {
+            store.update { it.copy(
+                providers = listOf(provider),
+                magpieRoutes = mapOf(provider.id.toString() to MagpieRoute(publicTunnelURL = provider.baseUrl)),
+            ) }
+        }.exceptionOrNull()
+        assertTrue(failure is IllegalStateException)
+        assertNull(dataStore.data.first()[PreferencesKeys.PROVIDERS])
+        assertNull(dataStore.data.first()[PreferencesKeys.MAGPIE_ROUTES])
+    }
+
+    @Test
+    fun magpieRoutesFollowProviderAndKeepKeyInSecretStore() = runBlocking {
+        val store = buildAggregator()
+        store.settingsFlow.awaitUntil { !it.init }
+        val key = "test-gateway-key"
+        val route = MagpieRoute(lanPrimaryURL = "http://mini.local:3425", publicTunnelURL = "https://example.org")
+            .normalized(key)
+        val provider = ProviderSetting.OpenAI(apiKey = key, baseUrl = route.baseUrl)
+        val routes = mapOf(provider.id.toString() to route)
+        store.update { it.copy(providers = listOf(provider), magpieRoutes = routes) }
+        val raw = dataStore.data.first()
+        assertFalse(raw[PreferencesKeys.MAGPIE_ROUTES]!!.contains(key))
+        assertFalse(raw[PreferencesKeys.PROVIDERS]!!.contains(key))
+        assertEquals(routes, store.settingsFlow.value.magpieRoutes)
+        assertEquals(key, (store.settingsFlow.value.providers.single() as ProviderSetting.OpenAI).apiKey)
+        store.update { it.copy(providers = emptyList()) }
+        assertNull(dataStore.data.first()[PreferencesKeys.MAGPIE_ROUTES])
+        assertTrue(store.settingsFlow.value.magpieRoutes.isEmpty())
+    }
 
     @Test
     fun `SettingsAggregator save keeps DataStore plaintext-free and rehydrates for business`() = runBlocking {

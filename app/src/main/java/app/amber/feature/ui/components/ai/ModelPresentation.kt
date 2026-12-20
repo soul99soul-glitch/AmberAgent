@@ -186,6 +186,9 @@ fun ModelAbilityTag(model: Model) {
 
 /** Model-family segment labels shared by the top menu and standalone reasoning control. */
 internal fun reasoningLevelsForModel(model: Model): List<Pair<app.amber.ai.core.ReasoningLevel, String>> {
+    if (model.supportedReasoningLevels.isNotEmpty()) {
+        return model.supportedReasoningLevels.map { it to it.name.lowercase() }
+    }
     val id = model.modelId.lowercase()
     return when {
         id.contains("deepseek") -> listOf(

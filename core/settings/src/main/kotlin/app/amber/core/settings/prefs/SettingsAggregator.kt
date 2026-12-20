@@ -122,6 +122,7 @@ class SettingsAggregator(
                 webDavConfig = settingsForWrite.webDavConfig,
                 s3Config = settingsForWrite.s3Config,
                 existingRefs = existingRefs,
+                requireStoredProviderKeys = settingsForWrite.magpieRoutes.filterValues { it.isMagpieGateway }.keys,
             )
             p[PreferencesKeys.DEVELOPER_MODE] = settings.developerMode
             p[PreferencesKeys.DISPLAY_SETTING] = JsonInstant.encodeToString(settingsForWrite.displaySetting)
@@ -142,6 +143,7 @@ class SettingsAggregator(
                 JsonInstant.encodeToString(settings.modelGroupSessionDefaults)
 
             p[PreferencesKeys.PROVIDERS] = JsonInstant.encodeToString(redacted.providers)
+            p.writeMagpieRoutes(redacted.providers, settingsForWrite.magpieRoutes)
 
             p[PreferencesKeys.AMBER_SYSTEM_PROMPT] = settingsForWrite.systemPrompt
             settingsForWrite.temperature?.let { p[PreferencesKeys.AMBER_TEMPERATURE] = it.toString() }
@@ -335,6 +337,7 @@ internal fun composeRawSettings(
     modelGroupSessionDefaults = chat.modelGroupSessionDefaults,
 
     providers = provider.providers,
+    magpieRoutes = provider.magpieRoutes,
     imageModelsSeededVersion = provider.imageModelsSeededVersion,
     systemPrompt = chat.systemPrompt,
     temperature = chat.temperature,

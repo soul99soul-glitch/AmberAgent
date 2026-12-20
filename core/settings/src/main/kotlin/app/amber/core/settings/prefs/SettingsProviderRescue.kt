@@ -145,6 +145,7 @@ internal fun Settings.recoverSettingsFrom(backup: Settings): Settings {
         compressPrompt = backup.compressPrompt,
         modelGroupSessionDefaults = backup.modelGroupSessionDefaults.filter { it.groupId.isNotBlank() },
         providers = backup.providers,
+        magpieRoutes = backup.magpieRoutes,
         imageModelsSeededVersion = backup.imageModelsSeededVersion,
         systemPrompt = backup.systemPrompt,
         temperature = backup.temperature,

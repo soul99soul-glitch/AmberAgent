@@ -11,6 +11,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
+import app.amber.ai.provider.magpie.MagpieRoute
 import app.amber.ai.provider.ProviderSetting
 import app.amber.core.infra.AppScope
 import app.amber.core.settings.DEFAULT_PROVIDERS
@@ -23,6 +24,7 @@ import app.amber.core.settings.toMutableStateFlow
 
 data class ProviderPrefsData(
     val providers: List<ProviderSetting> = DEFAULT_PROVIDERS,
+    val magpieRoutes: Map<String, MagpieRoute> = emptyMap(),
     val imageModelsSeededVersion: Int = 0,
 )
 
@@ -61,6 +63,7 @@ class ProviderPrefs(
                     redactor.rehydrateProviders(it, refs)
                 }
             } ?: DEFAULT_PROVIDERS,
+            magpieRoutes = p[PreferencesKeys.MAGPIE_ROUTES]?.decodeJsonOrNull<Map<String, MagpieRoute>>().orEmpty(),
             imageModelsSeededVersion = if (p[PreferencesKeys.SEEDED_IMAGE_MODELS_V1] == true) 1 else 0,
         )
     }
@@ -68,8 +71,15 @@ class ProviderPrefs(
     private fun writeTo(p: MutablePreferences, data: ProviderPrefsData) {
         // P1-01: redaction 由 SettingsAggregator.writeSettings 统一执行
         p[PreferencesKeys.PROVIDERS] = JsonInstant.encodeToString(data.providers)
+        p.writeMagpieRoutes(data.providers, data.magpieRoutes)
         if (data.imageModelsSeededVersion > 0) {
             p[PreferencesKeys.SEEDED_IMAGE_MODELS_V1] = true
         }
     }
+}
+
+internal fun MutablePreferences.writeMagpieRoutes(providers: List<ProviderSetting>, routes: Map<String, MagpieRoute>) {
+    val active = routes.filterKeys { id -> providers.any { it is ProviderSetting.OpenAI && it.id.toString() == id } }
+    if (active.isEmpty()) remove(PreferencesKeys.MAGPIE_ROUTES)
+    else this[PreferencesKeys.MAGPIE_ROUTES] = JsonInstant.encodeToString(active)
 }

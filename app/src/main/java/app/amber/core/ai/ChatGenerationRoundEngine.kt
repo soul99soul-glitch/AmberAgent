@@ -13,6 +13,7 @@ import app.amber.ai.core.SYSTEM_PROMPT_CACHE_CONTROL_METADATA
 import app.amber.ai.core.SYSTEM_PROMPT_CACHE_EPHEMERAL
 import app.amber.ai.core.merge
 import app.amber.ai.provider.Modality
+import app.amber.ai.provider.magpie.isMagpie
 import app.amber.ai.provider.ProviderCatalog
 import app.amber.ai.provider.TextGenerationParams
 import app.amber.ai.ui.UIMessage
@@ -109,6 +110,8 @@ class ChatGenerationRoundEngine(
         val model = request.model
         val provider = settings.provider ?: error("Provider not found")
         val providerImpl = providerCatalog.text(provider)
+        // Magpie already exhausted the safe pre-body retries. Never replay a partial stream.
+        val magpie = providerImpl.isMagpie
         val tools = request.tools
         val memories = request.memories
         val stream = request.stream
@@ -330,7 +333,7 @@ class ChatGenerationRoundEngine(
 
         var outputLimitReached = false
         runProviderCallWithRetry(
-            retrySetting = settings.generationRetry,
+            retrySetting = if (magpie) settings.generationRetry.copy(enabled = false) else settings.generationRetry,
             processingStatus = processingStatus,
             providerName = provider.name,
             modelName = model.displayName,
@@ -350,7 +353,7 @@ class ChatGenerationRoundEngine(
             try {
                 runAttempt(internalMessages, params, "primary")
             } catch (error: Throwable) {
-                if (!canUseVisionFallback || !shouldFallbackToVisionRecognition(error)) throw error
+                if (magpie || !canUseVisionFallback || !shouldFallbackToVisionRecognition(error)) throw error
                 processingStatus.value = ocrStrings.visionFallback
                 runAttempt(prepareInternalMessages(forceImageToText = true), params, "vision_fallback")
             }

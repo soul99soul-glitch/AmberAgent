@@ -4,6 +4,8 @@ import androidx.room.Room
 import androidx.room.RoomDatabase
 import androidx.sqlite.db.SupportSQLiteDatabase
 import android.content.Context
+import app.amber.ai.provider.magpie.MagpieGateway
+import app.amber.core.ai.createMagpieGateway
 import java.io.File
 import app.amber.core.agent.store.AgentRuntimeDatabase
 import io.ktor.client.HttpClient
@@ -650,6 +652,7 @@ val dataSourceModule = module {
             .build().also { SearchService.init(it, get()) }
     }
 
+    single<MagpieGateway> { createMagpieGateway(get(), get(), get()) }
     single { OpenAIProvider(client = get(), context = get()) }
     single {
         GoogleProvider(
@@ -670,6 +673,7 @@ val dataSourceModule = module {
             googleProvider = get(),
             claudeProvider = get(),
             grokOAuthClient = get(),
+            magpie = get(),
         )
     }
 

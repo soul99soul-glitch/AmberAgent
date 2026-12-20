@@ -2,6 +2,7 @@ package app.amber.agent.data.sync
 
 import app.amber.ai.provider.ProviderSetting
 import app.amber.ai.provider.CustomHeader
+import app.amber.ai.provider.magpie.MagpieRoute
 import app.amber.core.ai.mcp.McpCommonOptions
 import app.amber.core.ai.mcp.McpServerConfig
 import app.amber.core.agent.utils.JsonInstant
@@ -115,6 +116,38 @@ class SecretBackupExportTest {
         assertFalse(json.contains("mcp-export-token"))
         assertFalse(json.contains("dav-export-pass"))
         assertFalse(json.contains("s3-export-secret"))
+    }
+
+    @Test
+    fun standardRestoreRequiresSameMagpieRoutesForLocalKey() {
+        val route = MagpieRoute(
+            lanPrimaryURL = "http://primary.lan:3425/v1",
+            lanBackupURL = "http://backup.lan:3425/v1",
+            publicTunnelURL = "https://gateway.example/v1",
+        )
+        val provider = ProviderSetting.OpenAI(baseUrl = route.baseUrl, apiKey = "test-local-key")
+        val id = provider.id.toString()
+        val local = Settings(providers = listOf(provider), magpieRoutes = mapOf(id to route))
+        fun restore(incoming: Settings, current: Settings = local): String {
+            val restored = SyncRedactor(JsonInstant).decodeSettingsForRestore(
+                exportedSettingsJson(incoming, SyncMode.STANDARD), SyncMode.STANDARD, current,
+            )
+            return (restored.providers.single() as ProviderSetting.OpenAI).apiKey
+        }
+
+        assertEquals(provider.apiKey, restore(local))
+        for (changed in listOf(
+            route.copy(publicTunnelURL = "https://changed.example/v1"),
+            route.copy(lanBackupURL = "http://changed.lan:3425/v1"),
+            route.copy(isMagpieGateway = false),
+        )) {
+            assertEquals("", restore(local.copy(magpieRoutes = mapOf(id to changed))))
+        }
+        val ordinary = local.copy(magpieRoutes = emptyMap())
+        assertEquals("", restore(ordinary))
+        assertEquals("", restore(local, ordinary))
+        val disabled = local.copy(magpieRoutes = mapOf(id to route.copy(isMagpieGateway = false)))
+        assertEquals(provider.apiKey, restore(disabled, ordinary))
     }
 
     @Test
