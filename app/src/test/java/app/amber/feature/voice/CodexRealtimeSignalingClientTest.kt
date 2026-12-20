@@ -5,7 +5,9 @@ import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
+import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
@@ -34,20 +36,111 @@ class CodexRealtimeSignalingClientTest {
     private fun client(
         cache: ConcurrentHashMap<String, String> = ConcurrentHashMap(),
         account: String = testCreds.accountId,
+        voice: CodexRealtimeVoice = CodexRealtimeVoice.DEFAULT,
+        attempts: MutableList<Pair<String, String>>? = null,
         handler: (String) -> CodexRealtimeHttpResponse,
     ) = CodexRealtimeSignalingClient(
         preferredModels = cache,
+        voice = voice,
         credentialProvider = FakeCredProvider(testCreds.copy(accountId = account)),
         httpTransport = FakeHttpTransport { request ->
             val buffer = Buffer()
             request.body!!.writeTo(buffer)
             val session = Json.parseToJsonElement(buffer.readUtf8()).jsonObject.getValue("session").jsonObject
-            handler(session.getValue("model").jsonPrimitive.content)
+            val model = session.getValue("model").jsonPrimitive.content
+            val output = session["audio"]?.jsonObject?.getValue("output")?.jsonObject
+            attempts?.add(model to (output?.getValue("voice")?.jsonPrimitive?.content ?: "omitted"))
+            handler(model)
         },
         webSocketConnector = object : CodexRealtimeWebSocketConnector {
             override suspend fun connect(request: Request) = error("unexpected sideband")
         },
     )
+
+    @Test fun voiceIdsRoundTripAndOlderSettingsKeepTheirSelection() {
+        val mandarin = listOf("wutong", "yulan")
+        val american = listOf("breeze", "ember", "juniper", "cove", "sol", "spruce", "bubbie", "maple")
+        val legacy = american + listOf("arbor", "vale")
+        val api = listOf("bailin", "tanyang", "halo", "vesper", "pearl", "quartz", "ripple", "willow", "stone", "aabha")
+        assertEquals(mandarin + legacy + api, CodexRealtimeVoice.entries.map { it.wireId })
+        val json = Json { coerceInputValues = true }
+        for (voice in CodexRealtimeVoice.entries) {
+            assertEquals(voice.wireId !in legacy, voice.requiresLive12)
+            val raw = """{"codexRealtimeVoice":"${voice.wireId}"}"""
+            assertEquals(voice, json.decodeFromString<AndroidVoiceSettings>(raw).codexRealtimeVoice)
+            assertEquals(JsonPrimitive(voice.wireId).toString(), json.encodeToString(voice))
+        }
+        for (raw in listOf("{}", """{"codexRealtimeVoice":"unknown","systemSpeechSpeed":1.5}""")) {
+            val settings = json.decodeFromString<AndroidVoiceSettings>(raw)
+            assertEquals(CodexRealtimeVoice.COVE, settings.codexRealtimeVoice)
+            if (raw != "{}") assertEquals(1.5, settings.systemSpeechSpeed, 0.0)
+        }
+    }
+
+    @Test fun onlyNewVoicesFallBackToCoveOnLive11() = runBlocking {
+        for (voice in CodexRealtimeVoice.entries) {
+            val attempts = mutableListOf<Pair<String, String>>()
+            val result = client(voice = voice, attempts = attempts) { model ->
+                if (model == "gpt-live-1.1-codex") {
+                    CodexRealtimeHttpResponse(201, sampleOfferSdp.toByteArray(), "/v1/realtime/calls/rtc_ok")
+                } else CodexRealtimeHttpResponse(400, "unknown model".toByteArray(), null)
+            }.createCall(sampleOfferSdp, "test")
+            assertEquals("gpt-live-1.1-codex", result.model)
+            assertEquals(
+                listOf(
+                    "gpt-live-1.2-codex" to voice.wireId,
+                    "gpt-live-1.2" to voice.wireId,
+                    "gpt-live-1.1-codex" to if (voice.requiresLive12) "cove" else voice.wireId,
+                ),
+                attempts,
+            )
+        }
+    }
+
+    @Test fun newVoiceBypassesCached11AndSurvivesCodexRejection() = runBlocking {
+        val cache = ConcurrentHashMap<String, String>()
+        cache[testCreds.accountId] = "gpt-live-1.1-codex"
+        val attempts = mutableListOf<Pair<String, String>>()
+        val signaling = client(cache, voice = CodexRealtimeVoice.WUTONG, attempts = attempts) { model ->
+            if (model == "gpt-live-1.2-codex") {
+                CodexRealtimeHttpResponse(400, """{"error":{"param":"session.audio.output.voice"}}""".toByteArray(), null)
+            } else CodexRealtimeHttpResponse(201, sampleOfferSdp.toByteArray(), "/v1/realtime/calls/rtc_ok")
+        }
+        val offer = sampleOfferSdp + "m=video 9 RTP/AVP 96\r\n"
+        repeat(2) { assertEquals("gpt-live-1.2", signaling.createCall(offer, "test").model) }
+        assertEquals(
+            listOf("gpt-live-1.2-codex" to "wutong", "gpt-live-1.2" to "wutong", "gpt-live-1.2" to "wutong"),
+            attempts,
+        )
+    }
+
+    @Test fun explicitVoiceRejectionCanUseCoveOrTheNativeCodexBody() = runBlocking {
+        for (fieldRejected in listOf(false, true)) {
+            val attempts = mutableListOf<Pair<String, String>>()
+            val signaling = client(voice = CodexRealtimeVoice.YULAN, attempts = attempts) {
+                if (attempts.size < 3) {
+                    val message = if (fieldRejected) "Unknown parameter: session.audio" else "Invalid voice: yulan"
+                    CodexRealtimeHttpResponse(400, message.toByteArray(), null)
+                } else CodexRealtimeHttpResponse(201, sampleOfferSdp.toByteArray(), "/v1/realtime/calls/rtc_ok")
+            }
+            signaling.createCall(sampleOfferSdp, "test")
+            assertEquals(
+                listOf("gpt-live-1.2-codex" to "yulan", "gpt-live-1.2" to "yulan",
+                    "gpt-live-1.2" to if (fieldRejected) "omitted" else "cove"),
+                attempts,
+            )
+        }
+    }
+
+    @Test fun unrelatedVoiceSessionErrorsDoNotRetryOrChangeTheVoice() = runBlocking {
+        val attempts = mutableListOf<Pair<String, String>>()
+        val signaling = client(voice = CodexRealtimeVoice.BUBBIE, attempts = attempts) {
+            CodexRealtimeHttpResponse(400, "voice session expired".toByteArray(), null)
+        }
+        val failure = runCatching { signaling.createCall(sampleOfferSdp, "test") }.exceptionOrNull()
+        assertTrue(failure is CodexRealtimeException.HttpFailure)
+        assertEquals(listOf("gpt-live-1.2-codex" to "bubbie"), attempts)
+    }
 
     @Test fun preferredModelSurvivesNewClientsOnlyForTheSameAccount() = runBlocking {
         val cache = ConcurrentHashMap<String, String>()

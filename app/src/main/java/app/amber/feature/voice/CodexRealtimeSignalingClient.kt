@@ -58,7 +58,8 @@ import java.util.concurrent.atomic.AtomicBoolean
 object CodexRealtimeConstants {
     const val DEFAULT_CODEX_BASE_URL = "https://chatgpt.com/backend-api/codex"
     const val DEFAULT_MODEL = "gpt-live-1.2-codex"
-    val MODEL_FALLBACK_CHAIN = listOf(DEFAULT_MODEL, "gpt-live-1.2", "gpt-live-1.1-codex")
+    const val LEGACY_MODEL = "gpt-live-1.1-codex"
+    val MODEL_FALLBACK_CHAIN = listOf(DEFAULT_MODEL, "gpt-live-1.2", LEGACY_MODEL)
     const val ALPHA_HEADER_NAME = "OpenAI-Alpha"
     const val ALPHA_HEADER_VALUE = "quicksilver=v2"
     const val ORIGINATOR_VALUE = "codex_cli_rs"
@@ -254,7 +255,7 @@ object CodexRealtimeWireProtocol {
 
     /**
      * Builds Step 1 HTTP POST JSON request with exact auth headers and session payload.
-     * Deliberately omits `session.audio`, and omits `initial_items` when empty.
+     * Omit `session.audio` when no voice is specified and `initial_items` when empty.
      */
     fun makeCreateCallRequest(
         baseUrl: String = CodexRealtimeConstants.DEFAULT_CODEX_BASE_URL,
@@ -264,6 +265,7 @@ object CodexRealtimeWireProtocol {
         credentials: CodexRealtimeCredentials,
         sessionId: String,
         model: String = CodexRealtimeConstants.DEFAULT_MODEL,
+        voice: CodexRealtimeVoice? = null,
     ): Request {
         val url = makeCreateCallUrl(baseUrl)
         val body = buildCreateCallBodyJson(
@@ -271,6 +273,7 @@ object CodexRealtimeWireProtocol {
             instructions = instructions,
             initialItems = initialItems,
             model = model,
+            voice = voice,
         )
         return Request.Builder()
             .url(url)
@@ -286,11 +289,17 @@ object CodexRealtimeWireProtocol {
         instructions: String,
         initialItems: List<CodexRealtimeInitialItem> = emptyList(),
         model: String = CodexRealtimeConstants.DEFAULT_MODEL,
+        voice: CodexRealtimeVoice? = null,
     ): String {
         val root = buildJsonObject {
             put("sdp", offerSdp)
             putJsonObject("session") {
                 put("model", model)
+                if (voice != null) {
+                    putJsonObject("audio") {
+                        putJsonObject("output") { put("voice", voice.wireId) }
+                    }
+                }
                 put("instructions", instructions)
                 putJsonObject("delegation") {
                     put("type", "client")
@@ -820,6 +829,7 @@ class CodexRealtimeSignalingClient(
     private val sleepFn: suspend (Long) -> Unit = { delay(it) },
     private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO),
     private val preferredModels: ConcurrentMap<String, String> = preferredModelsByAccount,
+    private val voice: CodexRealtimeVoice = CodexRealtimeVoice.DEFAULT,
 ) {
     private val mutex = Mutex()
     private var activeSocket: CodexRealtimeWebSocketConnection? = null
@@ -833,18 +843,35 @@ class CodexRealtimeSignalingClient(
     ): CodexRealtimeCallCreationResult {
         var credentials = credentialProvider.resolveCredentials(forceRefresh = false)
         val videoOffer = offerSdp.lineSequence().any { it.startsWith("m=video ") }
-        val preferredModel = preferredModels[credentials.accountId] ?: CodexRealtimeConstants.DEFAULT_MODEL
+        // A cached 1.1 success must not silently pin the next 1.2 voice selection to Cove.
+        val preferredModel = preferredModels[credentials.accountId]
+            ?.takeUnless { it == CodexRealtimeConstants.LEGACY_MODEL && voice.requiresLive12 }
+            ?: CodexRealtimeConstants.DEFAULT_MODEL
         val candidates = linkedSetOf(preferredModel).apply { addAll(CodexRealtimeConstants.MODEL_FALLBACK_CHAIN) }.iterator()
         var refreshed = false
         var model = candidates.next()
+        var requestVoice: CodexRealtimeVoice? = voice
         var response: CodexRealtimeHttpResponse
         while (true) {
-            response = executeCreateCall(offerSdp, instructions, initialItems, credentials, sessionId, model)
+            val effectiveVoice = if (model == CodexRealtimeConstants.LEGACY_MODEL && requestVoice?.requiresLive12 == true) {
+                CodexRealtimeVoice.COVE
+            } else requestVoice
+            response = executeCreateCall(offerSdp, instructions, initialItems, credentials, sessionId, model, effectiveVoice)
+            if (response.statusCode in 200..299) break
+            val rejection = if (effectiveVoice != null) response.voiceRejection() else null
             when {
-                response.statusCode in 200..299 -> break
                 response.statusCode == 401 && !refreshed -> {
                     credentials = credentialProvider.resolveCredentials(forceRefresh = true)
                     refreshed = true
+                }
+                rejection != null -> {
+                    when {
+                        // Try both 1.2 routes with the selection before changing the voice.
+                        model == CodexRealtimeConstants.DEFAULT_MODEL && candidates.hasNext() -> model = candidates.next()
+                        // Native Codex omits session.audio and leaves the account setting untouched.
+                        rejection == VoiceRejection.FIELD || effectiveVoice == CodexRealtimeVoice.COVE -> requestVoice = null
+                        else -> requestVoice = CodexRealtimeVoice.COVE
+                    }
                 }
                 candidates.hasNext() && response.isModelRejection(videoOffer) -> model = candidates.next()
                 else -> throw CodexRealtimeException.HttpFailure(
@@ -867,6 +894,22 @@ class CodexRealtimeSignalingClient(
         )
     }
 
+    private enum class VoiceRejection { FIELD, VALUE }
+
+    private fun CodexRealtimeHttpResponse.voiceRejection(): VoiceRejection? {
+        if (statusCode != 400 && statusCode != 404 && statusCode != 422) return null
+        val detail = body.decodeToString().lowercase(Locale.ROOT)
+        if ("sdp" in detail || "video" in detail || "media" in detail) return null
+        if ("session.audio" in detail && ("unknown parameter" in detail || "extra inputs" in detail)) {
+            return VoiceRejection.FIELD
+        }
+        if ("voice" !in detail) return null
+        return if ("output.voice" in detail || "invalid_voice" in detail || "voice_not_found" in detail ||
+            "invalid voice" in detail || "unsupported voice" in detail || "unknown voice" in detail ||
+            "not supported" in detail || "not available" in detail
+        ) VoiceRejection.VALUE else null
+    }
+
     private fun CodexRealtimeHttpResponse.isModelRejection(videoOffer: Boolean): Boolean {
         if (statusCode != 400 && statusCode != 404) return false
         val detail = body.decodeToString().lowercase(Locale.ROOT)
@@ -886,9 +929,11 @@ class CodexRealtimeSignalingClient(
         credentials: CodexRealtimeCredentials,
         sessionId: String,
         model: String,
+        voice: CodexRealtimeVoice?,
     ): CodexRealtimeHttpResponse {
         val request = CodexRealtimeWireProtocol.makeCreateCallRequest(
             model = model,
+            voice = voice,
             baseUrl = baseUrl,
             offerSdp = offerSdp,
             instructions = instructions,

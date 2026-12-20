@@ -152,7 +152,6 @@ class ChatRunHooksFactory(
                 runPresenter.updateLiveStatus(
                     conversationId = conversationId,
                     messages = conversationStore.getConversationFlow(conversationId).value.currentMessages,
-                    senderName = senderName,
                     enabled = turnSettings.agentRuntime.enableLiveStatusNotification,
                     hideSensitive = turnSettings.agentRuntime.hideSensitiveLiveStatus,
                     runId = runId.takeIf { durable },
@@ -203,7 +202,6 @@ class ChatRunHooksFactory(
                 runPresenter.updateLiveStatus(
                     conversationId = conversationId,
                     messages = messages,
-                    senderName = senderName,
                     enabled = turnSettings.agentRuntime.enableLiveStatusNotification,
                     hideSensitive = turnSettings.agentRuntime.hideSensitiveLiveStatus,
                     runId = runId.takeIf { durable },
@@ -360,7 +358,6 @@ class ChatRunHooksFactory(
                         waitingForApproval -> runPresenter.updateLiveStatus(
                             conversationId = conversationId,
                             messages = conversationStore.getConversationFlow(conversationId).value.currentMessages,
-                            senderName = senderName,
                             enabled = turnSettings.agentRuntime.enableLiveStatusNotification,
                             hideSensitive = turnSettings.agentRuntime.hideSensitiveLiveStatus,
                             runId = runId.takeIf { durable },
@@ -368,7 +365,6 @@ class ChatRunHooksFactory(
 
                         completedCardShown -> runPresenter.notifyCompleted(
                             conversationId = conversationId,
-                            senderName = senderName,
                             messages = conversationStore.getConversationFlow(conversationId).value.currentMessages,
                             hideSensitive = turnSettings.agentRuntime.hideSensitiveLiveStatus,
                             alert = alertOnCompletion,
@@ -383,7 +379,6 @@ class ChatRunHooksFactory(
 
                         else -> runPresenter.notifyFailure(
                             conversationId = conversationId,
-                            senderName = senderName,
                             cause = cause,
                             runId = runId.takeIf { durable },
                         )

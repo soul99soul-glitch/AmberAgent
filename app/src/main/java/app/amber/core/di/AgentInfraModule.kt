@@ -1,6 +1,8 @@
 package app.amber.core.di
 
 import app.amber.agent.BuildConfig
+import app.amber.feature.bot.SpecialistBotStore
+import app.amber.feature.prompts.AgentPersonaAvatarStore
 import app.amber.feature.runtime.AgentLiveStatusNotifier
 import app.amber.feature.runtime.AgentToolActivityStore
 import app.amber.feature.runtime.NotificationApprovalTokenRegistry
@@ -57,7 +59,13 @@ val agentInfraModule = module {
 
     single { WebViewOperationStore() }
 
-    single { AgentLiveStatusNotifier(get(), get()) }
+    single {
+        val avatars = get<AgentPersonaAvatarStore>()
+        val bots = get<SpecialistBotStore>()
+        AgentLiveStatusNotifier(get(), get(), { avatars.avatar.value }) { conversationId ->
+            bots.findByConversationId(conversationId.toString())?.avatarEmoji
+        }
+    }
 
     // P1-05: ownership map for scoped run cancellation (assistantId +
     // conversationId + runId → generation job).

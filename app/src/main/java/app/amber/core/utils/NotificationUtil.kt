@@ -36,6 +36,7 @@ class NotificationConfig {
     var subText: String? = null
     var smallIcon: Int = R.drawable.small_icon
     var largeIcon: Int? = null
+    var largeIconBitmap: Bitmap? = null
     var color: Int? = null
     var colorized: Boolean = false
     var priority: Int? = null
@@ -187,9 +188,10 @@ object NotificationUtil {
             config.subText?.let { setSubText(it) }
             config.category?.let { setCategory(it) }
             config.contentIntent?.let { setContentIntent(it) }
-            config.largeIcon?.let { iconRes ->
-                ContextCompat.getDrawable(context, iconRes)?.toNotificationBitmap()?.let { setLargeIcon(it) }
+            val largeBitmap = config.largeIconBitmap ?: config.largeIcon?.let { iconRes ->
+                ContextCompat.getDrawable(context, iconRes)?.toNotificationBitmap()
             }
+            largeBitmap?.let { setLargeIcon(it) }
             config.actions.forEach { action ->
                 val actionBuilder = NotificationCompat.Action.Builder(action.icon, action.title, action.intent)
                     .setAuthenticationRequired(action.authenticationRequired)

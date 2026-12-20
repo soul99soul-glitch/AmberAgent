@@ -8,7 +8,6 @@ import android.graphics.Color
 import android.net.Uri
 import androidx.core.app.NotificationCompat
 import androidx.core.app.RemoteInput
-import androidx.core.graphics.drawable.IconCompat
 import app.amber.ai.core.MessageRole
 import app.amber.ai.core.Tool
 import app.amber.ai.ui.ToolApprovalState
@@ -51,7 +50,7 @@ enum class AgentLiveStatusKind {
 
 /**
  * 一张实时卡片的全部文案。[publicTitle]/[publicContent] 是锁屏公开版本；
- * [chipText] 为 null 时状态栏胶囊显示已运行计时器。
+ * [chipText] 只显示简短状态，运行计时交给系统。
  */
 data class AgentLiveStatus(
     val kind: AgentLiveStatusKind,
@@ -59,7 +58,7 @@ data class AgentLiveStatus(
     val content: String,
     val publicTitle: String,
     val publicContent: String,
-    val chipText: String?,
+    val chipText: String,
     val stepsDone: Int = 0,
     val replyChoices: List<String> = emptyList(),
 )
@@ -67,25 +66,19 @@ data class AgentLiveStatus(
 /** 失败原因类别：给用户看的是原因，不是异常类名。 */
 enum class LiveFailureReason { NETWORK, QUOTA, SERVICE, OTHER }
 
-/**
- * Android 16 实时更新 + HyperOS 超级岛。
- *
- * 版式约定（与 iOS 灵动岛同一套状态和措辞）：
- * - 颜色只有三种语义：待确认/待回复 = 琥珀金，完成 = 绿，失败 = 红；运行中不传强调色，跟随系统。
- * - 进度条是 ProgressStyle 三段：规划 / 执行 / 成稿。做完的阶段填满，当前阶段停在段首，
- *   不再编造百分比。运行期没有可信的步骤总数，所以按阶段分段，已完成步数写进正文。
- * - 锁屏走 setPublicVersion，命令原文和问题原文只在解锁后出现。
- * - 完成/失败卡片 setTimeoutAfter 到时自动收起，胶囊和超级岛一起消失。
- */
+/** Native Android Live Updates. Lock screen and optional Xiaomi extras use only public copy. */
 class AgentLiveStatusNotifier(
     private val context: Context,
     private val approvalTokens: NotificationApprovalTokenRegistry,
+    private val portrait: () -> ByteArray? = { null },
+    private val botEmoji: (Uuid) -> String? = { null },
 ) {
     private val sessions = ConcurrentHashMap<Uuid, Session>()
+    private val icons = LiveStatusIcons(context)
+    private val toolTitles = ToolActivityTitleLocalizer(context)
 
     fun notifyRunning(
         conversationId: Uuid,
-        senderName: String,
         messages: List<UIMessage>,
         activity: SandboxActivityUiState?,
         hideSensitive: Boolean,
@@ -115,34 +108,18 @@ class AgentLiveStatusNotifier(
         session.signature = signature
         session.fastFingerprint = fastFingerprint
         session.updatedAt = now
-        session.phase = status.kind.phaseIndex()
+        session.progress = status.progress()
         val waiting = status.kind.isWaiting()
         session.waitingSince = if (waiting) session.waitingSince ?: now else null
 
-        val tone = status.kind.tone()
-        val progress = LiveProgress(phase = session.phase, tone = tone)
-        val sender = senderName.ifBlank { context.getString(R.string.app_name) }
         val whenMillis = session.waitingSince ?: session.startedAt
 
         context.sendNotification(
             channelId = CHAT_LIVE_UPDATE_NOTIFICATION_CHANNEL_ID,
             notificationId = notificationId(conversationId),
         ) {
-            liveCard(
-                status = status,
-                subText = sender,
-                tone = tone,
-                progress = progress,
-                launchIntent = launchIntent(),
-            )
-            this.whenMillis = whenMillis
-            usesChronometer = true
+            liveCard(conversationId, status, session.progress, launchIntent(), whenMillis)
             actions = buildActions(conversationId, runId, status, messages)
-            xiaomiSuperIsland = islandConfig(status, tone, progress)
-            publicVersion = publicCard(status, sender, tone, progress).apply {
-                this.whenMillis = whenMillis
-                usesChronometer = true
-            }
         }
     }
 
@@ -152,13 +129,12 @@ class AgentLiveStatusNotifier(
      */
     fun notifyCompleted(
         conversationId: Uuid,
-        senderName: String,
         messages: List<UIMessage>,
         hideSensitive: Boolean,
         alert: Boolean,
         launchIntent: PendingIntent?,
     ) {
-        val session = sessions.remove(conversationId)
+        sessions.remove(conversationId)
         approvalTokens.revokeForConversation(conversationId.toString())
         val parts = lastAssistantParts(messages)
         val stepsDone = parts.filterIsInstance<UIMessagePart.Tool>().count { it.isExecuted }
@@ -181,34 +157,21 @@ class AgentLiveStatusNotifier(
             chipText = context.getString(R.string.live_update_chip_done),
             stepsDone = stepsDone,
         )
-        val progress = LiveProgress(phase = PHASE_COUNT, tone = LiveTone.SUCCESS)
-        val elapsed = session?.let { context.getString(R.string.live_update_elapsed, formatElapsed(it.startedAt)) }
-        val sender = senderName.ifBlank { context.getString(R.string.app_name) }
         context.sendNotification(
             channelId = if (alert) CHAT_COMPLETED_NOTIFICATION_CHANNEL_ID else CHAT_LIVE_UPDATE_NOTIFICATION_CHANNEL_ID,
             notificationId = notificationId(conversationId),
         ) {
-            liveCard(
-                status = status,
-                subText = listOfNotNull(sender, elapsed).joinToString(" · "),
-                tone = LiveTone.SUCCESS,
-                progress = progress,
-                launchIntent = launchIntent,
-            )
+            liveCard(conversationId, status, status.progress(), launchIntent, timeout = COMPLETED_TIMEOUT_MS)
             silent = !alert
             useDefaults = alert
             // 同一 ID 更新默认只提醒一次；完成要在后台真正响起来。
             onlyAlertOnce = !alert
             autoCancel = true
-            timeoutAfterMillis = COMPLETED_TIMEOUT_MS
-            xiaomiSuperIsland = islandConfig(status, LiveTone.SUCCESS, progress, COMPLETED_TIMEOUT_MS)
-            publicVersion = publicCard(status, sender, LiveTone.SUCCESS, progress)
         }
     }
 
     fun notifyFailure(
         conversationId: Uuid,
-        senderName: String,
         error: Throwable,
         launchIntent: PendingIntent?,
         runId: String? = null,
@@ -216,44 +179,36 @@ class AgentLiveStatusNotifier(
         val session = sessions.remove(conversationId)
         // P8-10: a failed run must not be approvable from a stale notification.
         approvalTokens.revokeForConversation(conversationId.toString())
+        val reason = liveFailureReason(error)
         val status = AgentLiveStatus(
             kind = AgentLiveStatusKind.FAILED,
-            title = context.getString(liveFailureReason(error).titleRes()),
+            title = context.getString(reason.titleRes()),
             content = context.getString(R.string.live_update_failed_content),
-            publicTitle = context.getString(liveFailureReason(error).titleRes()),
+            publicTitle = context.getString(reason.titleRes()),
             publicContent = context.getString(R.string.live_update_failed_content),
-            chipText = context.getString(R.string.live_update_chip_failed),
+            chipText = context.getString(
+                if (reason == LiveFailureReason.NETWORK) R.string.live_update_chip_offline
+                else R.string.live_update_chip_failed,
+            ),
         )
-        // 当前阶段标红，停在中断的位置。
-        val progress = LiveProgress(phase = session?.phase ?: 0, tone = LiveTone.FAILURE)
-        val stoppedAfter = session?.let {
-            context.getString(R.string.live_update_failed_after, formatElapsed(it.startedAt))
-        }
-        val sender = senderName.ifBlank { context.getString(R.string.app_name) }
         context.sendNotification(
             channelId = CHAT_COMPLETED_NOTIFICATION_CHANNEL_ID,
             notificationId = notificationId(conversationId),
         ) {
             liveCard(
-                status = status,
-                subText = listOfNotNull(sender, stoppedAfter).joinToString(" · "),
-                tone = LiveTone.FAILURE,
-                progress = progress,
-                launchIntent = launchIntent,
+                conversationId, status, session?.progress ?: status.progress(), launchIntent,
+                timeout = FAILURE_TIMEOUT_MS,
             )
             silent = false
             onlyAlertOnce = false
             useDefaults = true
             autoCancel = true
-            timeoutAfterMillis = FAILURE_TIMEOUT_MS
             actions = listOfNotNull(
                 launchIntent?.let {
                     NotificationActionConfig(title = context.getString(R.string.live_update_action_details), intent = it)
                 },
                 retryAction(conversationId, runId),
             )
-            xiaomiSuperIsland = islandConfig(status, LiveTone.FAILURE, progress, FAILURE_TIMEOUT_MS)
-            publicVersion = publicCard(status, sender, LiveTone.FAILURE, progress)
         }
     }
 
@@ -267,84 +222,70 @@ class AgentLiveStatusNotifier(
     // ---- 卡片 ----
 
     private fun NotificationConfig.liveCard(
+        conversationId: Uuid,
         status: AgentLiveStatus,
-        subText: String,
-        tone: LiveTone,
-        progress: LiveProgress,
+        progress: Int,
         launchIntent: PendingIntent?,
+        startedAt: Long? = null,
+        timeout: Long? = null,
     ) {
+        val tone = status.kind.tone()
+        fun NotificationConfig.applyStyle() {
+            smallIcon = R.drawable.amberagent_live_status_icon
+            color = tone.color
+            silent = true
+            ongoing = true
+            category = NotificationCompat.CATEGORY_PROGRESS
+            style = NotificationCompat.ProgressStyle()
+                .setStyledByProgress(true)
+                .addProgressSegment(NotificationCompat.ProgressStyle.Segment(100).setColor(tone.color))
+                .setProgress(progress)
+                .also { track ->
+                    if (tone != LiveTone.SUCCESS) track.setProgressTrackerIcon(icons.tracker(tone.color))
+                }
+            requestPromotedOngoing = true
+            shortCriticalText = status.chipText
+            whenMillis = startedAt
+            usesChronometer = startedAt != null
+        }
+
+        applyStyle()
         title = status.title
         content = status.content
-        this.subText = subText
-        smallIcon = R.drawable.amberagent_live_status_icon
-        largeIcon = R.mipmap.ic_launcher
-        color = tone.color()
+        largeIconBitmap = icons.quietCircle(tone.color, portrait(), botEmoji(conversationId))
         priority = NotificationCompat.PRIORITY_DEFAULT
-        silent = true
-        ongoing = true
         onlyAlertOnce = true
-        category = NotificationCompat.CATEGORY_PROGRESS
         contentIntent = launchIntent
-        style = progressStyle(progress)
-        requestPromotedOngoing = true
-        shortCriticalText = status.chipText
-    }
-
-    private fun publicCard(
-        status: AgentLiveStatus,
-        sender: String,
-        tone: LiveTone,
-        progress: LiveProgress,
-    ): NotificationConfig = NotificationConfig().apply {
-        title = status.publicTitle
-        content = status.publicContent
-        subText = sender
-        smallIcon = R.drawable.amberagent_live_status_icon
-        color = tone.color()
-        silent = true
-        ongoing = true
-        category = NotificationCompat.CATEGORY_PROGRESS
-        visibility = NotificationCompat.VISIBILITY_PUBLIC
-        style = progressStyle(progress)
-        requestPromotedOngoing = true
-        shortCriticalText = status.chipText
-    }
-
-    private fun progressStyle(progress: LiveProgress): NotificationCompat.ProgressStyle {
-        val accent = progress.tone.color()
-        val style = NotificationCompat.ProgressStyle()
-            .setStyledByProgress(true)
-            .setProgressTrackerIcon(IconCompat.createWithResource(context, R.drawable.amberagent_live_tracker))
-        repeat(PHASE_COUNT) { index ->
-            val segment = NotificationCompat.ProgressStyle.Segment(PHASE_LENGTH)
-            // 运行中不传强调色，跟随系统；其余状态只给当前段（或全部段）上色。
-            if (accent != null && (progress.tone == LiveTone.SUCCESS || index == progress.phase)) {
-                segment.setColor(accent)
-            }
-            style.addProgressSegment(segment)
+        timeoutAfterMillis = timeout
+        xiaomiSuperIsland = islandConfig(status, tone, progress, timeout)
+        publicVersion = NotificationConfig().apply {
+            applyStyle()
+            title = status.publicTitle
+            content = status.publicContent
+            largeIconBitmap = icons.quietCircle(tone.color)
+            visibility = NotificationCompat.VISIBILITY_PUBLIC
         }
-        return style.setProgress(progress.filledLength())
     }
 
     private fun islandConfig(
         status: AgentLiveStatus,
         tone: LiveTone,
-        progress: LiveProgress,
-        timeoutMillis: Long? = null,
+        progress: Int,
+        timeoutMillis: Long?,
     ): XiaomiSuperIslandConfig {
-        val accent = tone.hex() ?: ISLAND_NEUTRAL_COLOR
-        val summary = status.chipText ?: context.getString(R.string.live_update_island_running)
+        val accent = tone.hex
+        val summary = status.chipText
         return XiaomiSuperIslandConfig(
             title = status.publicTitle,
             content = status.publicContent,
             chipText = summary,
             ticker = summary,
             iconRes = R.drawable.amberagent_live_status_icon,
-            progressPercent = progress.filledLength() * 100 / (PHASE_COUNT * PHASE_LENGTH),
+            progressPercent = progress,
             progressText = summary,
             accentColor = accent,
             trackColor = "#33" + accent.removePrefix("#"),
-            enableFloat = status.kind.isWaiting() || tone != LiveTone.NEUTRAL,
+            enableFloat = !status.kind.isRunning(),
             timeoutSeconds = timeoutMillis?.let { (it / 1000).toInt() } ?: when {
                 status.kind.isWaiting() -> WAITING_ISLAND_TIMEOUT_SECONDS
                 else -> RUNNING_ISLAND_TIMEOUT_SECONDS
@@ -428,7 +369,6 @@ class AgentLiveStatusNotifier(
             return runningStatus(
                 kind = AgentLiveStatusKind.RUNNING_TOOL,
                 title = toolTitle(active, hideSensitive),
-                publicTitle = toolTitle(active, hideSensitive = true),
                 content = if (stepFailed) context.getString(R.string.live_update_step_failed) else progressText,
                 stepsDone = stepsDone,
             )
@@ -438,10 +378,7 @@ class AgentLiveStatusNotifier(
         if (lastTool != null && !lastTool.isExecuted) {
             return runningStatus(
                 kind = AgentLiveStatusKind.RUNNING_TOOL,
-                title = context.getString(
-                    R.string.notification_live_status_running_tool,
-                    McpToolNamespace.displayName(lastTool.toolName).safeToolTitle(),
-                ),
+                title = safeActivityTitle(lastTool.toolName),
                 content = progressText,
                 stepsDone = stepsDone,
             )
@@ -460,7 +397,7 @@ class AgentLiveStatusNotifier(
             runningStatus(
                 kind = AgentLiveStatusKind.WRITING,
                 title = context.getString(R.string.live_update_writing_title),
-                content = progressText,
+                content = if (stepsDone > 0) progressText else context.getString(R.string.live_update_writing_content),
                 stepsDone = stepsDone,
             )
         }
@@ -471,14 +408,15 @@ class AgentLiveStatusNotifier(
         title: String,
         content: String,
         stepsDone: Int,
-        publicTitle: String = title,
     ) = AgentLiveStatus(
         kind = kind,
         title = title,
         content = content,
-        publicTitle = publicTitle,
-        publicContent = context.getString(R.string.live_update_phase_public, kind.phaseIndex() + 1, PHASE_COUNT),
-        chipText = null,
+        publicTitle = if (kind == AgentLiveStatusKind.RUNNING_TOOL) {
+            context.getString(R.string.notification_live_status_island_execute_title)
+        } else title,
+        publicContent = content,
+        chipText = context.getString(R.string.live_update_island_running),
         stepsDone = stepsDone,
     )
 
@@ -539,23 +477,29 @@ class AgentLiveStatusNotifier(
         )
     }
 
+    private fun safeActivityTitle(toolName: String): String {
+        val fallback = context.getString(R.string.notification_live_status_island_execute_title)
+        return toolTitles.resolve(toolName, fallback, "")
+    }
+
     private fun toolTitle(activity: SandboxActivityUiState, hideSensitive: Boolean): String {
+        if (hideSensitive) return safeActivityTitle(activity.toolName)
         if (activity.toolName == "webview_open") {
             extractDomain(activity.inputPreview)?.let {
                 return context.getString(R.string.notification_live_status_webview, it)
             }
         }
         if (activity.toolName.isTerminalTool()) {
-            return terminalTitle(activity.inputPreview, hideSensitive)
+            return terminalTitle(activity.inputPreview)
         }
+        if (activity.title.isBlank() || activity.title == activity.toolName) return safeActivityTitle(activity.toolName)
         return context.getString(
             R.string.notification_live_status_running_tool,
-            activity.title.ifBlank { activity.toolName.safeToolTitle() }.compact(MAX_TOOL_TITLE_CHARS),
+            activity.title.replace(WHITESPACE_REGEX, " ").compact(MAX_TOOL_TITLE_CHARS),
         )
     }
 
-    private fun terminalTitle(command: String, hideSensitive: Boolean): String {
-        if (hideSensitive) return context.getString(R.string.notification_live_status_terminal_title)
+    private fun terminalTitle(command: String): String {
         val normalized = command.replace(WHITESPACE_REGEX, " ").trim()
         val installTargets = installTargets(normalized)
         if (installTargets != null) {
@@ -619,18 +563,6 @@ class AgentLiveStatusNotifier(
 
     private fun String.compact(maxChars: Int = MAX_COMMAND_CHARS): String =
         if (length <= maxChars) this else take(maxChars - 1).trimEnd() + "…"
-
-    private fun formatElapsed(startedAt: Long): String {
-        val seconds = ((System.currentTimeMillis() - startedAt) / 1000).coerceAtLeast(0)
-        val hours = seconds / 3600
-        val minutes = (seconds % 3600) / 60
-        val secs = seconds % 60
-        return if (hours > 0) {
-            "%d:%02d:%02d".format(hours, minutes, secs)
-        } else {
-            "%d:%02d".format(minutes, secs)
-        }
-    }
 
     private fun notificationId(conversationId: Uuid): Int =
         conversationId.hashCode() + LIVE_NOTIFICATION_OFFSET
@@ -817,18 +749,20 @@ class AgentLiveStatusNotifier(
 
     // ---- 语义 ----
 
-    private enum class LiveTone { NEUTRAL, ATTENTION, SUCCESS, FAILURE }
+    private enum class LiveTone(val hex: String) {
+        RUNNING("#D9934C"),
+        ATTENTION("#C8643F"),
+        SUCCESS("#5CA687"),
+        FAILURE("#D65A54");
 
-    private data class LiveProgress(val phase: Int, val tone: LiveTone) {
-        /** 已完成阶段填满；完成态全部填满。当前阶段停在段首，不编造段内百分比。 */
-        fun filledLength(): Int = phase.coerceIn(0, PHASE_COUNT) * PHASE_LENGTH
+        val color = Color.parseColor(hex)
     }
 
     private class Session(val startedAt: Long) {
         var updatedAt: Long = 0
         var signature: String? = null
         var fastFingerprint: Long = 0L
-        var phase: Int = 0
+        var progress: Int = 18
         var waitingSince: Long? = null
     }
 
@@ -836,17 +770,8 @@ class AgentLiveStatusNotifier(
         AgentLiveStatusKind.WAITING_PERMISSION, AgentLiveStatusKind.WAITING_USER -> LiveTone.ATTENTION
         AgentLiveStatusKind.COMPLETED -> LiveTone.SUCCESS
         AgentLiveStatusKind.FAILED -> LiveTone.FAILURE
-        else -> LiveTone.NEUTRAL
+        else -> LiveTone.RUNNING
     }
-
-    private fun LiveTone.hex(): String? = when (this) {
-        LiveTone.NEUTRAL -> null
-        LiveTone.ATTENTION -> ACCENT_COLOR
-        LiveTone.SUCCESS -> SUCCESS_COLOR
-        LiveTone.FAILURE -> FAILURE_COLOR
-    }
-
-    private fun LiveTone.color(): Int? = hex()?.let(Color::parseColor)
 
     private fun AgentLiveStatusKind.isWaiting(): Boolean =
         this == AgentLiveStatusKind.WAITING_PERMISSION || this == AgentLiveStatusKind.WAITING_USER
@@ -856,14 +781,15 @@ class AgentLiveStatusNotifier(
             this == AgentLiveStatusKind.RUNNING_TOOL ||
             this == AgentLiveStatusKind.WRITING
 
-    /** 三段：0 规划 / 1 执行 / 2 成稿；等待确认发生在执行段。 */
-    private fun AgentLiveStatusKind.phaseIndex(): Int = when (this) {
-        AgentLiveStatusKind.IDLE, AgentLiveStatusKind.PLANNING -> 0
-        AgentLiveStatusKind.RUNNING_TOOL,
-        AgentLiveStatusKind.WAITING_PERMISSION,
-        AgentLiveStatusKind.WAITING_USER -> 1
-        AgentLiveStatusKind.WRITING, AgentLiveStatusKind.FAILED -> 2
-        AgentLiveStatusKind.COMPLETED -> PHASE_COUNT
+    // Phase markers, not a time estimate. Only executed tools advance the working marker.
+    private fun AgentLiveStatus.progress(): Int = when (kind) {
+        AgentLiveStatusKind.IDLE -> 0
+        AgentLiveStatusKind.PLANNING -> 18
+        AgentLiveStatusKind.RUNNING_TOOL -> 58 + stepsDone.coerceAtMost(11) * 2
+        AgentLiveStatusKind.WAITING_PERMISSION, AgentLiveStatusKind.WAITING_USER -> 52
+        AgentLiveStatusKind.WRITING -> 84
+        AgentLiveStatusKind.COMPLETED -> 100
+        AgentLiveStatusKind.FAILED -> 36
     }
 
     private fun LiveFailureReason.titleRes(): Int = when (this) {
@@ -888,16 +814,10 @@ class AgentLiveStatusNotifier(
         private const val MAX_SUMMARY_CHARS = 80
         private const val MAX_INSTALL_TARGETS = 3
         private const val MAX_REPLY_CHOICES = 3
-        private const val PHASE_COUNT = 3
-        private const val PHASE_LENGTH = 100
         private const val COMPLETED_TIMEOUT_MS = 2 * 60 * 1000L
         private const val FAILURE_TIMEOUT_MS = 10 * 60 * 1000L
         private const val RUNNING_ISLAND_TIMEOUT_SECONDS = 60 * 60
         private const val WAITING_ISLAND_TIMEOUT_SECONDS = 2 * 60 * 60
-        private const val ACCENT_COLOR = "#C99C54"
-        private const val SUCCESS_COLOR = "#2A9D67"
-        private const val FAILURE_COLOR = "#D24C49"
-        private const val ISLAND_NEUTRAL_COLOR = "#8E8E93"
         private val STEP_FAILED_STATUSES = setOf(
             ToolActivityStatus.FAILED,
             ToolActivityStatus.TIMED_OUT,

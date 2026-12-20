@@ -401,33 +401,76 @@ object GeminiLiveCredentialResolver {
 }
 
 @Serializable
-enum class CodexRealtimeVoice(val wireId: String, val displayName: String) {
-    @SerialName("cove")
-    COVE("cove", "Cove（沉稳自然）"),
+enum class CodexRealtimeVoice(
+    val wireId: String,
+    val displayName: String,
+    val requiresLive12: Boolean = false,
+) {
+    @SerialName("wutong")
+    WUTONG("wutong", "梧桐（普通话）", requiresLive12 = true),
 
-    @SerialName("juniper")
-    JUNIPER("juniper", "Juniper（清亮开朗）"),
-
-    @SerialName("maple")
-    MAPLE("maple", "Maple（温暖亲切）"),
-
-    @SerialName("spruce")
-    SPRUCE("spruce", "Spruce（温和低沉）"),
-
-    @SerialName("ember")
-    EMBER("ember", "Ember（明亮热情）"),
-
-    @SerialName("vale")
-    VALE("vale", "Vale（柔和细腻）"),
+    @SerialName("yulan")
+    YULAN("yulan", "玉兰（普通话）", requiresLive12 = true),
 
     @SerialName("breeze")
     BREEZE("breeze", "Breeze（轻快灵动）"),
 
+    @SerialName("ember")
+    EMBER("ember", "Ember（明亮热情）"),
+
+    @SerialName("juniper")
+    JUNIPER("juniper", "Juniper（清亮开朗）"),
+
+    @SerialName("cove")
+    COVE("cove", "Cove（沉稳自然）"),
+
+    @SerialName("sol")
+    SOL("sol", "Sol（阳光清晰）"),
+
+    @SerialName("spruce")
+    SPRUCE("spruce", "Spruce（温和低沉）"),
+
+    @SerialName("bubbie")
+    BUBBIE("bubbie", "Bubbie（美式英语）"),
+
+    @SerialName("maple")
+    MAPLE("maple", "Maple（温暖亲切）"),
+
     @SerialName("arbor")
     ARBOR("arbor", "Arbor（从容稳重）"),
 
-    @SerialName("sol")
-    SOL("sol", "Sol（阳光清晰）");
+    @SerialName("vale")
+    VALE("vale", "Vale（柔和细腻）"),
+
+    @SerialName("bailin")
+    BAILIN("bailin", "Bailin（中文女声 · 自然）", requiresLive12 = true),
+
+    @SerialName("tanyang")
+    TANYANG("tanyang", "Tanyang（中文男声 · 自然）", requiresLive12 = true),
+
+    @SerialName("halo")
+    HALO("halo", "Halo（英式英语 · 女声）", requiresLive12 = true),
+
+    @SerialName("vesper")
+    VESPER("vesper", "Vesper（英式英语 · 男声）", requiresLive12 = true),
+
+    @SerialName("pearl")
+    PEARL("pearl", "Pearl（澳式英语 · 女声）", requiresLive12 = true),
+
+    @SerialName("quartz")
+    QUARTZ("quartz", "Quartz（澳式英语 · 清亮女声）", requiresLive12 = true),
+
+    @SerialName("ripple")
+    RIPPLE("ripple", "Ripple（澳式英语 · 男声）", requiresLive12 = true),
+
+    @SerialName("willow")
+    WILLOW("willow", "Willow（爱尔兰英语 · 女声）", requiresLive12 = true),
+
+    @SerialName("stone")
+    STONE("stone", "Stone（爱尔兰英语 · 男声）", requiresLive12 = true),
+
+    @SerialName("aabha")
+    AABHA("aabha", "Aabha（印式英语 · 女声）", requiresLive12 = true);
 
     companion object {
         val DEFAULT: CodexRealtimeVoice = COVE

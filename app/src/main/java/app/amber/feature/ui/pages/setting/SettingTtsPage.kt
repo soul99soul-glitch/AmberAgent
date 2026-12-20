@@ -1881,16 +1881,11 @@ private fun ProviderChoiceChip(
 private fun CodexVoiceAccountSummary.shortAccountLabel(): String =
     email?.trim()?.takeIf { it.isNotEmpty() } ?: providerName
 
+@Composable
 private fun CodexRealtimeVoice.shortName(): String = when (this) {
-    CodexRealtimeVoice.COVE -> "Cove"
-    CodexRealtimeVoice.JUNIPER -> "Juniper"
-    CodexRealtimeVoice.MAPLE -> "Maple"
-    CodexRealtimeVoice.SPRUCE -> "Spruce"
-    CodexRealtimeVoice.EMBER -> "Ember"
-    CodexRealtimeVoice.VALE -> "Vale"
-    CodexRealtimeVoice.BREEZE -> "Breeze"
-    CodexRealtimeVoice.ARBOR -> "Arbor"
-    CodexRealtimeVoice.SOL -> "Sol"
+    CodexRealtimeVoice.WUTONG -> stringResource(R.string.voice_settings_codex_voice_wutong)
+    CodexRealtimeVoice.YULAN -> stringResource(R.string.voice_settings_codex_voice_yulan)
+    else -> wireId.replaceFirstChar { it.uppercaseChar() }
 }
 
 @StringRes
@@ -1935,15 +1930,28 @@ private fun GeminiLiveVoice.descriptionRes(): Int = when (this) {
 
 @StringRes
 private fun CodexRealtimeVoice.descriptionRes(): Int = when (this) {
-    CodexRealtimeVoice.COVE -> R.string.voice_settings_codex_voice_cove_desc
-    CodexRealtimeVoice.JUNIPER -> R.string.voice_settings_codex_voice_juniper_desc
-    CodexRealtimeVoice.MAPLE -> R.string.voice_settings_codex_voice_maple_desc
-    CodexRealtimeVoice.SPRUCE -> R.string.voice_settings_codex_voice_spruce_desc
-    CodexRealtimeVoice.EMBER -> R.string.voice_settings_codex_voice_ember_desc
-    CodexRealtimeVoice.VALE -> R.string.voice_settings_codex_voice_vale_desc
+    CodexRealtimeVoice.WUTONG -> R.string.voice_settings_codex_voice_mandarin_desc
+    CodexRealtimeVoice.YULAN -> R.string.voice_settings_codex_voice_mandarin_desc
     CodexRealtimeVoice.BREEZE -> R.string.voice_settings_codex_voice_breeze_desc
-    CodexRealtimeVoice.ARBOR -> R.string.voice_settings_codex_voice_arbor_desc
+    CodexRealtimeVoice.EMBER -> R.string.voice_settings_codex_voice_ember_desc
+    CodexRealtimeVoice.JUNIPER -> R.string.voice_settings_codex_voice_juniper_desc
+    CodexRealtimeVoice.COVE -> R.string.voice_settings_codex_voice_cove_desc
     CodexRealtimeVoice.SOL -> R.string.voice_settings_codex_voice_sol_desc
+    CodexRealtimeVoice.SPRUCE -> R.string.voice_settings_codex_voice_spruce_desc
+    CodexRealtimeVoice.BUBBIE -> R.string.voice_settings_codex_voice_bubbie_desc
+    CodexRealtimeVoice.MAPLE -> R.string.voice_settings_codex_voice_maple_desc
+    CodexRealtimeVoice.ARBOR -> R.string.voice_settings_codex_voice_arbor_desc
+    CodexRealtimeVoice.VALE -> R.string.voice_settings_codex_voice_vale_desc
+    CodexRealtimeVoice.BAILIN -> R.string.voice_settings_codex_voice_bailin_desc
+    CodexRealtimeVoice.TANYANG -> R.string.voice_settings_codex_voice_tanyang_desc
+    CodexRealtimeVoice.HALO -> R.string.voice_settings_codex_voice_halo_desc
+    CodexRealtimeVoice.VESPER -> R.string.voice_settings_codex_voice_vesper_desc
+    CodexRealtimeVoice.PEARL -> R.string.voice_settings_codex_voice_pearl_desc
+    CodexRealtimeVoice.QUARTZ -> R.string.voice_settings_codex_voice_quartz_desc
+    CodexRealtimeVoice.RIPPLE -> R.string.voice_settings_codex_voice_ripple_desc
+    CodexRealtimeVoice.WILLOW -> R.string.voice_settings_codex_voice_willow_desc
+    CodexRealtimeVoice.STONE -> R.string.voice_settings_codex_voice_stone_desc
+    CodexRealtimeVoice.AABHA -> R.string.voice_settings_codex_voice_aabha_desc
 }
 
 @StringRes

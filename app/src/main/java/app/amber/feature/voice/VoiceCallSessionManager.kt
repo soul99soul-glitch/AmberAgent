@@ -1783,12 +1783,14 @@ class VoiceCallSessionManager(
                 authStore = authStore,
                 oauthClient = oauthClient,
             )
+            val voiceSettings = voiceSettingsStore.current
             val signalingClient = CodexRealtimeSignalingClient(
+                voice = voiceSettings.codexRealtimeVoice,
                 credentialProvider = credProvider,
                 httpTransport = OkHttpCodexRealtimeHttpTransport(okHttpClient),
                 webSocketConnector = OkHttpCodexWebSocketConnector(okHttpClient),
             )
-            val probeEnabled = voiceSettingsStore.current.codexRealtimeVideoProbeEnabled
+            val probeEnabled = voiceSettings.codexRealtimeVideoProbeEnabled
             val peerEngine = AndroidWebRtcPeerEngine(appContext, videoProbeEnabled = {
                 probeEnabled && voiceSettingsStore.current.codexRealtimeVideoProbeEnabled && callGeneration == generation
             })

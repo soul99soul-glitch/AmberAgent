@@ -64,7 +64,6 @@ class ChatRunPresenter(
     fun updateLiveStatus(
         conversationId: Uuid,
         messages: List<UIMessage>,
-        senderName: String,
         enabled: Boolean,
         hideSensitive: Boolean,
         runId: String? = null,
@@ -72,7 +71,6 @@ class ChatRunPresenter(
         if (!enabled) return
         liveStatusNotifier.notifyRunning(
             conversationId = conversationId,
-            senderName = senderName,
             messages = messages,
             activity = activityStore.sandboxActivity.value
                 ?.takeIf { it.conversationId == conversationId.toString() },
@@ -85,14 +83,12 @@ class ChatRunPresenter(
     fun notifyCompleted(
         conversationId: Uuid,
         messages: List<UIMessage>,
-        senderName: String,
         hideSensitive: Boolean,
         alert: Boolean,
         runId: String? = null,
     ) {
         liveStatusNotifier.notifyCompleted(
             conversationId = conversationId,
-            senderName = senderName,
             messages = messages,
             hideSensitive = hideSensitive,
             alert = alert,
@@ -102,13 +98,11 @@ class ChatRunPresenter(
 
     fun notifyFailure(
         conversationId: Uuid,
-        senderName: String,
         cause: Throwable,
         runId: String? = null,
     ) {
         liveStatusNotifier.notifyFailure(
             conversationId = conversationId,
-            senderName = senderName,
             error = cause,
             launchIntent = chatGenerationLaunchIntent(context, conversationId, runId),
             runId = runId,
