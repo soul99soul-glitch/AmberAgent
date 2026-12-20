@@ -183,7 +183,10 @@ private object ImmediateAckPatterns {
     )
     val BRACKET_CHARS = setOf('{', '}', '[', ']')
     val EMPTY_SENTINELS = setOf(
-        "null", "none", "empty", "n/a", "na", "skip", "无", "空", "无需应承", "不应承", "跳过",
+        "null", "none", "empty", "empty string", "empty_string", "emptystring", "blank", "n/a", "na",
+        "skip", "no ack", "no_ack", "noack", "无", "空", "空白", "空内容", "空字符串", "留空",
+        "无需应承", "不应承", "不需应承", "不需要应承", "不用应承", "无需回复", "不回复",
+        "无需回应", "不回应", "不输出", "跳过",
     )
 }
 
@@ -275,8 +278,8 @@ fun cleanImmediateAck(raw: String?): String? {
         candidate = candidate.trim()
         if (candidate == before) break
     }
-    if (candidate.isEmpty()) return null
-    if (candidate.lowercase() in ImmediateAckPatterns.EMPTY_SENTINELS) return null
+    val sentinelKey = candidate.trimEnd('。', '.', '！', '!', '，', ',', '；', ';', '：', ':').trim().lowercase()
+    if (sentinelKey.isEmpty() || sentinelKey in ImmediateAckPatterns.EMPTY_SENTINELS) return null
     if (candidate.any { it in ImmediateAckPatterns.BRACKET_CHARS }) return null
     if (ImmediateAckPatterns.CONTROL_TAG.containsMatchIn(candidate)) return null
     if (ImmediateAckPatterns.SNAKE_CASE_TOOL.containsMatchIn(candidate)) return null

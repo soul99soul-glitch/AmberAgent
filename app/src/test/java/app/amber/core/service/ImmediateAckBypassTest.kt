@@ -14,7 +14,6 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
-import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -58,6 +57,15 @@ class ImmediateAckBypassTest {
             "无",
             "null",
             "skip",
+            "空字符串",
+            "空字符串。",
+            "「空字符串」",
+            "empty string",
+            "SKIP",
+            "SKIP.",
+            "无需回复",
+            "No Ack！",
+            "跳过；",
             "我用 health_summary_read 查一下",
             "已完成修改，稍后给你看",
             "帮你改好了",
@@ -177,7 +185,7 @@ class ImmediateAckBypassTest {
 
         val bypass = SoulPromptV2Catalog.renderOperatingGuide(hostImmediateAckEnabled = true)
         assertTrue(bypass.contains(SoulPromptV2Catalog.IMMEDIATE_ACK_HOST_NOTICE))
-        assertNotNull(SoulPromptV2Catalog.IMMEDIATE_ACK_CONTRACT)
+        assertTrue(SoulPromptV2Catalog.IMMEDIATE_ACK_CONTRACT.contains("必须只输出 SKIP"))
     }
 
     @Test
