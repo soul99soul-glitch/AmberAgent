@@ -2,12 +2,20 @@ import type { JsonObject, JsonValue } from '../json.ts';
 import type { RecipeInputType } from '../recipes/models.ts';
 import type { PluginIssue, PluginOutputType } from './models.ts';
 
-const keywords: string[] = ['type', 'properties', 'required', 'items', 'additionalProperties', 'enum', 'description'];
+const keywords: string[] = [
+  'type', 'properties', 'required', 'items', 'additionalProperties', 'enum', 'description',
+  'minItems', 'maxItems', 'minLength', 'maxLength', 'minimum', 'maximum', 'default',
+];
 const types: string[] = ['string', 'number', 'integer', 'boolean', 'object', 'array', 'null'];
 const problem = (path: string, message: string): PluginIssue => ({ code: 'invalidSchema', path, message });
 export const jsonObject = (value: JsonValue | undefined): JsonObject | null =>
   value !== null && value !== undefined && typeof value === 'object' && !Array.isArray(value) ? value : null;
 const own = (value: JsonObject, key: string): boolean => Object.prototype.hasOwnProperty.call(value, key);
+const nonNegativeInteger = (value: JsonValue | undefined): number | null =>
+  typeof value === 'number' && Number.isFinite(value) && Number.isInteger(value) && value >= 0 ? value : null;
+const finiteNumber = (value: JsonValue | undefined): number | null =>
+  typeof value === 'number' && Number.isFinite(value) ? value : null;
+
 export const pluginSchemaTypes = (schema: JsonObject): string[] | null => {
   const raw: JsonValue | undefined = schema['type'];
   return typeof raw === 'string' ? [raw] : Array.isArray(raw) ? raw.filter(value => typeof value === 'string') as string[] : null;
@@ -47,6 +55,24 @@ export const pluginSchemaIssues = (value: JsonValue, path: string = '$'): Plugin
     else issues.push(...pluginSchemaValueIssues({}, node['enum'], `${path}.enum`));
   }
   if (node['description'] !== undefined && typeof node['description'] !== 'string') issues.push(problem(`${path}.description`, 'description 必须是字符串。'));
+  const minItems: number | null = node['minItems'] === undefined ? null : nonNegativeInteger(node['minItems']);
+  if (node['minItems'] !== undefined && minItems === null) issues.push(problem(`${path}.minItems`, 'minItems 必须是非负整数。'));
+  const maxItems: number | null = node['maxItems'] === undefined ? null : nonNegativeInteger(node['maxItems']);
+  if (node['maxItems'] !== undefined && maxItems === null) issues.push(problem(`${path}.maxItems`, 'maxItems 必须是非负整数。'));
+  if (minItems !== null && maxItems !== null && maxItems < minItems) issues.push(problem(`${path}.maxItems`, 'maxItems 不能小于 minItems。'));
+  const minLength: number | null = node['minLength'] === undefined ? null : nonNegativeInteger(node['minLength']);
+  if (node['minLength'] !== undefined && minLength === null) issues.push(problem(`${path}.minLength`, 'minLength 必须是非负整数。'));
+  const maxLength: number | null = node['maxLength'] === undefined ? null : nonNegativeInteger(node['maxLength']);
+  if (node['maxLength'] !== undefined && maxLength === null) issues.push(problem(`${path}.maxLength`, 'maxLength 必须是非负整数。'));
+  if (minLength !== null && maxLength !== null && maxLength < minLength) issues.push(problem(`${path}.maxLength`, 'maxLength 不能小于 minLength。'));
+  const minimum: number | null = node['minimum'] === undefined ? null : finiteNumber(node['minimum']);
+  if (node['minimum'] !== undefined && minimum === null) issues.push(problem(`${path}.minimum`, 'minimum 必须是有限数值。'));
+  const maximum: number | null = node['maximum'] === undefined ? null : finiteNumber(node['maximum']);
+  if (node['maximum'] !== undefined && maximum === null) issues.push(problem(`${path}.maximum`, 'maximum 必须是有限数值。'));
+  if (minimum !== null && maximum !== null && maximum < minimum) issues.push(problem(`${path}.maximum`, 'maximum 不能小于 minimum。'));
+  if (node['default'] !== undefined) {
+    issues.push(...pluginSchemaValueIssues({}, node['default'], `${path}.default`));
+  }
   return issues;
 };
 export const pluginInputSchemaIssues = (schema: JsonObject, path: string = '$'): PluginIssue[] => {
@@ -102,6 +128,19 @@ export const pluginSchemaValueIssues = (schema: JsonObject, value: JsonValue, pa
   if (allowed !== null && !allowed.some(type => matches(value, type))) {
     issues.push(problem(path, `值类型不符合 ${allowed.join('、')}。`)); return issues;
   }
+  if (typeof value === 'string') {
+    const charCount: number = Array.from(value).length;
+    const minLength: number | null = nonNegativeInteger(schema['minLength']);
+    const maxLength: number | null = nonNegativeInteger(schema['maxLength']);
+    if (minLength !== null && charCount < minLength) issues.push(problem(path, `字符串长度不能小于 ${minLength}。`));
+    if (maxLength !== null && charCount > maxLength) issues.push(problem(path, `字符串长度不能大于 ${maxLength}。`));
+  }
+  if (typeof value === 'number') {
+    const minimum: number | null = finiteNumber(schema['minimum']);
+    const maximum: number | null = finiteNumber(schema['maximum']);
+    if (minimum !== null && value < minimum) issues.push(problem(path, `数值不能小于 ${minimum}。`));
+    if (maximum !== null && value > maximum) issues.push(problem(path, `数值不能大于 ${maximum}。`));
+  }
   const object: JsonObject | null = jsonObject(value);
   if (object !== null) {
     const required: JsonValue | undefined = schema['required'];
@@ -115,6 +154,10 @@ export const pluginSchemaValueIssues = (schema: JsonObject, value: JsonValue, pa
     }
   }
   if (Array.isArray(value)) {
+    const minItems: number | null = nonNegativeInteger(schema['minItems']);
+    const maxItems: number | null = nonNegativeInteger(schema['maxItems']);
+    if (minItems !== null && value.length < minItems) issues.push(problem(path, `数组元素数量不能少于 ${minItems}。`));
+    if (maxItems !== null && value.length > maxItems) issues.push(problem(path, `数组元素数量不能超过 ${maxItems}。`));
     const itemSchema: JsonObject = jsonObject(schema['items']) ?? {};
     value.forEach((entry, index) => issues.push(...pluginSchemaValueIssues(itemSchema, entry, `${path}[${index}]`)));
   }

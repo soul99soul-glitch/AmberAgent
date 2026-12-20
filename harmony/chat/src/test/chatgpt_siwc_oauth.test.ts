@@ -796,7 +796,7 @@ test('Responses API Preview sanitization: strips all 16 forbidden fields, filter
   assert.deepEqual(additions, [{
     type: 'additional_tools', role: 'developer',
     tools: [{ type: 'function', name: 'get_weather', description: 'Get weather',
-      parameters: { type: 'object', properties: { city: { type: 'string' } } } }],
+      parameters: { type: 'object', properties: { city: { type: 'string' } } }, strict: false }],
   }]);
   assert.equal(input.find((item) => item.content === 'bad system item')?.role, 'developer');
 });

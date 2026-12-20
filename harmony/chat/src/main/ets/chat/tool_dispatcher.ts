@@ -34,6 +34,8 @@ import type { CrossDeviceOutboundAuthorization } from './cross_device_tools.ts';
 import {
   buildCrossDeviceOutboundAuthorizationFromTool,
 } from './cross_device_tools.ts';
+import type { RunExecutionObserver } from './plugins/observability.ts';
+import { extractExecutionOutcomeFromToolPart } from './plugins/observability.ts';
 
 const textPart = (text: string): UIMessagePartText => ({ type: 'text', text, metadata: null });
 
@@ -221,6 +223,7 @@ export interface AgentToolDispatcherDeps {
   nowMs?: () => number;
   sleep?: (ms: number) => Promise<void>;
   toolPolicyOverrides?: Record<string, PerToolPolicyOverride>;
+  observability?: RunExecutionObserver;
 }
 
 // (input, result) 配对:input 为批次中的原 part 引用,是回写定位的唯一稳定键
@@ -241,6 +244,7 @@ export class AgentToolDispatcher {
   private readonly sleep: (ms: number) => Promise<void>;
   private toolPolicyOverrides: Record<string, PerToolPolicyOverride> | undefined;
   private turnTaintSources: string[] = [];
+  private observability: RunExecutionObserver | null;
 
   constructor(deps: AgentToolDispatcherDeps = {}) {
     this.conversationId = deps.conversationId;
@@ -254,6 +258,15 @@ export class AgentToolDispatcher {
         setTimeout(resolve, ms);
       }));
     this.toolPolicyOverrides = deps.toolPolicyOverrides;
+    this.observability = deps.observability ?? null;
+  }
+
+  public setObservability(observer: RunExecutionObserver | null): void {
+    this.observability = observer;
+  }
+
+  public getObservability(): RunExecutionObserver | null {
+    return this.observability;
   }
 
   public setToolPolicyOverrides(overrides: Record<string, PerToolPolicyOverride>): void {
@@ -469,6 +482,16 @@ export class AgentToolDispatcher {
       // 用户拒绝:该调用的暂存凭据不再需要,立刻擦除。
       clearSecretToolPart(tool);
       const reason: string = tool.approvalState.reason;
+      this.observability?.recordEvent('approval', tool.toolName, 'denied', 'user_denied', this.nowMs());
+      this.observability?.recordExecution({
+        callId: tool.toolCallId,
+        toolName: tool.toolName,
+        status: 'denied',
+        durationMs: 0,
+        errorCode: 'denied',
+        mutates: decision.trace.policy?.mutates === true,
+        ts: this.nowMs(),
+      });
       return {
         ...tracedTool,
         output: [textPart(JSON.stringify({
@@ -479,6 +502,15 @@ export class AgentToolDispatcher {
       };
     }
     if (tool.approvalState.type === 'answered') {
+      this.observability?.recordExecution({
+        callId: tool.toolCallId,
+        toolName: tool.toolName,
+        status: 'succeeded',
+        durationMs: 0,
+        errorCode: null,
+        mutates: false,
+        ts: this.nowMs(),
+      });
       return { ...tracedTool, output: [textPart(tool.approvalState.answer)] };
     }
     if (tool.approvalState.type === 'pending') {
@@ -486,6 +518,16 @@ export class AgentToolDispatcher {
     }
     if (decision.action === 'deny') {
       clearSecretToolPart(tool);
+      this.observability?.recordEvent('approval', tool.toolName, 'denied', 'policy_denied', this.nowMs());
+      this.observability?.recordExecution({
+        callId: tool.toolCallId,
+        toolName: tool.toolName,
+        status: 'denied',
+        durationMs: 0,
+        errorCode: 'policy_denied',
+        mutates: decision.trace.policy?.mutates === true,
+        ts: this.nowMs(),
+      });
       return {
         ...tracedTool,
         output: [textPart(JSON.stringify({
@@ -497,6 +539,9 @@ export class AgentToolDispatcher {
       };
     }
     if (decision.action === 'ask') return { ...tracedTool, approvalState: { type: 'pending' } };
+    if (tool.approvalState.type === 'approved') {
+      this.observability?.recordEvent('approval', tool.toolName, 'approved', null, this.nowMs());
+    }
     return this.executeWithHooks(tracedTool, toolDef, decision, invocationContext, retrySetting, signal,
       beforeSideEffect !== undefined ? (checked: UIMessagePartTool): Promise<void> => beforeSideEffect(tool, checked) : undefined);
   }
@@ -544,7 +589,19 @@ export class AgentToolDispatcher {
       request = { ...request, parsedArgs: args };
       const beforeResult: ToolInvocationResult | null = await this.runBeforeHooks(request);
       if (beforeResult !== null) {
-        return withHookMetadata({ ...tool, output: beforeResult.output }, beforeResult.metadata);
+        const finalBefore: UIMessagePartTool = withHookMetadata({ ...tool, output: beforeResult.output }, beforeResult.metadata);
+        const beforeOutcome = extractExecutionOutcomeFromToolPart(finalBefore);
+        this.observability?.recordExecution({
+          callId: tool.toolCallId,
+          toolName: tool.toolName,
+          status: beforeOutcome.status,
+          durationMs: Math.max(0, this.nowMs() - request.startedAtMs),
+          errorCode: beforeOutcome.errorCode,
+          mutates: decision.trace.policy?.mutates === true,
+          parsedArgs: request.parsedArgs,
+          ts: this.nowMs(),
+        });
+        return finalBefore;
       }
       if (toolDef === null) {
         throw new Error(`Tool ${tool.toolName} not found`);
@@ -576,12 +633,49 @@ export class AgentToolDispatcher {
         signal);
       const hooked: ToolInvocationResult = await this.runAfterHooks(
         request, { output: executed.output, metadata: {} });
-      return withHookMetadata({ ...executed, output: hooked.output }, hooked.metadata);
+      const finalExecuted: UIMessagePartTool = withHookMetadata({ ...executed, output: hooked.output }, hooked.metadata);
+      const outcome = extractExecutionOutcomeFromToolPart(finalExecuted);
+      const extraKeys: string[] = outcome.pluginId !== undefined ? [`plugin_id:${outcome.pluginId}`] : [];
+      this.observability?.recordExecution({
+        callId: tool.toolCallId,
+        toolName: tool.toolName,
+        status: outcome.status,
+        durationMs: Math.max(0, this.nowMs() - request.startedAtMs),
+        errorCode: outcome.errorCode,
+        mutates: decision.trace.policy?.mutates === true,
+        parsedArgs: request.parsedArgs,
+        ts: this.nowMs(),
+      }, extraKeys);
+      return finalExecuted;
     } catch (e) {
-      if (isAbortError(e) || e instanceof ToolInvocationBarrierError) throw e;
+      if (isAbortError(e)) {
+        this.observability?.recordExecution({
+          callId: tool.toolCallId,
+          toolName: tool.toolName,
+          status: 'cancelled',
+          durationMs: Math.max(0, this.nowMs() - request.startedAtMs),
+          errorCode: 'cancelled',
+          mutates: decision.trace.policy?.mutates === true,
+          parsedArgs: request.parsedArgs,
+          ts: this.nowMs(),
+        });
+        throw e;
+      }
+      if (e instanceof ToolInvocationBarrierError) throw e;
       const error: Error = e instanceof Error ? e : new Error(String(e));
       this.log(`execute failed for ${tool.toolName}: ${error.message}`);
       const hooked: ToolInvocationResult | null = await this.runErrorHooks(request, error);
+      const errCode: string = (error as { code?: string }).code ?? 'tool_error';
+      this.observability?.recordExecution({
+        callId: tool.toolCallId,
+        toolName: tool.toolName,
+        status: 'failed',
+        durationMs: Math.max(0, this.nowMs() - request.startedAtMs),
+        errorCode: errCode,
+        mutates: decision.trace.policy?.mutates === true,
+        parsedArgs: request.parsedArgs,
+        ts: this.nowMs(),
+      });
       if (hooked !== null) {
         return withHookMetadata({ ...tool, output: hooked.output }, hooked.metadata);
       }

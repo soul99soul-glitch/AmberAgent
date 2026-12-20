@@ -1,6 +1,8 @@
 import type { JsonObject, JsonValue } from '../json.ts';
 import { normalizeWorkspacePath } from '../workspace.ts';
-import type { PluginDescriptor } from './models.ts';
+import { terminalUTF8Encode } from '../terminal/utf8.ts';
+import { PLUGIN_HTTP_FETCH_MAX_RESPONSE_BYTES, PLUGIN_MAX_FILE_BYTES } from './models.ts';
+import type { PluginDescriptor, PluginHttpMethod, PluginJsHttpFetchRequest } from './models.ts';
 
 // The platform retains the loaded-page domain gate after an action's acknowledgement.
 export const supportedPluginWebMountActions: string[] = [
@@ -53,6 +55,69 @@ export const pluginNetworkURLAllowed = (url: string, domains: string[]): boolean
     const allowed = domain.toLowerCase().replace(/\.$/, '');
     return parsed.hostname === allowed || parsed.hostname.endsWith('.' + allowed);
   });
+};
+export const validatePluginFetchRequest = (
+  rawUrl: string,
+  rawOptions: JsonValue | undefined,
+  networkDomains: string[],
+  defaultTimeoutMs: number,
+): PluginJsHttpFetchRequest => {
+  const trimmedUrl: string = rawUrl.trim();
+  const parsed = pluginURLHost(trimmedUrl);
+  if (parsed === null || parsed.scheme !== 'https') {
+    throw new PluginBrokerError('http.fetch only supports valid HTTPS URLs.');
+  }
+  if (!pluginNetworkURLAllowed(trimmedUrl, networkDomains)) {
+    throw new PluginBrokerError('http.fetch denied: host ' + parsed.hostname + ' is not in capabilities.networkDomains.');
+  }
+  const opts: JsonObject = rawOptions !== undefined && rawOptions !== null && typeof rawOptions === 'object' && !Array.isArray(rawOptions)
+    ? rawOptions as JsonObject : {};
+  const rawMethod: string = typeof opts['method'] === 'string' ? opts['method'].trim().toUpperCase() : 'GET';
+  if (!['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE'].includes(rawMethod)) {
+    throw new PluginBrokerError('http.fetch unsupported HTTP method: ' + rawMethod);
+  }
+  const headers: Record<string, string> = {};
+  const rawHeaders: JsonValue | undefined = opts['headers'];
+  if (rawHeaders !== undefined && rawHeaders !== null) {
+    if (typeof rawHeaders !== 'object' || Array.isArray(rawHeaders)) {
+      throw new PluginBrokerError('http.fetch headers must be a JSON object.');
+    }
+    for (const key of Object.keys(rawHeaders as JsonObject)) {
+      const name: string = key.trim();
+      if (name.length === 0) continue;
+      if (name.toLowerCase() === 'host' || name.startsWith(':')) {
+        throw new PluginBrokerError('http.fetch does not allow overriding host or pseudo-headers.');
+      }
+      const v: JsonValue | undefined = (rawHeaders as JsonObject)[key];
+      headers[name] = typeof v === 'string' ? v : JSON.stringify(v);
+    }
+  }
+  let body: string | null = null;
+  const rawBody: JsonValue | undefined = opts['body'];
+  if (rawBody !== undefined && rawBody !== null) {
+    if (typeof rawBody === 'string') {
+      body = rawBody;
+    } else {
+      body = JSON.stringify(rawBody);
+      const hasContentType: boolean = Object.keys(headers).some((k: string): boolean => k.toLowerCase() === 'content-type');
+      if (!hasContentType) headers['Content-Type'] = 'application/json';
+    }
+    if (terminalUTF8Encode(body).byteLength > PLUGIN_MAX_FILE_BYTES) {
+      throw new PluginBrokerError('http.fetch request body exceeds 256 KiB limit.');
+    }
+  }
+  const reqTimeout: number = typeof opts['timeoutMs'] === 'number' && Number.isFinite(opts['timeoutMs'])
+    ? Math.trunc(opts['timeoutMs']) : defaultTimeoutMs;
+  const timeoutMs: number = Math.min(Math.max(reqTimeout, 100), Math.max(defaultTimeoutMs, 100));
+  return {
+    url: trimmedUrl,
+    method: rawMethod as PluginHttpMethod,
+    headers,
+    body,
+    networkDomains: networkDomains.slice(),
+    timeoutMs,
+    maxResponseBytes: PLUGIN_HTTP_FETCH_MAX_RESPONSE_BYTES,
+  };
 };
 export const checkPluginHostCall = (descriptor: PluginDescriptor, name: string, value: JsonValue): JsonObject => {
   if (!pluginPrimitiveSupported(name) || !descriptor.primitiveTools.includes(name)) denied('Host tool is not declared or supported: ' + name);

@@ -19,12 +19,23 @@ import type { PluginExecutionPort, PluginHttpPort, PluginJsPort, PluginLoopAdapt
   PluginStore, PluginWebMountPort } from './ports.ts';
 import { normalizePluginInputs, validatePluginOutput } from './validation.ts';
 import { pluginJSONEqual } from './json_schema.ts';
-import { checkPluginHostCall } from './broker.ts';
+import { checkPluginHostCall, validatePluginFetchRequest } from './broker.ts';
+import { InMemoryPluginKvStore } from './kv_store.ts';
+import type { PluginKvStorePort } from './kv_store.ts';
+import {
+  buildHostCatalogSnapshot, buildHostPluginsSnapshot,
+  RunExecutionObserver, sharedRuntimeObservability,
+} from './observability.ts';
 
 export type { PluginExecutionPort, PluginLoopAdapter } from './ports.ts';
 export interface PluginLoopAdapterDeps extends PluginMcpPort {
   store: PluginStore; installed: InstalledPlugin[]; js: PluginJsPort; http: PluginHttpPort; webMount: PluginWebMountPort;
+  kvStore?: PluginKvStorePort;
+  observability?: RunExecutionObserver;
+  catalogTools?: () => AgentTool[];
 }
+const INTERNAL_JS_BRIDGE_PREFIX: string = '__amber_internal:';
+const INTERNAL_JS_REPLY_MAX_BYTES: number = 1536 * 1024;
 type RunStatus = 'succeeded' | 'failed' | 'cancelled' | 'outcome_unknown' | 'test_failed';
 class PluginRunError extends Error {
   constructor(readonly code: string, message: string, readonly status: RunStatus = 'failed',
@@ -38,12 +49,21 @@ const stringArg = (input: JsonObject, key: string): string => {
   if (typeof value !== 'string' || value.length === 0) throw new PluginRunError('invalid_inputs', key + ' must be a nonempty string.');
   return value;
 };
+const optionalStringArg = (input: JsonObject, key: string): string | null => {
+  const value: JsonValue | undefined = input[key];
+  if (value === undefined || value === null) return null;
+  if (typeof value !== 'string') throw new PluginRunError('invalid_inputs', key + ' must be a string.');
+  const trimmed: string = value.trim();
+  return trimmed.length === 0 ? null : value;
+};
 export const pluginSourceFromInput = (input: JsonObject): PluginSource => {
-  if ((input['workspace_directory'] === undefined) === (input['archive_path'] === undefined)) {
+  const workspaceDir: string | null = optionalStringArg(input, 'workspace_directory');
+  const archivePath: string | null = optionalStringArg(input, 'archive_path');
+  if ((workspaceDir === null) === (archivePath === null)) {
     throw new PluginRunError('invalid_inputs', 'Specify exactly one of workspace_directory or archive_path.');
   }
-  return input['workspace_directory'] !== undefined ? { kind: 'directory', workspacePath: stringArg(input, 'workspace_directory') } :
-    { kind: 'archive', workspacePath: stringArg(input, 'archive_path') };
+  return workspaceDir !== null ? { kind: 'directory', workspacePath: workspaceDir } :
+    { kind: 'archive', workspacePath: archivePath! };
 };
 export const createPluginRun = (descriptor: PluginDescriptor, input: JsonValue,
   test: PluginTestContext | null = null): PluginRunCheckpoint => {
@@ -210,6 +230,102 @@ export const recoverInterruptedPlugins = (conversation: Conversation,
 };
 export const createPluginLoopAdapter = (deps: PluginLoopAdapterDeps): PluginLoopAdapter => {
   const installed = copy(deps.installed);
+  const fallbackKvStore: PluginKvStorePort = deps.kvStore ?? new InMemoryPluginKvStore();
+  const ephemeralTestKvs: Map<string, PluginKvStorePort> = new Map();
+  const kvStoreFor = (checkpoint: PluginRunCheckpoint): PluginKvStorePort => {
+    if (checkpoint.test === null) return fallbackKvStore;
+    let existing: PluginKvStorePort | undefined = ephemeralTestKvs.get(checkpoint.executionId);
+    if (existing === undefined) {
+      existing = new InMemoryPluginKvStore();
+      ephemeralTestKvs.set(checkpoint.executionId, existing);
+    }
+    return existing;
+  };
+  const handleInternalJsBridge = async (
+    checkpoint: PluginRunCheckpoint,
+    opName: string,
+    argsJson: string,
+    port: PluginExecutionPort,
+    signal?: AbortSignalLike,
+  ): Promise<string> => {
+    const ok = (value: JsonValue): string => JSON.stringify({ ok: true, value });
+    const fail = (error: string): string => JSON.stringify({ ok: false, error });
+    try {
+      const args: JsonObject = object(JSON.parse(argsJson || '{}') as JsonValue) ?? {};
+      const kv: PluginKvStorePort = kvStoreFor(checkpoint);
+      const pluginId: string = checkpoint.descriptor.pluginId;
+      if (opName === 'storage_get') {
+        const key: string = typeof args['key'] === 'string' ? args['key'] : '';
+        if (key.length === 0) return ok(null);
+        const raw: string | null = await kv.get(pluginId, key);
+        if (raw === null) return ok(null);
+        try { return ok(JSON.parse(raw) as JsonValue); } catch { return ok(null); }
+      }
+      if (opName === 'storage_set') {
+        const key: string = typeof args['key'] === 'string' ? args['key'] : '';
+        const valueJson: string | null = typeof args['valueJson'] === 'string' ? args['valueJson'] : null;
+        if (key.length === 0) return fail('storage.set: key must be a non-empty string');
+        if (valueJson === null) return fail('storage.set: value must be JSON-serializable');
+        await kv.set(pluginId, key, valueJson);
+        return ok(null);
+      }
+      if (opName === 'storage_delete') {
+        const key: string = typeof args['key'] === 'string' ? args['key'] : '';
+        return ok(key.length > 0 ? await kv.delete(pluginId, key) : false);
+      }
+      if (opName === 'storage_keys') {
+        return ok(await kv.keys(pluginId));
+      }
+      if (opName === 'http_fetch') {
+        const url: string = typeof args['url'] === 'string' ? args['url'] : '';
+        if (url.trim().length === 0) return fail('http.fetch: url must be a non-empty string');
+        const req = validatePluginFetchRequest(url, args['options'], checkpoint.descriptor.capabilities.networkDomains, checkpoint.descriptor.timeoutMs);
+        if (deps.http.fetch === undefined) return fail('http.fetch is unavailable in this host runtime.');
+        const res = await deps.http.fetch(req, signal);
+        return ok(res as unknown as JsonObject);
+      }
+      if (opName === 'host_catalog') {
+        const catalogTools: AgentTool[] = port.catalogTools?.() ?? deps.catalogTools?.() ?? [];
+        return ok(buildHostCatalogSnapshot(catalogTools) as unknown as JsonValue);
+      }
+      if (opName === 'host_plugins') {
+        let currentInstalled: InstalledPlugin[];
+        try { currentInstalled = await deps.store.listInstalled(); } catch { currentInstalled = installed; }
+        return ok(buildHostPluginsSnapshot(currentInstalled) as unknown as JsonValue);
+      }
+      const observer: RunExecutionObserver | null = port.observability?.() ?? deps.observability ?? null;
+      if (opName === 'host_execution_history') {
+        const opts: JsonObject = object(args['options']) ?? {};
+        const limit: number | undefined = typeof opts['limit'] === 'number' ? opts['limit'] : undefined;
+        const scope: string | undefined = typeof opts['scope'] === 'string' ? opts['scope'] : undefined;
+        return ok((observer !== null ? observer.executionHistory({ scope, limit }) : []) as unknown as JsonValue);
+      }
+      if (opName === 'host_metrics') {
+        const opts: JsonObject = object(args['options']) ?? {};
+        const sinceMs: number | undefined = typeof opts['sinceMs'] === 'number' ? opts['sinceMs'] : undefined;
+        const scope: string | undefined = typeof opts['scope'] === 'string' ? opts['scope'] : undefined;
+        const snapshot = observer !== null
+          ? observer.metrics({ scope, sinceMs })
+          : (scope === 'current_task'
+            ? new RunExecutionObserver(sharedRuntimeObservability).metrics({ scope: 'current_task', sinceMs })
+            : sharedRuntimeObservability.recentMetrics(sinceMs));
+        return ok(snapshot as unknown as JsonValue);
+      }
+      if (opName === 'host_events') {
+        const opts: JsonObject = object(args['options']) ?? {};
+        const limit: number | undefined = typeof opts['limit'] === 'number' ? opts['limit'] : undefined;
+        const kind: string | undefined = typeof opts['kind'] === 'string' ? opts['kind'] : undefined;
+        const sinceMs: number | undefined = typeof opts['sinceMs'] === 'number' ? opts['sinceMs'] : undefined;
+        const events = observer !== null
+          ? observer.events({ limit, kind, sinceMs })
+          : sharedRuntimeObservability.events({ limit, kind, sinceMs });
+        return ok(events as unknown as JsonValue);
+      }
+      return fail('Unknown internal plugin bridge operation: ' + opName);
+    } catch (error) {
+      return fail(error instanceof Error ? error.message : String(error));
+    }
+  };
   const save = async (parent: UIMessagePartTool, checkpoint: PluginCheckpoint, port: PluginExecutionPort): Promise<void> => {
     try { await port.saveParent(parent); }
     catch (error) {
@@ -228,12 +344,26 @@ export const createPluginLoopAdapter = (deps: PluginLoopAdapterDeps): PluginLoop
     const test = checkpoint.kind === 'run' ? checkpoint.test : null;
     const expectedMatch = test?.expectedProvided && error === null ? pluginJSONEqual(actual, test.expectedResult) : undefined;
     if (expectedMatch === false) error = new PluginRunError('expected_mismatch', 'Successful result does not match expected_result.', 'test_failed');
-    let quarantined = false;
     if (descriptor && test === null) {
-      if (error?.failureKind) quarantined = (await deps.store.recordFailure(descriptor.pluginId, descriptor.packageHash,
-        descriptor.toolId, error.failureKind, error.message)).quarantinedAt !== null;
+      if (error?.failureKind) await deps.store.recordFailure(descriptor.pluginId, descriptor.packageHash,
+        descriptor.toolId, error.failureKind, error.message);
       else if (error === null) await deps.store.recordSuccess(descriptor.pluginId, descriptor.packageHash);
     }
+    const obs: RunExecutionObserver | null = port.observability?.() ?? deps.observability ?? null;
+    if (checkpoint.kind === 'import') {
+      const targetId: string = checkpoint.preview.candidate.manifest.id;
+      const emit = (outcome: string, code: string | null): void => {
+        if (obs !== null) obs.recordEvent('plugin', targetId, outcome, code);
+        else sharedRuntimeObservability.recordEvent('plugin', targetId, outcome, code);
+      };
+      if (error === null) emit('imported', null);
+      else if (error.code === 'denied') emit('denied', 'denied');
+      else emit('failed', error.code);
+    }
+    if (checkpoint.kind === 'run' && checkpoint.test !== null) {
+      ephemeralTestKvs.delete(checkpoint.executionId);
+    }
+    const quarantined = false;
     const value: JsonObject = { status: error?.status ?? 'succeeded', plugin_id: descriptor?.pluginId ??
       (checkpoint.kind === 'import' ? checkpoint.preview.candidate.manifest.id : ''), tool: descriptor?.toolId ?? 'plugin_import',
       package_hash: descriptor?.packageHash ?? (checkpoint.kind === 'import' ? checkpoint.preview.candidate.hash : ''),
@@ -274,16 +404,27 @@ export const createPluginLoopAdapter = (deps: PluginLoopAdapterDeps): PluginLoop
       if (input === null) throw new PluginRunError('invalid_inputs', 'Plugin inputs must be a JSON object.');
       if (parent.toolName === 'plugin_import') {
         if (input['enable'] !== undefined && typeof input['enable'] !== 'boolean') throw new PluginRunError('invalid_inputs', 'enable must be boolean.');
-        const preview = await deps.store.prepareImport(pluginSourceFromInput(input), primitives, input['enable'] === true);
-        if (preview.candidate.hash !== stringArg(input, 'expected_candidate_hash')) throw new PluginRunError('stale_candidate', 'Candidate changed after its visible preview or test.');
-        if (Object.prototype.hasOwnProperty.call(input, 'expected_base_hash') && input['expected_base_hash'] !== preview.baseHash) {
-          throw new PluginRunError('stale_base', 'Installed plugin changed after its visible preview.');
+        const enable: boolean = input['enable'] === undefined ? true : input['enable'] === true;
+        const preview = await deps.store.prepareImport(pluginSourceFromInput(input), primitives, enable);
+        const expectedCandidateHash: string | null = optionalStringArg(input, 'expected_candidate_hash');
+        if (expectedCandidateHash !== null && preview.candidate.hash !== expectedCandidateHash) {
+          throw new PluginRunError('stale_candidate', 'Candidate changed after its visible preview or test.');
+        }
+        if (Object.prototype.hasOwnProperty.call(input, 'expected_base_hash')) {
+          const rawBase: JsonValue | undefined = input['expected_base_hash'];
+          const isBlankString: boolean = typeof rawBase === 'string' && rawBase.trim().length === 0;
+          if (!isBlankString && rawBase !== undefined && rawBase !== preview.baseHash) {
+            throw new PluginRunError('stale_base', 'Installed plugin changed after its visible preview.');
+          }
         }
         return withCheckpoint(parent, { kind: 'import', preview });
       }
       if (parent.toolName === 'plugin_test') {
         const read = await deps.store.readPackage(pluginSourceFromInput(input), primitives);
-        if (read.candidate.hash !== stringArg(input, 'expected_candidate_hash')) throw new PluginRunError('stale_candidate', 'Candidate changed after its visible preview.');
+        const expectedCandidateHash: string | null = optionalStringArg(input, 'expected_candidate_hash');
+        if (expectedCandidateHash !== null && read.candidate.hash !== expectedCandidateHash) {
+          throw new PluginRunError('stale_candidate', 'Candidate changed after its visible preview.');
+        }
         const name = stringArg(input, 'tool');
         const descriptor = read.candidate.tools.find((d) => d.name === name || d.toolId === name);
         if (!descriptor) throw new PluginRunError('missing_tool', 'Candidate tool is unavailable.');
@@ -357,6 +498,17 @@ export const createPluginLoopAdapter = (deps: PluginLoopAdapterDeps): PluginLoop
               const actual = parsedOutput(event.resultJson);
               if (actual === undefined) return finish(parent, checkpoint, port, new PluginRunError('invalid_output', 'JS result is not complete JSON.', 'failed', 'schema'));
               return finish(parent, checkpoint, port, null, actual, event.logs);
+            }
+            if (event.toolName.startsWith(INTERNAL_JS_BRIDGE_PREFIX)) {
+              const opName: string = event.toolName.slice(INTERNAL_JS_BRIDGE_PREFIX.length);
+              const replyJson: string = await handleInternalJsBridge(checkpoint, opName, event.argsJson, port, signal);
+              if (terminalUTF8Encode(replyJson).byteLength > INTERNAL_JS_REPLY_MAX_BYTES) {
+                const limitReply: string = JSON.stringify({ ok: false, error: 'Bridge response exceeds size limit.' });
+                event = await deps.js.reply(checkpoint.executionId, event.callId, limitReply);
+              } else {
+                event = await deps.js.reply(checkpoint.executionId, event.callId, replyJson);
+              }
+              continue;
             }
             checkpoint = { ...checkpoint, phase: 'ready', pendingCallId: event.callId };
             try {

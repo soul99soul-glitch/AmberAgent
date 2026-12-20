@@ -1511,10 +1511,10 @@ export type { PluginOutputType, PluginHttpMethod, PluginEnvelope, PluginIssue, P
   PluginSource, PluginSignature, PluginTrust, PluginTrustedKey, PluginFailureKind, PluginDiagnostic, PluginHealth,
   InstalledPlugin, PluginReadResult, PluginImportPreview, PluginReceipt, PluginTestContext, PluginTestPlan,
   PluginRunCheckpoint, PluginImportCheckpoint, PluginCheckpoint, PluginJsRequest, PluginJsEvent,
-  PluginHttpRequest, PluginHttpResult } from './chat/plugins/models.ts';
+  PluginHttpRequest, PluginHttpResult, PluginJsHttpFetchRequest, PluginJsHttpFetchResult } from './chat/plugins/models.ts';
 export { PLUGIN_SCHEMA, PLUGIN_ARCHIVE_SCHEMA, PLUGIN_MAX_FILES, PLUGIN_MAX_FILE_BYTES,
-  PLUGIN_MAX_PACKAGE_BYTES, PLUGIN_MAX_ARCHIVE_BYTES, PLUGIN_PACKAGE_HASH_DOMAIN,
-  PLUGIN_SIGNATURE_DOMAIN, PluginHttpError } from './chat/plugins/models.ts';
+  PLUGIN_MAX_PACKAGE_BYTES, PLUGIN_MAX_ARCHIVE_BYTES, PLUGIN_HTTP_FETCH_MAX_RESPONSE_BYTES,
+  PLUGIN_PACKAGE_HASH_DOMAIN, PLUGIN_SIGNATURE_DOMAIN, PluginHttpError } from './chat/plugins/models.ts';
 export type { PluginExecutionPort, PluginLoopAdapter, PluginStore, PluginHashPort, PluginSignaturePort,
   PluginArchivePort, PluginJsPort, PluginHttpPort, PluginWebMountPort, PluginMcpPort } from './chat/plugins/ports.ts';
 export { decodePlugin, validatePlugin, canonicalPluginJSON, isCanonicalPluginPath, pluginPathCompare,
@@ -1522,8 +1522,21 @@ export { decodePlugin, validatePlugin, canonicalPluginJSON, isCanonicalPluginPat
   normalizePluginInputs, validatePluginOutput, PluginValidationError } from './chat/plugins/validation.ts';
 export { pluginSchemaIssues, pluginInputSchemaIssues, pluginSchemaValueIssues,
   canonicalPluginValue, pluginJSONEqual } from './chat/plugins/json_schema.ts';
-export { pluginNetworkURLAllowed, supportedPluginWebMountActions } from './chat/plugins/broker.ts';
-export { createPluginRun, createPluginLoopAdapter, recoverInterruptedPlugins } from './chat/plugins/runner.ts';
+export { pluginNetworkURLAllowed, supportedPluginWebMountActions, validatePluginFetchRequest } from './chat/plugins/broker.ts';
+export { PLUGIN_KV_MAX_BYTES, InMemoryPluginKvStore, validatePluginKvValueJson, serializedKvBytes } from './chat/plugins/kv_store.ts';
+export type { PluginKvStorePort } from './chat/plugins/kv_store.ts';
+export {
+  OBSERVABILITY_MAX_RECENT_CALLS, OBSERVABILITY_MAX_EVENTS,
+  OBSERVABILITY_DEFAULT_HISTORY_LIMIT, OBSERVABILITY_MAX_HISTORY_LIMIT, OBSERVABILITY_DEFAULT_EVENTS_LIMIT,
+  RuntimeObservabilityStore, sharedRuntimeObservability, RunExecutionObserver,
+  buildHostPluginsSnapshot, buildHostCatalogSnapshot, extractExecutionOutcomeFromToolPart,
+} from './chat/plugins/observability.ts';
+export type {
+  HostExecutionStatus, HostVerificationStatus, HostRuntimeEventKind,
+  HostExecutionHistoryRecord, HostPluginSummary, HostMetricsToolSummary,
+  HostMetricsSnapshot, HostRuntimeEvent, HostCatalogEntry, RecordExecutionMetadataInput,
+} from './chat/plugins/observability.ts';
+export { createPluginRun, createPluginLoopAdapter, recoverInterruptedPlugins, pluginSourceFromInput } from './chat/plugins/runner.ts';
 export type { PluginLoopAdapterDeps } from './chat/plugins/runner.ts';
 export { createPluginTools, getPluginSDK } from './chat/plugins/tools.ts';
 export type { PluginToolDeps } from './chat/plugins/tools.ts';
@@ -1919,6 +1932,16 @@ export {
 
 export { SEND_TO_CHAT_DESCRIPTION, isVoiceChatDelivery, mergeVoiceChatDeliveries, withoutVoiceChatEcho }
   from './voice/voice_chat_delivery.ts';
+export {
+  VoiceReading, isVoiceReadableTextFileName, stripVoiceReadingExtension,
+  parseVoiceReadingCommand, isVoiceReadingRecallRequest, extractLongTextReadingRequest,
+  extractVoiceReadingAttachmentFromText, isPathWithinPreservedAttachmentDir,
+  splitMarkdownForVoiceReading,
+} from './voice/voice_reading.ts';
+export type {
+  VoiceReadingState, VoiceReadingCommand, VoiceReadingAttachmentRef,
+} from './voice/voice_reading.ts';
+
 export { VoiceCallHangup } from './voice/voice_call_hangup.ts';
 export type {
   VoiceCallPhase, VoiceAudioRoute, SpokenDirectiveKind, VoiceCallStateSnapshot,

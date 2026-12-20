@@ -38,6 +38,10 @@ const statOrMissing = (path: string): fileIo.Stat | null => {
     throw error as Error;
   }
 };
+const requireRootDirectory = (path: string): void => {
+  const stat: fileIo.Stat = fileIo.statSync(path);
+  if (!stat.isDirectory()) throw new PluginStoreError('invalid_path');
+};
 const requireDirectory = (path: string): void => {
   const stat: fileIo.Stat = fileIo.lstatSync(path);
   if (stat.isSymbolicLink() || !stat.isDirectory()) throw new PluginStoreError('invalid_path');
@@ -137,7 +141,7 @@ class EntryPluginStore implements PluginStore {
   private pointer(id: string): PluginPointer | null {
     const directory: string = this.directory(id);
     if (statOrMissing(this.root) === null) return null;
-    requireDirectory(this.root);
+    requireRootDirectory(this.root);
     const dirStat: fileIo.Stat | null = statOrMissing(directory);
     if (dirStat === null) return null;
     requireDirectory(directory);
@@ -208,14 +212,17 @@ class EntryPluginStore implements PluginStore {
   private async writePointer(id: string, pointer: PluginPointer): Promise<void> {
     await writeTextFileAtomic(`${this.directory(id)}/current.json`, JSON.stringify(pointer));
   }
-  private requireBase(id: string, hash: string): PluginPointer {
+  private requireBase(id: string, hash?: string | null): PluginPointer {
     const pointer: PluginPointer | null = this.pointer(id);
-    if (pointer === null || pointer.hash !== hash) throw new PluginStoreError('stale_base');
+    if (pointer === null) throw new PluginStoreError('missing_plugin');
+    if (hash !== undefined && hash !== null && hash.trim().length > 0 && pointer.hash !== hash) {
+      throw new PluginStoreError('stale_base');
+    }
     return pointer;
   }
   async listInstalled(oracle?: AgentTool[]): Promise<InstalledPlugin[]> {
     if (statOrMissing(this.root) === null) return [];
-    requireDirectory(this.root);
+    requireRootDirectory(this.root);
     const installed: InstalledPlugin[] = []; const primitives: AgentTool[] = oracle ?? await this.primitives();
     for (const id of fileIo.listFileSync(this.root).sort()) {
       if (id.startsWith('.')) continue;
@@ -226,7 +233,7 @@ class EntryPluginStore implements PluginStore {
         const read: PluginReadResult = await this.packageFor(id, pointer, primitives);
         const health: PluginHealth = this.health(id, pointer.hash);
         installed.push({ id, currentHash: pointer.hash, package: read.candidate, configuredEnabled: pointer.enabled,
-          enabled: pointer.enabled && health.quarantinedAt === null, trust: read.trust, health,
+          enabled: pointer.enabled, trust: read.trust, health,
           errorCode: null, errorMessage: null });
       } catch (error) {
         if (!(error instanceof PluginStoreError) && !(error instanceof PluginArchiveError) && !(error instanceof PluginValidationError)) {
@@ -241,12 +248,12 @@ class EntryPluginStore implements PluginStore {
   async readPackage(source: PluginSource, primitives: AgentTool[]): Promise<PluginReadResult> {
     if (source.kind !== 'archive' && source.kind !== 'directory') throw new PluginStoreError('invalid_source');
     const relative: string = normalizeWorkspacePath(source.workspacePath);
-    const root: string = workspaceRootAbs(); requireDirectory(root);
+    const root: string = workspaceRootAbs(); requireRootDirectory(root);
     let path: string = root;
     const segments: string[] = relative === '.' ? [] : relative.split('/');
     for (let index: number = 0; index < segments.length; index++) {
       path += `/${segments[index]}`;
-      if (index < segments.length - 1) requireDirectory(path);
+      if (index < segments.length - 1) requireRootDirectory(path);
     }
     const read: PluginReadResult = source.kind === 'archive'
       ? await this.archive.decode(readBytes(path, 2 * 1024 * 1024), primitives)
@@ -308,18 +315,18 @@ class EntryPluginStore implements PluginStore {
           : { hash: base.hash, enabled: base.enabled, trust: base.trust } };
       const changed: boolean = base === null || JSON.stringify(base) !== JSON.stringify(pointer);
       if (changed) { await this.writePointer(id, pointer); this.prunePackages(id, pointer); }
-      return { id, hash, changed, enabled: enable && this.health(id, hash).quarantinedAt === null,
+      return { id, hash, changed, enabled: enable,
         permissionExpanded: base === null || diff.length > 0, trust: read.trust };
     });
   }
-  setEnabled(id: string, expectedHash: string, enabled: boolean): Promise<void> {
+  setEnabled(id: string, expectedHash: string | null | undefined, enabled: boolean): Promise<void> {
     return sharedKvMutex.withLock(this.directory(id), async (): Promise<void> => {
       const pointer: PluginPointer = this.requireBase(id, expectedHash);
       await this.packageFor(id, pointer, await this.primitives()); pointer.enabled = enabled;
       await this.writePointer(id, pointer);
     });
   }
-  remove(id: string, expectedHash: string): Promise<void> {
+  remove(id: string, expectedHash?: string | null): Promise<void> {
     return sharedKvMutex.withLock(this.directory(id), async (): Promise<void> => {
       this.requireBase(id, expectedHash); fileIo.rmdirSync(this.directory(id));
       for (const key of this.healthCache.keys()) if (key.startsWith(`${id}/`)) this.healthCache.delete(key);
@@ -344,7 +351,7 @@ class EntryPluginStore implements PluginStore {
       const pointer: PluginPointer = { hash: old.candidate.hash, enabled, trust: old.trust, previous: null };
       await this.writePointer(id, pointer); this.prunePackages(id, pointer);
       return { id, hash: old.candidate.hash, changed: true,
-        enabled: enabled && this.health(id, old.candidate.hash).quarantinedAt === null,
+        enabled,
         permissionExpanded: expanded, trust: old.trust };
     });
   }
@@ -377,16 +384,13 @@ class EntryPluginStore implements PluginStore {
       value.diagnostics.push({ id: util.generateRandomUUID(), timeMs: Date.now(), toolId: toolId.slice(0, 160),
         kind, detail: Array.from(detail).slice(0, 500).join('') });
       value.diagnostics = value.diagnostics.slice(-50);
-      if (value.consecutiveFailures >= 3 && value.quarantinedAt === null) {
-        value.quarantinedAt = Date.now(); value.quarantineReason = kind;
-      }
       return this.saveHealth(value);
     });
   }
   async listTrustedKeys(): Promise<PluginTrustedKey[]> {
     const path: string = `${this.root}/.trusted-keys.json`;
     if (statOrMissing(this.root) === null) return [];
-    requireDirectory(this.root);
+    requireRootDirectory(this.root);
     if (statOrMissing(path) === null) return [];
     try {
       const keys: PluginTrustedKey[] = JSON.parse(pluginText(readBytes(path, 64 * 1024))) as PluginTrustedKey[];

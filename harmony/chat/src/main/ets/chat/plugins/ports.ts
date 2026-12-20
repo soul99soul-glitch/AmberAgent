@@ -2,7 +2,8 @@ import type { AbortSignalLike } from '@amber/deepread-domain';
 import type { AgentTool } from '../tool.ts';
 import type { RecipeExecutionPort, RecipeLoopAdapter } from '../recipes/ports.ts';
 import type { InstalledPlugin, PluginFailureKind, PluginHealth, PluginHttpRequest, PluginHttpResult,
-  PluginImportPreview, PluginJsEvent, PluginJsRequest, PluginPackage, PluginReadResult, PluginReceipt,
+  PluginImportPreview, PluginJsEvent, PluginJsHttpFetchRequest, PluginJsHttpFetchResult,
+  PluginJsRequest, PluginPackage, PluginReadResult, PluginReceipt,
   PluginSource, PluginTrust, PluginTrustedKey } from './models.ts';
 
 export type PluginExecutionPort = RecipeExecutionPort;
@@ -13,8 +14,8 @@ export interface PluginStore {
   readPackage(source: PluginSource, primitives: AgentTool[]): Promise<PluginReadResult>;
   prepareImport(source: PluginSource, primitives: AgentTool[], enable: boolean): Promise<PluginImportPreview>;
   applyImport(preview: PluginImportPreview, primitives: AgentTool[]): Promise<PluginReceipt>;
-  setEnabled(id: string, expectedHash: string, enabled: boolean): Promise<void>;
-  remove(id: string, expectedHash: string): Promise<void>;
+  setEnabled(id: string, expectedHash: string | null | undefined, enabled: boolean): Promise<void>;
+  remove(id: string, expectedHash?: string | null): Promise<void>;
   rollback(id: string, expectedCurrentHash: string): Promise<PluginReceipt>;
   restore(id: string, expectedHash: string): Promise<void>;
   exportArchive(id: string, expectedHash: string): Promise<Uint8Array>;
@@ -42,6 +43,7 @@ export interface PluginJsPort {
 }
 export interface PluginHttpPort {
   execute(request: PluginHttpRequest, signal?: AbortSignalLike): Promise<PluginHttpResult>;
+  fetch?(request: PluginJsHttpFetchRequest, signal?: AbortSignalLike): Promise<PluginJsHttpFetchResult>;
 }
 export interface PluginWebMountPort {
   withScope<T>(networkDomains: string[], operation: () => Promise<T>, requireCurrent?: boolean): Promise<T>;

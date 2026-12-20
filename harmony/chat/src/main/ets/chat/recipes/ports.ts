@@ -4,6 +4,7 @@ import type { UIMessagePartTool } from '../message.ts';
 import type { AgentTool } from '../tool.ts';
 import type { PermissionDecision } from '../tool_permission.ts';
 import type { InstalledRecipe, RecipeDescriptor, RecipeEnvelope } from './models.ts';
+import type { RunExecutionObserver } from '../plugins/observability.ts';
 
 export interface RecipeImportPreview {
   workspacePath: string;
@@ -28,6 +29,8 @@ export interface RecipeExecutionPort {
   dispatch: (part: UIMessagePartTool, tool: AgentTool,
     signal?: AbortSignalLike) => Promise<UIMessagePartTool | null>;
   saveParent: (part: UIMessagePartTool) => Promise<void>;
+  catalogTools?: () => AgentTool[];
+  observability?: () => RunExecutionObserver | null;
 }
 
 export interface RecipeLoopAdapter {

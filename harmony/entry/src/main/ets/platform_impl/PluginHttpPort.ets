@@ -2,7 +2,10 @@ import { rcp } from '@kit.RemoteCommunicationKit';
 import { url, util } from '@kit.ArkTS';
 import type { AbortSignalLike } from '@amber/deepread-domain';
 import { PluginHttpError } from '@amber/chat-domain';
-import type { JsonObject, JsonValue, PluginHttpRequest, PluginHttpResult, PluginHttpPort } from '@amber/chat-domain';
+import type {
+  JsonObject, JsonValue, PluginHttpRequest, PluginHttpResult, PluginHttpPort,
+  PluginJsHttpFetchRequest, PluginJsHttpFetchResult,
+} from '@amber/chat-domain';
 
 const MAX_REDIRECTS: number = 3;
 const MAX_REQUEST_BYTES: number = 256 * 1024;
@@ -141,10 +144,79 @@ const executeHttp = async (
   }
 };
 
+const fetchJsHttp = async (
+  request: PluginJsHttpFetchRequest,
+  signal?: AbortSignalLike,
+): Promise<PluginJsHttpFetchResult> => {
+  const method: string = request.method;
+  if (!['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE'].includes(method)) {
+    throw new PluginHttpError('remote_method_invalid', 'http.fetch 不支持的 HTTP 方法。', false);
+  }
+  const mutating: boolean = method !== 'GET' && method !== 'HEAD';
+  const networkDomains: string[] = request.networkDomains.slice();
+  const parsed: url.URL = checkedUrl(request.url, networkDomains);
+  const headers: rcp.RequestHeaders = {};
+  for (const key of Object.keys(request.headers)) {
+    const clean: string = key.trim();
+    if (clean.length === 0 || clean.toLowerCase() === 'host' || clean.startsWith(':')) continue;
+    headers[clean.toLowerCase()] = request.headers[key];
+  }
+  const content: string | undefined = request.body !== null ? request.body : undefined;
+  if (content !== undefined && util.TextEncoder.create('utf-8').encodeInto(content).byteLength > MAX_REQUEST_BYTES) {
+    throw new PluginHttpError('request_too_large', 'http.fetch 请求体超过 256 KiB。', false);
+  }
+  const maxBytes: number = Math.min(Math.max(request.maxResponseBytes, 1024), 512 * 1024);
+  const deadline: number = Date.now() + Math.max(request.timeoutMs, 100);
+  const session: rcp.Session = rcp.createSession();
+  let target: string = parsed.href;
+  try {
+    for (let hop: number = 0; ; hop++) {
+      target = checkedUrl(target, networkDomains).href;
+      const response: HopResponse = await fetchHop(session, target, method, headers, content,
+        deadline, maxBytes, mutating, signal);
+      if ([301, 302, 303, 307, 308].includes(response.status)) {
+        const location: string | undefined = response.headers['location'];
+        if (hop >= MAX_REDIRECTS) throw new PluginHttpError('redirect_limit', 'http.fetch 重定向超过三跳。', mutating);
+        if (location === undefined || location.trim().length === 0) {
+          throw new PluginHttpError('redirect_invalid', 'http.fetch 重定向缺少有效 Location。', mutating);
+        }
+        if (mutating && response.status !== 307 && response.status !== 308) {
+          throw new PluginHttpError('redirect_method_change', 'http.fetch 重定向试图变更非幂等方法，已停止。', true);
+        }
+        target = checkedUrl(location, networkDomains, target).href;
+        continue;
+      }
+      const normalizedHeaders: Record<string, string> = {};
+      const headerObj: Record<string, Object> = response.headers as Record<string, Object>;
+      for (const k of Object.keys(headerObj)) {
+        const v: Object = headerObj[k];
+        if (typeof v === 'string') normalizedHeaders[k.toLowerCase()] = v;
+        else if (Array.isArray(v)) normalizedHeaders[k.toLowerCase()] = (v as string[]).join(', ');
+      }
+      let parsedJson: JsonValue | null = null;
+      if (response.text.trim().length > 0) {
+        try { parsedJson = JSON.parse(response.text) as JsonValue; } catch { parsedJson = null; }
+      }
+      return {
+        ok: response.status >= 200 && response.status < 300,
+        status: response.status,
+        headers: normalizedHeaders,
+        text: response.text,
+        json: parsedJson,
+      };
+    }
+  } finally {
+    session.close();
+  }
+};
+
 class EntryPluginHttpPort implements PluginHttpPort {
   execute(request: PluginHttpRequest, signal?: AbortSignalLike): Promise<PluginHttpResult> {
     return executeHttp(request.url, request.method, request.input, request.networkDomains.slice(),
       request.timeoutMs, request.maxOutputChars, signal);
+  }
+  fetch(request: PluginJsHttpFetchRequest, signal?: AbortSignalLike): Promise<PluginJsHttpFetchResult> {
+    return fetchJsHttp(request, signal);
   }
 }
 

@@ -12,6 +12,8 @@ import { withSideEffectStarted } from './tool_safety_net.ts';
 import { captureSecretToolInput, clearSecretToolPart } from './tool_input_vault.ts';
 import type { RecipeLoopAdapter, RecipeExecutionPort } from './recipes/runner.ts';
 import type { PluginLoopAdapter } from './plugins/ports.ts';
+import { extractExecutionOutcomeFromToolPart } from './plugins/observability.ts';
+import type { RunExecutionObserver } from './plugins/observability.ts';
 
 export interface RecipeBatchOptions {
   adapter?: RecipeLoopAdapter;
@@ -83,6 +85,7 @@ export const executeRecipeBatch = async (
         continue;
       }
       try {
+        const startedAtMs: number = Date.now();
         if (current.metadata?.[checkpointKey] === undefined && definition === null) {
           throw new Error('Package tool is unavailable in this tool scope.');
         }
@@ -101,9 +104,29 @@ export const executeRecipeBatch = async (
             return result;
           },
           saveParent: save,
+          catalogTools: (): AgentTool[] => options.tools,
+          observability: (): RunExecutionObserver | null => options.dispatcher.getObservability(),
         };
         const result = await adapter.advance(current, port, options.signal);
         if (result !== current && result !== lastSavedInput) await save(result);
+        if (current.output.length > 0) {
+          const obs: RunExecutionObserver | null = options.dispatcher.getObservability();
+          if (obs !== null) {
+            const outcome = extractExecutionOutcomeFromToolPart(current);
+            let parsedArgs: import('./json.ts').JsonValue | null = null;
+            try { parsedArgs = JSON.parse(current.input || '{}') as import('./json.ts').JsonValue; } catch { parsedArgs = null; }
+            const extraKeys: string[] = outcome.pluginId !== undefined ? [`plugin_id:${outcome.pluginId}`] : [];
+            obs.recordExecution({
+              callId: current.toolCallId,
+              toolName: current.toolName,
+              status: outcome.status,
+              durationMs: Math.max(0, Date.now() - startedAtMs),
+              errorCode: outcome.errorCode,
+              mutates: decision.trace.policy?.mutates === true || current.toolName === 'plugin_import',
+              parsedArgs,
+            }, extraKeys);
+          }
+        }
       } catch (error) {
         // A started checkpoint was already saved before dispatch. Never replace
         // it with a fresh plan or retry the primitive after an interrupted save.

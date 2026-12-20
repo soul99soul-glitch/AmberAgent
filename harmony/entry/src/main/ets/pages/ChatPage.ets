@@ -234,11 +234,13 @@ import {
 import {
   APP_STORAGE_AGENT_NOTES_EPOCH, getAgentNotesStore, hydrateAgentNotesStore,
 } from '../platform_impl/AgentNotesRuntime.ets';
-import { VoiceCallController, type VoiceCallRecapPersistOutcome } from '../platform_impl/voice/VoiceCallController.ets';
+import { VoiceCallController, type VoiceCallRecapPersistOutcome, type VoiceCallTextDocument } from '../platform_impl/voice/VoiceCallController.ets';
 import {
   loadVoiceCoreMemories,
   pickVoiceImagesFromGallery,
   takeVoicePhotoWithCamera,
+  pickVoiceDocumentInCall,
+  readPreservedVoiceAttachmentText,
   readVoiceHostAvailability,
   dispatchVoiceRemoteHostPrompt,
   persistVoiceCallRecapItems,
@@ -2328,6 +2330,10 @@ struct ChatPage {
       onPickImageInCall: (): Promise<string[]> => pickVoiceImagesFromGallery(),
       onTakePhotoInCall: (): Promise<string | null> =>
         takeVoicePhotoWithCamera(getContext(this) as common.UIAbilityContext),
+      onPickDocumentInCall: (): Promise<VoiceCallTextDocument | null> =>
+        pickVoiceDocumentInCall(getContext(this) as common.UIAbilityContext),
+      readPreservedAttachmentText: (rawPath: string): string | null =>
+        readPreservedVoiceAttachmentText(getContext(this) as common.UIAbilityContext, rawPath),
       hostAvailability: (prompt: string): Promise<VoiceHostAvailability> =>
         readVoiceHostAvailability(this.cloudDialogue, prompt),
       dispatchRemoteHostMessage: (

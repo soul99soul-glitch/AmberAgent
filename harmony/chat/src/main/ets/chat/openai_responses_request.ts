@@ -329,9 +329,7 @@ const normalizeSiwcFunctionTool = (tool: JsonObject): JsonObject | null => {
   } else {
     out['parameters'] = { type: 'object', properties: {} };
   }
-  if (typeof tool['strict'] === 'boolean') {
-    out['strict'] = tool['strict'];
-  }
+  out['strict'] = typeof tool['strict'] === 'boolean' ? tool['strict'] : false;
   return out;
 };
 
@@ -493,6 +491,7 @@ export const buildResponsesRequestBody = (opts: BuildResponsesRequestOpts): Json
         name: tool.name,
         description: tool.description,
         parameters: tool.parameters,
+        strict: false,
       });
     }
   }

@@ -157,7 +157,7 @@ napi_value Request(napi_env env, napi_callback_info info, Operation operation) {
             }
         } else {
             id = ReadString(env, call.args[0], 128); callId = ReadString(env, call.args[1], 160);
-            body = ReadString(env, call.args[2], operation == Operation::REPLY ? 64 * 1024 : 2048);
+            body = ReadString(env, call.args[2], operation == Operation::REPLY ? 1536 * 1024 : 2048);
         }
         completion = MakeCompletion(env, call.environment, deferred);
         auto done = [completion](Event event) { completion->Post({std::move(event), {}, {}}); };

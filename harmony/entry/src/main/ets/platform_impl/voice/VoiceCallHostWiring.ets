@@ -7,17 +7,20 @@
 
 import { camera, cameraPicker } from '@kit.CameraKit';
 import { photoAccessHelper } from '@kit.MediaLibraryKit';
+import { fileIo, picker } from '@kit.CoreFileKit';
+import { util } from '@kit.ArkTS';
 import type { common } from '@kit.AbilityKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import type {
   Conversation, KeyValueStore, MemoryRecord, MessageChunk, PersonalTodoItem, PersonalTodoState, UIMessage,
-  VoiceCallRecapResult, VoiceHostAvailability, VoiceHostTarget,
+  UIMessagePartDocument, VoiceCallRecapResult, VoiceHostAvailability, VoiceHostTarget,
   PendingApprovalItem, ApprovalResolveDecision, ApprovalResolveResponse,
 } from '@amber/chat-domain';
 import {
   detectRequestedVoiceHost, newId, recallMemoryRecords,
   deduplicateVoiceTodos, deduplicateVoiceFacts, voiceHostDisplayName,
   makeChatModel, makeTextGenerationParams, makeUserMessage, recapCustomBody, toText,
+  FILE_FOLDERS_UPLOAD, isVoiceReadableTextFileName, isPathWithinPreservedAttachmentDir,
 } from '@amber/chat-domain';
 import {
   readTaskModelReference, resolveChatRuntime, resolveTaskModelReference, TASK_TITLE_MODEL_KEY,
@@ -37,7 +40,8 @@ import {
   MacGatewayClient, MacGatewayError, sameApprovalPairing,
   type CloudDialogueReceipt, type MacGatewayConnection, type MacGatewayStatus,
 } from '../MacGatewayClient.ets';
-import type { VoiceCallRecapPersistOutcome } from './VoiceCallController.ets';
+import type { VoiceCallRecapPersistOutcome, VoiceCallTextDocument } from './VoiceCallController.ets';
+import { materializeDocumentAttachment, MAX_DOCUMENT_ATTACHMENT_BYTES } from '../DocumentAttachmentSupport.ets';
 
 const DOMAIN: number = 0x0001;
 const TAG: string = 'Amber.VoiceHost';
@@ -108,6 +112,101 @@ export const takeVoicePhotoWithCamera = async (
     return await compressImageAsDataUrl(result.resultUri, false);
   }
   return null;
+};
+
+const safeFileNameFromPickerUri = (uri: string): string => {
+  const cleaned: string = uri.split('?')[0].split('#')[0];
+  const slash: number = cleaned.lastIndexOf('/');
+  const raw: string = slash >= 0 ? cleaned.slice(slash + 1) : cleaned;
+  try {
+    const decoded: string = decodeURIComponent(raw).trim();
+    return decoded.length > 0 ? decoded : 'document.txt';
+  } catch {
+    return raw.trim().length > 0 ? raw.trim() : 'document.txt';
+  }
+};
+
+const readBoundedBytesFromUri = (uri: string, maxBytes: number): Uint8Array => {
+  const file: fileIo.File = fileIo.openSync(uri, fileIo.OpenMode.READ_ONLY);
+  try {
+    const chunks: Uint8Array[] = [];
+    let total: number = 0;
+    const bufSize: number = 64 * 1024;
+    while (true) {
+      const buf: ArrayBuffer = new ArrayBuffer(bufSize);
+      const read: number = fileIo.readSync(file.fd, buf);
+      if (read <= 0) break;
+      total += read;
+      if (total > maxBytes) throw new Error('文件超过 10MB 限制');
+      chunks.push(new Uint8Array(buf, 0, read).slice());
+    }
+    const merged: Uint8Array = new Uint8Array(total);
+    let offset: number = 0;
+    for (const chunk of chunks) {
+      merged.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+    return merged;
+  } finally {
+    fileIo.closeSync(file);
+  }
+};
+
+export const pickVoiceDocumentInCall = async (
+  abilityContext: common.UIAbilityContext,
+): Promise<VoiceCallTextDocument | null> => {
+  let uris: string[];
+  try {
+    const docPicker: picker.DocumentViewPicker = new picker.DocumentViewPicker(abilityContext);
+    const options: picker.DocumentSelectOptions = new picker.DocumentSelectOptions();
+    options.maxSelectNumber = 1;
+    uris = await docPicker.select(options);
+  } catch {
+    return null;
+  }
+  if (uris.length === 0) return null;
+  const uri: string = uris[0];
+  const fileName: string = safeFileNameFromPickerUri(uri);
+  if (!isVoiceReadableTextFileName(fileName)) {
+    throw new Error('仅支持选择 .md、.markdown 或 .txt 文本文件进行朗读');
+  }
+  const bytes: Uint8Array = readBoundedBytesFromUri(uri, MAX_DOCUMENT_ATTACHMENT_BYTES);
+  const text: string = util.TextDecoder.create('utf-8', { fatal: false }).decodeToString(bytes);
+  const mime: string = fileName.toLowerCase().endsWith('.txt') ? 'text/plain' : 'text/markdown';
+  const b64: string = new util.Base64Helper().encodeToStringSync(bytes);
+  let preservedPath: string | null = null;
+  try {
+    const materialized: UIMessagePartDocument = await materializeDocumentAttachment({
+      type: 'document',
+      url: `data:${mime};base64,${b64}`,
+      fileName,
+      mime,
+      metadata: null,
+    });
+    if (materialized.url.startsWith('file://')) {
+      preservedPath = materialized.url.slice('file://'.length);
+    }
+  } catch (err) {
+    hilog.warn(DOMAIN, TAG, 'voice doc materialize failed: %{public}s', err instanceof Error ? err.message : String(err));
+  }
+  return { fileName, text, preservedPath, mime };
+};
+
+export const readPreservedVoiceAttachmentText = (
+  abilityContext: common.UIAbilityContext,
+  rawPath: string,
+): string | null => {
+  const cleanedPath: string = rawPath.startsWith('file://') ? rawPath.slice('file://'.length) : rawPath;
+  const allowedRoot: string = `${abilityContext.filesDir}/${FILE_FOLDERS_UPLOAD}`;
+  if (!isPathWithinPreservedAttachmentDir(cleanedPath, allowedRoot)) return null;
+  try {
+    const stat: fileIo.Stat = fileIo.lstatSync(cleanedPath);
+    if (stat.isSymbolicLink() || !stat.isFile() || stat.size > MAX_DOCUMENT_ATTACHMENT_BYTES) return null;
+    const bytes: Uint8Array = readBoundedBytesFromUri(cleanedPath, MAX_DOCUMENT_ATTACHMENT_BYTES);
+    return util.TextDecoder.create('utf-8', { fatal: false }).decodeToString(bytes);
+  } catch {
+    return null;
+  }
 };
 
 export const readVoiceHostAvailability = async (

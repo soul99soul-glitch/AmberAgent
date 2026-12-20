@@ -8,6 +8,7 @@ export const PLUGIN_MAX_FILES: number = 32;
 export const PLUGIN_MAX_FILE_BYTES: number = 256 * 1024;
 export const PLUGIN_MAX_PACKAGE_BYTES: number = 1024 * 1024;
 export const PLUGIN_MAX_ARCHIVE_BYTES: number = 2 * 1024 * 1024;
+export const PLUGIN_HTTP_FETCH_MAX_RESPONSE_BYTES: number = 512 * 1024;
 export const PLUGIN_PACKAGE_HASH_DOMAIN: string = 'amber.plugin.package.v1\0';
 export const PLUGIN_SIGNATURE_DOMAIN: string = 'amber.plugin.signature.v1\0';
 
@@ -119,6 +120,22 @@ export interface PluginHttpRequest {
 }
 /** Body is complete UTF-8. The runner owns JSON/output-schema interpretation. */
 export interface PluginHttpResult { status: number; body: string; }
+export interface PluginJsHttpFetchRequest {
+  url: string;
+  method: PluginHttpMethod;
+  headers: Record<string, string>;
+  body: string | null;
+  networkDomains: string[];
+  timeoutMs: number;
+  maxResponseBytes: number;
+}
+export interface PluginJsHttpFetchResult {
+  ok: boolean;
+  status: number;
+  headers: Record<string, string>;
+  text: string;
+  json: JsonValue | null;
+}
 export class PluginHttpError extends Error {
   readonly code: string; readonly mayHaveApplied: boolean;
   constructor(code: string, message: string, mayHaveApplied: boolean) {

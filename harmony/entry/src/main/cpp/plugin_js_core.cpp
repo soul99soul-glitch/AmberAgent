@@ -9,7 +9,7 @@
 namespace amber::pluginjs {
 namespace {
 using Clock = std::chrono::steady_clock;
-constexpr size_t JSON_BYTES = 64 * 1024;
+constexpr size_t JSON_BYTES = 1536 * 1024;
 constexpr size_t LOG_BYTES = 8 * 1024;
 struct Session;
 struct ProcessSlot {
@@ -67,6 +67,79 @@ constexpr const char *SERIALIZER = R"JS((() => {
     return json;
   };
 })())JS";
+
+// Bootstrap storage, http.fetch, and frozen read-only host.* over the private native bridge.
+constexpr const char *BRIDGE_BOOTSTRAP = R"JS((function(nativeCall) {
+  'use strict';
+  const stringify = JSON.stringify;
+  const parse = JSON.parse;
+  const freeze = Object.freeze;
+  const keysOf = Object.keys;
+  const ErrorType = Error;
+  const deepFreeze = function(value) {
+    if (value !== null && typeof value === 'object') {
+      const ks = keysOf(value);
+      for (let i = 0; i < ks.length; i++) deepFreeze(value[ks[i]]);
+      freeze(value);
+    }
+    return value;
+  };
+  const invoke = function(op, payload) {
+    const raw = nativeCall(op, stringify(payload));
+    const res = parse(raw);
+    if (!res || res.ok !== true) {
+      throw new ErrorType((res && typeof res.error === 'string' && res.error) ? res.error : (op + ' failed'));
+    }
+    return res.value;
+  };
+  const storage = freeze({
+    get: function(key) {
+      if (typeof key !== 'string' || key.length === 0) return null;
+      return invoke('storage_get', { key: key });
+    },
+    set: function(key, value) {
+      if (typeof key !== 'string' || key.length === 0) throw new ErrorType('storage.set: key must be a non-empty string');
+      const encoded = stringify(value);
+      if (typeof encoded !== 'string') throw new ErrorType('storage.set: value must be JSON-serializable');
+      invoke('storage_set', { key: key, valueJson: encoded });
+    },
+    delete: function(key) {
+      if (typeof key !== 'string' || key.length === 0) return false;
+      return Boolean(invoke('storage_delete', { key: key }));
+    },
+    keys: function() {
+      const list = invoke('storage_keys', {});
+      return Array.isArray(list) ? list : [];
+    }
+  });
+  const http = freeze({
+    fetch: function(url, options) {
+      if (typeof url !== 'string' || !url.trim()) throw new ErrorType('http.fetch: url must be a non-empty string');
+      const opts = (options !== undefined && options !== null && typeof options === 'object') ? options : {};
+      return invoke('http_fetch', { url: url, options: opts });
+    }
+  });
+  const host = freeze({
+    catalog: function() { return deepFreeze(invoke('host_catalog', {})); },
+    plugins: function() { return deepFreeze(invoke('host_plugins', {})); },
+    executionHistory: function(options) {
+      const opts = (options !== undefined && options !== null && typeof options === 'object') ? options : {};
+      return deepFreeze(invoke('host_execution_history', { options: opts }));
+    },
+    metrics: function(options) {
+      const opts = (options !== undefined && options !== null && typeof options === 'object') ? options : {};
+      return deepFreeze(invoke('host_metrics', { options: opts }));
+    },
+    events: function(options) {
+      const opts = (options !== undefined && options !== null && typeof options === 'object') ? options : {};
+      return deepFreeze(invoke('host_events', { options: opts }));
+    }
+  });
+  Object.defineProperty(globalThis, 'storage', { value: storage, writable: false, configurable: false, enumerable: true });
+  Object.defineProperty(globalThis, 'http', { value: http, writable: false, configurable: false, enumerable: true });
+  Object.defineProperty(globalThis, 'host', { value: host, writable: false, configurable: false, enumerable: true });
+  return { storage: storage, http: http, host: host };
+}))JS";
 
 struct Session : std::enable_shared_from_this<Session> {
     explicit Session(Options request, Complete completion) : options(std::move(request)), done(std::move(completion)) {}
@@ -245,12 +318,32 @@ JSVM_Value ConsoleLog(JSVM_Env env, JSVM_CallbackInfo info) {
     catch (const std::exception &) { ThrowCallback(env, Exception("runtime_error", "JavaScript console bridge failed")); }
     return nullptr;
 }
+JSVM_Value InternalBridgeCall(JSVM_Env env, JSVM_CallbackInfo info) {
+    Session *owner = nullptr;
+    try {
+        size_t count = 2; void *data = nullptr; JSVM_Value args[2] = {};
+        Check(OH_JSVM_GetCbInfo(env, info, &count, args, nullptr, &data));
+        if (count != 2 || !data) throw Exception("invalid_arguments", "Internal bridge requires (op, argsJson)");
+        owner = static_cast<Session *>(data);
+        if (!owner->HostOpen()) throw Exception("cancelled", "JavaScript host gate is closed");
+        std::string op = Text(env, args[0], 128);
+        std::string payload = Text(env, args[1], JSON_BYTES);
+        std::string json = owner->CallHost("__amber_internal:" + op, std::move(payload));
+        return String(env, json);
+    } catch (const Exception &error) {
+        ThrowCallback(env, error);
+    } catch (const std::exception &) {
+        ThrowCallback(env, Exception("runtime_error", "JavaScript internal bridge failed"));
+    }
+    return nullptr;
+}
 // Reverse destruction stays on the owner, including every partial-init failure.
 struct VM {
     JSVM_VM vm = nullptr; JSVM_VMScope vmScope = nullptr;
     JSVM_Env env = nullptr; JSVM_EnvScope envScope = nullptr; JSVM_HandleScope handles = nullptr;
     std::vector<ToolBinding> bindings;
     JSVM_CallbackStruct logCallback {};
+    JSVM_CallbackStruct bridgeCallback {};
     ~VM() {
         if (handles) OH_JSVM_CloseHandleScope(env, handles);
         if (envScope) OH_JSVM_CloseEnvScope(env, envScope);
@@ -315,13 +408,25 @@ void Execute(const std::shared_ptr<Session> &session) {
             Check(OH_JSVM_CreateFunction(runtime.env, "log", JSVM_AUTO_LENGTH, &runtime.logCallback, &logFunction));
             for (const char *name : {"log", "info", "warn", "error"}) Check(OH_JSVM_SetNamedProperty(runtime.env, console, name, logFunction));
             Check(OH_JSVM_ObjectFreeze(runtime.env, console));
+            runtime.bridgeCallback = {InternalBridgeCall, session.get()}; JSVM_Value bridgeFunction;
+            Check(OH_JSVM_CreateFunction(runtime.env, "__amberBridge", JSVM_AUTO_LENGTH, &runtime.bridgeCallback, &bridgeFunction));
+            JSVM_Value bootstrapFn = Evaluate(runtime.env, BRIDGE_BOOTSTRAP, "runtime_error");
+            JSVM_Value bootstrapReceiver, sandboxGlobals;
+            Check(OH_JSVM_GetUndefined(runtime.env, &bootstrapReceiver));
+            JSVM_Value bootstrapArgs[] = {bridgeFunction};
+            Check(OH_JSVM_CallFunction(runtime.env, bootstrapReceiver, bootstrapFn, 1, bootstrapArgs, &sandboxGlobals), "runtime_error");
+            JSVM_Value storageObj, httpObj, hostObj;
+            Check(OH_JSVM_GetNamedProperty(runtime.env, sandboxGlobals, "storage", &storageObj));
+            Check(OH_JSVM_GetNamedProperty(runtime.env, sandboxGlobals, "http", &httpObj));
+            Check(OH_JSVM_GetNamedProperty(runtime.env, sandboxGlobals, "host", &hostObj));
             JSVM_Value input; Check(OH_JSVM_JsonParse(runtime.env, String(runtime.env, session->options.inputJson), &input), "invalid_arguments");
             JSVM_Value function = Evaluate(runtime.env,
-                "(function(input, tools, console) { 'use strict';\n" + session->options.source + "\n})", "script_error");
+                "(function(input, tools, console, storage, http, host) { 'use strict';\n" + session->options.source + "\n})", "script_error");
+            Evaluate(runtime.env, "globalThis.eval = undefined; globalThis.Function = undefined;", "runtime_error");
             if (!session->Open()) throw Exception("cancelled", "JavaScript host gate is closed");
             JSVM_Value receiver, result; Check(OH_JSVM_GetUndefined(runtime.env, &receiver));
-            JSVM_Value args[] = {input, tools, console};
-            Check(OH_JSVM_CallFunction(runtime.env, receiver, function, 3, args, &result), "script_error");
+            JSVM_Value args[] = {input, tools, console, storageObj, httpObj, hostObj};
+            Check(OH_JSVM_CallFunction(runtime.env, receiver, function, 6, args, &result), "script_error");
             event.resultJson = Serialize(*session, result, session->options.maxOutputChars); event.type = "finished";
         } catch (const Exception &error) {
             session->SealHost();

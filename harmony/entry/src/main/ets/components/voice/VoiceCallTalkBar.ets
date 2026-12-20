@@ -18,7 +18,19 @@ export struct VoiceCallTalkBar {
   @ObjectLink controller: VoiceCallController;
   @StorageProp('themeEpoch') themeEpoch: number = 0;
   @StorageProp('accentColor') accentColorStore: string = ACCENT;
+  @State typingMode: boolean = false;
+  @State draftText: string = '';
   onOpenVoiceSettings: () => void = (): void => {};
+
+  private submitCallDraft(): void {
+    const text: string = this.draftText;
+    this.controller.sendCallText(text).then((sent: boolean): void => {
+      if (sent) {
+        this.draftText = '';
+        this.typingMode = false;
+      }
+    }).catch((): void => {});
+  }
 
   private phaseDotColor(): string {
     if (this.controller.phase === 'failed') return ERROR;
@@ -155,6 +167,55 @@ export struct VoiceCallTalkBar {
       } else {
         // Active full-duplex TalkBar
         Column({ space: 8 }) {
+          if (this.controller.readingProgress.length > 0) {
+            Row({ space: 6 }) {
+              Text(this.controller.readingProgress)
+                .fontSize(12)
+                .fontFamily(FONT_SANS)
+                .fontColor(INK2)
+                .maxLines(1)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
+                .layoutWeight(1)
+
+              if (this.controller.readingState === 'reading' || this.controller.readingState === 'pausedForChat') {
+                Text(this.controller.readingState === 'reading' ? '暂停' : '继续')
+                  .fontSize(11.5)
+                  .fontFamily(FONT_SANS)
+                  .fontColor(this.accentColorStore)
+                  .padding({ left: 8, right: 8, top: 4, bottom: 4 })
+                  .borderRadius(999)
+                  .backgroundColor(accentSoftBg(this.accentColorStore))
+                  .onClick((): void => { this.controller.toggleReadingPause(); })
+              }
+
+              if (this.controller.readingState === 'reading' || this.controller.readingState === 'pausedForChat') {
+                Text('下一段')
+                  .fontSize(11.5)
+                  .fontFamily(FONT_SANS)
+                  .fontColor(INK2)
+                  .padding({ left: 8, right: 8, top: 4, bottom: 4 })
+                  .borderRadius(999)
+                  .backgroundColor(SURFACE2)
+                  .onClick((): void => { this.controller.controlReading('skip'); })
+              }
+
+              Text('停止')
+                .fontSize(11.5)
+                .fontFamily(FONT_SANS)
+                .fontColor(ERROR)
+                .padding({ left: 8, right: 8, top: 4, bottom: 4 })
+                .borderRadius(999)
+                .backgroundColor(ERROR_BG)
+                .onClick((): void => { this.controller.controlReading('stop'); })
+            }
+            .width('100%')
+            .padding({ left: 12, right: 10, top: 6, bottom: 6 })
+            .borderRadius(14)
+            .backgroundColor(SURFACE2)
+            .border({ width: 0.75, color: LINE })
+            .alignItems(VerticalAlign.Center)
+          }
+
           if (this.subtitleText().length > 0) {
             Text(this.subtitleText())
               .fontSize(13)
@@ -168,6 +229,104 @@ export struct VoiceCallTalkBar {
               .borderRadius(14)
               .backgroundColor(SURFACE2)
           }
+
+          if (this.typingMode) {
+            Column({ space: 6 }) {
+              if (this.controller.pendingCallDocName.length > 0) {
+                Row({ space: 6 }) {
+                  Text(`待朗读：${this.controller.pendingCallDocName}`)
+                    .fontSize(12)
+                    .fontFamily(FONT_SANS)
+                    .fontColor(this.accentColorStore)
+                    .maxLines(1)
+                    .textOverflow({ overflow: TextOverflow.Ellipsis })
+                    .layoutWeight(1)
+                  Text('移除')
+                    .fontSize(11.5)
+                    .fontFamily(FONT_SANS)
+                    .fontColor(INK3)
+                    .onClick((): void => { this.controller.clearPendingDocumentDuringCall(); })
+                }
+                .width('100%')
+                .padding({ left: 10, right: 10, top: 5, bottom: 5 })
+                .borderRadius(12)
+                .backgroundColor(accentSoftBg(this.accentColorStore))
+                .alignItems(VerticalAlign.Center)
+              }
+
+              Row({ space: 6 }) {
+                Row() {
+                  Text('文件')
+                    .fontSize(12)
+                    .fontFamily(FONT_SANS)
+                    .fontColor(INK2)
+                }
+                .height(38)
+                .padding({ left: 10, right: 10 })
+                .borderRadius(999)
+                .backgroundColor(SURFACE2)
+                .border({ width: 0.75, color: LINE })
+                .justifyContent(FlexAlign.Center)
+                .alignItems(VerticalAlign.Center)
+                .onClick((): void => {
+                  this.controller.pickDocumentDuringCall().catch((): void => {});
+                })
+                .accessibilityText('选择 Markdown 或 TXT 文件朗读')
+
+                TextInput({ placeholder: '通话中发消息…', text: this.draftText })
+                  .fontSize(14)
+                  .fontFamily(FONT_SANS)
+                  .fontColor(INK)
+                  .placeholderColor(INK3)
+                  .backgroundColor(SURFACE2)
+                  .borderRadius(19)
+                  .height(38)
+                  .padding({ left: 12, right: 12 })
+                  .layoutWeight(1)
+                  .onChange((val: string): void => { this.draftText = val; })
+                  .onSubmit((): void => { this.submitCallDraft(); })
+
+                Row() {
+                  Text('语音')
+                    .fontSize(12)
+                    .fontFamily(FONT_SANS)
+                    .fontColor(INK2)
+                }
+                .height(38)
+                .padding({ left: 10, right: 10 })
+                .borderRadius(999)
+                .backgroundColor(SURFACE2)
+                .border({ width: 0.75, color: LINE })
+                .justifyContent(FlexAlign.Center)
+                .alignItems(VerticalAlign.Center)
+                .onClick((): void => { this.typingMode = false; })
+                .accessibilityText('返回语音通话条')
+
+                Row() {
+                  Text('发送')
+                    .fontSize(12.5)
+                    .fontFamily(FONT_SANS)
+                    .fontWeight(FontWeight.Medium)
+                    .fontColor(ACCENT_INK)
+                }
+                .height(38)
+                .padding({ left: 12, right: 12 })
+                .borderRadius(999)
+                .backgroundColor(this.accentColorStore)
+                .opacity((this.draftText.trim().length > 0 || this.controller.pendingCallDocName.length > 0)
+                  && this.controller.phase !== 'connecting' && !this.controller.reconnecting ? 1 : 0.45)
+                .enabled((this.draftText.trim().length > 0 || this.controller.pendingCallDocName.length > 0)
+                  && this.controller.phase !== 'connecting' && !this.controller.reconnecting)
+                .justifyContent(FlexAlign.Center)
+                .alignItems(VerticalAlign.Center)
+                .onClick((): void => { this.submitCallDraft(); })
+                .accessibilityText('通话中发送文字消息')
+              }
+              .width('100%')
+              .alignItems(VerticalAlign.Center)
+            }
+            .width('100%')
+          } else {
 
           Row({ space: 8 }) {
             // Left: live state dot + phase title + mode badge + duration
@@ -280,18 +439,10 @@ export struct VoiceCallTalkBar {
           .width('100%')
           .alignItems(VerticalAlign.Center)
 
-          if (this.controller.hasVisualUploadSupport() && this.controller.phase !== 'connecting') {
+          if (this.controller.phase !== 'connecting') {
             Row({ space: 8 }) {
               Row({ space: 5 }) {
-                if (this.controller.uploadingImage) {
-                  LoadingProgress()
-                    .width(13)
-                    .height(13)
-                    .color(this.accentColorStore)
-                } else {
-                  Icon({ name: 'hi_photos', iconSize: 14, color: INK2 })
-                }
-                Text(this.controller.uploadingImage ? '发送中…' : '选图给它看')
+                Text('打字')
                   .fontSize(12)
                   .fontFamily(FONT_SANS)
                   .fontColor(INK2)
@@ -303,15 +454,11 @@ export struct VoiceCallTalkBar {
               .backgroundColor(SURFACE2)
               .border({ width: 0.75, color: LINE })
               .alignItems(VerticalAlign.Center)
-              .enabled(!this.controller.uploadingImage)
-              .onClick((): void => {
-                this.controller.pickImageDuringCall().catch((): void => {});
-              })
-              .accessibilityText('通话中选图发送给助手查看')
+              .onClick((): void => { this.typingMode = true; })
+              .accessibilityText('通话中打字发消息')
 
               Row({ space: 5 }) {
-                Icon({ name: 'hi_camera', iconSize: 14, color: INK2 })
-                Text('拍照给它看')
+                Text('朗读文件')
                   .fontSize(12)
                   .fontFamily(FONT_SANS)
                   .fontColor(INK2)
@@ -323,16 +470,69 @@ export struct VoiceCallTalkBar {
               .backgroundColor(SURFACE2)
               .border({ width: 0.75, color: LINE })
               .alignItems(VerticalAlign.Center)
-              .enabled(!this.controller.uploadingImage)
               .onClick((): void => {
-                this.controller.takePhotoDuringCall().catch((): void => {});
+                this.controller.pickDocumentDuringCall().then((): void => {
+                  if (this.controller.pendingCallDocName.length > 0) {
+                    this.controller.sendCallText('').catch((): void => {});
+                  }
+                }).catch((): void => {});
               })
-              .accessibilityText('通话中拍照发送给助手查看')
+              .accessibilityText('选择 Markdown 或 TXT 文件分段朗读')
+
+              if (this.controller.hasVisualUploadSupport()) {
+                Row({ space: 5 }) {
+                  if (this.controller.uploadingImage) {
+                    LoadingProgress()
+                      .width(13)
+                      .height(13)
+                      .color(this.accentColorStore)
+                  } else {
+                    Icon({ name: 'hi_photos', iconSize: 14, color: INK2 })
+                  }
+                  Text(this.controller.uploadingImage ? '发送中…' : '选图')
+                    .fontSize(12)
+                    .fontFamily(FONT_SANS)
+                    .fontColor(INK2)
+                    .maxLines(1)
+                }
+                .height(32)
+                .padding({ left: 11, right: 12 })
+                .borderRadius(999)
+                .backgroundColor(SURFACE2)
+                .border({ width: 0.75, color: LINE })
+                .alignItems(VerticalAlign.Center)
+                .enabled(!this.controller.uploadingImage)
+                .onClick((): void => {
+                  this.controller.pickImageDuringCall().catch((): void => {});
+                })
+                .accessibilityText('通话中选图发送给助手查看')
+
+                Row({ space: 5 }) {
+                  Icon({ name: 'hi_camera', iconSize: 14, color: INK2 })
+                  Text('拍照')
+                    .fontSize(12)
+                    .fontFamily(FONT_SANS)
+                    .fontColor(INK2)
+                    .maxLines(1)
+                }
+                .height(32)
+                .padding({ left: 11, right: 12 })
+                .borderRadius(999)
+                .backgroundColor(SURFACE2)
+                .border({ width: 0.75, color: LINE })
+                .alignItems(VerticalAlign.Center)
+                .enabled(!this.controller.uploadingImage)
+                .onClick((): void => {
+                  this.controller.takePhotoDuringCall().catch((): void => {});
+                })
+                .accessibilityText('通话中拍照发送给助手查看')
+              }
 
               Blank()
             }
             .width('100%')
             .alignItems(VerticalAlign.Center)
+          }
           }
         }
         .width('100%')

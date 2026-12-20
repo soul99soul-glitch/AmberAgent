@@ -66,17 +66,31 @@ const decodeTool = (raw: JsonValue, index: number): PluginToolManifest => {
 export const decodePlugin = (text: string): PluginManifest => {
   let parsed: JsonValue;
   try { parsed = JSON.parse(text) as JsonValue; } catch { return malformed('', '合法 plugin.json'); }
-  const root: JsonObject = objectAt(parsed, ''); const capabilities: JsonObject = objectAt(root['capabilities'], 'capabilities');
+  const root: JsonObject = objectAt(parsed, '');
+  const capabilities: JsonObject = root['capabilities'] === undefined || root['capabilities'] === null
+    ? {} : objectAt(root['capabilities'], 'capabilities');
   if (!Array.isArray(root['tools'])) return malformed('tools', '工具数组');
-  if (typeof root['backgroundAllowed'] !== 'boolean') return malformed('backgroundAllowed', 'boolean');
-  const manifest: PluginManifest = { schema: stringAt(root['schema'], 'schema'), id: stringAt(root['id'], 'id'),
-    name: stringAt(root['name'], 'name'), version: stringAt(root['version'], 'version'), description: stringAt(root['description'], 'description'),
-    tools: root['tools'].map(decodeTool), backgroundAllowed: root['backgroundAllowed'], capabilities: {
-      workspaceReadPrefixes: stringsAt(capabilities['workspaceReadPrefixes'], 'capabilities.workspaceReadPrefixes'),
-      workspaceWritePrefixes: stringsAt(capabilities['workspaceWritePrefixes'], 'capabilities.workspaceWritePrefixes'),
-      networkDomains: stringsAt(capabilities['networkDomains'], 'capabilities.networkDomains'),
-      webMountActions: stringsAt(capabilities['webMountActions'], 'capabilities.webMountActions'),
-      localRuntimes: stringsAt(capabilities['localRuntimes'], 'capabilities.localRuntimes', true) } };
+  let backgroundAllowed: boolean = false;
+  if (root['backgroundAllowed'] !== undefined && root['backgroundAllowed'] !== null) {
+    if (typeof root['backgroundAllowed'] !== 'boolean') return malformed('backgroundAllowed', 'boolean');
+    backgroundAllowed = root['backgroundAllowed'];
+  }
+  const manifest: PluginManifest = {
+    schema: optionalString(root['schema'], 'schema') ?? PLUGIN_SCHEMA,
+    id: stringAt(root['id'], 'id'),
+    name: stringAt(root['name'], 'name'),
+    version: optionalString(root['version'], 'version') ?? '1.0.0',
+    description: optionalString(root['description'], 'description') ?? '',
+    tools: root['tools'].map(decodeTool),
+    backgroundAllowed,
+    capabilities: {
+      workspaceReadPrefixes: stringsAt(capabilities['workspaceReadPrefixes'], 'capabilities.workspaceReadPrefixes', true),
+      workspaceWritePrefixes: stringsAt(capabilities['workspaceWritePrefixes'], 'capabilities.workspaceWritePrefixes', true),
+      networkDomains: stringsAt(capabilities['networkDomains'], 'capabilities.networkDomains', true),
+      webMountActions: stringsAt(capabilities['webMountActions'], 'capabilities.webMountActions', true),
+      localRuntimes: stringsAt(capabilities['localRuntimes'], 'capabilities.localRuntimes', true),
+    },
+  };
   if (root['directory'] !== undefined && root['directory'] !== null) {
     const directory: JsonObject = objectAt(root['directory'], 'directory');
     const metadata: PluginDirectoryMetadata = { publisher: stringAt(directory['publisher'], 'directory.publisher') };
@@ -186,7 +200,6 @@ export const validatePlugin = (manifest: PluginManifest, files: PluginFile[], pr
   if (!exactMatch(/^[a-z][a-z0-9_]{1,31}$/, manifest.id) || manifest.id.includes('__')) issues.push(issue('invalidId', 'id', 'id 需要 2–32 位小写字母/数字/下划线且不含 __。'));
   if (!manifest.name.trim() || Array.from(manifest.name).length > 80) issues.push(issue('invalidName', 'name', 'name 不能为空或超过 80 字符。'));
   if (!manifest.version || /\s/.test(manifest.version)) issues.push(issue('invalidVersion', 'version', 'version 不能为空或包含空白。'));
-  if (!manifest.description.trim()) issues.push(issue('invalidDescription', 'description', 'description 不能为空。'));
   if (manifest.tools.length === 0) issues.push(issue('missingTools', 'tools', '至少声明一个工具。'));
   issues.push(...capabilitiesIssues(manifest.capabilities));
   if (manifest.directory !== undefined) {

@@ -227,6 +227,7 @@ import { createSpeculativeToolRunner } from './speculative_tool_runner.ts';
 import type { JsonObject } from './json.ts';
 import type { RecipeLoopAdapter } from './recipes/runner.ts';
 import type { PluginLoopAdapter } from './plugins/ports.ts';
+import { RunExecutionObserver, sharedRuntimeObservability } from './plugins/observability.ts';
 import { executeRecipeBatch } from './recipe_loop.ts';
 import { checkpointRegenerateConversation } from './stream_checkpoint.ts';
 
@@ -320,6 +321,7 @@ export interface ToolLoopOptions {
   autoApprovedToolNames?: string[];
   invocationContext?: ToolInvocationContext;
   dispatcher?: AgentToolDispatcher;
+  observability?: RunExecutionObserver;
   // Capture invocation identity before approval is persisted. Continuation uses
   // the saved part metadata; a rebuilt factory must not replace that identity.
   captureInvocationMetadata?: (part: UIMessagePartTool) => JsonObject | null;
@@ -492,6 +494,11 @@ const runToolLoopCore = async (
     : Math.max(rawSteps, 0);
   const dispatcher: AgentToolDispatcher = loop.dispatcher
     ?? new DefaultDispatcher({ hooks: defaultToolInvocationHooks() });
+  if (loop.observability !== undefined) {
+    dispatcher.setObservability(loop.observability);
+  } else if (dispatcher.getObservability() === null) {
+    dispatcher.setObservability(new RunExecutionObserver(sharedRuntimeObservability));
+  }
   let autoApproveHighRiskTools: boolean = loop.autoApproveHighRiskTools ?? false;
   let autoApproveTools: boolean = (loop.autoApproveTools ?? false) || autoApproveHighRiskTools;
   const autoApprovedToolNames: string[] = loop.autoApprovedToolNames ?? [];

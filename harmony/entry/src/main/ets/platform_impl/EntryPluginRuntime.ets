@@ -4,6 +4,7 @@ import type { AgentTool, InstalledPlugin, PluginLoopAdapter, PluginStore,
   PosixWorkspaceManager } from '@amber/chat-domain';
 import { createNativePluginJsTransport } from './NativePluginJsTransport.ets';
 import { createEntryPluginHttpPort } from './PluginHttpPort.ets';
+import { getEntryPluginKvStore } from './PluginKvStore.ets';
 import { createEntryPluginWebMountPort } from './PluginWebMountGate.ets';
 import { getWebMountSession } from './WebMountSession.ets';
 
@@ -13,6 +14,7 @@ export const createEntryPluginAdapter = (
 ): PluginLoopAdapter => createPluginLoopAdapter({
   store, installed,
   js: createNativePluginJsTransport(conversationId), http: createEntryPluginHttpPort(),
+  kvStore: getEntryPluginKvStore(),
   webMount: createEntryPluginWebMountPort(getWebMountSession(), conversationId),
   resolveMcpPrimitive: (serverId: string, toolName: string): AgentTool | null => primitives.find(
     (tool: AgentTool): boolean => tool.mcpTarget?.serverId === serverId
