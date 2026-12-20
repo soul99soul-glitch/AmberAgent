@@ -829,6 +829,12 @@ private fun ChatComposerVoiceTalkBarHost(
         onDismissFailed = voiceCallManager::dismissFailedState,
         onCapturePhoto = voiceVisualLaunchers.capturePhoto,
         onPickPhoto = voiceVisualLaunchers.pickPhoto,
+        onPickDocument = voiceVisualLaunchers.pickDocument,
+        onSubmitCallText = { text, attachment ->
+            val convId = voiceCallState.conversationId ?: return@VoiceCallTalkBar false
+            voiceCallManager.submitCallText(convId, text, attachment)
+        },
+        onStopReading = { voiceCallManager.applyReadingCommand(app.amber.feature.voice.VoiceReadingCommand.STOP) },
         audioLevelsFlow = voiceCallManager.audioLevels,
     )
 }

@@ -106,6 +106,7 @@ class AgentToolDispatcher(
     private val permissionDecisionResolver: PermissionDecisionResolver,
     private val hooks: List<ToolInvocationHook> = emptyList(),
     private val sshApprovalTargetGuard: SshApprovalTargetGuard? = null,
+    private val observabilityStore: app.amber.feature.plugin.PluginObservabilityStore? = null,
     private val activeScreenPackage: suspend () -> String? = {
         AmberAccessibilityService.getActiveService()?.let { service ->
             kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main.immediate) { service.activePackageName() }
@@ -360,9 +361,26 @@ class AgentToolDispatcher(
             smartRiskReviewEnabled = smartRiskReviewEnabled,
         )
         val tracedTool = tool.withPermissionTrace(decision.trace.toJson())
+        val obsRunId = ledgerContext?.runId ?: permissionContext?.sessionId
+        val parsedArgsForObs = runCatching { json.parseToJsonElement(tool.input.ifBlank { "{}" }) }.getOrNull()
         return when (tool.approvalState) {
             is ToolApprovalState.Denied -> {
                 recordDeniedEffect(ledgerContext, tool)
+                observabilityStore?.recordToolCall(
+                    callId = tool.toolCallId,
+                    toolName = tool.toolName,
+                    runId = obsRunId,
+                    status = app.amber.feature.plugin.PluginObservabilityStore.CallStatus.DENIED,
+                    durationMs = 0L,
+                    errorCode = "user_denied",
+                    parsedArgs = parsedArgsForObs,
+                )
+                observabilityStore?.recordEvent(
+                    kind = "approval",
+                    target = tool.toolName,
+                    outcome = "denied",
+                    code = "user_denied",
+                )
                 val reason = (tool.approvalState as ToolApprovalState.Denied).reason
                 tracedTool.copy(
                     output = listOf(
@@ -405,6 +423,21 @@ class AgentToolDispatcher(
                 tracedTool.copy(approvalState = ToolApprovalState.Pending)
             } else if (decision.action == PermissionDecisionAction.DENY) {
                 recordDeniedEffect(ledgerContext, tool)
+                observabilityStore?.recordToolCall(
+                    callId = tool.toolCallId,
+                    toolName = tool.toolName,
+                    runId = obsRunId,
+                    status = app.amber.feature.plugin.PluginObservabilityStore.CallStatus.DENIED,
+                    durationMs = 0L,
+                    errorCode = "permission_denied",
+                    parsedArgs = parsedArgsForObs,
+                )
+                observabilityStore?.recordEvent(
+                    kind = "approval",
+                    target = tool.toolName,
+                    outcome = "denied",
+                    code = "permission_denied",
+                )
                 tracedTool.copy(
                     output = listOf(
                         UIMessagePart.Text(
@@ -472,6 +505,21 @@ class AgentToolDispatcher(
         ) ?: return null
         logInfo("execute: policy-denied ${tool.toolName} ${tool.toolCallId} (${reason.take(160)})")
         recordDeniedEffect(ledgerContext, tool, errorCategory = POLICY_DENIED_EFFECT_CATEGORY)
+        observabilityStore?.recordToolCall(
+            callId = tool.toolCallId,
+            toolName = tool.toolName,
+            runId = ledgerContext?.runId,
+            status = app.amber.feature.plugin.PluginObservabilityStore.CallStatus.DENIED,
+            durationMs = 0L,
+            errorCode = POLICY_DENIED_EFFECT_CATEGORY,
+            parsedArgs = runCatching { json.parseToJsonElement(tool.input.ifBlank { "{}" }) }.getOrNull(),
+        )
+        observabilityStore?.recordEvent(
+            kind = "approval",
+            target = tool.toolName,
+            outcome = "denied",
+            code = POLICY_DENIED_EFFECT_CATEGORY,
+        )
         return tool.copy(
             output = listOf(
                 UIMessagePart.Text(
@@ -537,11 +585,27 @@ class AgentToolDispatcher(
             invocationContext = invocationContext,
             startedAtMs = System.currentTimeMillis(),
         )
+        val obsRunId = ledgerContext?.runId ?: permissionContext?.sessionId
+        if (tool.approvalState is ToolApprovalState.Approved) {
+            observabilityStore?.recordEvent(
+                kind = "approval",
+                target = tool.toolName,
+                outcome = "approved",
+                code = null,
+            )
+        }
         return try {
             val args = json.parseToJsonElement(tool.input.ifBlank { "{}" }).withoutToolDisplayMetadata()
             request = request.copy(parsedArgs = args)
             validateCompositeResumeProvenance(tool, toolDef, args)
             runBeforeHooks(request)?.let { result ->
+                recordObservabilityFromOutput(
+                    tool = tool,
+                    runId = obsRunId,
+                    startedAtMs = request.startedAtMs,
+                    output = result.output,
+                    parsedArgs = args,
+                )
                 return tool.copy(output = result.output).withHookMetadata(result.metadata)
             }
             val resolved = toolDef ?: error("Tool ${tool.toolName} not found")
@@ -618,9 +682,27 @@ class AgentToolDispatcher(
                 }
             }
             val hooked = runAfterHooks(request, ToolInvocationResult(output = executed.output))
+            recordObservabilityFromOutput(
+                tool = tool,
+                runId = obsRunId,
+                startedAtMs = request.startedAtMs,
+                output = hooked.output,
+                parsedArgs = request.parsedArgs,
+            )
             executed.copy(output = hooked.output).withHookMetadata(hooked.metadata)
         } catch (error: Throwable) {
-            if (error is CancellationException) throw error
+            if (error is CancellationException) {
+                observabilityStore?.recordToolCall(
+                    callId = tool.toolCallId,
+                    toolName = tool.toolName,
+                    runId = obsRunId,
+                    status = app.amber.feature.plugin.PluginObservabilityStore.CallStatus.CANCELLED,
+                    durationMs = (System.currentTimeMillis() - request.startedAtMs).coerceAtLeast(0L),
+                    errorCode = "cancelled",
+                    parsedArgs = request.parsedArgs,
+                )
+                throw error
+            }
             if (error is ToolExecutionPause) {
                 // No output means the top-level Tool remains unexecuted, so
                 // the existing approval coordinator can resume it. The
@@ -655,6 +737,15 @@ class AgentToolDispatcher(
                 }
             }
             logError("execute failed for ${tool.toolName}", error)
+            observabilityStore?.recordToolCall(
+                callId = tool.toolCallId,
+                toolName = tool.toolName,
+                runId = obsRunId,
+                status = app.amber.feature.plugin.PluginObservabilityStore.CallStatus.FAILED,
+                durationMs = (System.currentTimeMillis() - request.startedAtMs).coerceAtLeast(0L),
+                errorCode = error.errorCategory(),
+                parsedArgs = request.parsedArgs,
+            )
             val hooked = runErrorHooks(request, error)
             if (hooked != null) {
                 tool.copy(output = hooked.output).withHookMetadata(hooked.metadata)
@@ -1014,6 +1105,51 @@ class AgentToolDispatcher(
         val existing = metadata?.jsonObject?.toMutableMap() ?: mutableMapOf()
         hookMetadata.forEach { (key, value) -> existing[key] = value }
         return copy(metadata = JsonObject(existing))
+    }
+
+    private fun recordObservabilityFromOutput(
+        tool: UIMessagePart.Tool,
+        runId: String?,
+        startedAtMs: Long,
+        output: List<UIMessagePart>,
+        parsedArgs: JsonElement?,
+    ) {
+        val store = observabilityStore ?: return
+        val durationMs = (System.currentTimeMillis() - startedAtMs).coerceAtLeast(0L)
+        var status = app.amber.feature.plugin.PluginObservabilityStore.CallStatus.SUCCEEDED
+        var errorCode: String? = null
+        val firstText = output.filterIsInstance<UIMessagePart.Text>().firstOrNull()?.text
+        if (!firstText.isNullOrBlank()) {
+            val payload = runCatching { json.parseToJsonElement(firstText) as? JsonObject }.getOrNull()
+            if (payload != null) {
+                val okFalse = (payload["ok"] as? JsonPrimitive)?.contentOrNull == "false"
+                val rawStatus = (payload["status"] as? JsonPrimitive)?.contentOrNull?.lowercase()
+                val rawCode = (payload["code"] as? JsonPrimitive)?.contentOrNull
+                when {
+                    rawStatus == "denied" || rawStatus == "policy_denied" -> {
+                        status = app.amber.feature.plugin.PluginObservabilityStore.CallStatus.DENIED
+                        errorCode = rawCode ?: rawStatus
+                    }
+                    rawStatus == "cancelled" -> {
+                        status = app.amber.feature.plugin.PluginObservabilityStore.CallStatus.CANCELLED
+                        errorCode = rawCode ?: "cancelled"
+                    }
+                    okFalse || rawStatus in setOf("failed", "error", "timeout", "timed_out", "test_failed", "approval_stale") -> {
+                        status = app.amber.feature.plugin.PluginObservabilityStore.CallStatus.FAILED
+                        errorCode = rawCode ?: rawStatus ?: "tool_failed"
+                    }
+                }
+            }
+        }
+        store.recordToolCall(
+            callId = tool.toolCallId,
+            toolName = tool.toolName,
+            runId = runId,
+            status = status,
+            durationMs = durationMs,
+            errorCode = errorCode,
+            parsedArgs = parsedArgs,
+        )
     }
 
     private fun logInfo(message: String) {

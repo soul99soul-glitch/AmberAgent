@@ -166,6 +166,32 @@ val dataSourceModule = module {
         RecipeRegistry(dataStore = get<Context>().settingsStore, json = get())
     }
 
+    // Dynamic plugins + read-only self-observability SDK (§1-§3 cross-platform contract).
+    single {
+        app.amber.feature.plugin.PluginFileStore(
+            baseDirectory = File(get<Context>().filesDir, "amberagent"),
+        )
+    }
+
+    single {
+        app.amber.feature.plugin.PluginObservabilityStore()
+    }
+
+    single {
+        val store: app.amber.feature.plugin.PluginFileStore = get()
+        app.amber.feature.plugin.PluginToolFactory(
+            store = store,
+            observabilityStore = get(),
+            sourceLoader = app.amber.feature.plugin.AndroidPluginSourceLoader(
+                workspaceManager = get(),
+                store = store,
+            ),
+            httpFetcher = app.amber.feature.plugin.PluginHttpFetcher(
+                okHttpClient = get(),
+            ),
+        )
+    }
+
     // P4-03: persistent JS cells (Settings DataStore) + runtime. Nested JS
     // tool calls resolve through a strict read-only whitelist — v1 admits
     // get_time_info only; write tools are never reachable from inside JS.

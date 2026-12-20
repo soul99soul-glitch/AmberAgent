@@ -223,8 +223,9 @@ fun capabilityForTool(name: String): Capability? = when (name) {
     "agent_prompt_config", "agent_soul_update", "soul_import", "soul_rollback",
     -> Capability.SOUL_UPDATE
 
-    // ---- recipe.import: import / roll back / delete declarative recipes (P4-01) ----
+    // ---- recipe.import: import / roll back / delete declarative recipes (P4-01) & dynamic plugins ----
     "recipe_import", "recipe_rollback", "recipe_delete",
+    "plugin_import", "plugin_enable", "plugin_disable", "plugin_delete",
     -> Capability.RECIPE_IMPORT
 
     // ---- provider.config: agent-driven provider / model-slot writes (High floor).

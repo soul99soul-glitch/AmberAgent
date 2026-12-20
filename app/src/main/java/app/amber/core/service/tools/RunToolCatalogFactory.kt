@@ -105,6 +105,8 @@ class RunToolCatalogFactory(
     private val themePackageManager: ThemePackageManager? = null,
     private val jevToolSemanticSearch: JevToolSemanticSearch? = null,
     private val agentSoulStore: app.amber.feature.prompts.AgentSoulStore? = null,
+    private val pluginToolFactory: app.amber.feature.plugin.PluginToolFactory? = null,
+    private val observabilityStore: app.amber.feature.plugin.PluginObservabilityStore? = null,
     private val voiceCallManager: () -> VoiceCallSessionManager,
 ) {
     fun createDebugRunTools(settings: Settings): List<Tool> =
@@ -300,9 +302,21 @@ class RunToolCatalogFactory(
                         try {
                             val result = mcpManager.callToolByRef(ref, input)
                             activityStore.complete(toolCallId, result.toolOutputPreview())
+                            observabilityStore?.recordEvent(
+                                kind = "mcp",
+                                target = ref.serverName,
+                                outcome = "delivered",
+                                code = null,
+                            )
                             result
                         } catch (error: Throwable) {
                             activityStore.fail(toolCallId, error)
+                            observabilityStore?.recordEvent(
+                                kind = "mcp",
+                                target = ref.serverName,
+                                outcome = "failed",
+                                code = error::class.simpleName,
+                            )
                             throw error
                         }
                     },
@@ -425,7 +439,36 @@ class RunToolCatalogFactory(
             { emptyList() }
         }
         val recipeTools = recipeToolsProvider()
-        val finalRegistry = if (recipeTools.isEmpty()) registry else ToolRegistry.from(finalRawTools + recipeTools)
+        val pluginManagementTools = if (pluginToolFactory != null) {
+            ToolProfileFilter.filter(
+                pluginToolFactory.createManagementTools(
+                    runId = runId,
+                    primitivesProvider = { registry },
+                ),
+                AMBER_AGENT_TOOL_PROFILE,
+            ).tools
+        } else {
+            emptyList()
+        }
+        val dynamicPluginToolsProvider: () -> List<Tool> = if (pluginToolFactory != null) {
+            {
+                ToolProfileFilter.filter(
+                    pluginToolFactory.createDynamicPluginTools(
+                        runId = runId,
+                        primitivesProvider = { registry },
+                    ),
+                    AMBER_AGENT_TOOL_PROFILE,
+                ).tools
+            }
+        } else {
+            { emptyList() }
+        }
+        val dynamicPluginTools = dynamicPluginToolsProvider()
+        val finalRegistry = if (recipeTools.isEmpty() && pluginManagementTools.isEmpty() && dynamicPluginTools.isEmpty()) {
+            registry
+        } else {
+            ToolRegistry.from(finalRawTools + recipeTools + pluginManagementTools + dynamicPluginTools)
+        }
         // Provider 配置工具（provider_config_status / apply / refresh_models /
         // settings_set_model_slot）：仅前台 Chat 注册 —— conversationId != null
         // （createDebugRunTools 走 conversationId=null，smoke receiver 等后台路径
@@ -454,7 +497,9 @@ class RunToolCatalogFactory(
         val effectiveRegistry = if (profiledProviderConfigTools.isEmpty()) {
             finalRegistry
         } else {
-            ToolRegistry.from(finalRawTools + recipeTools + profiledProviderConfigTools)
+            ToolRegistry.from(
+                finalRawTools + recipeTools + pluginManagementTools + dynamicPluginTools + profiledProviderConfigTools
+            )
         }
         // Keep theme tools at the same foreground-only boundary as provider
         // config tools: they must not enter profiledRawTools or SubAgent tools.
@@ -493,9 +538,15 @@ class RunToolCatalogFactory(
             effectiveRegistry
         } else {
             ToolRegistry.from(
-                finalRawTools + recipeTools + foregroundOnlyTools
+                finalRawTools + recipeTools + pluginManagementTools + dynamicPluginTools + foregroundOnlyTools
             )
         }
+        val combinedDynamicToolsProvider: (() -> List<Tool>)? =
+            if (recipeContext != null || pluginToolFactory != null) {
+                { recipeToolsProvider() + dynamicPluginToolsProvider() }
+            } else {
+                null
+            }
         val toolSearch = createToolSearchTool(
             foregroundRegistry,
             profile = AMBER_AGENT_TOOL_PROFILE,
@@ -503,6 +554,8 @@ class RunToolCatalogFactory(
                 ToolRegistry.from(
                     finalRawTools +
                         recipeToolsProvider() +
+                        pluginManagementTools +
+                        dynamicPluginToolsProvider() +
                         profiledProviderConfigTools +
                         profiledThemePackTools +
                         profiledMcpManagementTools +
@@ -510,7 +563,7 @@ class RunToolCatalogFactory(
                 )
             },
             semanticSearch = jevToolSemanticSearch?.forRun(runId),
-        ).copy(dynamicToolsProvider = recipeContext?.let { recipeToolsProvider })
+        ).copy(dynamicToolsProvider = combinedDynamicToolsProvider)
         val tools = foregroundRegistry.tools() +
             toolSearch +
             localTools.registryIntrospectionTools(foregroundRegistry)

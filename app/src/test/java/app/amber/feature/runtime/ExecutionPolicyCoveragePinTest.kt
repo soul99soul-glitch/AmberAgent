@@ -155,7 +155,10 @@ class ExecutionPolicyCoveragePinTest {
             Capability.MCP_TOOL to setOf("mcp_call_tool", "mcp_list", "mcp_preview_import_from_skill"),
             Capability.SKILL_PROMOTE to setOf("skill_import", "skill_rollback"),
             Capability.SOUL_UPDATE to setOf("agent_prompt_config", "agent_soul_update", "soul_import", "soul_rollback"),
-            Capability.RECIPE_IMPORT to setOf("recipe_import", "recipe_rollback", "recipe_delete"),
+            Capability.RECIPE_IMPORT to setOf(
+                "recipe_import", "recipe_rollback", "recipe_delete",
+                "plugin_import", "plugin_enable", "plugin_disable", "plugin_delete",
+            ),
             // provider_config_apply / provider_refresh_models /
             // settings_set_model_slot are named via TOOL_* constants, so the
             // scanner never sees their literals; they are pinned explicitly in
@@ -243,8 +246,9 @@ class ExecutionPolicyCoveragePinTest {
             "reminder_create", "reminder_delete", "reminder_list", "reminder_update",
             // Deep-read finish (playbook reads/writes are capability-mapped).
             "deep_read_finish",
-            // Recipe runtime preview (import/rollback/delete are mapped).
+            // Recipe runtime preview (import/rollback/delete are mapped) & read-only plugin SDK/validation/dry-run.
             "recipe_preview",
+            "plugins_list", "plugin_sdk", "plugin_validate", "plugin_test",
             // js_cell_*: sandboxed cell-private state (P4-03).
             "js_cell_create", "js_cell_load", "js_cell_run", "js_cell_store",
             "js_cell_terminate", "js_cell_wait",

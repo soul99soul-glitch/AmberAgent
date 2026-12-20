@@ -195,6 +195,8 @@ val chatModule = module {
             themePackageManager = get(),
             jevToolSemanticSearch = get(),
             agentSoulStore = get(),
+            pluginToolFactory = get(),
+            observabilityStore = get(),
             voiceCallManager = { get<app.amber.feature.voice.VoiceCallSessionManager>() },
         )
     }

@@ -85,8 +85,16 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlin.math.roundToInt
 import app.amber.feature.ui.components.ds.amberGlass
 import app.amber.feature.ui.theme.LocalAmberTokens
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.text.input.ImeAction
+import com.composables.icons.lucide.ArrowUp
 import com.composables.icons.lucide.AudioLines
+import com.composables.icons.lucide.BookOpen
 import com.composables.icons.lucide.Camera
+import com.composables.icons.lucide.FileText
 import com.composables.icons.lucide.Hand
 import com.composables.icons.lucide.Headphones
 import com.composables.icons.lucide.Image
@@ -96,6 +104,8 @@ import com.composables.icons.lucide.MicOff
 import com.composables.icons.lucide.Minimize2
 import com.composables.icons.lucide.Phone
 import com.composables.icons.lucide.PhoneOff
+import com.composables.icons.lucide.Plus
+import com.composables.icons.lucide.Send
 import com.composables.icons.lucide.Sparkles
 import com.composables.icons.lucide.TriangleAlert
 import com.composables.icons.lucide.Volume2
@@ -120,13 +130,19 @@ fun VoiceCallTalkBar(
     onDismissFailed: () -> Unit,
     onCapturePhoto: (() -> Unit)? = null,
     onPickPhoto: (() -> Unit)? = null,
+    onPickDocument: (() -> Unit)? = null,
+    onSubmitCallText: ((String, VoiceCallTextAttachment?) -> Boolean)? = null,
+    onStopReading: (() -> Unit)? = null,
     audioLevelsFlow: StateFlow<VoiceAudioLevels>? = null,
     modifier: Modifier = Modifier,
 ) {
     val tokens = LocalAmberTokens.current
     val accentColor = phaseAccentColor(uiState.phase, uiState.isMuted, tokens.accent, tokens.ink3)
     var photoMenuExpanded by remember(uiState.conversationId) { mutableStateOf(false) }
-    val hasVisualActions = onCapturePhoto != null || onPickPhoto != null
+    var isTypingMode by remember(uiState.conversationId) { mutableStateOf(false) }
+    var draftText by remember(uiState.conversationId) { mutableStateOf("") }
+    val hasVisualActions = onCapturePhoto != null || onPickPhoto != null || onPickDocument != null
+    val canTypeInCall = onSubmitCallText != null && uiState.phase.isActive && !uiState.phase.isConnecting
     val animatedScale by animateFloatAsState(
         targetValue = if (uiState.phase == VoiceCallPhase.INTERRUPTED) 0.985f else 1f,
         animationSpec = tween(220, easing = FastOutSlowInEasing),
@@ -192,12 +208,67 @@ fun VoiceCallTalkBar(
             }
         }
 
+        val readingProgress = uiState.readingProgress
+        AnimatedVisibility(
+            visible = !readingProgress.isNullOrBlank() && uiState.phase != VoiceCallPhase.FAILED,
+            enter = fadeIn(tween(160)) + slideInVertically { it / 2 },
+            exit = fadeOut(tween(120)) + slideOutVertically { it / 2 },
+        ) {
+            if (!readingProgress.isNullOrBlank()) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .amberGlass(RoundedCornerShape(14.dp), AmberGlassRole.Control)
+                        .padding(horizontal = 12.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Icon(
+                        imageVector = Lucide.BookOpen,
+                        contentDescription = null,
+                        tint = tokens.accent,
+                        modifier = Modifier.size(13.dp),
+                    )
+                    Text(
+                        text = readingProgress,
+                        style = MaterialTheme.typography.labelMedium,
+                        color = tokens.ink2,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                    if (onStopReading != null) {
+                        Box(
+                            modifier = Modifier
+                                .size(22.dp)
+                                .clip(CircleShape)
+                                .clickable(onClick = onStopReading),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(
+                                imageVector = Lucide.X,
+                                contentDescription = "停止朗读",
+                                tint = tokens.ink3,
+                                modifier = Modifier.size(13.dp),
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
         AnimatedVisibility(
             visible = photoMenuExpanded && hasVisualActions && uiState.phase.isActive,
             enter = fadeIn(tween(150)) + slideInVertically { it / 2 },
             exit = fadeOut(tween(120)) + slideOutVertically { it / 2 },
         ) {
             VoiceVisualShareStrip(
+                onPickDocument = onPickDocument?.let { cb ->
+                    {
+                        photoMenuExpanded = false
+                        cb()
+                    }
+                },
                 onCapturePhoto = onCapturePhoto?.let { cb ->
                     {
                         photoMenuExpanded = false
@@ -221,6 +292,25 @@ fun VoiceCallTalkBar(
                 onRetry = onRetry,
                 onDismiss = onDismissFailed,
             )
+        } else if (isTypingMode && canTypeInCall) {
+            VoiceCallTextInputRow(
+                draft = draftText,
+                onDraftChange = { draftText = it },
+                showAttachments = hasVisualActions,
+                onToggleAttachments = { photoMenuExpanded = !photoMenuExpanded },
+                onBackToTalkBar = {
+                    photoMenuExpanded = false
+                    isTypingMode = false
+                },
+                onSend = {
+                    val textToSend = draftText.trim()
+                    if (textToSend.isNotEmpty() && onSubmitCallText?.invoke(textToSend, null) == true) {
+                        draftText = ""
+                        photoMenuExpanded = false
+                        isTypingMode = false
+                    }
+                },
+            )
         } else {
             ActiveTalkBarRow(
                 uiState = uiState,
@@ -228,7 +318,12 @@ fun VoiceCallTalkBar(
                 accentColor = accentColor,
                 photoMenuExpanded = photoMenuExpanded,
                 showVisualButton = hasVisualActions,
+                showTextInputButton = canTypeInCall,
                 onTogglePhotoMenu = { photoMenuExpanded = !photoMenuExpanded },
+                onOpenTextInput = {
+                    photoMenuExpanded = false
+                    isTypingMode = true
+                },
                 onExpandOrb = onExpandOrb,
                 onInterrupt = onInterrupt,
                 onToggleMute = onToggleMute,
@@ -241,7 +336,102 @@ fun VoiceCallTalkBar(
 }
 
 @Composable
+private fun VoiceCallTextInputRow(
+    draft: String,
+    onDraftChange: (String) -> Unit,
+    showAttachments: Boolean,
+    onToggleAttachments: () -> Unit,
+    onBackToTalkBar: () -> Unit,
+    onSend: () -> Unit,
+) {
+    val tokens = LocalAmberTokens.current
+    val pillShape = RoundedCornerShape(26.dp)
+    val canSend = draft.isNotBlank()
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .amberGlass(pillShape, AmberGlassRole.Control)
+            .padding(horizontal = 8.dp, vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        if (showAttachments) {
+            Box(
+                modifier = Modifier
+                    .size(36.dp)
+                    .clip(CircleShape)
+                    .background(tokens.surface.copy(alpha = 0.85f))
+                    .clickable(onClick = onToggleAttachments),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    imageVector = Lucide.Plus,
+                    contentDescription = "添加附件或朗读文档",
+                    tint = tokens.ink2,
+                    modifier = Modifier.size(16.dp),
+                )
+            }
+        }
+        Box(
+            modifier = Modifier
+                .weight(1f)
+                .padding(horizontal = 4.dp, vertical = 6.dp),
+            contentAlignment = Alignment.CenterStart,
+        ) {
+            if (draft.isEmpty()) {
+                Text(
+                    text = "通话中发消息…",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = tokens.ink3,
+                )
+            }
+            BasicTextField(
+                value = draft,
+                onValueChange = onDraftChange,
+                textStyle = MaterialTheme.typography.bodyMedium.copy(color = tokens.ink),
+                cursorBrush = SolidColor(tokens.accent),
+                maxLines = 4,
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
+                keyboardActions = KeyboardActions(onSend = { onSend() }),
+                modifier = Modifier.fillMaxWidth(),
+            )
+        }
+        Box(
+            modifier = Modifier
+                .size(36.dp)
+                .clip(CircleShape)
+                .background(tokens.surface.copy(alpha = 0.85f))
+                .clickable(onClick = onBackToTalkBar),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(
+                imageVector = Lucide.AudioLines,
+                contentDescription = "返回通话栏",
+                tint = tokens.ink2,
+                modifier = Modifier.size(16.dp),
+            )
+        }
+        Box(
+            modifier = Modifier
+                .size(36.dp)
+                .clip(CircleShape)
+                .background(if (canSend) tokens.accent else tokens.surface.copy(alpha = 0.6f))
+                .clickable(enabled = canSend, onClick = onSend),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(
+                imageVector = Lucide.ArrowUp,
+                contentDescription = "发送给语音助手",
+                tint = if (canSend) Color.White else tokens.ink4,
+                modifier = Modifier.size(16.dp),
+            )
+        }
+    }
+}
+
+@Composable
 private fun VoiceVisualShareStrip(
+    onPickDocument: (() -> Unit)? = null,
     onCapturePhoto: (() -> Unit)?,
     onPickPhoto: (() -> Unit)?,
     modifier: Modifier = Modifier,
@@ -256,11 +446,39 @@ private fun VoiceVisualShareStrip(
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Text(
-            text = "通话中看图",
+            text = "通话附件",
             style = MaterialTheme.typography.labelMedium,
             color = tokens.ink3,
             modifier = Modifier.weight(1f),
         )
+        if (onPickDocument != null) {
+            Surface(
+                modifier = Modifier
+                    .height(30.dp)
+                    .clip(CircleShape)
+                    .clickable(onClick = onPickDocument),
+                shape = CircleShape,
+                color = tokens.accent.copy(alpha = 0.14f),
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    Icon(
+                        imageVector = Lucide.FileText,
+                        contentDescription = "选文档朗读",
+                        tint = tokens.accent,
+                        modifier = Modifier.size(14.dp),
+                    )
+                    Text(
+                        text = "朗读文档",
+                        style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                        color = tokens.accent,
+                    )
+                }
+            }
+        }
         if (onCapturePhoto != null) {
             Surface(
                 modifier = Modifier
@@ -328,7 +546,9 @@ private fun ActiveTalkBarRow(
     accentColor: Color,
     photoMenuExpanded: Boolean,
     showVisualButton: Boolean,
+    showTextInputButton: Boolean = false,
     onTogglePhotoMenu: () -> Unit,
+    onOpenTextInput: () -> Unit = {},
     onExpandOrb: () -> Unit,
     onInterrupt: () -> Unit,
     onToggleMute: () -> Unit,
@@ -468,7 +688,26 @@ private fun ActiveTalkBarRow(
             }
         }
 
-        // Compact visual share button (capture / pick photo while staying on call)
+        // Compact mid-call text input button
+        if (showTextInputButton) {
+            Box(
+                modifier = Modifier
+                    .size(36.dp)
+                    .clip(CircleShape)
+                    .background(tokens.surface.copy(alpha = 0.8f))
+                    .clickable(onClick = onOpenTextInput),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    imageVector = Lucide.Send,
+                    contentDescription = "通话中发文字",
+                    tint = tokens.ink2,
+                    modifier = Modifier.size(15.dp),
+                )
+            }
+        }
+
+        // Compact visual share button (capture / pick photo / pick reading document while staying on call)
         if (showVisualButton) {
             Box(
                 modifier = Modifier
@@ -789,6 +1028,19 @@ fun VoiceCallImmersiveOrbOverlay(
                 color = tokens.ink,
             )
 
+            val readingProgress = uiState.readingProgress
+            if (!readingProgress.isNullOrBlank()) {
+                Text(
+                    text = readingProgress,
+                    style = MaterialTheme.typography.labelMedium,
+                    color = tokens.accent,
+                    textAlign = TextAlign.Center,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.padding(horizontal = 16.dp),
+                )
+            }
+
             val caption = floatingCaptionLine(uiState)
             if (!caption.isNullOrBlank()) {
                 Text(
@@ -1084,6 +1336,7 @@ private fun phaseBrandIcon(phase: VoiceCallPhase, isMuted: Boolean) = when {
 data class VoiceCallVisualLaunchers(
     val capturePhoto: () -> Unit,
     val pickPhoto: () -> Unit,
+    val pickDocument: () -> Unit = {},
 )
 
 /**
@@ -1101,6 +1354,7 @@ internal fun rememberVoiceCallVisualLaunchers(
     var cameraFileName by rememberSaveable(conversationId) { mutableStateOf<String?>(null) }
     var cameraGeneration by rememberSaveable(conversationId) { mutableStateOf<Long?>(null) }
     var pickerGeneration by rememberSaveable(conversationId) { mutableStateOf<Long?>(null) }
+    var documentGeneration by rememberSaveable(conversationId) { mutableStateOf<Long?>(null) }
 
     fun reportError(generation: Long, message: String) {
         if (callManager.visualShareGeneration(conversationId) == generation) {
@@ -1175,6 +1429,36 @@ internal fun rememberVoiceCallVisualLaunchers(
         if (uri != null && uri != Uri.EMPTY && generation != null) importAndSubmit(uri, generation)
     }
 
+    val documentPickerLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        val generation = documentGeneration
+        documentGeneration = null
+        if (uri == null || uri == Uri.EMPTY || generation == null) return@rememberLauncherForActivityResult
+        scope.launch {
+            try {
+                if (callManager.visualShareGeneration(conversationId) != generation) return@launch
+                val displayName = filesManager.getFileNameFromUri(uri) ?: "document.md"
+                val mimeType = filesManager.getFileMimeType(uri) ?: "text/markdown"
+                val saved = filesManager.saveUploadFromUri(uri, displayName = displayName, mimeType = mimeType)
+                val savedFile = filesManager.getFile(saved)
+                val preview = withContext(Dispatchers.IO) {
+                    runCatching { savedFile.readText(Charsets.UTF_8).take(4_000) }.getOrDefault("")
+                }
+                val attachment = VoiceCallTextAttachment(
+                    fileName = saved.displayName,
+                    mimeType = saved.mimeType,
+                    fileUriString = Uri.fromFile(savedFile).toString(),
+                    localFilePath = savedFile.absolutePath,
+                    preview = preview,
+                )
+                callManager.submitCallText(conversationId, "", attachment)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                reportError(generation, "文档导入失败，请重试")
+            }
+        }
+    }
+
     return VoiceCallVisualLaunchers(
         capturePhoto = capture@{
             val generation = callManager.visualShareGeneration(conversationId) ?: return@capture
@@ -1195,6 +1479,17 @@ internal fun rememberVoiceCallVisualLaunchers(
             }.onFailure {
                 pickerGeneration = null
                 reportError(generation, "无法打开系统相册")
+            }
+        },
+        pickDocument = pickDoc@{
+            val generation = callManager.visualShareGeneration(conversationId) ?: return@pickDoc
+            if (documentGeneration != null) return@pickDoc
+            documentGeneration = generation
+            runCatching {
+                documentPickerLauncher.launch(arrayOf("text/markdown", "text/plain", "text/*", "application/octet-stream"))
+            }.onFailure {
+                documentGeneration = null
+                reportError(generation, "无法打开文档选择器")
             }
         },
     )

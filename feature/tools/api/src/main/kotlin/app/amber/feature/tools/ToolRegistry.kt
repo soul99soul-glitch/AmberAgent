@@ -719,6 +719,7 @@ internal fun Tool.category(): String = when {
     name == "leave_note" -> "notes"
     name.startsWith("model_council_") -> "model_council"
     name.startsWith("skill") || name == "use_skill" -> "skill"
+    name == "plugins_list" || name.startsWith("plugin_") || name.startsWith("plugin__") -> "plugin"
     name.startsWith("mcp_") || name.startsWith("mcp__") -> "mcp"
     else -> "utility"
 }
@@ -774,6 +775,8 @@ private fun Tool.mutatesState(): Boolean {
     // Provider config writers: apply writes credentials/endpoints, refresh
     // models merges a fetched catalog, set_model_slot rewrites a settings
     // slot. provider_config_status stays read-only (its name carries "status").
+    if (name in setOf("plugins_list", "plugin_sdk", "plugin_validate", "plugin_test")) return false
+    if (name.startsWith("plugin__")) return needsApproval
     if (name in setOf(
             "provider_config_apply",
             "provider_refresh_models",
@@ -782,6 +785,10 @@ private fun Tool.mutatesState(): Boolean {
             "recipe_import",
             "recipe_rollback",
             "recipe_delete",
+            "plugin_import",
+            "plugin_enable",
+            "plugin_disable",
+            "plugin_delete",
         )
     ) return true
     return hasMutatingNameHint() ||
@@ -835,8 +842,14 @@ private fun Tool.riskProfile(): RiskProfile = when {
     // them (provider.config capability floor keeps this true flag-off too).
     name in setOf("provider_config_apply", "provider_refresh_models", "settings_set_model_slot") ->
         RiskProfile(ToolRisk.High, explicit = true)
-    name in setOf("theme_pack_import", "recipe_import", "recipe_rollback", "recipe_delete") ->
+    name in setOf("theme_pack_import", "recipe_import", "recipe_rollback", "recipe_delete", "plugin_import", "plugin_delete") ->
         RiskProfile(ToolRisk.High, explicit = true)
+    name in setOf("plugin_enable", "plugin_disable") ->
+        RiskProfile(ToolRisk.Sensitive, explicit = true)
+    name in setOf("plugins_list", "plugin_sdk", "plugin_validate", "plugin_test") ->
+        RiskProfile(ToolRisk.Normal, explicit = true)
+    name.startsWith("plugin__") ->
+        RiskProfile(if (mandatoryApproval) ToolRisk.High else if (needsApproval) ToolRisk.Sensitive else ToolRisk.Normal, explicit = true)
     name in setOf("wm_click", "wm_tap", "wm_type", "wm_keys", "wm_select") -> RiskProfile(ToolRisk.Sensitive, explicit = true)
     name in setOf("session_read", "session_expand") -> RiskProfile(ToolRisk.Sensitive, explicit = true)
     name == "pdf_render_page" -> RiskProfile(ToolRisk.High, explicit = true)

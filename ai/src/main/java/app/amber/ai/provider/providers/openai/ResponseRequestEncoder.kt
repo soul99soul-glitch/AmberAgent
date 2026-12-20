@@ -110,6 +110,7 @@ internal object ResponseRequestEncoder {
                             put("type", "function")
                             put("name", tool.name)
                             put("description", tool.description)
+                            put("strict", false)
                             put(
                                 "parameters",
                                 json.encodeToJsonElement(
