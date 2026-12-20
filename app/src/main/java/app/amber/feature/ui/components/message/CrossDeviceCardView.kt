@@ -102,7 +102,9 @@ import com.composables.icons.lucide.ShieldAlert
 import com.composables.icons.lucide.ShieldCheck
 import com.composables.icons.lucide.X
 import java.io.File
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -571,6 +573,7 @@ private fun CrossDeviceResultCard(
 ) {
     val tokens = LocalAmberTokens.current
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     val actions = LocalCrossDeviceCardActions.current
     val targetLabel = card.payload.str("targetLabel") ?: card.sourceDeviceName.ifBlank { "跨设备" }
     val summary = card.payload.str("summary").orEmpty()
@@ -637,7 +640,7 @@ private fun CrossDeviceResultCard(
                             border = BorderStroke(0.5.dp, tokens.line2),
                             modifier = Modifier
                                 .clip(RoundedCornerShape(10.dp))
-                                .clickable { openLocalFileOrNotify(context, actions, localPath, mime) },
+                                .clickable { scope.launch { openLocalFileOrNotify(context, actions, localPath, mime) } },
                         ) {
                             Row(
                                 modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
@@ -704,7 +707,7 @@ internal fun resolveExistingLocalFileUri(localPath: String?): String? {
     } else {
         File(trimmed)
     }
-    if (file == null || !file.isFile || !file.exists()) return null
+    if (file == null || !file.isFile) return null
     return android.net.Uri.fromFile(file).toString()
 }
 
@@ -730,8 +733,13 @@ private fun CrossDeviceFileCard(
     val context = LocalContext.current
     val actions = LocalCrossDeviceCardActions.current
     val localPath = card.payload.str("localPath")
-    val hasLocalFile = remember(localPath) { resolveExistingLocalFileUri(localPath) != null }
-    val isExpired = card.status.equals(CrossDeviceUnifiedContract.CARD_STATUS_EXPIRED, ignoreCase = true) && !hasLocalFile
+    val expired = card.status.equals(CrossDeviceUnifiedContract.CARD_STATUS_EXPIRED, ignoreCase = true)
+    var isExpired by remember(localPath, expired) { mutableStateOf(expired) }
+    if (expired && localPath != null) {
+        LaunchedEffect(localPath) {
+            isExpired = withContext(Dispatchers.IO) { resolveExistingLocalFileUri(localPath) == null }
+        }
+    }
     val sizeText = remember(sizeBytes) {
         if (sizeBytes > 0L) Formatter.formatShortFileSize(context, sizeBytes) else ""
     }
@@ -797,7 +805,6 @@ private fun CrossDeviceImageCard(
     val sourceLabel = card.sourceDeviceName.ifBlank { "其他设备" }
     val cardLocalPath = card.payload.str("localPath")
     val relayId = card.payload.str("relayId")
-    val validCardLocalUri = remember(cardLocalPath) { resolveExistingLocalFileUri(cardLocalPath) }
     val sizeText = remember(sizeBytes) {
         if (sizeBytes > 0L) Formatter.formatShortFileSize(context, sizeBytes) else ""
     }
@@ -806,22 +813,17 @@ private fun CrossDeviceImageCard(
         sizeText.takeIf { it.isNotBlank() },
     ).joinToString(" · ")
 
-    var resolvedLocalUri by remember(card.cardId, validCardLocalUri) { mutableStateOf(validCardLocalUri) }
-    var loadState by remember(card.cardId, validCardLocalUri, card.status) {
-        mutableStateOf(
-            when {
-                validCardLocalUri != null -> CrossDeviceImageLoadState.READY
-                card.status.equals(CrossDeviceUnifiedContract.CARD_STATUS_EXPIRED, ignoreCase = true) ->
-                    CrossDeviceImageLoadState.EXPIRED
-                relayId != null && actions.onResolveFile != null -> CrossDeviceImageLoadState.LOADING
-                else -> CrossDeviceImageLoadState.EXPIRED
-            },
-        )
+    var resolvedLocalUri by remember(card.cardId, cardLocalPath) { mutableStateOf<String?>(null) }
+    var loadState by remember(card.cardId, cardLocalPath, card.status) {
+        mutableStateOf(CrossDeviceImageLoadState.LOADING)
     }
     var retryToken by remember(card.cardId) { mutableIntStateOf(0) }
     var inlinePreviewUri by remember(card.cardId) { mutableStateOf<String?>(null) }
 
-    LaunchedEffect(card.cardId, validCardLocalUri, relayId, card.status, retryToken) {
+    LaunchedEffect(card.cardId, cardLocalPath, relayId, card.status, retryToken) {
+        val validCardLocalUri = cardLocalPath?.let {
+            withContext(Dispatchers.IO) { resolveExistingLocalFileUri(it) }
+        }
         if (validCardLocalUri != null) {
             resolvedLocalUri = validCardLocalUri
             loadState = CrossDeviceImageLoadState.READY
@@ -1276,6 +1278,7 @@ private fun CrossDeviceInlineHandoffSourceRow(
 ) {
     val tokens = LocalAmberTokens.current
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     val actions = LocalCrossDeviceCardActions.current
     val sourceLabel = card.payload.str("sourceDeviceName")
         ?: card.sourceDeviceName.takeIf { it.isNotBlank() }
@@ -1400,7 +1403,7 @@ private fun CrossDeviceInlineHandoffSourceRow(
                                         border = BorderStroke(0.5.dp, tokens.line2),
                                         modifier = Modifier
                                             .clip(RoundedCornerShape(8.dp))
-                                            .clickable { openLocalFileOrNotify(context, actions, localPath, mime) },
+                                            .clickable { scope.launch { openLocalFileOrNotify(context, actions, localPath, mime) } },
                                     ) {
                                         Row(
                                             modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
@@ -1476,6 +1479,7 @@ private fun CrossDeviceOrchestrationCard(
     val tokens = LocalAmberTokens.current
     val workspace = workspaceColors()
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     val actions = LocalCrossDeviceCardActions.current
     val steps = (card.payload["steps"] as? JsonArray).orEmpty().mapNotNull { it as? JsonObject }
     val finalResult = card.payload["finalResult"] as? JsonObject
@@ -1636,7 +1640,7 @@ private fun CrossDeviceOrchestrationCard(
                             border = BorderStroke(0.5.dp, tokens.line2),
                             modifier = Modifier
                                 .clip(RoundedCornerShape(10.dp))
-                                .clickable { openLocalFileOrNotify(context, actions, localPath, mime) },
+                                .clickable { scope.launch { openLocalFileOrNotify(context, actions, localPath, mime) } },
                         ) {
                             Row(
                                 modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
@@ -1877,7 +1881,7 @@ private fun CardPillButton(
     }
 }
 
-private fun openLocalFileOrNotify(
+private suspend fun openLocalFileOrNotify(
     context: android.content.Context,
     actions: CrossDeviceCardActions,
     pathOrUri: String,
@@ -1895,8 +1899,9 @@ private fun openLocalFileOrNotify(
 }
 
 internal fun resolveOpenFileMimeType(mimeType: String?, pathOrUri: String): String {
-    val normalized = mimeType?.trim().orEmpty()
-    if (normalized.isNotEmpty() && !normalized.equals("application/octet-stream", ignoreCase = true)) {
+    val normalized = mimeType?.substringBefore(';')?.trim()?.lowercase().orEmpty()
+    if (normalized == "text/markdown") return "text/plain"
+    if (normalized.isNotEmpty() && normalized != "application/octet-stream" && normalized != "*/*") {
         return normalized
     }
     val ext = pathOrUri.substringBefore('?').substringAfterLast('.', missingDelimiterValue = "").lowercase()
@@ -1924,7 +1929,7 @@ internal fun buildOpenLocalFileChooserIntent(
         } else {
             File(trimmed)
         }
-        if (file == null || !file.isFile || !file.exists()) {
+        if (file == null || !file.isFile) {
             return null to LocalFileOpenResult.Failed("文件不存在或已被清理")
         }
         try {
@@ -1935,7 +1940,7 @@ internal fun buildOpenLocalFileChooserIntent(
     }
 
     val needsNewTask = context !is Activity
-    var resolvedMime = resolveOpenFileMimeType(mimeType, trimmed)
+    val resolvedMime = resolveOpenFileMimeType(mimeType, trimmed)
     val viewIntent = Intent(Intent.ACTION_VIEW).apply {
         setDataAndType(contentUri, resolvedMime)
         clipData = ClipData.newRawUri(null, contentUri)
@@ -1943,21 +1948,10 @@ internal fun buildOpenLocalFileChooserIntent(
         if (needsNewTask) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
     }
 
-    val pm = context.packageManager
-    fun hasExternalHandler(intent: Intent): Boolean =
-        pm.queryIntentActivities(intent, PackageManager.MATCH_DEFAULT_ONLY)
-            .any { it.activityInfo?.packageName != context.packageName }
-
-    if (!hasExternalHandler(viewIntent)) {
-        if (resolvedMime != "*/*") {
-            resolvedMime = "*/*"
-            viewIntent.setDataAndType(contentUri, resolvedMime)
-            if (!hasExternalHandler(viewIntent)) {
-                return null to LocalFileOpenResult.Failed("手机上暂无可打开此文件的应用")
-            }
-        } else {
-            return null to LocalFileOpenResult.Failed("手机上暂无可打开此文件的应用")
-        }
+    // Widening a known type to */* also matches apps that cannot read this file.
+    val handlers = context.packageManager.queryIntentActivities(viewIntent, PackageManager.MATCH_DEFAULT_ONLY)
+    if (handlers.none { it.activityInfo?.packageName != context.packageName }) {
+        return null to LocalFileOpenResult.Failed("手机上暂无可打开此文件的应用")
     }
 
     val chooser = Intent.createChooser(viewIntent, null).apply {
@@ -1968,18 +1962,22 @@ internal fun buildOpenLocalFileChooserIntent(
     return chooser to null
 }
 
-internal fun openLocalFileUri(
+internal suspend fun openLocalFileUri(
     context: android.content.Context,
     pathOrUri: String,
     mimeType: String?,
 ): LocalFileOpenResult {
-    val (chooser, buildError) = buildOpenLocalFileChooserIntent(context, pathOrUri, mimeType)
-    if (buildError != null || chooser == null) {
-        return buildError ?: LocalFileOpenResult.Failed("打开文件失败，请稍后重试")
-    }
     return try {
+        val (chooser, buildError) = withContext(Dispatchers.IO) {
+            buildOpenLocalFileChooserIntent(context, pathOrUri, mimeType)
+        }
+        if (buildError != null || chooser == null) {
+            return buildError ?: LocalFileOpenResult.Failed("打开文件失败，请稍后重试")
+        }
         context.startActivity(chooser)
         LocalFileOpenResult.Opened
+    } catch (cancelled: kotlinx.coroutines.CancellationException) {
+        throw cancelled
     } catch (_: ActivityNotFoundException) {
         LocalFileOpenResult.Failed("手机上暂无可打开此文件的应用")
     } catch (_: SecurityException) {

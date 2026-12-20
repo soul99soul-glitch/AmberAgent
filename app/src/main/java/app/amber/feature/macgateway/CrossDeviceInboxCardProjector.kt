@@ -2,9 +2,11 @@ package app.amber.feature.macgateway
 
 import app.amber.ai.ui.UIMessagePart
 import app.amber.core.service.ConversationStore
+import app.amber.feature.tools.SafeMediaSourceResolver
 import java.io.File
-import java.net.URI
 import kotlin.uuid.Uuid
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -208,22 +210,21 @@ object CrossDeviceInboxCardProjector {
         )
     }
 
-    private val IMAGE_EXTENSIONS = setOf("jpg", "jpeg", "png", "webp", "gif", "heic", "heif", "bmp")
-
-    fun isImageFile(
+    internal fun relayMimeType(
         mimeType: String?,
         fileName: String? = null,
         relayKind: String? = null,
-    ): Boolean {
-        val normalizedMime = mimeType?.trim().orEmpty()
-        if (normalizedMime.startsWith("image/", ignoreCase = true)) return true
-        if (relayKind?.trim()?.equals(RelayContract.KIND_IMAGE, ignoreCase = true) == true) return true
-        if (normalizedMime.isEmpty() || normalizedMime.equals("application/octet-stream", ignoreCase = true)) {
-            val ext = fileName?.trim()?.substringAfterLast('.', missingDelimiterValue = "")?.lowercase().orEmpty()
-            if (ext in IMAGE_EXTENSIONS) return true
-        }
-        return false
+    ): String {
+        val mime = mimeType?.substringBefore(';')?.trim()?.lowercase().orEmpty()
+        if (mime.isNotEmpty() && mime != "application/octet-stream" && mime != "*/*") return mime
+        val inferred = SafeMediaSourceResolver.guessMimeTypeFromExtension(fileName.orEmpty().trim())
+        if (inferred != null && inferred != "application/octet-stream") return inferred
+        return if (relayKind?.trim().equals(RelayContract.KIND_IMAGE, ignoreCase = true)) "image/*"
+        else "application/octet-stream"
     }
+
+    fun isImageFile(mimeType: String?, fileName: String? = null, relayKind: String? = null): Boolean =
+        relayMimeType(mimeType, fileName, relayKind).startsWith("image/")
 
     fun incomingRelayFileCard(
         item: RelayItemMeta,
@@ -235,11 +236,10 @@ object CrossDeviceInboxCardProjector {
     ): UIMessagePart.CrossDeviceCard {
         val sourceLabel = item.sourceDeviceName.takeIf { it.isNotBlank() }
             ?: CrossDeviceWave2Contract.formatPlatformLabel(item.sourcePlatform)
-        val mime = resolvedMimeType?.takeIf { it.isNotBlank() } ?: item.mimeType
-        val isImage = isImageFile(mime, resolvedName ?: item.filename, item.kind)
+        val mime = relayMimeType(resolvedMimeType ?: item.mimeType, resolvedName ?: item.filename, item.kind)
         val name = resolvedName?.takeIf { it.isNotBlank() }
             ?: item.filename?.takeIf { it.isNotBlank() }
-            ?: if (isImage) "图片.jpg" else "文件"
+            ?: if (mime.startsWith("image/")) "图片.jpg" else "文件"
         val sizeBytes = resolvedSizeBytes?.takeIf { it > 0L } ?: item.byteSize
         return UIMessagePart.CrossDeviceCard(
             kind = CrossDeviceUnifiedContract.CARD_KIND_FILE,
@@ -277,7 +277,7 @@ object CrossDeviceInboxCardProjector {
                 card.payload.forEach { (k, v) -> put(k, v) }
                 put("localPath", localUri)
                 if (resolvedName.isNotBlank()) put("name", resolvedName)
-                mimeType?.trim()?.takeIf { it.isNotEmpty() }?.let { put("mimeType", it) }
+                if (!mimeType.isNullOrBlank()) put("mimeType", relayMimeType(mimeType, resolvedName))
                 sizeBytes?.takeIf { it > 0L }?.let { put("sizeBytes", it) }
             },
         )
@@ -420,7 +420,7 @@ object CrossDeviceInboxCardProjector {
     internal suspend fun materializeRelayItems(
         relayItems: List<RelayItemMeta>,
         findExistingCard: suspend (cardId: String) -> UIMessagePart.CrossDeviceCard?,
-        upsertCard: suspend (UIMessagePart.CrossDeviceCard) -> Unit,
+        upsertCard: suspend (UIMessagePart.CrossDeviceCard) -> Boolean,
         persistImageRelay: (suspend (RelayItemMeta) -> RelayFilePersistResult)? = null,
         localFileExists: (String) -> Boolean = ::defaultLocalFileExists,
     ) {
@@ -433,27 +433,12 @@ object CrossDeviceInboxCardProjector {
             .forEach { item ->
                 val cardId = "file:${item.id}"
                 val existing = findExistingCard(cardId)
-                val existingLocalPath = (existing?.payload?.get("localPath") as? JsonPrimitive)
-                    ?.contentOrNull
-                    ?.trim()
-                    ?.takeIf { it.isNotEmpty() && localFileExists(it) }
-                if (existingLocalPath != null) {
-                    val preserved = incomingRelayFileCard(
-                        item = item,
-                        localPath = existingLocalPath,
-                        status = CrossDeviceUnifiedContract.CARD_STATUS_DONE,
-                    )
-                    if (existing != preserved.copy(createdAt = existing.createdAt)) {
-                        upsertCard(preserved)
-                    }
-                    return@forEach
-                }
-
-                val isImage = isImageFile(item.mimeType, item.filename, item.kind)
-                if (isImage && persistImageRelay != null) {
-                    if (existing == null) {
-                        upsertCard(incomingRelayFileCard(item))
-                    }
+                if (existing?.status == CrossDeviceUnifiedContract.CARD_STATUS_EXPIRED) return@forEach
+                // The store rejects an ID already owned by another conversation. Never copy its bytes here.
+                if (existing == null && !upsertCard(incomingRelayFileCard(item))) return@forEach
+                if (persistImageRelay != null && isImageFile(item.mimeType, item.filename, item.kind)) {
+                    val localPath = (existing?.payload?.get("localPath") as? JsonPrimitive)?.contentOrNull
+                    if (localPath != null && withContext(Dispatchers.IO) { localFileExists(localPath) }) return@forEach
                     when (val persisted = persistImageRelay(item)) {
                         is RelayFilePersistResult.Ready -> {
                             upsertCard(
@@ -469,7 +454,7 @@ object CrossDeviceInboxCardProjector {
                         }
                         RelayFilePersistResult.Expired -> {
                             upsertCard(
-                                incomingRelayFileCard(
+                                existing?.let(::markExpired) ?: incomingRelayFileCard(
                                     item = item,
                                     status = CrossDeviceUnifiedContract.CARD_STATUS_EXPIRED,
                                 ),
@@ -477,11 +462,6 @@ object CrossDeviceInboxCardProjector {
                         }
                         RelayFilePersistResult.TransientFailure -> Unit
                     }
-                } else {
-                    if (existing?.status == CrossDeviceUnifiedContract.CARD_STATUS_EXPIRED) {
-                        return@forEach
-                    }
-                    upsertCard(incomingRelayFileCard(item))
                 }
             }
     }
@@ -491,10 +471,10 @@ object CrossDeviceInboxCardProjector {
         if (trimmed.isEmpty()) return false
         if (trimmed.startsWith("content://")) return true
         val file = if (trimmed.startsWith("file://")) {
-            runCatching { File(URI(trimmed)) }.getOrNull()
+            SafeMediaSourceResolver.parseFileUri(trimmed)
         } else {
             File(trimmed)
         }
-        return file != null && file.isFile && file.exists()
+        return file?.isFile == true
     }
 }

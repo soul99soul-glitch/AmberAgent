@@ -9,6 +9,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import app.amber.ai.ui.UIMessage
 import app.amber.ai.ui.UIMessagePart
+import app.amber.feature.macgateway.CrossDeviceInboxCardProjector
 import app.amber.feature.ui.pages.chat.ChatReplyDraft
 import kotlin.uuid.Uuid
 
@@ -295,8 +296,8 @@ class ChatInputState {
 
     /** Attaches an already-persisted local file into the composer's pending draft slot. */
     fun attachLocalFile(fileUri: Uri, fileName: String, mimeType: String) {
-        val normalizedMime = mimeType.trim()
         val resolvedName = fileName.trim().ifEmpty { fileUri.lastPathSegment.orEmpty().ifEmpty { "file" } }
+        val normalizedMime = CrossDeviceInboxCardProjector.relayMimeType(mimeType, resolvedName)
         when {
             normalizedMime.startsWith("image/", ignoreCase = true) -> addImages(listOf(fileUri))
             normalizedMime.startsWith("video/", ignoreCase = true) -> addVideos(listOf(fileUri), listOf(normalizedMime))

@@ -2,6 +2,7 @@ package app.amber.core.service
 
 import android.util.Log
 import app.amber.agent.BuildConfig
+import app.amber.ai.ui.UIMessagePart
 import app.amber.core.files.FilesManager
 import app.amber.core.model.AMBER_AGENT_ID
 import app.amber.core.model.Conversation
@@ -549,6 +550,12 @@ class ConversationStore(
         val mainStart = reopenedMainStarts[conversationId]
         if (conversationId in deletedConversationIds) return@withLock false
         ensureInitialized(conversationId)
+        fun mergeCard(part: UIMessagePart): UIMessagePart {
+            if (part !is UIMessagePart.CrossDeviceCard || part.cardId != card.cardId) return part
+            // An inbox snapshot taken before the download must not replace the resolved attachment.
+            if (card.kind == "file" && "localPath" in part.payload && "localPath" !in card.payload) return part
+            return card.copy(createdAt = part.createdAt)
+        }
         withConversationWrite {
             val window = session(conversationId)
             if (mainStart != reopenedMainStarts[conversationId] || !window.timelineLoadState.value.initialized) {
@@ -570,7 +577,7 @@ class ConversationStore(
                         } else if (card.status == "pending" && part.status in setOf("done", "failed", "expired")) {
                             part
                         } else {
-                            card.copy(createdAt = part.createdAt).also { if (part != it) changed = true }
+                            mergeCard(part).also { if (part != it) changed = true }
                         }
                     })
                 })
@@ -582,11 +589,7 @@ class ConversationStore(
                 if (owner != null) {
                     if (owner == conversationId.toString() && (card.kind == "orchestration" || card.cardId.startsWith("mac-task:") || card.kind == "file")) {
                         return@withConversationWrite conversationRepo.updateStoredMessageMetadata(conversationId, deterministicId) { message ->
-                            message.copy(parts = message.parts.map { part ->
-                                if (part is app.amber.ai.ui.UIMessagePart.CrossDeviceCard && part.cardId == card.cardId) {
-                                    card.copy(createdAt = part.createdAt)
-                                } else part
-                            })
+                            message.copy(parts = message.parts.map(::mergeCard))
                         }
                     }
                     return@withConversationWrite false

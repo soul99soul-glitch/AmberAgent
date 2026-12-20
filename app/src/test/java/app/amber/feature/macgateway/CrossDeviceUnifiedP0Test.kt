@@ -978,7 +978,7 @@ class CrossDeviceUnifiedP0Test {
         server.start()
         try {
             val repo = MacGatewayRepository(
-                context = ContextWrapper(null),
+                context = org.robolectric.RuntimeEnvironment.getApplication(),
                 appScope = scope,
                 secretStore = SecretStore(InMemorySecretBackend(), NoopSecretCipher()),
                 dataStore = PreferenceDataStoreFactory.create(scope = scope) { File(tempDir, "prefs.preferences_pb") },

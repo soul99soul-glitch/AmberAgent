@@ -28,6 +28,10 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import app.amber.feature.macgateway.GatewayEndpointRole
 import app.amber.feature.macgateway.ConversationStoreCloudDialogueSink
+import app.amber.feature.macgateway.CrossDeviceInboxCardProjector
+import app.amber.feature.macgateway.RelayContract
+import app.amber.feature.macgateway.RelayFilePersistResult
+import app.amber.feature.macgateway.RelayItemMeta
 import app.amber.feature.runtime.DurableRuntimeTestBase
 import app.amber.review.ReflectionFixture
 import kotlin.uuid.Uuid
@@ -151,6 +155,62 @@ class ConversationStoreTest : DurableRuntimeTestBase() {
         } finally {
             VoiceCallRuntimeRegistry.deactivate(id.toString())
         }
+    }
+
+    @Test
+    fun crossDeviceFileIsOnlyDownloadedInItsOwningConversation() = runBlocking {
+        val fixture = fixture()
+        val original = conversation(1)
+        val other = conversation(1)
+        fixture.repo.insertConversation(original)
+        fixture.repo.insertConversation(other)
+        val meta = RelayItemMeta(id = "photo", kind = RelayContract.KIND_IMAGE, filename = "image-1.jpg")
+        val card = CrossDeviceInboxCardProjector.incomingRelayFileCard(meta)
+        assertTrue(fixture.store.upsertCrossDeviceCard(original.id, card))
+        var downloads = 0
+        CrossDeviceInboxCardProjector.materializeIntoConversation(
+            fixture.store, other.id, approvals = emptyList(), relayItems = listOf(meta),
+            persistImageRelay = { downloads++; RelayFilePersistResult.TransientFailure },
+        )
+        assertEquals(0, downloads)
+        assertNull(fixture.store.findCrossDeviceCard(other.id, card.cardId))
+    }
+
+    @Test
+    fun crossDeviceFileLateReplayCannotEraseDownloadedPathInMemoryOrRoom() = runBlocking {
+        val fixture = fixture()
+        val original = conversation(1)
+        fixture.repo.insertConversation(original)
+        val card = CrossDeviceInboxCardProjector.incomingRelayFileCard(
+            RelayItemMeta(id = "file", kind = RelayContract.KIND_FILE, filename = "report.pdf"),
+        )
+        val file = queueDirectory.newFile("report.pdf")
+        val ready = CrossDeviceInboxCardProjector.withLocalFile(card, Uri.fromFile(file).toString())
+        assertTrue(fixture.store.upsertCrossDeviceCard(original.id, card))
+        assertTrue(fixture.store.upsertCrossDeviceCard(original.id, ready))
+        fixture.store.upsertCrossDeviceCard(original.id, card)
+        assertEquals(ready, fixture.store.findCrossDeviceCard(original.id, card.cardId))
+        assertEquals(ready, fixture.repo.getConversationById(original.id)!!.currentMessages.last().parts.single())
+    }
+
+    @Test
+    fun crossDeviceFileOutsideLoadedTailCanBeResolvedAndReopened() = runBlocking {
+        val first = fixture()
+        val card = CrossDeviceInboxCardProjector.incomingRelayFileCard(
+            RelayItemMeta(id = "historical", kind = RelayContract.KIND_IMAGE, filename = "image-1.jpg"),
+        )
+        val id = first.store.crossDeviceCardNodeId(card.cardId)
+        val message = UIMessage(id = id, role = app.amber.ai.core.MessageRole.ASSISTANT, parts = listOf(card))
+        val original = conversation(90).let {
+            it.copy(messageNodes = listOf(MessageNode(id = id, messages = listOf(message), selectIndex = 0)) + it.messageNodes)
+        }
+        first.repo.insertConversation(original)
+        first.store.ensureInitialized(original.id)
+        assertFalse(first.store.getConversationFlow(original.id).value.messageNodes.any { it.id == id })
+        val ready = CrossDeviceInboxCardProjector.withLocalFile(card, "file:///chat_images/old/image-1.jpg")
+        assertTrue(first.store.upsertCrossDeviceCard(original.id, ready))
+        assertFalse(first.store.upsertCrossDeviceCard(original.id, card))
+        assertEquals(ready, fixture().store.findCrossDeviceCard(original.id, card.cardId))
     }
 
     @Test

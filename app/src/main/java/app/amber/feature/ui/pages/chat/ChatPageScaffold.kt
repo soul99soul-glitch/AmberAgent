@@ -77,6 +77,8 @@ import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
@@ -93,6 +95,8 @@ import app.amber.ai.ui.UIMessage
 import app.amber.ai.ui.UIMessagePart
 import app.amber.feature.macgateway.CloudDialogueAttachmentUploader
 import app.amber.feature.macgateway.CrossDeviceWave2Contract
+import app.amber.feature.macgateway.CrossDeviceInboxCardProjector
+import app.amber.feature.tools.SafeMediaSourceResolver
 import app.amber.feature.macgateway.GatewayEndpointRole
 import app.amber.feature.macgateway.MacGatewayException
 import app.amber.feature.macgateway.PreparedCloudDialoguePayload
@@ -810,41 +814,42 @@ internal fun ChatPageScaffold(
             }
         }
     }
+    // Auto-save and the visible card can request the same relay before either has published its file.
+    val relayDownloads = remember(conversation.id) { mutableMapOf<String, Mutex>() }
     suspend fun downloadCrossDeviceFile(
         relayId: String,
         name: String,
         mimeType: String,
         destination: kotlin.uuid.Uuid,
-        slot: MacGatewayRepository = macGatewayRepository.preferredRelaySlot() ?: cloudSlot,
-        generation: Long = slot.connectionGeneration.value,
+        generation: Long = cloudSlot.connectionGeneration.value,
     ): Triple<java.io.File, String, String>? {
-        val fileId = java.util.UUID.nameUUIDFromBytes(relayId.toByteArray(Charsets.UTF_8))
-        val initialSafeName = app.amber.feature.tools.SafeMediaSourceResolver.ensureExtension(
-            app.amber.feature.tools.SafeMediaSourceResolver.sanitizeDisplayName(name),
-            mimeType,
-        )
-        val cachedFile = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+        suspend fun load() = withContext(Dispatchers.IO) {
+            val fileId = java.util.UUID.nameUUIDFromBytes(relayId.toByteArray(Charsets.UTF_8))
+            val initialSafeName = SafeMediaSourceResolver.ensureExtension(
+                SafeMediaSourceResolver.sanitizeDisplayName(name), mimeType,
+            )
             val dir = filesManager.getChatMediaDir(destination)
-            java.io.File(dir, "${fileId}_$initialSafeName").takeIf { it.isFile }
+            val cached = java.io.File(dir, "${fileId}_$initialSafeName").takeIf { it.isFile }
                 ?: dir.listFiles()?.firstOrNull { it.isFile && it.name.startsWith("${fileId}_") }
-        }
-        if (cachedFile != null) {
-            val resolvedName = cachedFile.name.removePrefix("${fileId}_").ifBlank { initialSafeName }
-            return Triple(cachedFile, resolvedName, mimeType)
-        }
-        val direct = if (relayId.startsWith("peer-direct:")) {
-            slot.peerDirectInboxFile(relayId, generation) ?: return null
-        } else null
-        val detail = if (direct == null) slot.getRelayItem(relayId, expectedGeneration = generation) else null
-        val resolvedMime = detail?.mimeType?.ifBlank { mimeType } ?: mimeType
-        val safeName = app.amber.feature.tools.SafeMediaSourceResolver.ensureExtension(
-            app.amber.feature.tools.SafeMediaSourceResolver.sanitizeDisplayName(detail?.filename?.takeIf { it.isNotBlank() } ?: name),
-            resolvedMime,
-        )
-        val saved = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-            val dir = filesManager.getChatMediaDir(destination)
+            if (cached != null) {
+                val cachedName = cached.name.removePrefix("${fileId}_")
+                return@withContext Triple(cached, cachedName, CrossDeviceInboxCardProjector.relayMimeType(mimeType, cachedName))
+            }
+            val direct = if (relayId.startsWith("peer-direct:")) {
+                if (cloudSlot.state.value.connection == null) throw MacGatewayException.Unreachable()
+                cloudSlot.peerDirectInboxFile(relayId, generation) ?: return@withContext null
+            } else null
+            val detail = if (direct == null) cloudSlot.getRelayItem(relayId, expectedGeneration = generation) else null
+            val resolvedName = detail?.filename?.takeIf { it.isNotBlank() } ?: name
+            val resolvedMime = CrossDeviceInboxCardProjector.relayMimeType(
+                detail?.mimeType?.takeUnless { it.isBlank() || it.equals("application/octet-stream", true) } ?: mimeType,
+                resolvedName,
+                detail?.kind,
+            )
+            val safeName = SafeMediaSourceResolver.ensureExtension(
+                SafeMediaSourceResolver.sanitizeDisplayName(resolvedName), resolvedMime,
+            )
             val dest = java.io.File(dir, "${fileId}_$safeName")
-            if (dest.isFile) return@withContext dest
             val staged = java.io.File.createTempFile("xdev-file-", ".tmp", dir)
             try {
                 if (direct != null) {
@@ -853,13 +858,23 @@ internal fun ChatPageScaffold(
                     val b64 = detail?.dataBase64?.takeIf { it.isNotBlank() } ?: return@withContext null
                     staged.writeBytes(app.amber.feature.macgateway.RelayContract.decodeBase64Capped(b64))
                 }
-                filesManager.publishChatMediaFile(staged, dest)
-                dest
+                try {
+                    filesManager.publishChatMediaFile(staged, dest)
+                } catch (duplicate: java.nio.file.FileAlreadyExistsException) {
+                    // A concurrent handoff can publish the identical relay in this directory.
+                    if (!dest.isFile) throw duplicate
+                }
+                Triple(dest, safeName, resolvedMime)
             } finally {
                 staged.delete()
             }
         }
-        return Triple(saved ?: return null, safeName, resolvedMime)
+        val lock = relayDownloads.getOrPut(relayId) { Mutex() }
+        return try {
+            lock.withLock { load() }
+        } finally {
+            if (!lock.isLocked) relayDownloads.remove(relayId, lock)
+        }
     }
 
     // Reactively materialize approvals and relay files pushed via SSE or fallback poll.
@@ -869,22 +884,19 @@ internal fun ChatPageScaffold(
             return@LaunchedEffect
         }
         runCatching {
-            app.amber.feature.macgateway.CrossDeviceInboxCardProjector.materializeIntoConversation(
+            CrossDeviceInboxCardProjector.materializeIntoConversation(
                 conversationStore = conversationStore,
                 conversationId = conversation.id,
                 approvals = crossDeviceApprovals,
                 handoffs = emptyList(),
                 relayItems = incomingRelayItems,
                 persistImageRelay = { item ->
-                    val relaySlot = macGatewayRepository.preferredRelaySlot() ?: cloudSlot
                     try {
                         val downloaded = downloadCrossDeviceFile(
                             relayId = item.id,
                             name = item.filename.orEmpty().ifBlank { "image.jpg" },
-                            mimeType = item.mimeType,
+                            mimeType = CrossDeviceInboxCardProjector.relayMimeType(item.mimeType, item.filename, item.kind),
                             destination = conversation.id,
-                            slot = relaySlot,
-                            generation = relaySlot.connectionGeneration.value,
                         )
                         if (downloaded == null) {
                             app.amber.feature.macgateway.RelayFilePersistResult.Expired
@@ -895,7 +907,7 @@ internal fun ChatPageScaffold(
                                     localUri = android.net.Uri.fromFile(file).toString(),
                                     name = resolvedName,
                                     mimeType = resolvedMime,
-                                    sizeBytes = file.length(),
+                                    sizeBytes = withContext(Dispatchers.IO) { file.length() },
                                 ),
                             )
                         }
@@ -1450,25 +1462,25 @@ internal fun ChatPageScaffold(
                 ?.takeIf { it.isNotEmpty() } ?: card.title.ifBlank { "file" }
             val mimeType = (card.payload["mimeType"] as? kotlinx.serialization.json.JsonPrimitive)?.content?.trim()
                 ?.takeIf { it.isNotEmpty() } ?: "application/octet-stream"
-            val isImage = app.amber.feature.macgateway.CrossDeviceInboxCardProjector.isImageFile(mimeType, name)
+            val isImage = CrossDeviceInboxCardProjector.isImageFile(mimeType, name)
             if (localPath != null) {
                 val rawPath = if (localPath.startsWith("file://")) {
                     android.net.Uri.parse(localPath).path ?: localPath
                 } else localPath
                 val existing = java.io.File(rawPath)
-                if (existing.isFile && existing.exists()) {
+                if (withContext(Dispatchers.IO) { existing.isFile }) {
                     return ResolvedCrossDeviceFile.Ready(existing, name, mimeType)
                 }
             }
             val relayId = (card.payload["relayId"] as? kotlinx.serialization.json.JsonPrimitive)?.content?.trim()
                 ?.takeIf { it.isNotEmpty() }
-                ?: return ResolvedCrossDeviceFile.Expired(isImage)
+                ?: return ResolvedCrossDeviceFile.Failed(if (isImage) "图片不存在或已被清理" else "文件不存在或已被清理")
             return try {
                 val downloaded = downloadCrossDeviceFile(relayId, name, mimeType, conversation.id)
                 if (downloaded == null) {
                     conversationStore.upsertCrossDeviceCard(
                         conversation.id,
-                        app.amber.feature.macgateway.CrossDeviceInboxCardProjector.markExpired(card),
+                        CrossDeviceInboxCardProjector.markExpired(card),
                     )
                     ResolvedCrossDeviceFile.Expired(isImage)
                 } else {
@@ -1476,12 +1488,12 @@ internal fun ChatPageScaffold(
                     val localUri = android.net.Uri.fromFile(file).toString()
                     conversationStore.upsertCrossDeviceCard(
                         conversation.id,
-                        app.amber.feature.macgateway.CrossDeviceInboxCardProjector.withLocalFile(
+                        CrossDeviceInboxCardProjector.withLocalFile(
                             card = card,
                             localUri = localUri,
                             name = resolvedName,
                             mimeType = resolvedMime,
-                            sizeBytes = file.length(),
+                            sizeBytes = withContext(Dispatchers.IO) { file.length() },
                         ),
                     )
                     ResolvedCrossDeviceFile.Ready(file, resolvedName, resolvedMime)
@@ -1492,7 +1504,7 @@ internal fun ChatPageScaffold(
                 if (isCrossDeviceRelayExpiredError(error)) {
                     conversationStore.upsertCrossDeviceCard(
                         conversation.id,
-                        app.amber.feature.macgateway.CrossDeviceInboxCardProjector.markExpired(card),
+                        CrossDeviceInboxCardProjector.markExpired(card),
                     )
                     ResolvedCrossDeviceFile.Expired(isImage)
                 } else {
@@ -1541,7 +1553,7 @@ internal fun ChatPageScaffold(
                             toaster.show(resolved.message, type = ToastType.Error)
                         }
                         is ResolvedCrossDeviceFile.Ready -> {
-                            if (app.amber.feature.macgateway.CrossDeviceInboxCardProjector.isImageFile(resolved.mimeType, resolved.fileName)) {
+                            if (CrossDeviceInboxCardProjector.isImageFile(resolved.mimeType, resolved.fileName)) {
                                 shelfImagePreview = android.net.Uri.fromFile(resolved.file).toString()
                             } else {
                                 val openResult = app.amber.feature.ui.components.message.openLocalFileUri(
@@ -1570,6 +1582,7 @@ internal fun ChatPageScaffold(
                             toaster.show(resolved.message, type = ToastType.Error)
                         }
                         is ResolvedCrossDeviceFile.Ready -> {
+                            if (!inputState.isCurrentConversation(conversationIdString)) return@launch
                             inputState.attachLocalFile(
                                 fileUri = android.net.Uri.fromFile(resolved.file),
                                 fileName = resolved.fileName,
@@ -2355,7 +2368,7 @@ internal fun ChatPageScaffold(
                                                                 destination = conversation.id,
                                                                 generation = cloudGatewayState.generation,
                                                             ) ?: error("empty_relay_file")
-                                                            if (app.amber.feature.macgateway.CrossDeviceInboxCardProjector.isImageFile(mime, file.name)) {
+                                                            if (CrossDeviceInboxCardProjector.isImageFile(mime, file.name)) {
                                                                 shelfImagePreview = android.net.Uri.fromFile(file).toString()
                                                             } else {
                                                                 val openResult = app.amber.feature.ui.components.message.openLocalFileUri(
