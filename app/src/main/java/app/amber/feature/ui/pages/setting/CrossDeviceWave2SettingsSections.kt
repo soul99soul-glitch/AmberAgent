@@ -375,7 +375,7 @@ internal fun CrossDeviceUnifiedSyncSettingsSection(
     }
     val detailLabel = buildList {
         add("人设" + syncMark(syncSummary.soulSynced))
-        add(if (state.cloudMemorySyncEnabled) "记忆" + syncMark(syncSummary.memorySynced) else "记忆（已关闭）")
+        add(if (state.cloudFullMemorySyncEnabled) "记忆" + syncMark(syncSummary.memorySynced) else "记忆（已关闭）")
         add(
             if (!syncSummary.todoSupported) "待办（服务端暂未开启）"
             else "待办" + syncMark(syncSummary.todoSynced),

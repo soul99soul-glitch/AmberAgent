@@ -342,7 +342,7 @@ private fun GatewayEndpointSettings(
                                 repository.pair(payload)
                                 pending = null
                                 showPairOptions = false
-                                notice = if (role == GatewayEndpointRole.CLOUD && repository.state.value.cloudMemorySyncEnabled) {
+                                notice = if (role == GatewayEndpointRole.CLOUD && repository.state.value.cloudFullMemorySyncEnabled) {
                                     Notice(context.getString(R.string.memory_cloud_sync_desc), error = false)
                                 } else null
                                 if (!notificationPermission.allPermissionsGranted) notificationPermission.requestPermissions()
@@ -503,6 +503,22 @@ private fun GatewayEndpointSettings(
                     )
                 }
 
+                if (role == GatewayEndpointRole.CLOUD) {
+                    item("cloud_full_sync") {
+                        ExperimentSectionCard(title = stringResource(R.string.cloud_full_sync_title)) {
+                            CloudSyncSwitch(R.string.cloud_chat_sync_title, R.string.cloud_chat_sync_desc,
+                                state.cloudChatSyncEnabled, busy) { checked ->
+                                perform { repository.setCloudChatSyncEnabled(checked, state.generation) }
+                            }
+                            ExperimentDivider(startPadding = 0.dp)
+                            CloudSyncSwitch(R.string.memory_cloud_sync_title, R.string.memory_cloud_sync_desc,
+                                state.cloudFullMemorySyncEnabled, busy) { checked ->
+                                perform { repository.setCloudFullMemorySyncEnabled(checked, state.generation) }
+                            }
+                        }
+                    }
+                }
+
                 // 3. Recent Cross-Device Activity (collapsed by default, max 5 items)
                 item("recent_activities") {
                     RecentCrossDeviceActivitiesCard(activities = recentActivities)
@@ -527,15 +543,6 @@ private fun GatewayEndpointSettings(
                             },
                             // Contract §1: remove duplicate 3rd proactive center entry from Multi-Device settings.
                             onOpenProactiveCenter = null,
-                            memorySyncEnabled = if (role == GatewayEndpointRole.CLOUD) state.cloudMemorySyncEnabled else null,
-                            onMemorySyncEnabledChange = if (role == GatewayEndpointRole.CLOUD) {
-                                { checked ->
-                                    perform {
-                                        notice = null
-                                        repository.setCloudMemorySyncEnabled(checked, state.generation)
-                                    }
-                                }
-                            } else null,
                         )
 
                         if (active && role == GatewayEndpointRole.CLOUD) {
@@ -629,13 +636,27 @@ private fun GatewayEndpointSettings(
 }
 
 @Composable
+private fun CloudSyncSwitch(title: Int, description: Int, checked: Boolean, busy: Boolean, onChange: (Boolean) -> Unit) {
+    val workspace = workspaceColors()
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+            Text(stringResource(title), style = MaterialTheme.typography.bodyLarge, color = workspace.ink)
+            Text(stringResource(description), style = MaterialTheme.typography.bodySmall, color = workspace.muted)
+        }
+        Switch(checked = checked, enabled = !busy, onCheckedChange = onChange)
+    }
+}
+
+@Composable
 internal fun CloudDialogueSection(
     enabled: Boolean,
     paired: Boolean,
     onEnabledChange: (Boolean) -> Unit,
     onOpenProactiveCenter: (() -> Unit)? = null,
-    memorySyncEnabled: Boolean? = null,
-    onMemorySyncEnabledChange: ((Boolean) -> Unit)? = null,
     supported: Boolean = true,
     role: GatewayEndpointRole = GatewayEndpointRole.CLOUD,
     busy: Boolean = false,
@@ -673,35 +694,6 @@ internal fun CloudDialogueSection(
                 enabled = paired && supported && !busy,
                 onCheckedChange = onEnabledChange,
             )
-        }
-        if (memorySyncEnabled != null && onMemorySyncEnabledChange != null) {
-            ExperimentDivider(startPadding = 0.dp)
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(12.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Column(
-                    modifier = Modifier.weight(1f),
-                    verticalArrangement = Arrangement.spacedBy(3.dp),
-                ) {
-                    Text(
-                        text = stringResource(R.string.memory_cloud_sync_title),
-                        style = MaterialTheme.typography.bodyLarge,
-                        color = workspace.ink,
-                    )
-                    Text(
-                        text = stringResource(R.string.memory_cloud_sync_desc),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = workspace.muted,
-                    )
-                }
-                Switch(
-                    checked = memorySyncEnabled && paired,
-                    enabled = paired && !busy,
-                    onCheckedChange = onMemorySyncEnabledChange,
-                )
-            }
         }
         if (onOpenProactiveCenter != null) {
             ExperimentDivider(startPadding = 0.dp)

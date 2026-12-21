@@ -519,6 +519,7 @@ private fun AssistantMemory.toJson(scope: String) = buildJsonObject {
     put("scope", this@toJson.scope.wireName)
     put("kind", kind.wireName)
     put("content", summary)
+    originDeviceName?.let { put("originDeviceName", it) }
     put("content_truncated", content.length > summary.length)
     expiresAt?.let { put("expiresAt", it) }
     put("confidence", confidence)

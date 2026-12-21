@@ -109,6 +109,7 @@ val appModule = module {
             context = context,
             appScope = get<AppScope>(),
             timelineSink = ConversationStoreCloudDialogueSink(get()),
+            chatSync = app.amber.feature.macgateway.ChatSyncConversations(get(), get(), get(), get()),
             agentSoulStore = get<AgentSoulStore>(),
             memoryRepository = get<MemoryRepository>(),
             secretStore = get<SecretStore>(),

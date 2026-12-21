@@ -114,6 +114,7 @@ class MacGatewayRepository(
     deviceContextCollector: DeviceContextPresenceCollector? = null,
     deviceContextPrefStore: DeviceContextPreferenceStore? = null,
     todoSyncStateStore: TodoSyncStateStore? = null,
+    private val chatSync: ChatSyncConversations? = null,
     private val localDeviceNameProvider: () -> String = { AndroidDeviceNameResolver.resolve(context) },
 ) {
     internal val receipts: CrossDeviceReceipts = root?.receipts ?: CrossDeviceReceipts(nowMs)
@@ -132,8 +133,8 @@ class MacGatewayRepository(
         val cloudDialogueSupported: Boolean? = null,
         /** Negotiated optional features from `X-Amber-Dialogue-Features` response header. */
         val negotiatedDialogueFeatures: Set<String>? = null,
-        /** Per-gateway toggle for `C-MEM-V1` cloud memory sync (enabled by default). */
-        val cloudMemorySyncEnabled: Boolean = true,
+        val cloudChatSyncEnabled: Boolean = false,
+        val cloudFullMemorySyncEnabled: Boolean = false,
         val macTasks: MacTaskSnapshot = MacTaskSnapshot(),
     ) {
         val canSelectCloud: Boolean get() = connection != null && cloudDialogueSupported != false
@@ -775,6 +776,7 @@ class MacGatewayRepository(
     )
 
     init {
+        chatSync?.store?.onChatMessagePersisted = { id, node -> requestChatSync(client, id, node) }
         if (ownedForegroundFlow != null) {
             appScope.launch(Dispatchers.Main.immediate) {
                 runCatching {
@@ -810,6 +812,7 @@ class MacGatewayRepository(
                     }
                 }
                 if (foreground) {
+                    requestChatSync(client)
                     requestImmediatePoll(REASON_FOREGROUND)
                     deviceToolLoop?.onForeground()
                     if (soulSyncCoordinator != null) {
@@ -927,13 +930,15 @@ class MacGatewayRepository(
             )
             val memorySyncEnabled = activeConnection?.let {
                 memorySyncStateStore.isEnabledFor(it.gatewayId)
-            } ?: true
+            } ?: false
+            val chatEnabled = activeConnection?.let { dataStore.data.first()[chatEnabledKey(it.gatewayId)] } == true
             if (cloudEnabled && activeConnection != null) _selectedDialogueRole.value = endpointRole
             _state.value = State(
                 loaded = true,
                 connection = activeConnection,
                 cloudDialogueEnabled = cloudEnabled && activeConnection != null,
-                cloudMemorySyncEnabled = memorySyncEnabled,
+                cloudFullMemorySyncEnabled = memorySyncEnabled,
+                cloudChatSyncEnabled = chatEnabled,
             )
             client?.let { activeClient ->
                 if (endpointRole == GatewayEndpointRole.CLOUD && activeConnection != null) {
@@ -964,6 +969,7 @@ class MacGatewayRepository(
                         refreshDeviceCheckpoints()
                     }
                 }
+                requestChatSync(client)
                 soulSyncCoordinator?.reconcile(AgentSoulCloudSyncCoordinator.TRIGGER_COLD_START)
                 memorySyncCoordinator?.syncMemory(MemoryCloudSyncCoordinator.TRIGGER_COLD_START)
                 todoSyncCoordinator?.syncTodos(PersonalTodoCloudSyncCoordinator.TRIGGER_COLD_START)
@@ -999,6 +1005,7 @@ class MacGatewayRepository(
         val pairedClient = pairRequestMutex.withLock { establishPairing(payload) }
         reconcileCloudPolling()
         runCatching { uploadPushToken(pairedClient) }.onFailure { Log.w(TAG, "push token upload after pairing failed") }
+        requestChatSync(pairedClient)
         refresh(pairedClient)
         soulSyncCoordinator?.reconcile(
             trigger = AgentSoulCloudSyncCoordinator.TRIGGER_PAIRING,
@@ -1057,6 +1064,7 @@ class MacGatewayRepository(
                 deviceEventsCoordinator?.detach()
                 val enabled = _selectedDialogueRole.value == endpointRole
                 val memorySyncEnabled = memorySyncStateStore.isEnabledFor(connection.gatewayId)
+                val chatEnabled = prefs[chatEnabledKey(connection.gatewayId)] == true
                 cloudCoordinator.restore(enabled = enabled, connection = connection, persisted = null) {
                     val next = _connectionGeneration.value + 1L
                     _connectionGeneration.value = next
@@ -1097,7 +1105,8 @@ class MacGatewayRepository(
                         generation = next,
                         connection = connection,
                         cloudDialogueEnabled = enabled,
-                        cloudMemorySyncEnabled = memorySyncEnabled,
+                        cloudFullMemorySyncEnabled = memorySyncEnabled,
+                        cloudChatSyncEnabled = chatEnabled,
                     )
                 }
                 if (endpointRole == GatewayEndpointRole.CLOUD) {
@@ -1976,7 +1985,7 @@ class MacGatewayRepository(
                 val source = cloud.client ?: return CrossDeviceSyncSummary(lastError = "未连接到云端")
                 val previous = cloud._crossDeviceSyncSummary.value
                 cloud._crossDeviceSyncSummary.value = previous.copy(syncing = true, lastError = null)
-                Triple(source, previous, snapshot.cloudMemorySyncEnabled)
+                Triple(source, previous, snapshot.cloudFullMemorySyncEnabled)
             }
 
             suspend fun attemptSync(sync: suspend () -> Boolean): Boolean = try {
@@ -2634,6 +2643,11 @@ class MacGatewayRepository(
         envelope: CrossDeviceEventEnvelope,
     ) {
         when (envelope.type) {
+            "chat.sync", "memory.sync" -> {
+                val origin = ((envelope.payload as? JsonObject)?.get("originDeviceId") as? JsonPrimitive)?.contentOrNull
+                if (!origin.isNullOrBlank() && origin == _state.value.connection?.deviceId) return
+                if (envelope.type == "chat.sync") requestChatSync(sourceClient) else requestMemorySync(sourceClient)
+            }
             CrossDeviceEventType.APPROVAL_CREATED -> {
                 val item = runCatching {
                     MacGatewayJson.decodeFromJsonElement(PendingApprovalItem.serializer(), envelope.payload)
@@ -2816,6 +2830,8 @@ class MacGatewayRepository(
             }
 
             CrossDeviceEventType.STREAM_RESET -> {
+                requestChatSync(sourceClient)
+                requestMemorySync(sourceClient)
                 val generation = pairingMutex.withLock {
                     if (client !== sourceClient) return
                     _connectionGeneration.value
@@ -2858,6 +2874,8 @@ class MacGatewayRepository(
             return
         }
         when (event.type.trim().lowercase()) {
+            "chat.sync" -> requestChatSync(sourceClient)
+            "memory.sync" -> requestMemorySync(sourceClient)
             DeviceEventType.HANDOFF_CREATED -> {
                 val parsed = event.payload?.let { payload ->
                     runCatching {
@@ -3583,16 +3601,60 @@ class MacGatewayRepository(
         }
     }
 
-    /** Toggles per-gateway C-MEM-V1 cloud memory sync (enabled by default). */
-    suspend fun setCloudMemorySyncEnabled(enabled: Boolean, expectedGeneration: Long? = null): Boolean {
+    private fun requestMemorySync(source: MacGatewayClient) {
+        if (!_state.value.cloudFullMemorySyncEnabled || client !== source) return
+        backgroundScope.launch { memorySyncCoordinator?.syncMemory(source = source) }
+    }
+
+    private fun requestChatSync(
+        source: MacGatewayClient?,
+        id: Uuid? = null,
+        node: app.amber.core.model.MessageNode? = null,
+    ) {
+        val sync = chatSync ?: return
+        if (source == null || client !== source || !_state.value.cloudChatSyncEnabled) return
+        backgroundScope.launch {
+            try {
+                val target = activeMemorySyncTarget() ?: return@launch
+                if (target.client !== source || !_state.value.cloudChatSyncEnabled) return@launch
+                if (id != null && node != null) sync.enqueue(dataStore, target, id, node)
+                sync.sync(dataStore, target, nowMs()) { client === source && _state.value.cloudChatSyncEnabled }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                when (error) {
+                    is MacGatewayException.Unauthorized, is MacGatewayException.Forbidden ->
+                        forget(source, error as MacGatewayException)
+                    else -> Log.w(TAG, "Chat sync deferred: ${error::class.java.simpleName}")
+                }
+            }
+        }
+    }
+
+    suspend fun setCloudChatSyncEnabled(enabled: Boolean, expectedGeneration: Long? = null): Boolean {
         ready.await()
+        val source = pairingMutex.withLock {
+            if (expectedGeneration != null && expectedGeneration != _connectionGeneration.value) return false
+            val conn = _state.value.connection ?: return false
+            if (endpointRole != GatewayEndpointRole.CLOUD) return false
+            dataStore.edit { it[chatEnabledKey(conn.gatewayId)] = enabled }
+            _state.update { it.copy(cloudChatSyncEnabled = enabled) }
+            client
+        }
+        if (enabled) requestChatSync(source)
+        return true
+    }
+
+    suspend fun setCloudFullMemorySyncEnabled(enabled: Boolean, expectedGeneration: Long? = null): Boolean {
+        ready.await()
+        if (endpointRole != GatewayEndpointRole.CLOUD) return false
         val gatewayId = pairingMutex.withLock {
             if (expectedGeneration != null && _connectionGeneration.value != expectedGeneration) {
                 return@withLock null
             }
             val conn = _state.value.connection ?: return@withLock null
             memorySyncStateStore.setEnabledFor(conn.gatewayId, enabled)
-            _state.update { it.copy(cloudMemorySyncEnabled = enabled) }
+            _state.update { it.copy(cloudFullMemorySyncEnabled = enabled) }
             conn.gatewayId
         } ?: return false
         if (enabled && _state.value.connection?.gatewayId == gatewayId) {
@@ -3625,6 +3687,7 @@ class MacGatewayRepository(
     }
 
     internal fun onNetworkAvailableForMemorySync() {
+        requestChatSync(client)
         val coordinator = memorySyncCoordinator
         if (coordinator != null) {
             backgroundScope.launch {
@@ -4029,7 +4092,7 @@ class MacGatewayRepository(
         return pairingMutex.withLock {
             val activeClient = client ?: return@withLock null
             val connection = _state.value.connection ?: return@withLock null
-            MemorySyncTarget(connection.gatewayId, connection.deviceId, activeClient)
+            MemorySyncTarget(connection.gatewayId, connection.deviceId, activeClient, resolveLocalDeviceName())
         }
     }
 

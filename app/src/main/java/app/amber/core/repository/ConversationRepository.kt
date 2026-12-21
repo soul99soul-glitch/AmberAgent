@@ -204,6 +204,15 @@ class ConversationRepository(
         )
     }
 
+    // A concurrent reply can shift node_index. Bind the index and the selected variant to one Room snapshot.
+    internal suspend fun selectedSyncMessage(conversationId: Uuid, nodeId: String): UIMessage? = database.withTransaction {
+        val id = conversationId.toString()
+        val index = messageNodeDAO.getNodeIndex(id, nodeId) ?: return@withTransaction null
+        val node = messageNodeDAO.getNodesOfConversationRange(id, index, index).firstOrNull { it.id == nodeId }
+            ?: return@withTransaction null
+        JsonInstant.decodeFromString<List<UIMessage>>(node.messages).getOrNull(node.selectIndex)
+    }
+
     suspend fun findNodeIdForMessage(
         conversationId: Uuid,
         messageId: String,

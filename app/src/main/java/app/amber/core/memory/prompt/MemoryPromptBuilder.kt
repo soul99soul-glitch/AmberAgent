@@ -8,6 +8,8 @@ import java.time.ZoneId
 import java.util.Locale
 
 object MemoryPromptBuilder {
+    const val PEER_MEMORY_GUIDANCE = "带 `[来自 <终端> 分身]` 的记忆来自另一台终端的分身，你可以直接记得并参考，但涉及设备本地文件/应用/设置状态或与当前设备事实有出入时，以本机最新事实为准。"
+
     fun buildMemoryContext(
         records: List<MemoryRecord>,
         debug: Boolean = false,
@@ -20,6 +22,9 @@ object MemoryPromptBuilder {
         return buildString {
             appendLine("<memory_context>")
             appendLine("The following memories are relevant to the current request. If they conflict with the current user message, follow the current message.")
+            if (records.any { !it.originDeviceName.isNullOrBlank() }) {
+                appendLine(PEER_MEMORY_GUIDANCE)
+            }
             appendLine("Today is $today; use it when reasoning about relative dates inside memories.")
             appendLine("Use app locale ${locale.toLanguageTag().ifBlank { Locale.ENGLISH.toLanguageTag() }} for user-facing text.")
             userProfile?.trim()?.takeIf { it.isNotEmpty() }?.let { profile ->
@@ -43,6 +48,7 @@ object MemoryPromptBuilder {
                     append(record.topicTitle)
                     append(": ")
                 }
+                record.originDeviceName?.takeIf { it.isNotBlank() }?.let { append("[来自 $it 分身] ") }
                 append(record.content.trim().replace("\n", " "))
                 record.expiresAt?.let { expires ->
                     append(" (expires ")

@@ -329,7 +329,7 @@ class RunToolCatalogFactory(
                     },
                 )
             )
-            addAll(memoryToolFactory.createTools(settings, runId, casAuditEnabled))
+            addAll(memoryToolFactory.createTools(settings, runId, casAuditEnabled, conversationId?.toString()))
             addAll(
                 createSoulTools(
                     workspaceManager = workspaceManager,

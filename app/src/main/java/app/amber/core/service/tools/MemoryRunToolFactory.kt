@@ -16,7 +16,12 @@ class MemoryRunToolFactory(
     private val memoryRepository: MemoryRepository,
     private val capabilityPermissionStore: CapabilityPermissionStore? = null,
 ) {
-    fun createTools(settings: Settings, runId: String? = null, casAuditEnabled: Boolean = false): List<Tool> {
+    fun createTools(
+        settings: Settings,
+        runId: String? = null,
+        casAuditEnabled: Boolean = false,
+        conversationId: String? = null,
+    ): List<Tool> {
         if (
             !settings.agentRuntime.enableCoreMemory &&
             !settings.agentRuntime.enableShortTermMemory &&
@@ -24,6 +29,8 @@ class MemoryRunToolFactory(
         ) {
             return emptyList()
         }
+        val bot = memoryRepository.botBucket(conversationId)
+        val toolBucket = bot ?: MemoryRepository.GLOBAL_MEMORY_ID
         val ledger = capabilityPermissionStore?.takeIf { casAuditEnabled }
             ?.let { app.amber.feature.runtime.CapabilityBackedCasLedger(it) }
         return buildMemoryTools(
@@ -33,12 +40,16 @@ class MemoryRunToolFactory(
                 // expired records stay out so their revisions can't be edited
                 // and dead facts don't steer the answer.
                 val now = System.currentTimeMillis()
-                when (scope) {
+                val shared = when (scope) {
                     "core" -> memoryRepository.getGlobalMemories()
                     "short_term" -> memoryRepository.getShortTermMemories()
                     "long_term" -> memoryRepository.getLongTermMemories()
                     else -> emptyList()
-                }.filter {
+                }
+                val own = bot?.let { bucket ->
+                    memoryRepository.getMemoriesOfAssistant(bucket).filter { it.scope.wireName == scope }
+                }.orEmpty()
+                (shared + own).filter {
                     !it.archived && it.expiresAt.let { exp -> exp == null || exp > now }
                 }
             },
@@ -52,8 +63,9 @@ class MemoryRunToolFactory(
                     scope = request.scope,
                     kind = request.kind,
                     content = finalContent,
-                    assistantId = memoryBucket(request.scope.wireName),
-                    sourceConversationId = request.sourceConversationId,
+                    assistantId = bot ?: memoryBucket(request.scope.wireName),
+                    sourceConversationId = if (bot != null) conversationId else
+                        request.sourceConversationId?.takeUnless { memoryRepository.botBucket(it) != null },
                     sourceMessageIds = request.sourceMessageIds,
                     expiresAt = request.expiresAt,
                     confidence = request.confidence,
@@ -95,6 +107,7 @@ class MemoryRunToolFactory(
                     expectedRevision = revision,
                     sourceRunId = runId,
                     sourceTrigger = MemoryRepository.TRIGGER_TOOL,
+                    toolBucket = toolBucket,
                 )
             },
             onDeleteCas = { id, expectedRevision ->
@@ -102,7 +115,7 @@ class MemoryRunToolFactory(
                     "Memory delete requires the revision from memory_list (CAS: the delete " +
                         "must be bound to the version the user saw)"
                 }
-                memoryRepository.deleteMemoryCas(id, revision)
+                memoryRepository.deleteMemoryCas(id, revision, toolBucket)
             },
             onAudit = { entry ->
                 ledger?.recordApproval(entry)

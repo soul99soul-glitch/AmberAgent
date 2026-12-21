@@ -200,7 +200,7 @@ private fun MemoryOverviewPreview(
                         )
                     },
                     trailingContent = {
-                        MemoryScopePill(memoryScopeLabel(memory.scope))
+                        MemoryScopePill(listOfNotNull(memoryScopeLabel(memory.scope), memory.originDeviceName).joinToString(" · "))
                     },
                 )
             }

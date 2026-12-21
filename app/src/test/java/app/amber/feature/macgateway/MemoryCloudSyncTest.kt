@@ -5,9 +5,13 @@ import android.content.Context
 import androidx.room.Room
 import app.amber.agent.data.db.AppDatabase
 import app.amber.agent.data.db.entity.MemoryEntity
+import app.amber.core.memory.model.MemoryCandidate
 import app.amber.core.memory.model.MemoryKind
 import app.amber.core.memory.model.MemoryScope
 import app.amber.core.memory.store.MemoryRepository
+import app.amber.core.memory.prompt.MemoryPromptBuilder
+import app.amber.feature.bot.SpecialistBotStore
+import kotlinx.coroutines.flow.first
 import com.sun.net.httpserver.HttpServer
 import java.net.InetSocketAddress
 import java.util.concurrent.CopyOnWriteArrayList
@@ -61,6 +65,9 @@ class MemoryCloudSyncTest {
             .allowMainThreadQueries()
             .build()
 
+    private suspend fun enabledState(gateway: String) =
+        InMemoryMemorySyncStateStore().apply { setEnabledFor(gateway, true) }
+
     private fun newRepository(db: AppDatabase): MemoryRepository =
         MemoryRepository(
             memoryDAO = db.memoryDao(),
@@ -93,6 +100,8 @@ class MemoryCloudSyncTest {
         val changesQueries = CopyOnWriteArrayList<Pair<Long, Int>>()
         val failNetwork = AtomicBoolean(false)
 
+        private fun isBotAgent(id: String) = id.startsWith("bot:") && id.removePrefix("bot:").isNotBlank()
+
         init {
             server.createContext("/v2/memory/batch") { exchange ->
                 val raw = exchange.requestBody.bufferedReader().readText()
@@ -102,7 +111,8 @@ class MemoryCloudSyncTest {
                 }
                 val parsed = MemorySyncWireJson.decodeFromString(MemoryBatchRequestDto.serializer(), raw)
                 batches += RecordedBatch(raw, parsed)
-                val (code, payload) = batchHandler(parsed)
+                val invalid = parsed.ops.mapNotNull { it.record?.agentId }.any { it != "global" && !isBotAgent(it) }
+                val (code, payload) = if (invalid) 400 to """{"error":"agent_scope_forbidden"}""" else batchHandler(parsed)
                 val bytes = payload.toByteArray()
                 exchange.responseHeaders.add("Content-Type", "application/json")
                 exchange.sendResponseHeaders(code, bytes.size.toLong())
@@ -146,10 +156,150 @@ class MemoryCloudSyncTest {
     }
 
     @Test
+    fun fullSnapshotPreservesPeerAndBotScopeAcrossReplayAndTombstones() = runBlocking {
+        val db = openInMemoryDb()
+        val bots = SpecialistBotStore()
+        val bot = bots.create("校对", "校对文稿")
+        val repo = MemoryRepository(db.memoryDao(), db.memoryCandidateDao(), db.memoryEventDao(), db, specialistBots = bots)
+        val state = InMemoryMemorySyncStateStore()
+        assertFalse(state.isEnabledFor("gw"))
+        state.setEnabledFor("gw", true)
+        state.setCursor("gw", 66)
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val legacy = MemorySyncWireJson.decodeFromString<SyncMemoryDto>(
+            """{"uid":"old","kind":"note","scope":"core","content":"legacy"}""")
+        assertEquals("global", legacy.agentId)
+        assertEquals("", legacy.originDeviceName)
+        val base = legacy.copy(uid = "peer", rev = 7, originDeviceId = "ios", originDeviceName = "iPhone", content = "常用 笔记")
+        val snapshot = listOf(
+            base, base.copy(uid = "same", content = " 常用  笔记 "),
+            base.copy(uid = "other", originDeviceId = "mac", originDeviceName = "Mac"),
+            base.copy(uid = "self", originDeviceId = "android", content = "本机事实"),
+            base.copy(uid = "bot", agentId = "bot:${bot.id}", content = "专职记忆"),
+            base.copy(uid = "gone", deleted = true), base.copy(uid = "gone", rev = 6),
+        )
+        val server = FakeMemorySyncServer(
+            batchHandler = { batch ->
+                val results = batch.ops.map { MemoryBatchResultItemDto(it.opId, it.uid, "applied", 5) }
+                200 to MemorySyncWireJson.encodeToString(MemoryBatchResponseDto(results, 5))
+            },
+            changesHandler = { _, _ -> 200 to MemorySyncWireJson.encodeToString(MemoryChangesResponseDto(snapshot, 7)) },
+        )
+        try {
+            val local = repo.addMemory(MemoryScope.LONG_TERM, MemoryKind.NOTE, "本地文稿", sourceConversationId = bot.conversationId)
+            assertEquals("bot:${bot.id}", local.assistantId)
+            val target = MemorySyncTarget("gw", "android", server.client(), "小米")
+            val coordinator = MemoryCloudSyncCoordinator(repo, state, scope, { target })
+            assertTrue(coordinator.syncMemory())
+            assertTrue(coordinator.syncMemory())
+            assertEquals(listOf(0L, 7L), server.changesQueries.map { it.first })
+            val sent = server.batches.single().request.ops.single().record!!
+            assertEquals("bot:${bot.id}", sent.agentId)
+            assertEquals("小米", sent.originDeviceName)
+            val shared = repo.getActiveRecords(setOf(MemoryScope.CORE))
+            assertEquals(3, shared.size)
+            val prompt = MemoryPromptBuilder.buildMemoryContext(shared)
+            assertTrue(prompt.contains("[来自 iPhone 分身] 常用 笔记"))
+            assertTrue(prompt.contains("[来自 Mac 分身] 常用 笔记"))
+            assertTrue(prompt.contains("以本机最新事实为准"))
+            assertFalse(prompt.contains("专职记忆"))
+            assertNull(shared.single { it.uid == "self" }.originDeviceName)
+            assertTrue(repo.recordsForConversation(setOf(MemoryScope.CORE), System.currentTimeMillis(), bot.conversationId)
+                .any { it.content == "专职记忆" })
+            val scoped = repo.getMemoryByUidIncludingDeleted("bot")!!
+            assertTrue(runCatching {
+                repo.updateContentCas(scoped.id, "错写", scoped.revision, toolBucket = "bot:other")
+            }.exceptionOrNull() is IllegalArgumentException)
+            assertTrue(runCatching {
+                repo.deleteMemoryCas(scoped.id, scoped.revision, toolBucket = MemoryRepository.GLOBAL_MEMORY_ID)
+            }.exceptionOrNull() is IllegalArgumentException)
+            assertEquals(scoped, repo.getMemoryByUidIncludingDeleted("bot"))
+            assertTrue(repo.getGlobalMemoriesFlow().first().any { it.originDeviceName == "iPhone" })
+            assertTrue(repo.getMemoryByUidIncludingDeleted("gone")!!.deleted)
+            assertFalse(repo.hasDirtyMemories())
+        } finally {
+            server.close()
+            scope.cancel()
+            db.close()
+        }
+    }
+
+    @Test
+    fun botWritesCandidatesAndSelfEchoStayInTheirOriginalBucket() = runBlocking {
+        val db = openInMemoryDb()
+        try {
+            val bots = SpecialistBotStore()
+            val bot = bots.create("文编", "编辑")
+            val other = bots.create("翻译", "翻译")
+            val repo = MemoryRepository(db.memoryDao(), db.memoryCandidateDao(), db.memoryEventDao(), db, specialistBots = bots)
+            val owner = "bot:${bot.id}"
+            val created = listOf(MemoryRepository.TRIGGER_TOOL, MemoryRepository.TRIGGER_AUTO_EXTRACTION).map {
+                repo.addMemory(MemoryScope.LONG_TERM, MemoryKind.NOTE, it, sourceConversationId = bot.conversationId, sourceTrigger = it)
+            }
+            val candidate = MemoryCandidate(content = "候选", scope = MemoryScope.CORE, kind = MemoryKind.NOTE,
+                sourceConversationId = bot.conversationId)
+            repo.addCandidate(candidate)
+            val records = created + requireNotNull(repo.acceptCandidate(candidate.id))
+            assertTrue(records.all { it.assistantId == owner })
+            val sent = repo.getDirtyMemories().first()
+            repo.applyRemoteMemoryFromSync(sent.uid!!, 4, sent.scope, sent.kind, sent.content,
+                false, false, false, null, 1f, 1, 2, expectedPush = sent, pushAccepted = true,
+                agentId = owner, originDeviceId = "")
+            val scopes = MemoryScope.entries.toSet()
+            assertEquals(records.map { it.id }.toSet(), repo.recordsForConversation(scopes, 3, bot.conversationId).map { it.id }.toSet())
+            assertTrue(repo.getActiveRecords(scopes).isEmpty())
+            assertTrue(repo.recordsForConversation(scopes, 3, other.conversationId).isEmpty())
+            for (caller in listOf(MemoryRepository.GLOBAL_MEMORY_ID, "bot:${other.id}")) {
+                assertTrue(runCatching { repo.updateContentCas(sent.id, "越界", sent.revision, toolBucket = caller) }
+                    .exceptionOrNull() is IllegalArgumentException)
+                assertTrue(runCatching { repo.deleteMemoryCas(sent.id, sent.revision, toolBucket = caller) }
+                    .exceptionOrNull() is IllegalArgumentException)
+            }
+            assertEquals(sent.content, repo.getMemoryById(sent.id)!!.content)
+        } finally {
+            db.close()
+        }
+    }
+
+    @Test
+    fun localContentEditsDropPeerBadgeAndSendLocalIdentity() = runBlocking {
+        val db = openInMemoryDb()
+        val repo = newRepository(db)
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val server = FakeMemorySyncServer(batchHandler = { batch ->
+            val results = batch.ops.map { MemoryBatchResultItemDto(it.opId, it.uid, "applied", 8) }
+            200 to MemorySyncWireJson.encodeToString(MemoryBatchResponseDto(results, 8))
+        })
+        try {
+            for (uid in listOf("tool", "settings")) {
+                repo.applyRemoteMemoryFromSync(uid, 7, "core", "note", "原文", false, false, false,
+                    null, 1f, 1, 2, originDeviceId = "ios", originDeviceName = "iPhone")
+                val row = repo.getMemoryByUidIncludingDeleted(uid)!!
+                val before = repo.getMemoryById(row.id)!!
+                assertEquals("iPhone", before.originDeviceName)
+                val after = if (uid == "tool") repo.updateContentCas(row.id, "新内容", row.revision).memory
+                    else repo.updateMemoryCas(before.copy(content = "新内容")).memory
+                assertNull(after.originDeviceName)
+                assertNull(repo.getMemoryById(row.id)!!.originDeviceName)
+            }
+            val target = MemorySyncTarget("gw", "local", server.client(), "小米")
+            val sync = MemoryCloudSyncCoordinator(repo, enabledState("gw"), scope, { target })
+            assertTrue(sync.syncMemory())
+            val uploaded = server.batches.single().request.ops.map { it.record!! }
+            assertEquals(2, uploaded.size)
+            assertTrue(uploaded.all { it.originDeviceId == "local" && it.originDeviceName == "小米" })
+        } finally {
+            server.close()
+            scope.cancel()
+            db.close()
+        }
+    }
+
+    @Test
     fun duplicateRemapsUidConflictOverwritesAndPreservesLocalRevisionAndAntiLoopI2() = runBlocking {
         val db = openInMemoryDb()
         val repo = newRepository(db)
-        val stateStore = InMemoryMemorySyncStateStore()
+        val stateStore = enabledState("gw-1")
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
         val dupLocal = repo.addMemory(MemoryScope.LONG_TERM, MemoryKind.USER, "User lives in Shanghai")
@@ -309,7 +459,7 @@ class MemoryCloudSyncTest {
     fun localOnlySensitiveShortTermTopicAndHubIsolatedAreNeverUploaded() = runBlocking {
         val db = openInMemoryDb()
         val repo = newRepository(db)
-        val stateStore = InMemoryMemorySyncStateStore()
+        val stateStore = enabledState("gw-1")
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
         // Allowed record
@@ -376,7 +526,7 @@ class MemoryCloudSyncTest {
     fun tombstoneSyncPushesDeletePullsRemoteDeleteAndPurgesAfter30Days() = runBlocking {
         val db = openInMemoryDb()
         val repo = newRepository(db)
-        val stateStore = InMemoryMemorySyncStateStore()
+        val stateStore = enabledState("gw-1")
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         val clockMs = AtomicLong(1_700_000_000_000L)
 
@@ -496,7 +646,7 @@ class MemoryCloudSyncTest {
     fun resetRequiredRebuildsFromZeroAndRepushesUnknownLocalMemories() = runBlocking {
         val db = openInMemoryDb()
         val repo = newRepository(db)
-        val stateStore = InMemoryMemorySyncStateStore()
+        val stateStore = enabledState("gw-1")
         stateStore.setInitializedFor("gw-1", true)
         stateStore.setLastSyncedGatewayId("gw-1")
         stateStore.setCursor("gw-1", 50L)
@@ -658,7 +808,7 @@ class MemoryCloudSyncTest {
     fun firstEnableBackfillBatchChunkingNetworkFailureAndToggleRespectLimits() = runBlocking {
         val db = openInMemoryDb()
         val repo = newRepository(db)
-        val stateStore = InMemoryMemorySyncStateStore()
+        val stateStore = enabledState("gw-1")
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
         // Seed 65 legacy rows without uid (migrated from v23) to test first-enable backfill + 50-op chunking
@@ -700,7 +850,7 @@ class MemoryCloudSyncTest {
                 debounceMs = 0L,
             )
 
-            // Default toggle is ON
+            // This fixture explicitly opts in.
             assertTrue(stateStore.isEnabledFor("gw-1"))
 
             // When disabled, syncMemory issues zero requests
@@ -737,7 +887,7 @@ class MemoryCloudSyncTest {
     fun eachBatchUsesCurrentPrivacyAndStopsWhenSyncIsDisabled() = runBlocking {
         val db = openInMemoryDb()
         val repo = newRepository(db)
-        val settings = InMemoryMemorySyncStateStore()
+        val settings = enabledState("gw")
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         val text = "长".repeat(6_000)
         val rows = (1..24).map { index ->
@@ -816,7 +966,7 @@ class MemoryCloudSyncTest {
         try {
             val client = server.client()
             val coordinator = MemoryCloudSyncCoordinator(
-                repo, InMemoryMemorySyncStateStore(), scope, { MemorySyncTarget("gw", "dev", client) },
+                repo, enabledState("gw"), scope, { MemorySyncTarget("gw", "dev", client) },
             )
             repo.setLocalMutationListener(null)
             assertTrue(coordinator.syncMemory())
@@ -865,7 +1015,7 @@ class MemoryCloudSyncTest {
         try {
             val client = server.client()
             MemoryCloudSyncCoordinator(
-                repo, InMemoryMemorySyncStateStore(), scope, { MemorySyncTarget("gw", "dev", client) },
+                repo, enabledState("gw"), scope, { MemorySyncTarget("gw", "dev", client) },
                 debounceMs = 1,
             )
             repo.addMemory(MemoryScope.CORE, MemoryKind.NOTE, "First edit")
@@ -900,7 +1050,7 @@ class MemoryCloudSyncTest {
         try {
             val client = server.client()
             val coordinator = MemoryCloudSyncCoordinator(
-                repo, InMemoryMemorySyncStateStore(), scope, { MemorySyncTarget("gw", "dev", client) },
+                repo, enabledState("gw"), scope, { MemorySyncTarget("gw", "dev", client) },
             )
             repo.setLocalMutationListener(null)
             assertFalse(coordinator.syncMemory())
@@ -923,7 +1073,7 @@ class MemoryCloudSyncTest {
     fun returningToAPreviouslyInitializedGatewayUsesItsOwnRevisionHistory() = runBlocking {
         val db = openInMemoryDb()
         val repo = newRepository(db)
-        val settings = InMemoryMemorySyncStateStore()
+        val settings = enabledState("A")
         settings.setInitializedFor("A", true)
         settings.setLastSyncedGatewayId("B")
         settings.setCursor("A", 99L)

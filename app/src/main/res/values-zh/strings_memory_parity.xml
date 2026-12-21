@@ -28,8 +28,11 @@
     <string name="setting_agent_memory_pinned_desc">置顶记忆会更优先被聊天参考。</string>
     <string name="setting_agent_memory_local_only">仅本机</string>
     <string name="setting_agent_memory_local_only_desc">开启后仅保存在本设备，不会参与记忆云同步。</string>
-    <string name="memory_cloud_sync_title">记忆云同步</string>
-    <string name="memory_cloud_sync_desc">默认开启。与云端双向同步核心与长期记忆；单条记忆仍可在编辑页标记为“仅本机”。</string>
+    <string name="cloud_full_sync_title">云端全量同步</string>
+    <string name="cloud_chat_sync_title">跨端对话文字同步</string>
+    <string name="cloud_chat_sync_desc">首次同步近 7 天最多 200 条主对话和专职 Bot 消息，附件只显示占位。关闭后保留已同步消息。</string>
+    <string name="memory_cloud_sync_title">全量记忆同步与分身对账</string>
+    <string name="memory_cloud_sync_desc">首次合并各端的核心与长期记忆，并标注来源设备。仅本机和敏感记忆不会上传。</string>
     <string name="setting_agent_memory_scope_core">核心</string>
     <string name="setting_agent_memory_scope_short_term">短期</string>
     <string name="setting_agent_memory_scope_long_term">长期</string>

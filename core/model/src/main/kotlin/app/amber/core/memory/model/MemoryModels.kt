@@ -119,6 +119,8 @@ data class MemoryRecord(
     val localOnly: Boolean = false,
     /** C-MEM-V1: soft-delete tombstone persisted until confirmed and purged. */
     val deleted: Boolean = false,
+    val originDeviceId: String? = null,
+    val originDeviceName: String? = null,
 )
 
 @Serializable

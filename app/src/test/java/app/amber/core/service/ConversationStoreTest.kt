@@ -2,6 +2,35 @@ package app.amber.core.service
 
 import android.content.ContextWrapper
 import android.net.Uri
+import androidx.datastore.preferences.core.PreferenceDataStoreFactory
+import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.stringPreferencesKey
+import app.amber.core.memory.store.MemoryRepository
+import app.amber.core.settings.secret.SecretCipher
+import app.amber.core.settings.secret.SecretStore
+import app.amber.core.settings.secret.SharedPrefsSecretStoreBackend
+import app.amber.feature.macgateway.GatewayTokenVault
+import app.amber.feature.macgateway.MacGatewayConnection
+import app.amber.feature.macgateway.MacGatewayRepository
+import app.amber.feature.macgateway.SseFrameParser
+import app.amber.feature.macgateway.SseRawFrame
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.withTimeout
+import app.amber.agent.PersonalAgentMainSessionStore
+import app.amber.feature.bot.SpecialistBotStore
+import app.amber.feature.macgateway.ChatSyncConversations
+import app.amber.feature.macgateway.ChatSyncBatch
+import app.amber.feature.macgateway.ChatSyncMessage
+import app.amber.feature.macgateway.remoteNode
+import app.amber.ai.ui.ToolApprovalState
+import kotlinx.datetime.TimeZone
+import kotlinx.datetime.toLocalDateTime
+import kotlinx.coroutines.withTimeoutOrNull
+import app.amber.feature.macgateway.MacGatewayClient
+import app.amber.feature.macgateway.MemorySyncTarget
+import com.sun.net.httpserver.HttpServer
+import java.net.InetSocketAddress
+import java.util.concurrent.CopyOnWriteArrayList
 import app.amber.ai.ui.UIMessage
 import app.amber.ai.ui.MessageOriginRef
 import app.amber.ai.ui.MessageReplyTo
@@ -693,6 +722,188 @@ class ConversationStoreTest : DurableRuntimeTestBase() {
         assertEquals(1, fixture.store.prewarmHandoffHitCount.get())
         assertEquals(0, fixture.store.getTimelineLoadStateFlow(original.id).value.oldestLoadedIndex)
         assertEquals(original.messageNodes, fixture.store.getConversationFlow(original.id).value.messageNodes)
+    }
+
+    @Test
+    fun chatSyncPersistsOnlyPeerMessagesAndDoesNotEchoOnReplay() = runBlocking {
+        val f = fixture()
+        val main = PersonalAgentMainSessionStore(context)
+        val id = Uuid.parse(main.localMainConversationId())
+        val bots = SpecialistBotStore()
+        val bot = bots.create("编辑", "修改文稿")
+        val botId = Uuid.parse(bot.conversationId)
+        f.repo.insertConversation(conversation(1).copy(id = id))
+        f.repo.insertConversation(conversation(1).copy(id = botId))
+        val prefs = PreferenceDataStoreFactory.create(scope = f.scope) {
+            queueDirectory.root.resolve("sync.preferences_pb")
+        }
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        val posted = CopyOnWriteArrayList<ChatSyncBatch>()
+        val queries = CopyOnWriteArrayList<String>()
+        val now = System.currentTimeMillis()
+        server.createContext("/v2/sync/messages") { ex ->
+            val body = if (ex.requestMethod == "POST") {
+                val batch = Json.decodeFromString<ChatSyncBatch>(ex.requestBody.bufferedReader().readText())
+                posted.add(batch)
+                val results = batch.messages.joinToString {
+                    when (it.text) {
+                        "拒收" -> """{"clientMessageId":"${it.clientMessageId}","status":"rejected","reason":"invalid"}"""
+                        "重试" -> if (posted.size == 3) """{"clientMessageId":"${it.clientMessageId}","status":"retry"}"""
+                            else """{"clientMessageId":"${it.clientMessageId}","status":"deduplicated","seq":11}"""
+                        else -> """{"clientMessageId":"${it.clientMessageId}","status":"accepted","seq":10}"""
+                    }
+                }
+                val accepted = batch.messages.count { it.text !in setOf("拒收", "重试") }
+                val deduplicated = if (posted.size == 4) 1 else 0
+                """{"accepted":$accepted,"deduplicated":$deduplicated,"latestSeq":11,"results":[$results]}"""
+            } else {
+                queries.add(ex.requestURI.rawQuery)
+                val peer = """{"seq":208,"originDeviceId":"ios","originDeviceName":"iPhone","clientMessageId":"a","conversationKey":"primary","role":"assistant","text":"来自外端","attachmentPlaceholders":[],"createdAtMs":$now}"""
+                val botReply = peer.replace("primary", "bot:${bot.id}").replace("\"a\"", "\"bot-msg\"")
+                val expired = peer.replace("$now", "1").replace("\"a\"", "\"old\"")
+                if (ex.requestURI.rawQuery.endsWith("limit=1")) {
+                    """{"items":[],"nextSeq":1,"latestSeq":210,"hasMore":true}"""
+                } else {
+                    """{"items":[$peer,$peer,$botReply,$expired,${peer.replace("ios", "local")}],"nextSeq":210,"latestSeq":210,"hasMore":false}"""
+                }
+            }
+            val bytes = body.toByteArray()
+            ex.sendResponseHeaders(if (ex.requestHeaders.getFirst("Authorization") == "Bearer test") 200 else 401, bytes.size.toLong())
+            ex.responseBody.use { it.write(bytes) }
+        }
+        server.start()
+        try {
+            val client = MacGatewayClient(listOf("127.0.0.1"), server.address.port, "unused", "test", scheme = "http")
+            val target = MemorySyncTarget("gw", "local", client)
+            val sync = ChatSyncConversations(f.store, f.repo, main, bots)
+            sync.sync(prefs, target, now) { true }
+            val stored = f.repo.getConversationById(id)!!.currentMessages
+            assertEquals(2, stored.size)
+            assertEquals("iPhone", stored.last().syncOrigin?.originDeviceName)
+            assertEquals(stored, f.store.getConversationFlow(id).value.currentMessages)
+            assertEquals(setOf("primary", "bot:${bot.id}"), posted.single().messages.map { it.conversationKey }.toSet())
+            val next = MessageNode.of(UIMessage.user("新消息"))
+            f.store.appendUserNode(id, next)
+            sync.enqueue(prefs, target, id, next)
+            sync.sync(prefs, target, now) { false }
+            sync.sync(prefs, target, now) { true }
+            assertEquals("新消息", posted.last().messages.single().text)
+            assertEquals(listOf("afterSeq=0&limit=1", "afterSeq=10&limit=200", "afterSeq=210&limit=200"), queries)
+            assertEquals(3, f.repo.getConversationById(id)!!.currentMessages.size)
+            assertEquals("bot-msg", f.repo.getConversationById(botId)!!.currentMessages.last().syncOrigin?.clientMessageId)
+            for (text in listOf("正常", "拒收", "重试")) {
+                val node = MessageNode.of(UIMessage.user(text))
+                f.store.appendUserNode(id, node)
+                sync.enqueue(prefs, target, id, node)
+            }
+            repeat(3) { sync.sync(prefs, target, now) { true } }
+            assertEquals(4, posted.size)
+            assertEquals(setOf("正常", "拒收", "重试"), posted[2].messages.map { it.text }.toSet())
+            assertEquals("重试", posted[3].messages.single().text)
+
+            // Queue in reverse chronological order, spanning more than one HTTP batch.
+            val offline = List(53) { index ->
+                val at = kotlin.time.Instant.fromEpochMilliseconds(now + 1000L + index).toLocalDateTime(TimeZone.currentSystemDefault())
+                MessageNode.of(UIMessage.user("离线$index").copy(createdAt = at))
+            }
+            f.store.updateConversationState(id) { it.copy(messageNodes = it.messageNodes + offline) }
+            f.store.persistCurrentWindow(id)
+            offline.asReversed().forEach { sync.enqueue(prefs, target, id, it) }
+            sync.sync(prefs, target, now) { true }
+            assertEquals(listOf(50, 3), posted.drop(4).map { it.messages.size })
+            assertEquals(offline.map { it.currentMessage.toText() }, posted.drop(4).flatMap { it.messages }.map { it.text })
+        } finally {
+            server.stop(0)
+        }
+    }
+
+    @Test
+    fun chatSyncMergesBeyondLoadedWindowAndLeavesActiveTailTogether() = runBlocking {
+        val f = fixture()
+        fun at(ms: Long) = kotlin.time.Instant.fromEpochMilliseconds(ms).toLocalDateTime(TimeZone.currentSystemDefault())
+        val past = List(90) { i -> MessageNode.of(UIMessage.user("历史$i").copy(createdAt = at(100L + i * 10))) }
+        val anchor = MessageNode.of(UIMessage.user("本机请求").copy(createdAt = at(1100)))
+        val tool = UIMessagePart.Tool("call", "read", "{}", approvalState = ToolApprovalState.Pending)
+        val waiting = MessageNode.of(UIMessage.assistant("").copy(parts = listOf(tool), createdAt = at(1300)))
+        val original = conversation(0).copy(messageNodes = past + anchor + waiting)
+        f.repo.insertConversation(original)
+        f.store.ensureInitialized(original.id)
+        assertTrue(f.store.getTimelineLoadStateFlow(original.id).value.oldestLoadedIndex > 0)
+        fun peer(ms: Long) = ChatSyncMessage("m$ms", "primary", "user", "外端$ms", emptyList(), ms,
+            originDeviceId = "peer").remoteNode("local")!!
+        val incoming = listOf(peer(115), peer(675), peer(1200))
+        assertEquals(DialogueNodeAppendResult.Inserted, f.store.insertSyncedHistory(original.id, incoming) { true })
+        val stored = f.repo.getConversationById(original.id)!!.messageNodes
+        assertEquals(past.take(2) + incoming[0] + past.subList(2, 58) + incoming[1] + past.drop(58) +
+            incoming[2] + anchor + waiting, stored)
+        assertEquals(stored, f.store.getConversationFlow(original.id).value.messageNodes)
+        assertEquals(DialogueNodeAppendResult.AlreadyPresent, f.store.insertSyncedHistory(original.id, incoming) { true })
+    }
+
+    @Test
+    fun chatSyncAndMemorySseRespectIndependentGatewaySwitches() = runBlocking {
+        val f = fixture()
+        val main = PersonalAgentMainSessionStore(context)
+        f.repo.insertConversation(conversation(0).copy(id = Uuid.parse(main.localMainConversationId())))
+        val prefs = PreferenceDataStoreFactory.create(scope = f.scope) { queueDirectory.root.resolve("sse.preferences_pb") }
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        val requests = Channel<String>(Channel.UNLIMITED)
+        server.createContext("/v2/") { ex ->
+            val body = when (ex.requestURI.path) {
+                "/v2/sync/messages" -> """{"items":[],"nextSeq":0,"latestSeq":0,"hasMore":false}"""
+                "/v2/memory/changes" -> """{"items":[],"nextRev":0}"""
+                else -> return@createContext ex.close()
+            }
+            requests.trySend(ex.requestMethod + " " + ex.requestURI.path)
+            val bytes = body.toByteArray()
+            ex.sendResponseHeaders(200, bytes.size.toLong())
+            ex.responseBody.use { it.write(bytes) }
+        }
+        server.start()
+        try {
+            val conn = MacGatewayConnection("gw", "Cloud", listOf("127.0.0.1"), server.address.port, "unused", "local", GatewayEndpointRole.CLOUD)
+            val secrets = SecretStore(SharedPrefsSecretStoreBackend(context, "sse-test"), object : SecretCipher {
+                override fun encrypt(plaintext: String) = plaintext
+                override fun decrypt(stored: String) = stored
+            })
+            GatewayTokenVault(secrets).write("gw", "test")
+            prefs.edit { it[stringPreferencesKey("connection")] = Json.encodeToString(conn) }
+            val client = MacGatewayClient(conn.addrs, conn.port, conn.fingerprint, "test", scheme = "http")
+            val gateway = MacGatewayRepository(
+                context, f.scope, secretStore = secrets, dataStore = prefs, foregroundFlow = MutableStateFlow(false),
+                clientFactory = { _, _ -> client }, localDeviceNameProvider = { "Android" },
+                chatSync = ChatSyncConversations(f.store, f.repo, main, SpecialistBotStore()),
+                memoryRepository = MemoryRepository(database.memoryDao(), database.memoryCandidateDao(), database.memoryEventDao(), database),
+            )
+            gateway.awaitReady()
+            suspend fun event(type: String, origin: String? = null) {
+                val data = if (origin == null) "{}" else """{"payload":{"originDeviceId":"$origin"}}"""
+                gateway.handleStreamEvent(client, checkNotNull(SseFrameParser.decodeEnvelope(SseRawFrame(event = type, data = data))))
+            }
+            suspend fun expect(path: String) = assertEquals("GET $path", withTimeout(5000) { requests.receive() })
+            assertFalse(gateway.state.value.cloudChatSyncEnabled)
+            assertFalse(gateway.state.value.cloudFullMemorySyncEnabled)
+            event("chat.sync")
+            event("memory.sync")
+            assertTrue(gateway.setCloudChatSyncEnabled(true))
+            expect("/v2/sync/messages")
+            event("memory.sync")
+            event("chat.sync", "local")
+            assertNull(withTimeoutOrNull(250) { requests.receive() })
+            event("chat.sync", "peer")
+            expect("/v2/sync/messages")
+            assertTrue(gateway.setCloudChatSyncEnabled(false))
+            assertTrue(gateway.setCloudFullMemorySyncEnabled(true))
+            expect("/v2/memory/changes")
+            event("chat.sync")
+            event("memory.sync", "local")
+            assertNull(withTimeoutOrNull(250) { requests.receive() })
+            event("memory.sync", "peer")
+            expect("/v2/memory/changes")
+            assertTrue(requests.tryReceive().isFailure)
+        } finally {
+            server.stop(0)
+        }
     }
 
     private fun fixture(

@@ -42,10 +42,11 @@ class MemoryRecallStore(
         locale: Locale = Locale.ENGLISH,
         runKey: String? = null,
         allowSemantic: Boolean = true,
+        conversationId: String? = null,
     ): String {
         val scopes = enabledScopes(settings)
         if (scopes.isEmpty()) return ""
-        val selections = recallSelections(settings, messages, runKey, allowSemantic)
+        val selections = recallSelections(settings, messages, runKey, allowSemantic, conversationId)
         val records = selections.map { it.record }
         val touchNow = System.currentTimeMillis()
         val freshTouchIds = synchronized(recentTouches) {
@@ -98,12 +99,13 @@ class MemoryRecallStore(
         messages: List<UIMessage>,
         runKey: String? = null,
         allowSemantic: Boolean = true,
+        conversationId: String? = null,
     ): List<MemoryRecallSelection> {
         val scopes = enabledScopes(settings)
         if (scopes.isEmpty()) return emptyList()
 
         val now = System.currentTimeMillis()
-        val records = memoryRepository.getActiveRecords(scopes, now)
+        val records = memoryRepository.recordsForConversation(scopes, now, conversationId)
         if (records.isEmpty()) return emptyList()
         val reranker = semanticReranker
         if (!allowSemantic || reranker == null) return rankRecords(settings, messages, records, now)

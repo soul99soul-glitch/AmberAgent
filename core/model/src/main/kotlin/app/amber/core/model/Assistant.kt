@@ -46,6 +46,7 @@ data class AssistantMemory(
     val useCount: Int = 0,
     /** C-MEM-V1: keep on this device only and never upload to cloud memory sync. */
     val localOnly: Boolean = false,
+    val originDeviceName: String? = null,
 )
 
 @Serializable

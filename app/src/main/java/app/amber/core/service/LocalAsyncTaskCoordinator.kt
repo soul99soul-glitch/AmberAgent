@@ -646,7 +646,7 @@ class LocalAsyncTaskCoordinator(
         val job = session.getJob()
         if (job != null && !job.isCompleted && job !== conversationMarkerJobs[session.id]) return true
         if (session.pendingUserMessages.value.isNotEmpty()) return true
-        val tail = session.state.value.currentMessages.lastOrNull() ?: return false
+        val tail = session.state.value.lastLocalDialogueNode()?.currentMessage ?: return false
         if (tail.getTools().none { it.isPending || !it.isExecuted }) return false
         return tasksById.values.none {
             it.conversationId == session.id && tail.id in it.streamedMessageIds &&
@@ -2035,6 +2035,7 @@ class LocalAsyncTaskCoordinator(
             val current = conversationStore.getConversationFlow(conversationId).value
             if (current.messageNodes.any { it.id == userNode.id }) {
                 conversationStore.persistCurrentWindow(conversationId)
+                conversationStore.onChatMessagePersisted?.invoke(conversationId, userNode)
             } else {
                 conversationStore.appendUserNode(conversationId, userNode)
             }

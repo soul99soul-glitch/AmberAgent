@@ -2,6 +2,7 @@ package app.amber.core.service
 
 import android.util.Log
 import app.amber.agent.BuildConfig
+import app.amber.ai.core.MessageRole
 import app.amber.ai.ui.UIMessagePart
 import app.amber.core.files.FilesManager
 import app.amber.core.model.AMBER_AGENT_ID
@@ -489,6 +490,8 @@ class ConversationStore(
         )
     }
 
+    internal var onChatMessagePersisted: ((Uuid, MessageNode) -> Unit)? = null
+
     internal suspend fun appendUserNode(conversationId: Uuid, userNode: MessageNode) {
         pendingMainCleanup[conversationId]?.let {
             it.await()
@@ -501,6 +504,7 @@ class ConversationStore(
         val persistStartedAt = if (perfEnabled) System.nanoTime() else 0L
         // An in-flight full save can rebase this append before the queued write acquires its lock.
         persistCurrentWindow(conversationId)
+        onChatMessagePersisted?.invoke(conversationId, userNode)
         if (perfEnabled) {
             Log.d("AmberChatPerf", "appendUserMessage.persist elapsedMs=${(System.nanoTime() - persistStartedAt) / 1_000_000.0}")
         }
@@ -733,23 +737,92 @@ class ConversationStore(
             val title = current.title.ifBlank {
                 titleHint?.lineSequence()?.map(String::trim)?.firstOrNull { it.isNotEmpty() }?.take(48).orEmpty()
             }
-            val updated = current.copy(title = title, messageNodes = current.messageNodes.insertDelivery(node, beforeAssistantIds), updateAt = Instant.now())
-            val written = persistConversationWindowInternal(conversationId, updated, indexFts = true, titleOverride = title, isCurrent = isCurrent)
-            if (!written || conversationId in deletedConversationIds || isSuperseded(updated)) {
-                return@withConversationWrite DialogueNodeAppendResult.Rejected
+            persistDialogueChange(current, title, isCurrent) { nodes ->
+                if (nodes.any { it.id == node.id }) nodes else nodes.insertDelivery(node, beforeAssistantIds)
             }
-            updateConversationState(conversationId) { latest ->
-                if (latest === current) updated else latest.copy(
-                    title = latest.title.ifBlank { title },
-                    messageNodes = if (latest.messageNodes.any { it.id == node.id }) latest.messageNodes else latest.messageNodes.insertDelivery(node, beforeAssistantIds),
-                    updateAt = maxOf(latest.updateAt, updated.updateAt),
-                )
-            }
-            if (window.state.value !== updated) {
-                persistConversationWindowInternal(conversationId, snapshot = null, indexFts = true)
-            }
-            DialogueNodeAppendResult.Inserted
         }
+    }
+
+    /** Merge a sorted peer page once, without reordering local turns or splitting an active tool exchange. */
+    internal suspend fun insertSyncedHistory(
+        conversationId: Uuid,
+        incoming: List<MessageNode>,
+        isCurrent: () -> Boolean,
+    ): DialogueNodeAppendResult {
+        val start = reopenedMainStarts[conversationId]
+        if (conversationId in deletedConversationIds) return DialogueNodeAppendResult.Rejected
+        ensureInitialized(conversationId)
+        val window = session(conversationId)
+        val earliest = incoming.first().currentMessage.createdAt
+        while (window.timelineLoadState.value.oldestLoadedIndex > 0 &&
+            window.state.value.messageNodes.firstOrNull()?.currentMessage?.createdAt?.let { earliest < it } == true
+        ) {
+            if (!isCurrent()) return DialogueNodeAppendResult.Rejected
+            if (!loadOlderTimelineBatch(conversationId, TIMELINE_PREFETCH_BATCH_SIZE)) break
+        }
+        return withConversationWrite {
+            withTimelineLock(conversationId) {
+                if (start != reopenedMainStarts[conversationId] || !window.timelineLoadState.value.initialized) {
+                    return@withTimelineLock DialogueNodeAppendResult.Rejected
+                }
+                val current = window.state.value
+                persistDialogueChange(current, current.title, isCurrent) { nodes ->
+                    nodes.mergeSyncedHistory(incoming, window.isGenerating)
+                }
+            }
+        }
+    }
+
+    private fun List<MessageNode>.mergeSyncedHistory(incoming: List<MessageNode>, generating: Boolean): List<MessageNode> {
+        val existing = mapTo(hashSetOf()) { it.id }
+        val additions = incoming.filter { existing.add(it.id) }
+        if (additions.isEmpty()) return this
+        val pending = indexOfFirst { node -> node.currentMessage.getTools().any { it.isPending || !it.isExecuted } }
+        val protectedStart = if (generating || pending >= 0) {
+            val end = if (pending >= 0) pending else lastIndex
+            (end downTo 0).firstOrNull { index ->
+                val msg = this[index].currentMessage
+                msg.role == MessageRole.USER && !msg.hasRemoteDialogueSource()
+            } ?: end.coerceAtLeast(0)
+        } else size
+        val merged = ArrayList<MessageNode>(size + additions.size)
+        var next = 0
+        forEachIndexed { index, local ->
+            while (next < additions.size && (index == protectedStart ||
+                    additions[next].currentMessage.createdAt < local.currentMessage.createdAt)) {
+                merged.add(additions[next++])
+            }
+            merged.add(local)
+        }
+        while (next < additions.size) merged.add(additions[next++])
+        return merged
+    }
+
+    private suspend fun persistDialogueChange(
+        current: Conversation,
+        title: String,
+        isCurrent: () -> Boolean,
+        merge: (List<MessageNode>) -> List<MessageNode>,
+    ): DialogueNodeAppendResult {
+        val conversationId = current.id
+        val nodes = merge(current.messageNodes)
+        if (nodes === current.messageNodes) return DialogueNodeAppendResult.AlreadyPresent
+        val updated = current.copy(title = title, messageNodes = nodes, updateAt = Instant.now())
+        val written = persistConversationWindowInternal(conversationId, updated, indexFts = true, titleOverride = title, isCurrent = isCurrent)
+        if (!written || conversationId in deletedConversationIds || isSuperseded(updated)) {
+            return DialogueNodeAppendResult.Rejected
+        }
+        updateConversationState(conversationId) { latest ->
+            if (latest === current) updated else latest.copy(
+                title = latest.title.ifBlank { title },
+                messageNodes = merge(latest.messageNodes),
+                updateAt = maxOf(latest.updateAt, updated.updateAt),
+            )
+        }
+        if (session(conversationId).state.value !== updated) {
+            persistConversationWindowInternal(conversationId, snapshot = null, indexFts = true)
+        }
+        return DialogueNodeAppendResult.Inserted
     }
 
     /**

@@ -9,6 +9,7 @@ import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import app.amber.agent.data.db.entity.MemoryEntity
 import app.amber.core.memory.store.MemoryRepository
+import app.amber.core.memory.store.peerSource
 import java.util.UUID
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -43,6 +44,8 @@ data class SyncMemoryDto(
     val createdAtMs: Long = 0L,
     val updatedAtMs: Long = 0L,
     val originDeviceId: String = "",
+    val originDeviceName: String = "",
+    val agentId: String = "global",
 )
 
 /** Response for `GET /v2/memory/changes?since=<rev>&limit=1..200`. */
@@ -93,10 +96,11 @@ data class MemorySyncTarget(
     val gatewayId: String,
     val deviceId: String,
     val client: MacGatewayClient,
+    val deviceName: String = "Android",
 )
 
 /**
- * Per-gateway persistent state for C-MEM-V1 memory sync (`memoryCursor`, default-on sync switch,
+ * Per-gateway persistent state for C-MEM-V1 memory sync (`memoryCursor`, opt-in sync switch,
  * and first-enable initialization watermark).
  */
 interface MemorySyncStateStore {
@@ -114,8 +118,8 @@ class DataStoreMemorySyncStateStore(
     private val dataStore: DataStore<Preferences>,
 ) : MemorySyncStateStore {
     private fun cursorKey(gatewayId: String) = longPreferencesKey("memory_sync_cursor_$gatewayId")
-    private fun enabledKey(gatewayId: String) = booleanPreferencesKey("memory_sync_enabled_$gatewayId")
-    private fun initializedKey(gatewayId: String) = booleanPreferencesKey("memory_sync_initialized_$gatewayId")
+    private fun enabledKey(gatewayId: String) = booleanPreferencesKey("cloudFullMemorySyncEnabled_$gatewayId")
+    private fun initializedKey(gatewayId: String) = booleanPreferencesKey("full_memory_sync_initialized_$gatewayId")
     private val lastGatewayKey = stringPreferencesKey("memory_sync_last_gateway_id")
 
     override suspend fun cursorFor(gatewayId: String): Long =
@@ -126,7 +130,7 @@ class DataStoreMemorySyncStateStore(
     }
 
     override suspend fun isEnabledFor(gatewayId: String): Boolean =
-        dataStore.data.first()[enabledKey(gatewayId)] ?: true
+        dataStore.data.first()[enabledKey(gatewayId)] ?: false
 
     override suspend fun setEnabledFor(gatewayId: String, enabled: Boolean) {
         dataStore.edit { it[enabledKey(gatewayId)] = enabled }
@@ -157,7 +161,7 @@ class InMemoryMemorySyncStateStore : MemorySyncStateStore {
     override suspend fun setCursor(gatewayId: String, cursor: Long) {
         cursors[gatewayId] = cursor.coerceAtLeast(0L)
     }
-    override suspend fun isEnabledFor(gatewayId: String): Boolean = enabledFlags[gatewayId] ?: true
+    override suspend fun isEnabledFor(gatewayId: String): Boolean = enabledFlags[gatewayId] ?: false
     override suspend fun setEnabledFor(gatewayId: String, enabled: Boolean) {
         enabledFlags[gatewayId] = enabled
     }
@@ -179,7 +183,7 @@ class InMemoryMemorySyncStateStore : MemorySyncStateStore {
  * - Single [Mutex] serializes all push/pull cycles.
  * - Push dirty local records in <=50-op / <=128 KiB batches first, then pull pages until `hasMore=false`.
  * - Enforces I2 (`fromSync` never sets `dirty`, never touches `MemoryEntity.revision`, never triggers listener).
- * - Enforces I6 (only global `core`/`long_term` in allowed kinds, never `short_term`/`topic`/`localOnly`/sensitive/Hub).
+ * - Enforces I6 (only global and specialist bot `core`/`long_term` in allowed kinds, never `short_term`/`topic`/`localOnly`/sensitive/Hub).
  * - Handles `duplicate`, `conflict`, `rejected`, `resetRequired`, first-enable UUID backfill, and 30-day tombstone purge.
  */
 class MemoryCloudSyncCoordinator(
@@ -250,7 +254,7 @@ class MemoryCloudSyncCoordinator(
         val switchedGateway = previousGateway != null && previousGateway != gatewayId
         if (switchedGateway || !stateStore.isInitializedFor(gatewayId)) {
             // Room has one syncedRev per row, including when returning to an already paired gateway.
-            if (switchedGateway) stateStore.setCursor(gatewayId, 0L)
+            stateStore.setCursor(gatewayId, 0L)
             repository.backfillSyncEligibleRecordsForFirstSync(resetSyncedRev = switchedGateway)
             stateStore.setInitializedFor(gatewayId, true)
         }
@@ -300,7 +304,7 @@ class MemoryCloudSyncCoordinator(
                     index++
                     continue
                 }
-                val planned = planPush(entity, target.deviceId)
+                val planned = planPush(entity, target)
                 if (planned == null) {
                     repository.clearDirtyWithoutSync(entity)
                     index++
@@ -342,13 +346,13 @@ class MemoryCloudSyncCoordinator(
             val results = response.results.associateBy { it.opId }
             for (item in batch) {
                 val result = results[item.op.opId] ?: return false
-                if (result.uid != item.op.uid || !applyPushResultItem(item.entity, result, trigger)) return false
+                if (result.uid != item.op.uid || !applyPushResultItem(item.entity, result, trigger, target.deviceId)) return false
             }
         }
         return true
     }
 
-    private fun planPush(entity: MemoryEntity, deviceId: String): PlannedPushOp? {
+    private fun planPush(entity: MemoryEntity, target: MemorySyncTarget): PlannedPushOp? {
         if (!MemoryRepository.isSyncEligibleForUpload(entity)) return null
         val uid = entity.uid?.takeIf { it.isNotBlank() } ?: return null
         // The cloud may have accepted an upsert even when its response was lost (baseRev still zero).
@@ -357,7 +361,7 @@ class MemoryCloudSyncCoordinator(
             uid = uid,
             baseRev = entity.syncedRev,
             op = if (entity.deleted) OP_DELETE else OP_UPSERT,
-            record = if (entity.deleted) null else entity.toSyncMemoryDto(originDeviceId = deviceId),
+            record = if (entity.deleted) null else entity.toSyncMemoryDto(target),
         )
         val bytes = MemorySyncWireJson.encodeToString(MemoryBatchOpDto.serializer(), op)
             .toByteArray(Charsets.UTF_8).size
@@ -372,12 +376,13 @@ class MemoryCloudSyncCoordinator(
         pushed: MemoryEntity,
         result: MemoryBatchResultItemDto,
         trigger: String,
+        localId: String,
     ): Boolean {
         when (result.status) {
             STATUS_APPLIED, STATUS_UNCHANGED -> {
                 val current = result.current
                 if (current != null) {
-                    applyRemote(current, expectedPush = pushed, pushAccepted = true)
+                    applyRemote(current, localId, expectedPush = pushed, pushAccepted = true)
                 } else {
                     repository.markPushResultApplied(pushed, result.rev, confirmedAtMs = nowMs())
                 }
@@ -389,7 +394,15 @@ class MemoryCloudSyncCoordinator(
                 if (current != null) {
                     // A canonical row predating the pull cursor must be applied with its UID remap.
                     if (current.uid != canonicalUid) return false
-                    applyRemote(current, duplicateOf = pushed)
+                    val differentPeer = current.originDeviceId.isNotBlank() &&
+                        current.originDeviceId != (pushed.peerSource()?.originDeviceId ?: localId)
+                    if (differentPeer || MemoryRepository.normalizeSyncAgentId(current.agentId) != repository.syncAgentId(pushed)) {
+                        // An older gateway may deduplicate solely by text across devices.
+                        repository.clearDirtyWithoutSync(pushed)
+                        applyRemote(current, localId)
+                    } else {
+                        applyRemote(current, localId, duplicateOf = pushed)
+                    }
                 } else {
                     repository.markPushResultDuplicate(pushed, canonicalUid, result.rev)
                 }
@@ -397,7 +410,7 @@ class MemoryCloudSyncCoordinator(
 
             STATUS_CONFLICT -> {
                 val current = result.current ?: return false
-                applyRemote(current, expectedPush = pushed)
+                applyRemote(current, localId, expectedPush = pushed)
             }
 
             STATUS_REJECTED -> {
@@ -412,11 +425,21 @@ class MemoryCloudSyncCoordinator(
 
     private suspend fun applyRemote(
         item: SyncMemoryDto,
+        localId: String,
         expectedPush: MemoryEntity? = null,
         pushAccepted: Boolean = false,
         duplicateOf: MemoryEntity? = null,
     ) {
+        val origin = item.originDeviceId
+        val peer = origin.isNotBlank() && origin != localId
         repository.applyRemoteMemoryFromSync(
+            agentId = item.agentId,
+            originDeviceId = when {
+                peer -> origin
+                origin.isBlank() -> null
+                else -> ""
+            },
+            originDeviceName = if (peer) syncDeviceLabel(item.originDeviceName) else null,
             uid = item.uid,
             rev = item.rev,
             scopeWire = item.scope,
@@ -471,7 +494,7 @@ class MemoryCloudSyncCoordinator(
             if (page.hasMore && page.nextRev <= cursor) return false
             for (item in page.items) {
                 seenRemoteUids?.add(item.uid)
-                applyRemote(item)
+                applyRemote(item, target.deviceId)
             }
             cursor = maxOf(cursor, page.nextRev)
             if (seenRemoteUids == null) {
@@ -486,7 +509,7 @@ class MemoryCloudSyncCoordinator(
         return false
     }
 
-    private fun MemoryEntity.toSyncMemoryDto(originDeviceId: String): SyncMemoryDto = SyncMemoryDto(
+    private fun MemoryEntity.toSyncMemoryDto(target: MemorySyncTarget): SyncMemoryDto = SyncMemoryDto(
         uid = uid.orEmpty(),
         rev = syncedRev,
         scope = scope,
@@ -499,7 +522,9 @@ class MemoryCloudSyncCoordinator(
         confidence = confidence,
         createdAtMs = createdAt,
         updatedAtMs = updatedAt,
-        originDeviceId = originDeviceId,
+        originDeviceId = target.deviceId,
+        originDeviceName = target.deviceName,
+        agentId = repository.syncAgentId(this),
     )
 
     companion object {

@@ -425,6 +425,12 @@ class ChatRunHooksFactory(
                             checkpointLoadState = checkpointLoadState,
                         )
                         val reply = runReply
+                        if (completed && reply != null && terminalForFlowEnd(cause, reportedTerminal).first == RunTerminalState.COMPLETED) {
+                            val node = finalConversation.getMessageNodeByMessageId(reply.id)
+                            if (node != null && node.currentMessage.id == reply.id) {
+                                conversationStore.onChatMessagePersisted?.invoke(conversationId, node)
+                            }
+                        }
                         if (completed && reply != null && specialistBotStore?.findByConversationId(conversationId.toString()) != null) {
                             val preview = reply.parts.filterIsInstance<UIMessagePart.Text>()
                                 .joinToString(" ") { it.text.trim() }.trim()
@@ -509,7 +515,7 @@ class ChatRunHooksFactory(
                         (existingRun != null &&
                             existingRun.runId == runId &&
                             existingRun.state in RESPONSES_RESUME_STATES &&
-                            currentConversation.currentMessages.lastOrNull()?.role == MessageRole.ASSISTANT) ||
+                            currentConversation.lastLocalDialogueNode()?.currentMessage?.role == MessageRole.ASSISTANT) ||
                             // fresh generation: new runId, write-ahead cursor
                             existingRun == null
                         )
@@ -637,6 +643,6 @@ class ChatRunHooksFactory(
 }
 
 private fun Conversation.hasPendingOrUnexecutedTools(): Boolean =
-    currentMessages.lastOrNull()
+    lastLocalDialogueNode()?.currentMessage
         ?.getTools()
         ?.any { !it.isExecuted || it.isPending } == true

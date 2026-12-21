@@ -142,7 +142,7 @@ internal fun extractRoundtripReplyOutput(
             msg.role == MessageRole.ASSISTANT &&
                 !msg.isEphemeralInterjectionMessage &&
                 !msg.isVoiceCallSummary &&
-                msg.annotations.none { it is app.amber.ai.ui.UIMessageAnnotation.DialogueHostSource }
+                !msg.hasRemoteDialogueSource()
         }
     val textBlocks = mutableListOf<String>()
     val attachments = LinkedHashSet<String>()
@@ -1618,7 +1618,7 @@ class ChatRunCoordinator(
             Log.i(TAG, "retryFromNotification: generation already active for $conversationId (run=$runId)")
             return
         }
-        val lastMessage = ensureFullConversationLoaded(conversationId).currentMessages.lastOrNull() ?: return
+        val lastMessage = ensureFullConversationLoaded(conversationId).lastLocalDialogueNode()?.currentMessage ?: return
         runPresenter.cancelLiveStatus(conversationId)
         regenerateAtMessage(conversationId, lastMessage)
     }
@@ -2335,10 +2335,11 @@ internal fun clearSessionImmediateAck(
     }
 }
 
+internal fun UIMessage.hasRemoteDialogueSource(): Boolean =
+    syncOrigin != null || annotations.any { it is app.amber.ai.ui.UIMessageAnnotation.DialogueHostSource }
+
 internal fun Conversation.lastLocalDialogueNode(): MessageNode? =
-    messageNodes.lastOrNull { node ->
-        node.currentMessage.annotations.none { it is app.amber.ai.ui.UIMessageAnnotation.DialogueHostSource }
-    }
+    messageNodes.lastOrNull { !it.currentMessage.hasRemoteDialogueSource() }
 
 private fun Conversation.hasPendingOrUnexecutedTools(): Boolean =
     lastLocalDialogueNode()?.currentMessage?.getTools()?.any { !it.isExecuted || it.isPending } == true

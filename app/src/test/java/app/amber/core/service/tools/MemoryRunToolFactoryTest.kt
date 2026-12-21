@@ -6,6 +6,7 @@ import app.amber.core.memory.model.MemoryKind
 import app.amber.core.memory.model.MemoryScope
 import app.amber.core.memory.store.MemoryRepository
 import app.amber.core.settings.Settings
+import app.amber.feature.bot.SpecialistBotStore
 import app.amber.feature.runtime.DurableRuntimeTestBase
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.Json
@@ -69,6 +70,29 @@ class MemoryRunToolFactoryTest : DurableRuntimeTestBase() {
         assertEquals(3L, accepted.revision)
         assertEquals("catalog-run", accepted.sourceRunId)
         assertEquals(MemoryRepository.TRIGGER_TOOL, accepted.sourceTrigger)
+    }
+
+    @Test
+    fun botToolCreationIsVisibleOnlyToItsOwner() = runBlocking {
+        val bots = SpecialistBotStore()
+        val bot = bots.create("编辑", "编辑文稿")
+        val other = bots.create("翻译", "翻译文稿")
+        val repo = MemoryRepository(database.memoryDao(), database.memoryCandidateDao(), database.memoryEventDao(),
+            database, specialistBots = bots)
+        val factory = MemoryRunToolFactory(context, Json, repo)
+        fun session(id: String?) = factory.createTools(Settings(), conversationId = id)
+        val created = session(bot.conversationId).execute("memory_write", """{"type":"long_term","content":"文稿偏好"}""")
+        val id = created.getValue("id").jsonPrimitive.int
+        val row = repo.getDirtyMemories().single()
+        assertEquals("bot:${bot.id}", row.assistantId)
+        assertEquals(bot.conversationId, row.sourceConversationId)
+        suspend fun listed(conversation: String?) =
+            session(conversation).execute("memory_list", "{}").getValue("memories").jsonArray.map {
+                it.jsonObject.getValue("id").jsonPrimitive.int
+            }
+        assertEquals(listOf(id), listed(bot.conversationId))
+        assertTrue(listed(other.conversationId).isEmpty())
+        assertTrue(listed(null).isEmpty())
     }
 
     @Test

@@ -33,6 +33,7 @@ open class MemoryRepository(
     // 生产路径经 DI 恒为非 null；默认 null 仅兼容构造纯 Fake DAO 的单元测试
     private val appDatabase: AppDatabase? = null,
     private val restoreWriteGate: SyncRestoreWriteGate? = null,
+    private val specialistBots: app.amber.feature.bot.SpecialistBotStore? = null,
 ) {
     companion object {
         const val GLOBAL_MEMORY_ID = "__global__"
@@ -70,11 +71,19 @@ open class MemoryRepository(
             GLOBAL_MEMORY_AGENT_ID,
         )
 
+        fun isBotBucket(id: String): Boolean = id.startsWith("bot:") && id.length > 4
+
+        internal fun normalizeSyncAgentId(id: String): String = when {
+            id.isBlank() || id == GLOBAL_MEMORY_AGENT_ID -> GLOBAL_MEMORY_AGENT_ID
+            id.startsWith("bot:") -> id
+            else -> "bot:$id" // Older clients used a bare specialist ID.
+        }
+
         fun isGlobalLibraryBucket(assistantId: String): Boolean =
             assistantId in SYNC_GLOBAL_ASSISTANT_IDS || assistantId == SHORT_TERM_MEMORY_ID
 
         /**
-         * C-MEM-V1 eligibility check (I6): only global core/long_term records in the allowed
+         * C-MEM-V1 eligibility check (I6): only global or specialist bot core/long_term records in the allowed
          * kind set are eligible for cloud synchronization. Excludes short_term, topic,
          * localOnly, sensitive content, and Hub/isolated agent memories.
          */
@@ -83,7 +92,7 @@ open class MemoryRepository(
             scope: String,
             kind: String,
         ): Boolean =
-            assistantId in SYNC_GLOBAL_ASSISTANT_IDS &&
+            (assistantId in SYNC_GLOBAL_ASSISTANT_IDS || isBotBucket(assistantId)) &&
                 scope in SYNC_ALLOWED_SCOPES &&
                 kind in SYNC_ALLOWED_KINDS
 
@@ -133,9 +142,12 @@ open class MemoryRepository(
     suspend fun getMemoriesOfAssistant(assistantId: String): List<AssistantMemory> =
         memoryDAO.getMemoriesOfAssistant(assistantId).map { it.toAssistantMemory() }
 
-    fun getGlobalMemoriesFlow(): Flow<List<AssistantMemory>> =
-        memoryDAO.getMemoriesOfAssistantFlow(GLOBAL_MEMORY_ID).map { entities ->
-            entities.map { it.toAssistantMemory() }
+    fun getGlobalMemoriesFlow(): Flow<List<AssistantMemory>> = libraryFlow(GLOBAL_MEMORY_ID, MemoryScope.CORE)
+
+    private fun libraryFlow(bucket: String, scope: MemoryScope): Flow<List<AssistantMemory>> =
+        memoryDAO.getAllMemoriesFlow().map { entities ->
+            entities.filter { it.assistantId == bucket || (isBotBucket(it.assistantId) && it.scope == scope.wireName) }
+                .reconciledMemories().map { it.toAssistantMemory() }
         }.flowOn(Dispatchers.Default)
 
     fun getMemoryCountsFlow(): Flow<Map<String, Int>> =
@@ -154,29 +166,39 @@ open class MemoryRepository(
     suspend fun getMemoryById(id: Int): AssistantMemory? =
         memoryDAO.getMemoryById(id)?.toAssistantMemory()
 
-    fun getShortTermMemoriesFlow(): Flow<List<AssistantMemory>> =
-        memoryDAO.getMemoriesOfAssistantFlow(SHORT_TERM_MEMORY_ID).map { entities ->
-            entities.map { it.toAssistantMemory() }
-        }.flowOn(Dispatchers.Default)
+    fun getShortTermMemoriesFlow(): Flow<List<AssistantMemory>> = libraryFlow(SHORT_TERM_MEMORY_ID, MemoryScope.SHORT_TERM)
 
     suspend fun getShortTermMemories(): List<AssistantMemory> =
         memoryDAO.getMemoriesOfAssistant(SHORT_TERM_MEMORY_ID).map { it.toAssistantMemory() }
 
-    fun getLongTermMemoriesFlow(): Flow<List<AssistantMemory>> =
-        memoryDAO.getMemoriesOfAssistantFlow(LONG_TERM_MEMORY_ID).map { entities ->
-            entities.map { it.toAssistantMemory() }
-        }.flowOn(Dispatchers.Default)
+    fun getLongTermMemoriesFlow(): Flow<List<AssistantMemory>> = libraryFlow(LONG_TERM_MEMORY_ID, MemoryScope.LONG_TERM)
 
     suspend fun getLongTermMemories(): List<AssistantMemory> =
         memoryDAO.getMemoriesOfAssistant(LONG_TERM_MEMORY_ID).map { it.toAssistantMemory() }
 
     open suspend fun getActiveRecords(scopes: Set<MemoryScope>, now: Long = System.currentTimeMillis()): List<MemoryRecord> {
         if (scopes.isEmpty()) return emptyList()
-        return memoryDAO.getActiveMemoriesByScopes(scopes.map { it.wireName }, now).map { it.toRecord() }
+        return memoryDAO.getActiveMemoriesByScopes(scopes.map { it.wireName }, now).filterNot { isBotBucket(it.assistantId) }
+            .reconciledMemories().map { it.toRecord() }
+    }
+
+    internal fun botBucket(conversationId: String?): String? =
+        specialistBots?.findByConversationId(conversationId)?.let { "bot:${it.id}" }
+
+    internal fun syncAgentId(row: MemoryEntity): String =
+        row.assistantId.takeIf(::isBotBucket) ?: botBucket(row.sourceConversationId) ?: GLOBAL_MEMORY_AGENT_ID
+
+    internal suspend fun recordsForConversation(scopes: Set<MemoryScope>, now: Long, conversationId: String?): List<MemoryRecord> {
+        val shared = getActiveRecords(scopes, now)
+        val bot = botBucket(conversationId) ?: return shared
+        return shared + memoryDAO.getMemoriesOfAssistant(bot)
+            .filter { !it.archived && (it.expiresAt ?: Long.MAX_VALUE) > now && MemoryScope.fromWireName(it.scope) in scopes }
+            .reconciledMemories().map { it.toRecord() }
     }
 
     suspend fun getAllActiveRecords(now: Long = System.currentTimeMillis()): List<MemoryRecord> =
-        memoryDAO.getActiveMemories(now).map { it.toRecord() }
+        memoryDAO.getActiveMemories(now).filterNot { isBotBucket(it.assistantId) }
+            .reconciledMemories().map { it.toRecord() }
 
     suspend fun getAllRecords(): List<MemoryRecord> =
         memoryDAO.getAllMemories().map { it.toRecord() }
@@ -283,13 +305,15 @@ open class MemoryRepository(
         localOnly: Boolean = false,
     ): MemoryRecord {
         val now = System.currentTimeMillis()
+        // Resolve ownership before assigning a UID, including automatic extraction and reviewed candidates.
+        val owner = if (isGlobalLibraryBucket(assistantId)) botBucket(sourceConversationId) ?: assistantId else assistantId
         val eligibleForSync = !localOnly &&
-            isSyncEligibleBucketAndClassification(assistantId, scope.wireName, kind.wireName) &&
+            isSyncEligibleBucketAndClassification(owner, scope.wireName, kind.wireName) &&
             !isSensitiveMemoryContent(content)
         val assignedUid = if (eligibleForSync) UUID.randomUUID().toString() else null
         val id = memoryDAO.insertMemory(
             MemoryEntity(
-                assistantId = assistantId,
+                assistantId = owner,
                 content = content,
                 scope = scope.wireName,
                 kind = kind.wireName,
@@ -482,8 +506,10 @@ open class MemoryRepository(
         expectedRevision: Long,
         sourceRunId: String? = null,
         sourceTrigger: String? = null,
+        toolBucket: String? = null,
     ): MemoryCasUpdateResult = withMemoryWriter {
         updateContentCasInternal(
+            toolBucket = toolBucket,
             id = id,
             content = content,
             expectedRevision = expectedRevision,
@@ -498,12 +524,14 @@ open class MemoryRepository(
         expectedRevision: Long,
         sourceRunId: String?,
         sourceTrigger: String?,
+        toolBucket: String?,
     ): MemoryCasUpdateResult {
         // A record that vanished since the caller's snapshot is "stale" in the
         // same sense as a revision mismatch — surface it uniformly so callers
         // can fall back to review instead of aborting a batch.
         val old = memoryDAO.getMemoryById(id)
             ?: throw MemoryStaleException(id, expectedRevision, actualRevision = 0)
+        old.requireToolAccess(toolBucket)
         // Topic content is dream-synthesized; a by-id content rewrite would let
         // it drift from the member set. Topics change only via the dream applier.
         require(old.kind != MemoryKind.TOPIC.wireName) {
@@ -588,7 +616,14 @@ open class MemoryRepository(
     }
 
     /** Keep the local ID and history when a previously shareable record becomes private. */
-    private suspend fun finishLocalEdit(old: MemoryEntity, edited: MemoryEntity): MemoryEntity {
+    private suspend fun finishLocalEdit(old: MemoryEntity, updated: MemoryEntity): MemoryEntity {
+        val peer = updated.peerSource()
+        val edited = if (peer != null && old.content != updated.content) {
+            // Attribute the new text to this device without losing the original source message IDs.
+            updated.copy(sourceMessageIdsJson = JsonInstant.encodeToString(peer.messageIds)).also {
+                memoryDAO.updateMemory(it)
+            }
+        } else updated
         if (isSyncEligibleForUpload(edited)) {
             val uid = edited.uid ?: UUID.randomUUID().toString()
             if (!edited.dirty || edited.uid == null) {
@@ -604,12 +639,12 @@ open class MemoryRepository(
         if (edited.uid != null || edited.dirty || edited.syncedRev != 0L) {
             memoryDAO.updateSyncMetadata(edited.id, null, 0L, dirty = false)
         }
-        if (old.uid != null && isGlobalLibraryBucket(old.assistantId) &&
+        if (old.uid != null && (isGlobalLibraryBucket(old.assistantId) || isBotBucket(old.assistantId)) &&
             (isSyncEligibleForUpload(old) || old.syncedRev > 0L)
         ) {
             memoryDAO.insertMemory(
                 MemoryEntity(
-                    assistantId = LONG_TERM_MEMORY_ID,
+                    assistantId = old.assistantId,
                     uid = old.uid,
                     syncedRev = old.syncedRev,
                     deleted = true,
@@ -628,12 +663,20 @@ open class MemoryRepository(
      * immediate physical deletion so the deletion propagates across devices.
      * Returns the digest of the removed content for the audit trail.
      */
-    suspend fun deleteMemoryCas(id: Int, expectedRevision: Long): MemoryCasDeleteResult = withMemoryWriter {
-        deleteMemoryCasInternal(id, expectedRevision)
+    suspend fun deleteMemoryCas(id: Int, expectedRevision: Long, toolBucket: String? = null): MemoryCasDeleteResult = withMemoryWriter {
+        deleteMemoryCasInternal(id, expectedRevision, toolBucket)
     }
 
-    private suspend fun deleteMemoryCasInternal(id: Int, expectedRevision: Long): MemoryCasDeleteResult {
+    // UI edits have no tool bucket. Tool writes must respect the same bot boundary as memory_list.
+    private fun MemoryEntity.requireToolAccess(toolBucket: String?) {
+        require(toolBucket == null || isGlobalLibraryBucket(assistantId) || assistantId == toolBucket) {
+            "Memory is unavailable in this conversation"
+        }
+    }
+
+    private suspend fun deleteMemoryCasInternal(id: Int, expectedRevision: Long, toolBucket: String?): MemoryCasDeleteResult {
         val old = memoryDAO.getMemoryById(id) ?: error("Memory record #$id not found")
+        old.requireToolAccess(toolBucket)
         if (old.revision != expectedRevision) {
             throw MemoryStaleException(id, expectedRevision, old.revision)
         }
@@ -888,12 +931,15 @@ open class MemoryRepository(
             val intentSource = intent
                 ?.groupValues?.get(2)?.toIntOrNull()
                 ?.let { memoryDAO.getMemoryByIdIncludingDeleted(it) }
-            val intentTarget = intentSource?.takeUnless { it.deleted }
+            val owner = botBucket(candidate.sourceConversationId)
+            val intentTarget = intentSource?.takeUnless { it.deleted ||
+                (owner != null || isBotBucket(it.assistantId)) && owner != it.assistantId
+            }
             suspend fun insertReviewedCandidate(): MemoryRecord = addMemoryInternal(
                 scope = candidate.scope,
                 kind = candidate.kind,
                 content = candidate.content,
-                assistantId = intentSource?.assistantId?.takeUnless(::isGlobalLibraryBucket)
+                assistantId = owner ?: intentSource?.assistantId?.takeUnless { isGlobalLibraryBucket(it) || isBotBucket(it) }
                     ?: bucketForScope(candidate.scope),
                 sourceConversationId = candidate.sourceConversationId,
                 sourceMessageIds = candidate.sourceMessageIds,
@@ -1067,6 +1113,12 @@ open class MemoryRepository(
         if (current.uid != pushed.uid) return false
         val canonical = memoryDAO.getMemoryByUidIncludingDeleted(canonicalUid)
         if (canonical != null && canonical.id != current.id) {
+            if (current.peerSource()?.originDeviceId != canonical.peerSource()?.originDeviceId ||
+                syncAgentId(current) != syncAgentId(canonical)
+            ) {
+                if (current.revision == pushed.revision) memoryDAO.updateSyncMetadata(current.id, current.uid, current.syncedRev, false)
+                return false
+            }
             if (current.revision == pushed.revision || current.deleted) {
                 memoryDAO.deleteMemory(current.id)
             }
@@ -1105,67 +1157,50 @@ open class MemoryRepository(
         pushAccepted: Boolean = false,
         duplicateOf: MemoryEntity? = null,
         confirmedAtMs: Long = System.currentTimeMillis(),
+        agentId: String = GLOBAL_MEMORY_AGENT_ID,
+        originDeviceId: String? = null,
+        originDeviceName: String? = null,
     ) = withMemoryWriter {
-        if (scopeWire !in SYNC_ALLOWED_SCOPES || kindWire !in SYNC_ALLOWED_KINDS) {
-            return@withMemoryWriter
-        }
-        val scope = MemoryScope.fromWireName(scopeWire)
-        val assistantId = bucketForScope(scope)
+        if (uid.isBlank() || scopeWire !in SYNC_ALLOWED_SCOPES || kindWire !in SYNC_ALLOWED_KINDS) return@withMemoryWriter
+        val owner = normalizeSyncAgentId(agentId)
+        if (owner != GLOBAL_MEMORY_AGENT_ID && !isBotBucket(owner)) return@withMemoryWriter
+        val bucket = if (isBotBucket(owner)) owner else bucketForScope(MemoryScope.fromWireName(scopeWire))
         if (duplicateOf != null && !remapDuplicate(duplicateOf, uid, rev)) return@withMemoryWriter
         val target = memoryDAO.getMemoryByUidIncludingDeleted(uid)
         if (expectedPush != null && (target == null || expectedPush.id != target.id || expectedPush.uid != uid)) {
             return@withMemoryWriter
         }
-        val safeCreatedAt = createdAtMs.takeIf { it > 0L } ?: target?.createdAt ?: System.currentTimeMillis()
-        val safeUpdatedAt = updatedAtMs.takeIf { it > 0L } ?: safeCreatedAt
         if (target != null) {
-            if (!isSyncEligibleForUpload(target) || rev < target.syncedRev) return@withMemoryWriter
+            if (!isSyncEligibleForUpload(target) || rev < target.syncedRev || (target.deleted && !deleted)) return@withMemoryWriter
             if (target.dirty && (expectedPush == null || target.revision != expectedPush.revision)) {
                 if (pushAccepted && expectedPush != null) {
                     memoryDAO.updateSyncMetadata(target.id, uid, rev, dirty = true)
                 }
                 return@withMemoryWriter
             }
-            val retainedAt = if (target.deleted && !target.dirty) target.updatedAt else confirmedAtMs
-            memoryDAO.updateFromSync(
-                id = target.id,
-                assistantId = assistantId,
-                content = if (deleted) "" else content,
-                scope = scopeWire,
-                kind = kindWire,
-                expiresAt = expiresAt,
-                confidence = confidence.coerceIn(0f, 1f),
-                pinned = pinned,
-                archived = archived,
-                deleted = deleted,
-                createdAt = safeCreatedAt,
-                updatedAt = if (deleted) retainedAt else safeUpdatedAt,
-                uid = uid,
-                syncedRev = maxOf(target.syncedRev, rev),
-            )
-        } else if (!deleted) {
-            memoryDAO.insertMemory(
-                MemoryEntity(
-                    assistantId = assistantId,
-                    content = content,
-                    scope = scopeWire,
-                    kind = kindWire,
-                    expiresAt = expiresAt,
-                    confidence = confidence.coerceIn(0f, 1f),
-                    pinned = pinned,
-                    archived = archived,
-                    createdAt = safeCreatedAt,
-                    updatedAt = safeUpdatedAt,
-                    revision = 1,
-                    sourceTrigger = TRIGGER_CLOUD_SYNC,
-                    uid = uid,
-                    syncedRev = rev,
-                    dirty = false,
-                    localOnly = false,
-                    deleted = false,
-                ),
-            )
         }
+        val base = target ?: MemoryEntity(assistantId = bucket, uid = uid, sourceTrigger = TRIGGER_CLOUD_SYNC)
+        val created = createdAtMs.takeIf { it > 0L } ?: base.createdAt
+        val retainedAt = if (base.deleted && !base.dirty) base.updatedAt else confirmedAtMs
+        val synced = base.copy(
+            // An explicit bot scope also applies to self acknowledgements. Legacy responses may omit it.
+            assistantId = if (isBotBucket(bucket)) bucket else base.assistantId.takeIf(::isBotBucket) ?: bucket,
+            sourceMessageIdsJson = if (originDeviceId == null) base.sourceMessageIdsJson else
+                sourceJson(decodeStringList(base.sourceMessageIdsJson), originDeviceId, originDeviceName),
+            content = if (deleted) "" else content,
+            scope = scopeWire,
+            kind = kindWire,
+            expiresAt = expiresAt,
+            confidence = confidence.coerceIn(0f, 1f),
+            pinned = pinned,
+            archived = archived,
+            deleted = deleted,
+            createdAt = created,
+            updatedAt = if (deleted) retainedAt else updatedAtMs.takeIf { it > 0L } ?: created,
+            syncedRev = rev,
+            dirty = false,
+        )
+        if (target == null) memoryDAO.insertMemory(synced) else memoryDAO.updateMemory(synced)
     }
 
     /** Clears `dirty` without incrementing `revision` or firing local mutation listeners. */
@@ -1222,6 +1257,7 @@ open class MemoryRepository(
     }
 
     private fun MemoryEntity.toAssistantMemory() = AssistantMemory(
+        originDeviceName = peerSource()?.originDeviceName,
         id = id,
         content = content,
         scope = MemoryScope.fromWireName(scope),
@@ -1246,6 +1282,7 @@ open class MemoryRepository(
     )
 
     private fun MemoryRecord.toAssistantMemory() = AssistantMemory(
+        originDeviceName = originDeviceName,
         id = id,
         content = content,
         scope = scope,
@@ -1269,14 +1306,16 @@ open class MemoryRepository(
         localOnly = localOnly,
     )
 
-    private fun MemoryEntity.toRecord() = MemoryRecord(
+    private fun MemoryEntity.toRecord(source: SyncedMemorySource? = peerSource()) = MemoryRecord(
+        originDeviceName = source?.originDeviceName,
+        originDeviceId = source?.originDeviceId,
         id = id,
         content = content,
         scope = MemoryScope.fromWireName(scope),
         kind = MemoryKind.fromWireName(kind),
         assistantId = assistantId,
         sourceConversationId = sourceConversationId,
-        sourceMessageIds = decodeStringList(sourceMessageIdsJson),
+        sourceMessageIds = source?.messageIds ?: decodeStringList(sourceMessageIdsJson),
         supersedesIds = decodeIntList(supersedesIdsJson),
         expiresAt = expiresAt,
         confidence = confidence,
@@ -1305,7 +1344,7 @@ open class MemoryRepository(
         scope = scope.wireName,
         kind = kind.wireName,
         sourceConversationId = sourceConversationId,
-        sourceMessageIdsJson = JsonInstant.encodeToString(sourceMessageIds),
+        sourceMessageIdsJson = sourceJson(sourceMessageIds, originDeviceId, originDeviceName),
         supersedesIdsJson = JsonInstant.encodeToString(supersedesIds.distinct()),
         expiresAt = expiresAt,
         confidence = confidence.coerceIn(0f, 1f),
@@ -1388,7 +1427,7 @@ open class MemoryRepository(
     )
 
     private fun decodeStringList(raw: String): List<String> =
-        runCatching { JsonInstant.decodeFromString<List<String>>(raw) }.getOrDefault(emptyList())
+        raw.syncedMemorySource()?.messageIds ?: runCatching { JsonInstant.decodeFromString<List<String>>(raw) }.getOrDefault(emptyList())
 
     private fun decodeIntList(raw: String): List<Int> =
         runCatching { JsonInstant.decodeFromString<List<Int>>(raw) }.getOrDefault(emptyList())

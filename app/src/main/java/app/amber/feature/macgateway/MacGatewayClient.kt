@@ -689,6 +689,28 @@ class MacGatewayClient(
         }.getOrNull()
     }
 
+    internal suspend fun getSyncMessages(afterSeq: Long, limit: Int = 200): ChatSyncPage =
+        sendAndDecode(
+            method = "GET",
+            segments = listOf("v2", "sync", "messages"),
+            requireFixedPeer = true,
+            queryParameters = mapOf(
+                "afterSeq" to afterSeq.coerceAtLeast(0).toString(),
+                "limit" to limit.coerceIn(1, 200).toString(),
+            ),
+        )
+
+    internal suspend fun postSyncMessages(batch: ChatSyncBatch): ChatSyncResponse {
+        val body = batch.encode()
+        require(batch.messages.size in 1..50 && body.toByteArray().size <= CHAT_BATCH_BYTES)
+        return sendAndDecode(
+            method = "POST",
+            segments = listOf("v2", "sync", "messages"),
+            requireFixedPeer = true,
+            rawJsonBodyProvider = { body },
+        )
+    }
+
     /** `GET /v2/memory/changes?since=<rev>&limit=1..200` — incremental memory pull (`C-MEM-V1`). */
     suspend fun getMemoryChanges(since: Long, limit: Int = 200): MemoryChangesResponseDto =
         sendAndDecode(

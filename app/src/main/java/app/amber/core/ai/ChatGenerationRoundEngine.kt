@@ -161,7 +161,7 @@ class ChatGenerationRoundEngine(
 
         val quotedInputs = mutableMapOf<Uuid, MutableList<UIMessage>>()
         var providerCurrentUserId: Uuid? = null
-        val promptMessages = sanitizeMessagesForModelRound(preparedContext.messages) { user, providerUserId ->
+        val promptMessages = sanitizeMessagesForModelRound(preparedContext.messages.map { it.withChatSyncSource() }) { user, providerUserId ->
             if (user.id == request.firstTurnUserId) providerCurrentUserId = providerUserId
             val reply = user.replyTo
             if (providerCurrentUserId != null && reply != null && !reply.unavailable && reply.conversationId == conversation?.id?.toString()) {
@@ -175,6 +175,7 @@ class ChatGenerationRoundEngine(
             locale = context.appLocale(),
             runKey = request.runId,
             allowSemantic = conversation == null,
+            conversationId = conversation?.id?.toString(),
         )
         if (perfEnabled) {
             Log.d(PERF_TAG, "round.memory step=${request.stepIndex} elapsedMs=${(System.nanoTime() - memoryStartedAt) / 1_000_000.0}")
@@ -813,4 +814,11 @@ internal fun sanitizeMessagesForModelRound(
         if (message.role == MessageRole.USER) onUser(message, result.last().id)
     }
     return result
+}
+
+/** Only the provider projection gets a prefix. The history and streamed writeback stay verbatim. */
+internal fun UIMessage.withChatSyncSource(): UIMessage {
+    val origin = syncOrigin ?: return this
+    val first = parts.firstOrNull() as? UIMessagePart.Text ?: return this
+    return copy(parts = listOf(first.copy(text = "[来自 ${origin.originDeviceName}] ${first.text}")) + parts.drop(1))
 }

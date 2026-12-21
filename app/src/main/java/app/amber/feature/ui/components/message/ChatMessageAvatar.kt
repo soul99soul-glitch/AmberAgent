@@ -76,12 +76,14 @@ internal fun resolveAgentPersonaDisplayName(
     displayName: String,
     hostSource: String? = null,
     botName: String? = null,
+    remoteDevice: String? = null,
 ): String {
     val base = botName?.trim()?.takeIf { it.isNotEmpty() } ?: if (isDefault) {
         "amber"
     } else {
         displayName.trim().ifBlank { "amber" }
     }
+    if (!remoteDevice.isNullOrBlank()) return "$base · $remoteDevice"
     val trimmedSource = hostSource?.trim()?.takeIf { it.isNotEmpty() } ?: return base
     return when (trimmedSource.lowercase()) {
         "cloud" -> "$base·云端"
@@ -103,9 +105,9 @@ fun ChatMessageAssistantAvatar(
     var showSoulSheet by remember { mutableStateOf(false) }
     val hostSource = message.dialogueSourceLabel
     val activeBotName = app.amber.feature.ui.pages.chat.LocalPersonalAgentStage.current?.activeBotDisplayName
-    if (message.role == MessageRole.ASSISTANT && (hostSource != null || (model != null && showName))) {
+    if (message.role == MessageRole.ASSISTANT && (message.syncOrigin != null || hostSource != null || (model != null && showName))) {
         val displayLabel = resolveAgentPersonaDisplayName(
-            soulState.isDefault, soulState.displayName, hostSource, activeBotName,
+            soulState.isDefault, soulState.displayName, hostSource, activeBotName, message.syncOrigin?.originDeviceName,
         )
         Text(
             text = displayLabel,

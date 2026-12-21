@@ -1163,14 +1163,24 @@ object CodexRealtimePromptBuilder {
         )
 
         val seen = mutableSetOf<String>()
+        val guidance = app.amber.core.memory.prompt.MemoryPromptBuilder.PEER_MEMORY_GUIDANCE
+        var attributed = false
         for (record in prioritized) {
             if (lines.size >= 10) break
             val clean = record.content.replace(Regex("\\s+"), " ").trim().take(120)
             if (clean.isEmpty()) continue
-            val key = clean.lowercase(Locale.ROOT)
+            val key = record.originDeviceId.orEmpty() + ":" + clean.lowercase(Locale.ROOT)
             if (!seen.add(key)) continue
-            val entry = "- $clean"
-            if (used + entry.length + 1 > maxChars) continue
+            val peer = record.originDeviceName
+            val entry = if (peer.isNullOrBlank()) "- $clean" else "- [来自 $peer 分身] $clean"
+            val addGuidance = !attributed && !peer.isNullOrBlank()
+            val extra = if (addGuidance) guidance.length + 1 else 0
+            if (used + entry.length + 1 + extra > maxChars) continue
+            if (addGuidance) {
+                lines.add(0, guidance)
+                used += extra
+                attributed = true
+            }
             lines.add(entry)
             used += entry.length + 1
         }

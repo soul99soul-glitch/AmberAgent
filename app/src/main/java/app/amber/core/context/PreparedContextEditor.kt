@@ -47,7 +47,7 @@ object PreparedContextEditor {
     }
 
     fun memorySources(messages: List<UIMessage>): List<UIMessage> =
-        messages.filterNot { it.isVirtualScreenHandoffTrigger || it.isVoiceDelegationTrigger }
+        messages.filterNot { it.syncOrigin != null || it.isVirtualScreenHandoffTrigger || it.isVoiceDelegationTrigger }
             .let { projectHistory(it, currentUserId = null) }
 
     /**

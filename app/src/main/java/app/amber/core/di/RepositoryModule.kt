@@ -41,7 +41,7 @@ val repositoryModule = module {
     }
 
     single {
-        MemoryRepository(get(), get(), get(), get(), get())
+        MemoryRepository(get(), get(), get(), get(), get(), specialistBots = get())
     }
 
     single {

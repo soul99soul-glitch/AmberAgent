@@ -148,7 +148,9 @@ class MemoryExtractor(
 
             runCatching {
                 val sourceIds = sourceMessages.map { it.id.toString() }
-                val activeRecords = memoryRepository.getAllActiveRecords()
+                val bot = memoryRepository.botBucket(conversationId)
+                val activeRecords = memoryRepository.recordsForConversation(MemoryScope.entries.toSet(), now, conversationId)
+                    .filter { it.originDeviceId == null && (bot == null || it.assistantId == bot) }
                 val shownRecords = selectRelevantRecords(activeRecords, sourceMessages)
                 // Update targets must come from the shown list — an id the model
                 // never saw is model error, not consent to rewrite that record.

@@ -334,8 +334,9 @@ private fun MemoryDocEntry(
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Text(
-                text = listOf(
+                text = listOfNotNull(
                     memoryKindLabel(memory.kind),
+                    memory.originDeviceName,
                     memoryScopeLabel(memory.scope),
                     formatMemoryDate(memory.updatedAt),
                 ).joinToString(" · "),

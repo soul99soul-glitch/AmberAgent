@@ -41,6 +41,7 @@ import app.amber.ai.ui.isVoiceCallTranscript
 import app.amber.ai.ui.isVoiceCallSummary
 import app.amber.core.model.Conversation
 import app.amber.core.service.BackgroundScreenStatusTransformer
+import app.amber.core.service.hasRemoteDialogueSource
 import app.amber.core.service.ChatRunCoordinator
 import app.amber.core.service.ChatRunHooksFactory
 import app.amber.core.service.ChatErrorStore
@@ -423,16 +424,13 @@ internal fun resolveMessagesAroundIncomingHandoffs(
     val messages = conversation.currentMessages
     val tail = if (anchorIndex >= 0) messages.subList(anchorIndex + 1, messages.size) else emptyList()
     val selected = if (anchorIndex >= 0 && (isRoundtrip || tail.any { it.hasRemoteDialogueSource() })) {
-        messages.take(anchorIndex + 1) + tail.takeWhile { it.role != MessageRole.USER }
-            .filterNot { it.hasRemoteDialogueSource() }
+        messages.take(anchorIndex + 1) + tail.filterNot { it.hasRemoteDialogueSource() }
+            .takeWhile { it.role != MessageRole.USER }
     } else {
         messages
     }
     return selected.filterNot { it.isEphemeralInterjectionMessage || it.isVoiceCallSummary }
 }
-
-private fun UIMessage.hasRemoteDialogueSource(): Boolean =
-    annotations.any { it is app.amber.ai.ui.UIMessageAnnotation.DialogueHostSource }
 
 internal fun resolveMessagesForAnchoredTask(
     conversation: Conversation,
@@ -445,7 +443,7 @@ internal fun resolveMessagesForAnchoredTask(
     var endInclusive = anchorIndex
     for (idx in (anchorIndex + 1) until nodes.size) {
         val message = nodes[idx].currentMessage
-        if (message.isVoiceCallTranscript) continue
+        if (message.syncOrigin != null || message.isVoiceCallTranscript) continue
         if (message.role == MessageRole.ASSISTANT) {
             endInclusive = idx
         } else {
@@ -458,7 +456,7 @@ internal fun resolveMessagesForAnchoredTask(
         val stored = nodes[idx].currentMessage
         // Realtime speech after this anchor belongs to the call. A streaming reply
         // would otherwise continue the spoken assistant node and inherit its annotation.
-        if (idx > anchorIndex && stored.isVoiceCallTranscript) continue
+        if (idx > anchorIndex && (stored.syncOrigin != null || stored.isVoiceCallTranscript)) continue
         val msg = if (idx < anchorIndex) stored.mainChatScreenProjection(showPending = false) ?: continue else stored
         if (msg.isEphemeralInterjectionMessage || msg.isVoiceCallSummary) continue
         if (idx < anchorIndex && msg.role == MessageRole.ASSISTANT) {

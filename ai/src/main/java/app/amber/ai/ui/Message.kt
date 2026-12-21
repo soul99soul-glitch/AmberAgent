@@ -92,6 +92,14 @@ data class MessageReactionState(
     val sourceLedgerId: String = "",
 )
 
+@Immutable
+@Serializable
+data class SyncedMessageOrigin(
+    val originDeviceId: String,
+    val originDeviceName: String,
+    val clientMessageId: String,
+)
+
 // 公共消息抽象, 具体的Provider实现会转换为API接口需要的DTO
 //
 // @Immutable: every constructor property is a val and either a primitive,
@@ -122,6 +130,7 @@ data class UIMessage(
     /** Private work stays in the run transcript. Only its result and pending decisions project into chat. */
     val virtualScreenRunId: String? = null,
     val virtualScreenResult: Boolean = false,
+    val syncOrigin: SyncedMessageOrigin? = null,
     /** Visual projection of a pending native card. Never persisted or sent to providers. */
     @kotlinx.serialization.Transient val nativePreviewJson: String? = null,
 ) {

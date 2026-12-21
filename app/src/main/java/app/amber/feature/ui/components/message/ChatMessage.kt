@@ -244,7 +244,7 @@ fun ChatMessage(
                             modifier = Modifier.fillMaxWidth()
                         )
                     }
-                    formatIncomingUserSourceLabel(message.dialogueSourceLabel)?.let { sourceLabel ->
+                    (message.syncOrigin?.let { "来自 ${it.originDeviceName}" } ?: formatIncomingUserSourceLabel(message.dialogueSourceLabel))?.let { sourceLabel ->
                         Text(
                             text = sourceLabel,
                             style = app.amber.feature.ui.theme.LocalAmberType.current.meta,

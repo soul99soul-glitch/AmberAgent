@@ -71,7 +71,7 @@ class MemoryDreamPlanner(
         val now = System.currentTimeMillis()
         val settings = settingsStore.settingsFlow.value
         val records = memoryRepository.getAllRecords()
-            .filter { MemoryRepository.isGlobalLibraryBucket(it.assistantId) }
+            .filter { MemoryRepository.isGlobalLibraryBucket(it.assistantId) && it.originDeviceId == null }
         val candidates = memoryRepository.getPendingCandidates()
         val localPlan = if (MemoryWorkerDreamGate.isMaintenanceEnabled(settings.agentRuntime.memoryWorker)) {
             planMaintenance(records, candidates, now)
