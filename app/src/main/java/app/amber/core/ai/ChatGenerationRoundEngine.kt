@@ -180,7 +180,13 @@ class ChatGenerationRoundEngine(
         if (perfEnabled) {
             Log.d(PERF_TAG, "round.memory step=${request.stepIndex} elapsedMs=${(System.nanoTime() - memoryStartedAt) / 1_000_000.0}")
         }
-        val baseObservedPrompt = observation?.let { sanitizeMessagesForModelRound(promptMessages + it) } ?: promptMessages
+        // Number only the outbound copy, before adjacent user messages lose their individual ids.
+        val outbound = request.projectQuoteIds?.takeIf {
+            tools.any { tool -> tool.name == app.amber.core.ai.tools.QUOTE_REPLY_TOOL_NAME }
+        }?.let { project ->
+            sanitizeMessagesForModelRound(project(preparedContext.messages).map { it.withChatSyncSource() })
+        } ?: promptMessages
+        val baseObservedPrompt = observation?.let { sanitizeMessagesForModelRound(outbound + it) } ?: outbound
         val transientPrompt = request.transientInternalUserPrompt?.trim()?.takeIf { it.isNotEmpty() }
         val observedPrompt = if (transientPrompt != null) {
             val prefix = if (baseObservedPrompt.none { it.role == MessageRole.USER }) {

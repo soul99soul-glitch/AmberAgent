@@ -4,6 +4,9 @@ import app.amber.ai.core.Tool
 import app.amber.core.model.MainAgentToolProfile
 
 const val VOICE_CALL_TOOL_NAME = "voice_call"
+const val SET_VOICE_COMPANION = "set_voice_companion_mode"
+const val GET_VOICE_COMPANION = "get_voice_companion_status"
+val VOICE_COMPANION_TOOLS = setOf(SET_VOICE_COMPANION, GET_VOICE_COMPANION)
 
 /**
  * SSH profile writers change the credentials behind every remote shell, so only
@@ -80,8 +83,8 @@ object ToolProfileFilter {
         "jev_status",
         "agent_soul_get",
         "agent_soul_update",
-        VOICE_CALL_TOOL_NAME,
-        "react_to_message",
+        VOICE_CALL_TOOL_NAME, SET_VOICE_COMPANION, GET_VOICE_COMPANION,
+        "react_to_message", "quote_reply",
         "bot_create",
         "bot_list",
         "bot_send_message",

@@ -619,6 +619,9 @@ class ChatTurnAgentTest {
             parts = listOf(UIMessagePart.Text("太好了，替你开心！")),
         )
         val access = FakeConversationAccess(conversation)
+        val quotes = app.amber.core.ai.tools.TurnQuotes(conversationId, conversation.currentMessages) {
+            access.getConversationFlow(conversationId).value
+        }
         val reaction = app.amber.ai.ui.MessageReactionState(
             emoji = "❤️",
             seq = 1L,
@@ -628,6 +631,8 @@ class ChatTurnAgentTest {
         val agent = ChatTurnAgent(
             kernel = object : RunKernel {
                 override fun run(session: GenerationRunSession) = kotlinx.coroutines.flow.flow {
+                    session.projectQuoteIds!!(conversation.currentMessages)
+                    quotes.tool.execute(kotlinx.serialization.json.Json.parseToJsonElement("""{"message_id":"1"}"""))
                     // Simulate react_to_message mutating the anchor user message mid-turn before the reply chunk.
                     access.updateConversationState(conversationId) { current ->
                         current.copy(
@@ -652,7 +657,7 @@ class ChatTurnAgentTest {
                     input: ChatTurnInput,
                     runId: String,
                     events: app.amber.core.agent.runtime.AgentEventWriter?,
-                ) = sessionOf(conversation, hooks = null)
+                ) = sessionOf(conversation, hooks = null).copy(projectQuoteIds = quotes::project, attachQuote = quotes::attach)
             },
             conversationAccess = access,
         )
@@ -668,6 +673,10 @@ class ChatTurnAgentTest {
         org.junit.Assert.assertFalse(
             app.amber.core.utils.ChatSendTransitionTracker.consumeLiveAssistantArrival(assistantMsgId.toString()),
         )
+        val reply = access.getConversationFlow(conversationId).value.currentMessages.last().replyTo
+        assertEquals(userMsg.id.toString(), reply?.eventId)
+        assertEquals("今天好开心", reply?.preview)
+        assertEquals("user", reply?.role)
         val latestUser = access.getConversationFlow(conversationId).value.messageNodes
             .first { it.currentMessage.id == userMsg.id }
             .currentMessage

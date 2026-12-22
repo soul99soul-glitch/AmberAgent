@@ -6,6 +6,8 @@ import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioManager
 import android.media.AudioRecord
+import app.amber.feature.tools.VOICE_COMPANION_TOOLS
+import app.amber.feature.tools.SET_VOICE_COMPANION
 import android.media.AudioTrack
 import android.media.MediaRecorder
 import android.media.audiofx.AcousticEchoCanceler
@@ -127,6 +129,7 @@ internal object GeminiLiveProtocol {
         resumptionHandle: String? = null,
         hasInitialHistory: Boolean = false,
         supportsSendToChat: Boolean = false,
+        supportsCompanion: Boolean = false,
     ): String {
         val root = buildJsonObject {
             put("setup", buildJsonObject {
@@ -178,6 +181,15 @@ internal object GeminiLiveProtocol {
                                         })
                                     })
                                     put("required", buildJsonArray { add(JsonPrimitive("prompt")) })
+                                })
+                            })
+                            if (supportsCompanion) for (name in VOICE_COMPANION_TOOLS) add(buildJsonObject {
+                                put("name", name)
+                                put("description", companionDescription(name))
+                                put("parameters", buildJsonObject {
+                                    put("type", "OBJECT")
+                                    put("properties", companionProperties(name, gemini = true))
+                                    if (name == SET_VOICE_COMPANION) put("required", buildJsonArray { add(JsonPrimitive("enabled")) })
                                 })
                             })
                             if (supportsSendToChat) add(buildJsonObject {
@@ -265,7 +277,7 @@ internal object GeminiLiveProtocol {
                 add(buildJsonObject {
                     put("id", callId)
                     put("name", toolName)
-                    if (toolName == "send_to_chat") {
+                    if (toolName == "send_to_chat" || toolName in VOICE_COMPANION_TOOLS) {
                         put("response", json.parseToJsonElement(resultText))
                     } else {
                         put("response", buildJsonObject { put("result", resultText) })
@@ -553,6 +565,7 @@ internal class OkHttpGeminiLiveWebSocketConnector(
  * Full-duplex PCM audio seam for Gemini Live (16kHz PCM16 mono capture, 24kHz PCM16 mono playback).
  */
 internal interface GeminiLiveAudioEngine {
+    val playbackFrames: VoicePlaybackFrames? get() = null
     var onAudioError: ((String) -> Unit)?
     var onCapturedPcmFrame: ((pcmBytes: ByteArray, inputLevel: Float) -> Unit)?
     var onOutputLevelChanged: ((outputLevel: Float) -> Unit)?
@@ -632,6 +645,14 @@ internal class AndroidGeminiLiveAudioEngine(
     private var ns: NoiseSuppressor? = null
     private var playbackChannel: Channel<Pair<Long, ByteArray>>? = null
     private var playbackGeneration = 0L
+    private var enqueuedFrames = 0L
+
+    override val playbackFrames: VoicePlaybackFrames?
+        @Synchronized get() {
+            val track = audioTrack ?: return null
+            val played = track.playbackHeadPosition.toLong() and 0xffffffffL
+            return VoicePlaybackFrames(played, enqueuedFrames)
+        }
 
     @Synchronized
     override fun start() {
@@ -714,6 +735,7 @@ internal class AndroidGeminiLiveAudioEngine(
             .setTransferMode(AudioTrack.MODE_STREAM)
             .build()
         audioTrack = track
+        enqueuedFrames = 0L
         check(track.state == AudioTrack.STATE_INITIALIZED) { "Gemini Live 扬声器初始化失败" }
         track.setVolume(remoteVolume)
         track.play()
@@ -722,6 +744,7 @@ internal class AndroidGeminiLiveAudioEngine(
         val queue = Channel<Pair<Long, ByteArray>>(capacity = 128)
         playbackChannel = queue
 
+        routeController.bindRecorder(record)
         // Capture loop
         scope.launch {
             captureGeminiLivePcm(
@@ -729,7 +752,7 @@ internal class AndroidGeminiLiveAudioEngine(
                 read = { record.read(it, 0, it.size) },
                 onFrame = { copy ->
                     synchronized(this@AndroidGeminiLiveAudioEngine) {
-                        if (audioRecord === record && !inputMuted.get()) {
+                        if (audioRecord === record && !inputMuted.get() && routeController.hasAudioFocus) {
                             onCapturedPcmFrame?.invoke(copy, computePcm16RmsLevel(copy))
                         }
                     }
@@ -771,7 +794,9 @@ internal class AndroidGeminiLiveAudioEngine(
     @Synchronized
     override fun enqueueOutputPcm(pcm24kBytes: ByteArray) {
         if (!running.get() || !routeController.hasAudioFocus || pcm24kBytes.isEmpty()) return
-        playbackChannel?.trySend(playbackGeneration to pcm24kBytes)
+        if (playbackChannel?.trySend(playbackGeneration to pcm24kBytes)?.isSuccess == true) {
+            enqueuedFrames += pcm24kBytes.size / 2 // 16-bit mono, including PCM waiting in the channel.
+        }
     }
 
     @Synchronized
@@ -787,6 +812,7 @@ internal class AndroidGeminiLiveAudioEngine(
             runCatching {
                 player.pause()
                 player.flush()
+                enqueuedFrames = 0L
                 if (routeController.hasAudioFocus) player.play()
             }
         }
@@ -822,6 +848,7 @@ internal class AndroidGeminiLiveAudioEngine(
         aec = null
         runCatching { ns?.release() }
         ns = null
+        routeController.bindRecorder(null)
         runCatching { audioRecord?.stop() }
         runCatching { audioRecord?.release() }
         audioRecord = null
@@ -855,6 +882,7 @@ internal class GeminiLiveVoiceTransport(
     private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate),
     private val shouldSuppressDelegation: () -> Boolean = { false },
     private val isAwaitingApproval: () -> Boolean = { false },
+    private val companionControl: ((String, JsonObject?) -> JsonObject)? = null,
     private val sendToChat: (suspend (JsonObject?, () -> Boolean) -> JsonObject)? = null,
 ) : RealtimeDelegationTransport {
     override val transportName: String = "gemini-live-websocket"
@@ -892,6 +920,7 @@ internal class GeminiLiveVoiceTransport(
     @Volatile
     private var lastOutputAudioMs = 0L
 
+    override val playbackFrames get() = audioEngine.playbackFrames
     override val isAssistantOutputActive: Boolean
         get() = assistantTranscriptInProgress || currentOutputLevel() > 0.04f
 
@@ -925,7 +954,14 @@ internal class GeminiLiveVoiceTransport(
         audioEngine.onCapturedPcmFrame = { pcmBytes, inputLevel ->
             latestInputLevel = if (inputMuted) 0f else inputLevel
             if (!isStopped && !inputMuted && pcmBytes.isNotEmpty() && !silentResumeInProgress.get()) {
-                activeSocket.get()?.sendText(GeminiLiveProtocol.buildRealtimeAudioFrame(pcmBytes))
+                val socket = activeSocket.get()
+                if (socket?.sendText(GeminiLiveProtocol.buildRealtimeAudioFrame(pcmBytes)) != true) {
+                    scope.launch {
+                        if (activeSocket.get() === socket && !silentResumeInProgress.get()) {
+                            handleUnexpectedDisconnect("语音发送中断", recoverable = true)
+                        }
+                    }
+                }
             }
         }
 
@@ -1005,6 +1041,7 @@ internal class GeminiLiveVoiceTransport(
                 resumptionHandle = resumptionHandle,
                 hasInitialHistory = turns.isNotEmpty(),
                 supportsSendToChat = sendToChat != null,
+                supportsCompanion = companionControl != null,
             )
             if (!session.sendText(setupJson)) {
                 throw CodexRealtimeException.Disconnected("Gemini Live 初始化请求发送失败", recoverable = true)
@@ -1064,6 +1101,14 @@ internal class GeminiLiveVoiceTransport(
 
     override fun toggleSpeakerRoute() {
         audioEngine.toggleSpeakerRoute()
+    }
+
+    private var playbackInterrupted = false
+
+    override fun interruptPlayback() {
+        playbackInterrupted = true
+        audioEngine.clearPlaybackQueue()
+        latestOutputLevel = 0f
     }
 
     override fun cancelCurrentTurn() {
@@ -1211,11 +1256,13 @@ internal class GeminiLiveVoiceTransport(
         if (msg.functionCalls.isNotEmpty()) {
             flushUserTurnIfOpen()
             for (call in msg.functionCalls) {
-                if (call.name == "send_to_chat") {
+                if (call.name == "send_to_chat" || call.name in VOICE_COMPANION_TOOLS) {
                     if (!handledToolIds.add(call.id) || call.id in cancelledToolIds) continue
                     val result = when {
                         isStopped || setupReadyDeferred !== ready -> return
                         shouldSuppressDelegation() || isAwaitingApproval() -> voiceChatReceipt("unavailable")
+                        call.name in VOICE_COMPANION_TOOLS -> companionControl?.invoke(call.name, call.args)
+                            ?: voiceCallResult("unavailable", false)
                         else -> sendToChat?.invoke(call.args) {
                             !isStopped && call.id !in cancelledToolIds
                         } ?: voiceChatReceipt("unavailable")
@@ -1242,6 +1289,7 @@ internal class GeminiLiveVoiceTransport(
         content: GeminiLiveServerContent,
         interactionStatus: String?,
     ) {
+        if (content.interrupted || !content.inputTranscription.isNullOrEmpty()) playbackInterrupted = false
         if (content.interrupted) {
             audioEngine.clearPlaybackQueue()
             latestOutputLevel = 0f
@@ -1259,16 +1307,17 @@ internal class GeminiLiveVoiceTransport(
             flushUserTurnIfOpen()
         }
 
-        for (chunk in content.audioChunks) {
+        if (!playbackInterrupted) for (chunk in content.audioChunks) {
             audioEngine.enqueueOutputPcm(chunk)
         }
 
-        content.outputTranscription?.takeIf { it.isNotEmpty() }?.let { delta ->
+        content.outputTranscription?.takeIf { !playbackInterrupted && it.isNotEmpty() }?.let { delta ->
             assistantTranscriptInProgress = true
             callbacks?.onAssistantTextDelta?.invoke(delta)
         }
 
         if (content.turnComplete) {
+            playbackInterrupted = false
             flushUserTurnIfOpen()
             if (assistantTranscriptInProgress) {
                 assistantTranscriptInProgress = false

@@ -4,7 +4,9 @@ import androidx.compose.foundation.layout.PaddingValues
 import app.amber.core.automation.mainChatScreenProjection
 import app.amber.ai.ui.UIMessage
 import app.amber.ai.ui.UIMessageAnnotation
+import app.amber.ai.ui.UIMessagePart
 import app.amber.ai.ui.isVoiceCallTranscript
+import app.amber.core.automation.isVisibleMainChatMediaDelivery
 import app.amber.ai.ui.voiceCallSummary
 import app.amber.core.model.MessageNode
 import app.amber.core.service.ChatError
@@ -68,8 +70,18 @@ import kotlin.uuid.Uuid
 
 internal fun MessageNode.mainTimelineNode(activeCallId: String? = null): MessageNode? {
     val selected = currentMessage
-    if (selected.isVoiceCallTranscript || (activeCallId != null && selected.voiceCallSummary?.callId == activeCallId)) return null
-    val visible = selected.mainChatScreenProjection(showPending = true) ?: return null
+    if (activeCallId != null && selected.voiceCallSummary?.callId == activeCallId) return null
+    val visible = if (selected.isVoiceCallTranscript) {
+        val deliveries = selected.parts.filter {
+            when (it) {
+                is UIMessagePart.Tool -> it.isVisibleMainChatMediaDelivery() || it.isPending
+                is UIMessagePart.Image, is UIMessagePart.Audio, is UIMessagePart.Document, is UIMessagePart.Video -> true
+                else -> false
+            }
+        }
+        if (deliveries.isEmpty()) return null
+        selected.copy(parts = deliveries)
+    } else selected.mainChatScreenProjection(showPending = true) ?: return null
     return if (visible === selected) this else copy(messages = messages.map { if (it.id == visible.id) visible else it })
 }
 

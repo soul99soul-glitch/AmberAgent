@@ -11,7 +11,6 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.boolean
 import kotlinx.serialization.json.buildJsonObject
-import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
@@ -69,11 +68,20 @@ class MessageReactionToolTest {
         assertEquals("msg-42", capturedTarget)
         assertNull(capturedEmoji)
 
-        val badOut = tool.execute(buildJsonObject { put("emoji", "🚀") })
+        for (value in listOf("🥟", "🎂", "🫶", "🔥", "🚀", "👨‍👩‍👧", "❤️‍🔥", "👍🏽", "🇨🇳", "1️⃣", "👎")) {
+            tool.execute(buildJsonObject { put("emoji", value) })
+            assertEquals(value, capturedEmoji)
+        }
+        tool.execute(buildJsonObject {})
+        assertNull(capturedEmoji)
+        for (value in listOf("饺子", "a", "1", "🥟🥟", "🥟好吃", "🏽", "🇨", "🔥🏽", "🥟\u200D")) {
+            assertFalse(value, isAgentEmoji(value))
+        }
+        val badOut = tool.execute(buildJsonObject { put("emoji", "🥟🥟") })
         val badJson = Json.parseToJsonElement((badOut.single() as UIMessagePart.Text).text).jsonObject
         assertFalse(badJson["ok"]!!.jsonPrimitive.boolean)
         assertEquals("unsupported_emoji", badJson["error"]!!.jsonPrimitive.content)
-        assertTrue(badJson["allowed_emojis"]!!.jsonArray.isNotEmpty())
+        assertNull(capturedEmoji)
     }
 
     @Test

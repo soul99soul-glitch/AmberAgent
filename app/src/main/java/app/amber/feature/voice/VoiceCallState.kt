@@ -216,7 +216,7 @@ object VoiceCallPromptPolicy {
         【语音通话模式（仅本通电话生效）】
         你正在与用户进行实时语音通话。请遵守以下口语交流与双轨交付规则：
         1. 口播部分自然简洁，不念出 Markdown 排版符号与裸网址。
-        2. 每次先直接给核心结论，控制在 1 到 3 句短话内，留出对方接话和追问的空间。
+        2. 普通通话先直接给核心结论，控制在 1 到 3 句短话内。$COMPANION_STYLE
         3. 双轨交付：$deliveryRule
         4. 看图与查相册：用户口头要求看刚截的图、相册最新照片或刚发的照片时，先使用 media_search 和 view_image 真实查看后再口语回答，绝不凭空臆测。
         5. 区分停顿指令与轻附和：若用户明确说“停”“别说了”“取消”，立即停止当前回复或任务并简短确认；若仅是“嗯”“好的”等短附和，保持自然节奏，不要当成打断或新需求追问。
@@ -228,6 +228,14 @@ object VoiceCallPromptPolicy {
  * allowing prompt assembly to inject [VoiceCallPromptPolicy.writtenDeliveryPrompt] only while live.
  */
 object VoiceCallRuntimeRegistry {
+    private val companionCalls = ConcurrentHashMap.newKeySet<String>()
+
+    internal fun setCompanion(callId: String, enabled: Boolean) {
+        if (enabled) companionCalls.add(callId) else companionCalls.remove(callId)
+    }
+
+    internal fun companionActive(callId: String?) = callId != null && callId in companionCalls
+
     private val activeConversations = ConcurrentHashMap.newKeySet<String>()
     private val deliveries = ConcurrentHashMap<kotlin.uuid.Uuid, VoiceChatDelivery>()
 
@@ -267,9 +275,43 @@ object VoiceCallRuntimeRegistry {
     }
 
     fun resetForTesting() {
+        companionCalls.clear()
         activeConversations.clear()
         deliveries.clear()
         anonymousCount.set(0)
+    }
+}
+
+data class VoicePlaybackFrames(val played: Long, val received: Long)
+
+/** Realtime providers have no sentence timestamps. Estimate within this reply only. */
+internal class RealtimeSentenceProgress(private val start: Long) {
+    private var lines = emptyList<String>()
+    private var index = 0
+    private var end: Long? = null
+
+    fun update(text: String, frames: VoicePlaybackFrames?, complete: Boolean = false): VoiceSentence? {
+        lines = voiceSentences(text)
+        if (complete) end = frames?.received ?: start
+        return current(frames)
+    }
+
+    fun current(frames: VoicePlaybackFrames?): VoiceSentence? {
+        if (lines.isEmpty()) return null
+        val received = end ?: frames?.received ?: start
+        if (frames == null || frames.played < start || frames.played >= received || frames.received < received) {
+            if (end != null) return null
+            index = lines.lastIndex
+        } else {
+            var offset = lines.sumOf { it.length }.toLong() * (frames.played - start) / (received - start)
+            val next = lines.indexOfFirst {
+                offset -= it.length
+                offset < 0
+            }
+            // Growing transcript/audio buffers must never pull the highlight backwards.
+            index = maxOf(index, next).coerceAtMost(lines.lastIndex)
+        }
+        return VoiceSentence(index, lines[index])
     }
 }
 
@@ -304,6 +346,7 @@ interface VoiceCallTransport {
     fun setInputMuted(muted: Boolean) {}
     fun setRemoteVolume(value: Double) {}
     fun toggleSpeakerRoute() {}
+    fun interruptPlayback() {}
     fun cancelCurrentTurn()
     fun stop(cancelMainBrainTurn: Boolean = true)
 }
@@ -313,6 +356,7 @@ interface VoiceCallTransport {
  * so [VoiceCallSessionManager] reuses approval guards and reconnect delegation carry-over uniformly.
  */
 internal interface RealtimeDelegationTransport : VoiceCallTransport {
+    val playbackFrames: VoicePlaybackFrames?
     val isAssistantOutputActive: Boolean
     fun takeDelegationForReconnect(): CodexRealtimeDelegationCarryOver?
     fun adoptDelegationFromReconnect(carryOver: CodexRealtimeDelegationCarryOver)

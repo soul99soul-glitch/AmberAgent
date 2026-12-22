@@ -89,6 +89,9 @@
     android:required="false" />
 
   <queries>
+    <intent>
+      <action android:name="android.speech.RecognitionService" />
+    </intent>
     <package android:name="com.termux" />
     <intent>
       <action android:name="android.intent.action.MAIN" />

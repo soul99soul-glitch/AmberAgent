@@ -12,6 +12,7 @@ import app.amber.ai.ui.UIMessage
 import app.amber.ai.ui.UIMessagePart
 import app.amber.ai.ui.finishReasoning
 import app.amber.feature.voice.finishVoiceDelivery
+import app.amber.feature.voice.bindSpokenReply
 import app.amber.core.ai.tools.LocalTools
 import app.amber.core.automation.ScreenCaptureManager
 import app.amber.core.context.ConversationContextEngine
@@ -185,7 +186,7 @@ class ChatRunHooksFactory(
                         ?.let { it.messages to it.retractedMessageIds }
                         ?: (messages to retractedMessageIds)
                 } else {
-                    messages to retractedMessageIds
+                    messages.bindSpokenReply(managedTask.spokenCallId, preExistingAssistantIds) to retractedMessageIds
                 }
             },
             onStreamingMessages = { runId, messages ->

@@ -296,8 +296,10 @@ class ChatService(
         conversationId: Uuid,
         content: List<UIMessagePart>,
         title: String,
+        callId: String? = null,
         onStatus: (String?) -> Unit = {},
     ): VoiceDelegationTaskHandle? = localAsyncTaskCoordinator?.submitVoiceMessage(
+        callId = callId,
         conversationId = conversationId,
         content = content,
         title = title,

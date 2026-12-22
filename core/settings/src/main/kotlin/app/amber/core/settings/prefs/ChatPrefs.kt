@@ -19,6 +19,7 @@ import app.amber.ai.ui.UIMessage
 import app.amber.core.ai.prompts.DEFAULT_COMPRESS_PROMPT
 import app.amber.core.ai.prompts.DEFAULT_OCR_PROMPT
 import app.amber.core.ai.prompts.DEFAULT_SUGGESTION_PROMPT
+import app.amber.core.ai.prompts.resolveSuggestionPrompt
 import app.amber.core.ai.prompts.DEFAULT_TITLE_PROMPT
 import app.amber.core.settings.DEFAULT_AUTO_MODEL_ID
 import app.amber.core.settings.DEFAULT_AMBER_SYSTEM_PROMPT
@@ -109,7 +110,7 @@ class ChatPrefs(
             ?.let { it.parseUuidOrNull() } ?: Uuid.random(),
         ocrModelId = p[PreferencesKeys.OCR_MODEL]?.let { it.parseUuidOrNull() } ?: Uuid.random(),
         titlePrompt = p[PreferencesKeys.TITLE_PROMPT] ?: DEFAULT_TITLE_PROMPT,
-        suggestionPrompt = p[PreferencesKeys.SUGGESTION_PROMPT] ?: DEFAULT_SUGGESTION_PROMPT,
+        suggestionPrompt = resolveSuggestionPrompt(p[PreferencesKeys.SUGGESTION_PROMPT].orEmpty()),
         ocrPrompt = p[PreferencesKeys.OCR_PROMPT] ?: DEFAULT_OCR_PROMPT,
         compressPrompt = p[PreferencesKeys.COMPRESS_PROMPT] ?: DEFAULT_COMPRESS_PROMPT,
         modelGroupSessionDefaults = p[PreferencesKeys.MODEL_GROUP_SESSION_DEFAULTS]?.let {

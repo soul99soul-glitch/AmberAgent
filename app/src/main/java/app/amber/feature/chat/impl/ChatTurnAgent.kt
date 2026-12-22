@@ -123,16 +123,18 @@ class ChatTurnAgent(
                     responsesResume = hooks?.takeIf { it.durable }?.responsesResumeFor?.invoke(runId),
                     transientInternalUserPrompt = session.transientInternalUserPrompt,
                     extraSystemPrompt = session.extraSystemPrompt,
+                    projectQuoteIds = session.projectQuoteIds,
                     useConversationContinuity = !session.crossDeviceRoundtrip,
                 ),
             ).collect { chunk ->
                 when (chunk) {
                     is GenerationChunk.Messages -> {
-                        val (effectiveMessages, effectiveRetractedIds) = hooks?.prepareStreamedChunk?.invoke(
+                        val (preparedMessages, effectiveRetractedIds) = hooks?.prepareStreamedChunk?.invoke(
                             chunk.messages,
                             preExistingAssistantIds,
                             chunk.retractedMessageIds,
                         ) ?: (chunk.messages to chunk.retractedMessageIds)
+                        val effectiveMessages = session.attachQuote?.invoke(preparedMessages, preExistingAssistantIds) ?: preparedMessages
                         val screenRunId = hooks?.backgroundScreenId?.invoke()
                         val streamingTailId = effectiveMessages.lastOrNull()?.id?.takeIf { tailId ->
                             chunk.update.streamingTailMessageId != null &&
@@ -605,5 +607,7 @@ data class ChatSession(
     val transientInternalUserPrompt: String? = null,
     val extraSystemPrompt: String? = null,
     val crossDeviceRoundtrip: Boolean = false,
+    val projectQuoteIds: ((List<UIMessage>) -> List<UIMessage>)? = null,
+    val attachQuote: ((List<UIMessage>, Set<Uuid>) -> List<UIMessage>)? = null,
     val localVoiceRound: ((List<UIMessage>) -> UIMessage?)? = null,
 )

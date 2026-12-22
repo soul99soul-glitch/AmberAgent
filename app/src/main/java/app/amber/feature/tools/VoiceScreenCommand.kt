@@ -4,7 +4,6 @@ import app.amber.ai.core.MessageRole
 import app.amber.ai.ui.ToolApprovalState
 import app.amber.ai.ui.UIMessage
 import app.amber.ai.ui.UIMessagePart
-import app.amber.ai.ui.isVoiceCallTranscript
 import app.amber.core.ai.toolOutputIsFailure
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
@@ -69,7 +68,7 @@ internal class VoiceScreenCommand private constructor(
             allowed: List<String>,
             active: () -> VirtualTarget?,
         ): VoiceScreenCommand? {
-            if (anchor.role != MessageRole.USER || anchor.isVoiceCallTranscript) return null
+            if (anchor.role != MessageRole.USER) return null
             val text = (anchor.parts.singleOrNull() as? UIMessagePart.Text)?.text?.trim()?.removeSuffix("。") ?: return null
             if (text == "返回") {
                 val target = active() ?: return null

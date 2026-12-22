@@ -1,6 +1,9 @@
 package app.amber.core.service
 
 import app.amber.core.automation.mainChatScreenProjection
+import app.amber.ai.ui.voiceCallTranscriptCallId
+import app.amber.feature.voice.bindSpokenReply
+import app.amber.feature.ui.pages.chat.mainTimelineNode
 import android.content.ContextWrapper
 import app.amber.agent.data.db.dao.ConversationCompactDAO
 import app.amber.agent.data.db.dao.MessageNodeDAO
@@ -258,6 +261,30 @@ class LocalAsyncTaskCoordinatorTest : DurableRuntimeTestBase() {
             assertEquals(finalAnswer.id.toString(), first.completion.await()?.assistantMessageId)
             assertNotNull(second.completion.await())
             assertEquals(2, activations)
+        }
+    }
+
+    @Test
+    fun voiceStreamsStayHiddenFromFirstChunkButReachPlayback() = runBlocking {
+        withTimeout(15_000) {
+            val fixture = createFixture()
+            val id = Uuid.random()
+            val written = UIMessage.assistant("显式交付")
+            fixture.repo.insertConversation(Conversation.ofId(id).copy(messageNodes = listOf(MessageNode.of(written))))
+            fixture.store.ensureInitialized(id)
+            fixture.runner.onTurn("口语") { session ->
+                val first = UIMessage.assistant("听")
+                emit(GenerationChunk.Messages(session.messages + first))
+                val nodes = fixture.store.getConversationFlow(id).value.messageNodes
+                assertEquals(listOf(written.id), nodes.mapNotNull { it.mainTimelineNode()?.currentMessage?.id })
+                emit(GenerationChunk.Messages(session.messages + first.copy(parts = listOf(UIMessagePart.Text("听见了")))))
+            }
+            val handle = fixture.coordinator.submitVoiceMessage(id, listOf(UIMessagePart.Text("口语")), "语音", "call-1") {}
+            val result = checkNotNull(handle).awaitResult()
+            assertEquals("听见了", result.text)
+            assertFalse(result.producedVisibleTimelineReply)
+            val messages = fixture.store.getConversationFlow(id).value.currentMessages
+            assertEquals(listOf(null, "call-1", "call-1"), messages.map { it.voiceCallTranscriptCallId })
         }
     }
 
@@ -1360,6 +1387,9 @@ class LocalAsyncTaskCoordinatorTest : DurableRuntimeTestBase() {
                         processingStatus = coordinator.processingStatusForRun(runId, anchorId) ?: MutableStateFlow(null),
                         consumeSteerMessages = { coordinator.consumeFollowupsForRun(runId, anchorId) },
                         interjectionController = coordinator.interjectionControllerForRun(runId, anchorId),
+                        prepareStreamedChunk = { msgs, existing, retracted ->
+                            msgs.bindSpokenReply(coordinator.findTaskForRun(runId, anchorId)?.spokenCallId, existing) to retracted
+                        },
                         onStreamingMessages = { rId, msgs ->
                             coordinator.onStreamingMessages(rId, anchorId, msgs)
                         },

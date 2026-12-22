@@ -38,6 +38,7 @@ import app.amber.ai.ui.UIMessagePart
 import app.amber.ai.ui.canResumeToolExecution
 import app.amber.ai.ui.isEphemeralInterjectionMessage
 import app.amber.ai.ui.isVoiceCallTranscript
+import app.amber.ai.ui.voiceCallTranscriptCallId
 import app.amber.ai.ui.isVoiceCallSummary
 import app.amber.core.model.Conversation
 import app.amber.core.service.BackgroundScreenStatusTransformer
@@ -179,7 +180,9 @@ class ChatSessionResolverImpl(
                     it, agentSoulStore?.state?.value?.displayName.orEmpty(), shareMemory = voiceBot == null,
                 )
             },
-            app.amber.feature.voice.VoiceCallPromptPolicy.writtenDeliveryPrompt
+            if (app.amber.feature.voice.VoiceCallRuntimeRegistry.companionActive(managedTask?.spokenCallId))
+                app.amber.feature.voice.COMPANION_STYLE + " 仍须按需调用 send_to_chat 实际交付。"
+            else app.amber.feature.voice.VoiceCallPromptPolicy.writtenDeliveryPrompt
                 .takeIf { voiceDelivery != null },
         ).joinToString("\n\n").takeIf { it.isNotBlank() }
         val currentRelayHop = extractRelayHopFromMessages(messages)
@@ -268,6 +271,9 @@ class ChatSessionResolverImpl(
             managedTask?.isVoiceTask == true && !managedTask.cancelledByUser
         ) screenAutomation?.voiceCommand(managedTask.anchorUserNode.currentMessage, conversation.currentMessages)
         else null
+        val quotes = app.amber.core.ai.tools.TurnQuotes(conversationId, messages) {
+            conversationStore.getConversationFlow(conversationId).value
+        }
         val tools = if (disableTools) {
             emptyList()
         } else {
@@ -290,10 +296,10 @@ class ChatSessionResolverImpl(
                 ) + app.amber.core.ai.tools.createMessageReactionTool { targetMessageId, emoji ->
                     conversationStore.applyLocalAgentReaction(
                         conversationId = conversationId,
-                        targetMessageId = targetMessageId,
+                        targetMessageId = targetMessageId?.let { quotes.target(it)?.toString() ?: it },
                         emoji = emoji,
                     )
-                } + botTools + todoTools + noteTools + listOfNotNull(voiceDelivery?.tool(managedTask.streamedMessageIds)),
+                } + quotes.tool + botTools + todoTools + noteTools + listOfNotNull(voiceDelivery?.tool(managedTask.streamedMessageIds)),
                 autoApprovedToolNames = hooks.autoApprovedToolNames,
                 events = events,
                 executionPolicy = executionPolicy,
@@ -318,6 +324,8 @@ class ChatSessionResolverImpl(
             outputTransformers = outputTransformers,
             memories = memories,
             tools = tools,
+            projectQuoteIds = quotes::project,
+            attachQuote = quotes::attach,
             maxSteps = if (disableTools) {
                 1
             } else {
@@ -440,10 +448,14 @@ internal fun resolveMessagesForAnchoredTask(
     val anchorIndex = nodes.indexOfFirst { it.id == anchorNodeId }
     if (anchorIndex < 0) return conversation.currentMessages
 
+    val anchorCallId = nodes[anchorIndex].currentMessage.voiceCallTranscriptCallId
+    fun skipUnrelated(message: UIMessage) = message.syncOrigin != null ||
+        (message.isVoiceCallTranscript && message.voiceCallTranscriptCallId != anchorCallId)
+
     var endInclusive = anchorIndex
     for (idx in (anchorIndex + 1) until nodes.size) {
         val message = nodes[idx].currentMessage
-        if (message.syncOrigin != null || message.isVoiceCallTranscript) continue
+        if (skipUnrelated(message)) continue
         if (message.role == MessageRole.ASSISTANT) {
             endInclusive = idx
         } else {
@@ -456,7 +468,7 @@ internal fun resolveMessagesForAnchoredTask(
         val stored = nodes[idx].currentMessage
         // Realtime speech after this anchor belongs to the call. A streaming reply
         // would otherwise continue the spoken assistant node and inherit its annotation.
-        if (idx > anchorIndex && (stored.syncOrigin != null || stored.isVoiceCallTranscript)) continue
+        if (idx > anchorIndex && skipUnrelated(stored)) continue
         val msg = if (idx < anchorIndex) stored.mainChatScreenProjection(showPending = false) ?: continue else stored
         if (msg.isEphemeralInterjectionMessage || msg.isVoiceCallSummary) continue
         if (idx < anchorIndex && msg.role == MessageRole.ASSISTANT) {

@@ -258,7 +258,7 @@ fun capabilityForTool(name: String): Capability? = when (name) {
     "health_summary", "health_summary_read", "health_detail_read" -> Capability.HEALTH_READ
     "location_current" -> Capability.LOCATION_CURRENT
     "audio_record_once" -> Capability.AUDIO_RECORD
-    "voice_call" -> Capability.VOICE_CALL
+    VOICE_CALL_TOOL_NAME, SET_VOICE_COMPANION, GET_VOICE_COMPANION -> Capability.VOICE_CALL
     "screen_screenshot" -> Capability.SCREEN_CAPTURE
     "screen_click", "screen_long_click", "screen_swipe", "screen_input_text",
     "screen_back", "screen_home", "screen_read_ui", "screen_find_text",

@@ -210,6 +210,16 @@ fun VoiceCallSummaryCard(
                         if (summary.extractedMemories.isNotEmpty()) VoiceDigestMetaBadge("记忆 +${summary.extractedMemories.size}")
                     }
                 }
+            } else {
+                summary.previewLines.take(2).forEach { line ->
+                    Text(
+                        text = line,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = tokens.ink2,
+                        maxLines = 1,
+                        overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                    )
+                }
             }
             if (running || summary.status != "ready") {
                 DigestControls(summary, running, summary.hasTranscript) { retry(summary) }

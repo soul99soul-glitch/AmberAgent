@@ -141,6 +141,7 @@ interface RichCloudDialogueTimelineSink : CloudDialogueTimelineSink {
         replyTo: MessageReplyTo? = null,
         voiceDelegationItemId: String? = null,
         parts: List<UIMessagePart>? = null,
+        voiceCallId: String? = null,
     ): String = appendLocalUserMessageWithMeta(
         conversationId = conversationId,
         text = text,
@@ -172,6 +173,7 @@ interface RichCloudDialogueTimelineSink : CloudDialogueTimelineSink {
         initialReactions: Map<String, MessageReactionState> = emptyMap(),
         hasProactiveSignal: Boolean = false,
         attachmentParts: List<UIMessagePart> = emptyList(),
+        voiceCallId: String? = null,
     ) = appendAssistantReplyWithMeta(
         conversationId = conversationId,
         text = text,
@@ -402,6 +404,7 @@ class ConversationStoreCloudDialogueSink(
         replyTo: MessageReplyTo?,
         voiceDelegationItemId: String?,
         parts: List<UIMessagePart>?,
+        voiceCallId: String?,
     ): String {
         val messageId = runCatching { Uuid.parse(requestId) }.getOrElse {
             deterministicEventMessageId("local-user", requestId.ifBlank { eventId }, originRef?.originLedgerId)
@@ -414,6 +417,7 @@ class ConversationStoreCloudDialogueSink(
                 messageId = messageId,
                 originRef = originRef,
                 voiceDelegationItemId = voiceDelegationItemId,
+                voiceCallId = voiceCallId,
                 replyTo = replyTo,
                 parts = parts,
             ),
@@ -431,6 +435,7 @@ class ConversationStoreCloudDialogueSink(
         replyTo: MessageReplyTo? = null,
         initialReactions: Map<String, MessageReactionState> = emptyMap(),
         voiceDelegationItemId: String? = null,
+        voiceCallId: String? = null,
         parts: List<UIMessagePart>? = null,
     ): Boolean {
         val effectiveParts = parts?.takeIf { it.isNotEmpty() } ?: listOf(UIMessagePart.Text(text))
@@ -438,7 +443,10 @@ class ConversationStoreCloudDialogueSink(
             id = messageId,
             role = MessageRole.USER,
             parts = effectiveParts,
-            annotations = hostSourceAnnotations + listOfNotNull(voiceDelegationItemId?.let { UIMessageAnnotation.VoiceDelegation(it) }),
+            annotations = hostSourceAnnotations + listOfNotNull(
+                voiceDelegationItemId?.let { UIMessageAnnotation.VoiceDelegation(it) },
+                voiceCallId?.let { UIMessageAnnotation.VoiceCallTranscript(it) },
+            ),
             originGatewayId = gatewayId,
             originRef = originRef,
             replyTo = replyTo,
@@ -489,6 +497,7 @@ class ConversationStoreCloudDialogueSink(
         initialReactions: Map<String, MessageReactionState>,
         hasProactiveSignal: Boolean,
         attachmentParts: List<UIMessagePart>,
+        voiceCallId: String?,
     ) {
         val uuid = runCatching { Uuid.parse(conversationId) }.getOrNull() ?: return
         val messageId = deterministicEventMessageId("assistant", eventId, originRef?.originLedgerId)
@@ -500,7 +509,7 @@ class ConversationStoreCloudDialogueSink(
             id = messageId,
             role = MessageRole.ASSISTANT,
             parts = parts,
-            annotations = hostSourceAnnotations,
+            annotations = hostSourceAnnotations + listOfNotNull(voiceCallId?.let { UIMessageAnnotation.VoiceCallTranscript(it) }),
             originGatewayId = gatewayId,
             originRef = originRef,
             replyTo = replyTo,

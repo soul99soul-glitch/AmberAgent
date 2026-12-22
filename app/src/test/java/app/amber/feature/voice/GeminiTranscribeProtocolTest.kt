@@ -481,7 +481,7 @@ class GeminiTranscribeProtocolTest {
     }
 
     @Test
-    fun `TTS speaking gates PCM uplink and flushes 300ms pre-roll on sustained 220ms barge-in`() = runTest {
+    fun `TTS speaking gates PCM uplink and flushes 300ms pre-roll on sustained soft barge-in`() = runTest {
         val dispatcher = UnconfinedTestDispatcher(testScheduler)
         val scope = TestScope(dispatcher)
         val connector = FakeTranscribeWebSocketConnector(autoSetup = true)
@@ -521,7 +521,7 @@ class GeminiTranscribeProtocolTest {
         assertEquals(initialSentCount, connector.sockets[0].sent.size)
         assertEquals(0, bargeInCount)
 
-        // 2. Allowed auto-barge-in with hardware AEC: zero PCM sent until 220ms sustained speech,
+        // 2. Allowed auto-barge-in with hardware AEC: zero PCM sent until 180ms sustained speech,
         // then barge-in fires and flushes up to 300ms (9,600 B) pre-roll in FIFO order!
         recognizer.setAgentSpeaking(speaking = true, allowAutoBargeIn = true)
         scope.runCurrent()
@@ -534,10 +534,10 @@ class GeminiTranscribeProtocolTest {
         audio.emitFrame(chunk1, 0.1f) // t = 1000, trailing context before speech
         scope.runCurrent()
         now += 80L
-        audio.emitFrame(chunk2, 0.65f) // t = 1080
+        audio.emitFrame(chunk2, 0.28f) // t = 1080
         scope.runCurrent()
         now += 80L
-        audio.emitFrame(chunk3, 0.65f) // t = 1160
+        audio.emitFrame(chunk3, 0.28f) // t = 1160
         scope.runCurrent()
 
         // Two 80 ms speech frames are below the sustained threshold.
@@ -545,7 +545,7 @@ class GeminiTranscribeProtocolTest {
         assertEquals(initialSentCount, connector.sockets[0].sent.size)
 
         now += 80L // Third speech frame brings the sustained input to 240 ms.
-        audio.emitFrame(chunk4, 0.65f)
+        audio.emitFrame(chunk4, 0.28f)
         scope.runCurrent()
 
         assertEquals(1, bargeInCount)
@@ -772,6 +772,38 @@ class GeminiTranscribeProtocolTest {
         )
     }
 
+    @Test
+    fun rejectedPcmResetsReadinessAndReconnects() = runTest {
+        val connector = FakeTranscribeWebSocketConnector(autoSetup = false)
+        val audio = FakeTranscribeAudioCapture()
+        val ready = mutableListOf<Boolean>()
+        val recognizer = GeminiTranscribeSpeechRecognizer(
+            wsUrl = "wss://example.com", apiKey = "k", customVocabulary = emptyList(),
+            webSocketConnector = connector, audioCapture = audio, isPushToTalkMode = { false },
+            onPartialResult = {}, onFinalResult = {}, onAudioLevelChanged = {},
+            onFallbackToSystemRequested = { error(it) }, onReadyChanged = { ready += it },
+            scope = this, reconnectBackoffMs = listOf(100L),
+        )
+        recognizer.startListening()
+        runCurrent()
+        assertTrue(ready.isEmpty())
+        val first = connector.sockets.single()
+        first.deliver("""{"setupComplete":{}}""")
+        runCurrent()
+        assertEquals(listOf(true), ready)
+        connector.autoSetup = true
+        first.rejectSend = true
+        audio.emitFrame(ByteArray(2560), 0.3f)
+        runCurrent()
+        assertTrue(first.closed)
+        assertEquals(listOf(true, false), ready)
+        advanceTimeBy(101)
+        runCurrent()
+        assertEquals(listOf(true, false, true), ready)
+        recognizer.stopAndRelease()
+        runCurrent()
+    }
+
     private class FakeTranscribeAudioCapture(
         override val hasHardwareAec: Boolean = false,
     ) : GeminiTranscribeAudioCapture {
@@ -799,8 +831,10 @@ class GeminiTranscribeProtocolTest {
     ) : GeminiLiveWebSocketSession {
         val sent = mutableListOf<String>()
         var closed = false
+        var rejectSend = false
 
         override fun sendText(text: String): Boolean {
+            if (rejectSend) return false
             sent += text
             if (autoSetup && sent.size == 1 && text.contains("\"setup\"")) {
                 onMessage("""{"setupComplete":{}}""")

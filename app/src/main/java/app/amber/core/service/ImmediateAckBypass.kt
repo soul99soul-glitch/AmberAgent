@@ -9,6 +9,8 @@ import app.amber.ai.ui.MessageChunk
 import app.amber.ai.ui.MessageStreamAccumulator
 import app.amber.ai.ui.UIMessage
 import app.amber.ai.ui.UIMessagePart
+import app.amber.core.ai.finishReasonTruncatesOutput
+import app.amber.core.ai.lastFinishReason
 import app.amber.core.ai.prompts.SoulPromptV2Catalog
 import app.amber.core.settings.findModelById
 import app.amber.core.settings.findProvider
@@ -24,6 +26,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.firstOrNull
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 
@@ -104,8 +107,6 @@ class ProviderImmediateAckClient(
     }
 }
 
-private class ImmediateAckStreamEarlyStop : CancellationException("immediate ack early stop")
-
 internal suspend fun collectImmediateAckFromStream(
     stream: Flow<MessageChunk>,
     model: Model,
@@ -114,20 +115,19 @@ internal suspend fun collectImmediateAckFromStream(
         initialMessages = listOf(UIMessage.assistant("")),
         model = model,
     )
-    val earlyStop = ImmediateAckStreamEarlyStop()
-    try {
-        stream.collect { chunk ->
-            accumulator.append(chunk)
-            val candidate = accumulator.snapshot().lastOrNull()?.toText().orEmpty().trimStart('\r', '\n')
-            if (candidate.isNotEmpty() && ('\n' in candidate || candidate.length > IMMEDIATE_ACK_MAX_STREAM_CHARS)) {
-                throw earlyStop
-            }
-        }
-    } catch (stop: ImmediateAckStreamEarlyStop) {
-        if (stop !== earlyStop) throw stop
+    // A provider may send the finish reason separately, even after a trailing newline.
+    var firstLine: String? = null
+    val rejected = stream.firstOrNull { chunk ->
+        if (finishReasonTruncatesOutput(chunk.lastFinishReason())) return@firstOrNull true
+        if (firstLine != null) return@firstOrNull false
+        accumulator.append(chunk)
+        val candidate = accumulator.snapshot().lastOrNull()?.toText().orEmpty().trimStart('\r', '\n')
+        if ('\n' in candidate) firstLine = candidate.substringBefore('\n')
+        (firstLine ?: candidate).length > IMMEDIATE_ACK_MAX_STREAM_CHARS
     }
-    val raw = accumulator.snapshot().lastOrNull()?.toText().orEmpty().trimStart('\r', '\n')
-    return raw.substringBefore('\n').takeIf { it.isNotBlank() }
+    if (rejected != null) return null
+    val raw = firstLine ?: accumulator.snapshot().lastOrNull()?.toText().orEmpty().trimStart('\r', '\n')
+    return raw.takeIf { it.isNotBlank() }
 }
 
 /**

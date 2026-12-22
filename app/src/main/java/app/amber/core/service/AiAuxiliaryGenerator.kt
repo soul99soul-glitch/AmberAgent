@@ -3,6 +3,7 @@ package app.amber.core.service
 import android.content.Context
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.first
+import app.amber.ai.core.MessageRole
 import app.amber.ai.core.ReasoningLevel
 import app.amber.ai.provider.ProviderCatalog
 import app.amber.ai.provider.TextGenerationParams
@@ -116,12 +117,10 @@ class AiAuxiliaryGenerator(
                     sessionId = conversationId.toString(),
                 ),
             )
-            val suggestions =
-                result.choices[0].message?.toText()?.split("\n")?.map { it.trim() }
-                    ?.filter { it.isNotBlank() } ?: emptyList()
+            val suggestions = conversation.filteredSuggestions(result.choices.firstOrNull()?.message?.toText().orEmpty())
 
             withContext(expectedRestoreEpoch?.let(::SyncRestoreWriteEpoch) ?: EmptyCoroutineContext) {
-                conversationStore.updateSuggestions(conversationId, suggestions.take(10))
+                conversationStore.updateSuggestions(conversationId, suggestions)
             }
         }.onFailure {
             if (it is CancellationException) throw it
@@ -146,4 +145,42 @@ class AiAuxiliaryGenerator(
             gate.withCurrentWriterOrCancel(block)
         }
     }
+}
+
+private val suggestionMarker = Regex("""^(?:[-*+•·]\s+|\d{1,2}[.)、](?!\d)\s*|[（(]?[一二三四五六七八九十]{1,3}[）).、]\s*)""")
+private val suggestionGreeting = Regex("""^(?:好的?|收到|明白了?)[，,。！!\s]+""")
+private val suggestionRole = Regex("""^(assistant|助手)\s*[:：]""", RegexOption.IGNORE_CASE)
+private val suggestionPunctuation = Regex("""[\p{P}\s\p{Z}]+""")
+private fun suggestionKey(text: String) = text.lowercase().replace(suggestionPunctuation, "")
+
+private val acknowledgements = setOf(
+    "好", "好的", "继续", "继续吧", "谢谢", "收到", "收到了", "明白", "明白了", "知道了",
+    "嗯", "嗯嗯", "我听着", "我在听", "我听着呢", "你继续说", "你继续说吧", "你说吧",
+    "你说得对", "我听着你继续说吧", "那你说吧我听着", "ok", "okay", "yes", "goon", "gotit", "imlistening",
+)
+private val assistantPrefixes = listOf(
+    "作为ai", "作为一个ai", "我来帮你", "我可以帮你", "我能帮你", "我帮你", "我来为你", "我可以为你",
+    "要我帮你", "需要我帮你", "要不要我帮你", "你希望我帮你", "我这就帮你", "以下是",
+    "asanai", "icanhelpyou", "letmehelpyou", "wouldyoulikemeto", "hereare",
+)
+
+internal fun Conversation.filteredSuggestions(raw: String): List<String> {
+    if (raw.isBlank() || "[NO_SUGGESTION]" in raw || "```" in raw) return emptyList()
+    val seen = mutableSetOf("nosuggestion", "null", "none")
+    for (role in listOf(MessageRole.USER, MessageRole.ASSISTANT)) {
+        val last = messageNodes.lastOrNull { it.currentMessage.role == role }?.currentMessage ?: continue
+        seen.add(suggestionKey(last.toText()))
+    }
+    return raw.lineSequence().mapNotNull { line ->
+        val text = line.trim().replaceFirst(suggestionMarker, "").trim(' ', '"', '“', '”', '「', '」', '‘', '’', '\'')
+        if (text.length !in 1..160 || text.any { it.isISOControl() } || "<content>" in text ||
+            text.startsWith("http://", true) || text.startsWith("https://", true)
+        ) return@mapNotNull null
+        // Only strip greetings for classification. “收到，先别发” is a meaningful instruction.
+        val opening = text.replaceFirst(suggestionGreeting, "")
+        val reply = suggestionKey(opening)
+        if (reply.isEmpty() || reply in acknowledgements || suggestionRole.containsMatchIn(opening) ||
+            assistantPrefixes.any(reply::startsWith) || !seen.add(suggestionKey(text))
+        ) null else text
+    }.take(4).toList()
 }

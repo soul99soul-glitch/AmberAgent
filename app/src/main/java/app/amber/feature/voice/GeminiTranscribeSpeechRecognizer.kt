@@ -21,7 +21,7 @@ import java.util.ArrayDeque
 import java.util.concurrent.atomic.AtomicBoolean
 
 private const val TRANSCRIBE_LOG_TAG = "AmberGeminiTranscribe"
-private const val BARGE_IN_LEVEL_THRESHOLD = 0.45f
+private const val BARGE_IN_LEVEL_THRESHOLD = 0.24f
 private const val VOICE_ACTIVITY_LEVEL_THRESHOLD = 0.18f
 
 /**
@@ -40,7 +40,7 @@ internal interface GeminiTranscribeAudioCapture {
  * Direct 16 kHz Mono PCM16 microphone capture reusing [AndroidGeminiLiveAudioEngine]'s proven
  * `VOICE_COMMUNICATION` + [AcousticEchoCanceler] + [NoiseSuppressor] pipeline in 80 ms (2,560 B) frames.
  */
-internal class AndroidGeminiTranscribeAudioCapture : GeminiTranscribeAudioCapture {
+internal class AndroidGeminiTranscribeAudioCapture(private val routes: VoiceAudioRouteController? = null) : GeminiTranscribeAudioCapture {
     @Volatile
     override var onCapturedPcmFrame: ((pcmBytes: ByteArray, inputLevel: Float) -> Unit)? = null
     @Volatile
@@ -101,6 +101,7 @@ internal class AndroidGeminiTranscribeAudioCapture : GeminiTranscribeAudioCaptur
         record.startRecording()
         check(record.recordingState == AudioRecord.RECORDSTATE_RECORDING) { "Gemini 语音识别麦克风启动失败" }
 
+        routes?.bindRecorder(record)
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         captureScope = scope
         scope.launch {
@@ -137,6 +138,7 @@ internal class AndroidGeminiTranscribeAudioCapture : GeminiTranscribeAudioCaptur
         hasHardwareAec = false
         captureScope?.coroutineContext?.get(Job)?.cancel()
         captureScope = null
+        routes?.bindRecorder(null)
         runCatching { audioRecord?.stop() }
         runCatching { aec?.release() }
         aec = null
@@ -171,6 +173,7 @@ internal class GeminiTranscribeSpeechRecognizer(
     private val onFinalResult: (CascadedTranscript) -> Unit,
     private val onAudioLevelChanged: (Float) -> Unit,
     private val onFallbackToSystemRequested: (String) -> Unit,
+    private val onReadyChanged: (Boolean) -> Unit = {},
     private val onBargeInTriggered: () -> Unit = {},
     private val onPttCommitChanged: (Boolean) -> Unit = {},
     private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate),
@@ -401,7 +404,7 @@ internal class GeminiTranscribeSpeechRecognizer(
                 val startMs = bargeInSpeechStartMs
                 if (startMs == null) {
                     bargeInSpeechStartMs = now - GeminiTranscribeProtocol.CHUNK_DURATION_MS
-                } else if (now - startMs >= VoiceBargeInPolicy.SUSTAINED_SPEECH_MS) {
+                } else if (now - startMs >= (if (isHeadworn()) 160L else 180L)) {
                     bargeInSpeechStartMs = null
                     agentSpeaking = false
                     allowAutoBargeIn = false
@@ -441,14 +444,20 @@ internal class GeminiTranscribeSpeechRecognizer(
 
     private fun finishAudioStream() {
         hasStreamedAudioSinceEnd = false
-        activeSocket?.sendText(GeminiTranscribeProtocol.buildAudioStreamEndFrame())
+        if (activeSocket?.sendText(GeminiTranscribeProtocol.buildAudioStreamEndFrame()) == false) {
+            handleConnectionFailure(IllegalStateException("Audio stream disconnected"))
+        }
     }
 
     private fun sendOrBufferAudioChunk(chunk: ByteArray) {
         if (stopped || fallbackTriggered) return
         val socket = activeSocket
         if (socketReady && !rolloverInProgress && socket != null) {
-            socket.sendText(GeminiTranscribeProtocol.buildRealtimeAudioFrame(chunk))
+            if (!socket.sendText(GeminiTranscribeProtocol.buildRealtimeAudioFrame(chunk))) {
+                handshakePreRoll.offer(chunk)
+                handleConnectionFailure(IllegalStateException("Audio stream disconnected"))
+                return
+            }
             hasStreamedAudioSinceEnd = true
         } else {
             handshakePreRoll.offer(chunk)
@@ -463,7 +472,9 @@ internal class GeminiTranscribeSpeechRecognizer(
         val socket = activeSocket ?: return
         val frames = handshakePreRoll.drain()
         for (frame in frames) {
-            socket.sendText(GeminiTranscribeProtocol.buildRealtimeAudioFrame(frame))
+            if (!socket.sendText(GeminiTranscribeProtocol.buildRealtimeAudioFrame(frame))) {
+                throw GeminiTranscribeTransportException(detail = "Audio stream disconnected")
+            }
             hasStreamedAudioSinceEnd = true
         }
         if (pendingPttCommit) finishAudioStream()
@@ -552,6 +563,7 @@ internal class GeminiTranscribeSpeechRecognizer(
             rolloverPending = false
             scheduleRolloverWatcher(socketId)
             flushHandshakePreRoll()
+            onReadyChanged(true)
         } catch (e: Throwable) {
             if (activeSocket === session) {
                 activeSocketId += 1L
@@ -791,6 +803,7 @@ internal class GeminiTranscribeSpeechRecognizer(
 
     private fun handleConnectionFailure(error: Throwable) {
         if (stopped || fallbackTriggered) return
+        onReadyChanged(false)
         val wrapped = wrapTransportFailure(error)
         val classification = classifyTransportFailure(wrapped)
         Log.w(
@@ -868,9 +881,12 @@ internal class GeminiTranscribeSpeechRecognizer(
     private fun triggerFallbackToSystem(notice: String) {
         if (stopped || fallbackTriggered) return
         fallbackTriggered = true
-        stopped = true
-        teardownInternal()
-        onFallbackToSystemRequested(notice)
+        // The owner checks that a system recognizer can actually take over before releasing capture.
+        try {
+            onFallbackToSystemRequested(notice)
+        } finally {
+            if (!stopped) stopAndRelease()
+        }
     }
 
     private suspend fun openWithResumption() {

@@ -20,6 +20,7 @@ import app.amber.core.ai.tools.createProviderConfigTools
 import app.amber.core.ai.tools.createSearchTools
 import app.amber.core.ai.tools.createSkillTools
 import app.amber.core.ai.tools.AGENT_SOUL_UPDATE_TOOL_NAME
+import app.amber.core.ai.tools.QUOTE_REPLY_TOOL_NAME
 import app.amber.core.ai.tools.REACT_TO_MESSAGE_TOOL_NAME
 import app.amber.feature.bot.BOT_COLLABORATION_TOOL_NAMES
 import app.amber.feature.notes.LEAVE_NOTE_TOOL_NAME
@@ -61,6 +62,7 @@ import app.amber.feature.tools.SubAgentTools
 import app.amber.feature.tools.ToolProfileFilter
 import app.amber.feature.tools.ToolRegistry
 import app.amber.feature.tools.VOICE_CALL_TOOL_NAME
+import app.amber.feature.tools.VOICE_COMPANION_TOOLS
 import app.amber.feature.tools.createToolSearchTool
 import app.amber.feature.ui.subagent.AppSubAgentDisplayLocalizer
 import app.amber.feature.ui.theme.ThemePackageManager
@@ -361,6 +363,7 @@ class RunToolCatalogFactory(
                 )
                 addAll(conversationQueueTools)
                 add(voiceCallManager().toolForConversation(conversationId))
+                if (isVoiceTask) addAll(voiceCallManager().companionTools(conversationId))
             }
             // P4-03: persistent JS cells (default OFF; first-version scope is
             // debug/advanced users). The tools are only exposed when the
@@ -578,17 +581,18 @@ class RunToolCatalogFactory(
 
 }
 
-private val subAgentExcludedTools = SSH_PROFILE_WRITE_TOOL_NAMES +
+private val parentExcludedTools = SSH_PROFILE_WRITE_TOOL_NAMES +
     AGENT_SOUL_UPDATE_TOOL_NAME +
-    REACT_TO_MESSAGE_TOOL_NAME +
-    BOT_COLLABORATION_TOOL_NAMES +
     PERSONAL_TODO_TOOL_NAMES +
     LEAVE_NOTE_TOOL_NAME
 
-internal fun List<Tool>.forParentWithSubAgents(): List<Tool> = filterNot { it.name in subAgentExcludedTools && it.name !in BOT_COLLABORATION_TOOL_NAMES }
+private val subAgentExcludedTools = parentExcludedTools + BOT_COLLABORATION_TOOL_NAMES +
+    REACT_TO_MESSAGE_TOOL_NAME + QUOTE_REPLY_TOOL_NAME
+
+internal fun List<Tool>.forParentWithSubAgents(): List<Tool> = filterNot { it.name in parentExcludedTools }
 
 internal fun List<Tool>.forSubAgentRun(inheritedFromVoiceTask: Boolean): List<Tool> = filterNot {
-    it.name.startsWith("miniapp_") || it.name in subAgentExcludedTools || it.name == VOICE_CALL_TOOL_NAME ||
+    it.name.startsWith("miniapp_") || it.name in subAgentExcludedTools || it.name == VOICE_CALL_TOOL_NAME || it.name in VOICE_COMPANION_TOOLS ||
         (inheritedFromVoiceTask && it.name == TOOL_SEND_TO_CHAT)
 }
 

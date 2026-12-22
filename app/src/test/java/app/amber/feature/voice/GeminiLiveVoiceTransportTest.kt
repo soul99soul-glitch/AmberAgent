@@ -238,6 +238,7 @@ class GeminiLiveVoiceTransportTest {
                 initialItems = listOf(CodexRealtimeInitialItem(CodexRealtimeInitialItem.Role.USER, "前文")),
                 scope = scope,
                 isAwaitingApproval = { awaitingApproval },
+                companionControl = VoiceCompanion().let { pacing -> { name, args -> pacing.execute(name, args, 0L) } },
                 sendToChat = { args, active ->
                     val body = args?.get("content")?.jsonPrimitive?.content
                     if (body == "取消") pendingSend.await() else assertEquals("资料", body)
@@ -271,6 +272,10 @@ class GeminiLiveVoiceTransportTest {
             val socket = connector.sockets.first()
             val declarations = json.parseToJsonElement(socket.sent[0]).jsonObject["setup"]!!.jsonObject["tools"]!!
                 .jsonArray[0].jsonObject["functionDeclarations"]!!.jsonArray
+            assertTrue(declarations.any { it.jsonObject["name"]?.jsonPrimitive?.content == "get_voice_companion_status" })
+            socket.deliver("""{"toolCall":{"functionCalls":[{"id":"enable","name":"set_voice_companion_mode","args":{"enabled":true}}]}}""")
+            yield()
+            assertTrue(socket.sent.last().contains("\"remaining_minutes\":30"))
             val send = declarations.single { it.jsonObject["name"]?.jsonPrimitive?.content == "send_to_chat" }.jsonObject
             assertEquals("content", send["parameters"]!!.jsonObject["required"]!!.jsonArray.single().jsonPrimitive.content)
             socket.deliver("""{"toolCall":{"functionCalls":[{"id":"direct","name":"send_to_chat","args":{"content":"资料"}}]}}""")

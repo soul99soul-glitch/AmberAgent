@@ -2,6 +2,7 @@ package app.amber.feature.voice
 
 import android.content.Context
 import android.media.AudioAttributes
+import android.media.AudioManager
 import android.util.Log
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
@@ -27,9 +28,12 @@ import org.webrtc.audio.JavaAudioDeviceModule
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 
+private const val FOCUS_LOST = "通话音频被占用，请稍后重试"
+
 data class CodexRealtimeAudioLevels(
     val inputLevel: Float = 0f,
     val outputLevel: Float = 0f,
+    val playbackFrames: VoicePlaybackFrames? = null,
 )
 
 interface CodexRealtimePeerConnectionEngine {
@@ -140,7 +144,12 @@ class AndroidWebRtcPeerEngine(
         ensureWebRtcInitialized(appContext)
 
         try {
-            routeController.acquire(defaultSpeaker = true)
+            val granted = routeController.acquire { change ->
+                setInputMuted(inputMuted)
+                setRemoteVolume(remoteVolume)
+                if (change == AudioManager.AUDIOFOCUS_LOSS) onConnectionLost?.invoke(FOCUS_LOST)
+            }
+            if (!granted) throw CodexRealtimeException.Disconnected(FOCUS_LOST, recoverable = false)
 
             val adm = JavaAudioDeviceModule.builder(appContext)
                 .setUseHardwareAcousticEchoCanceler(true)
@@ -204,7 +213,7 @@ class AndroidWebRtcPeerEngine(
                     remoteAudioTrack = track
                     runCatching {
                         track.setVolume(remoteVolume)
-                        track.setEnabled(remoteVolume > 0.0)
+                        track.setEnabled(routeController.hasAudioFocus && remoteVolume > 0.0)
                     }
                 }
 
@@ -231,7 +240,7 @@ class AndroidWebRtcPeerEngine(
             val source = pcFactory.createAudioSource(audioConstraints)
             audioSource = source
             val micTrack = pcFactory.createAudioTrack("amber-mic", source)
-            micTrack.setEnabled(!inputMuted)
+            micTrack.setEnabled(routeController.hasAudioFocus && !inputMuted)
             localAudioTrack = micTrack
             pc.addTrack(micTrack, listOf("amber-voice"))
             videoProbe?.attach(pcFactory, pc)
@@ -284,14 +293,14 @@ class AndroidWebRtcPeerEngine(
 
     override fun setInputMuted(muted: Boolean) {
         inputMuted = muted
-        runCatching { localAudioTrack?.setEnabled(!muted) }
+        runCatching { localAudioTrack?.setEnabled(routeController.hasAudioFocus && !muted) }
     }
 
     override fun setRemoteVolume(value: Double) {
         remoteVolume = value.coerceIn(0.0, 1.0)
         runCatching {
             remoteAudioTrack?.setVolume(remoteVolume)
-            remoteAudioTrack?.setEnabled(remoteVolume > 0.0)
+            remoteAudioTrack?.setEnabled(routeController.hasAudioFocus && remoteVolume > 0.0)
         }
     }
 
@@ -302,11 +311,13 @@ class AndroidWebRtcPeerEngine(
     override fun currentAudioRoute(): VoiceAudioRoute = routeController.currentAudioRoute()
 
     override suspend fun pollAudioLevels(): CodexRealtimeAudioLevels {
+        if (!routeController.hasAudioFocus) return CodexRealtimeAudioLevels()
         val pc = peer ?: return CodexRealtimeAudioLevels()
         val deferred = CompletableDeferred<CodexRealtimeAudioLevels>()
         pc.getStats { report ->
             var inputLevel = 0f
             var outputLevel = 0f
+            var playbackFrames: VoicePlaybackFrames? = null
             for (stat in report.statsMap.values) {
                 val kind = stat.members["kind"] as? String
                 if (kind != "audio") continue
@@ -314,10 +325,19 @@ class AndroidWebRtcPeerEngine(
                 val scaled = (level * 2.5f).coerceIn(0f, 1f)
                 when (stat.type) {
                     "media-source" -> if (scaled > inputLevel) inputLevel = scaled
-                    "inbound-rtp" -> if (scaled > outputLevel) outputLevel = scaled
+                    "inbound-rtp" -> {
+                        outputLevel = maxOf(outputLevel, scaled)
+                        val played = (stat.members["jitterBufferEmittedCount"] as? Number)?.toLong()
+                        val received = (stat.members["totalSamplesReceived"] as? Number)?.toLong()
+                        if (played != null && received != null) {
+                            // Concealment synthesizes lost samples locally. They are not queued audio.
+                            val concealed = (stat.members["concealedSamples"] as? Number)?.toLong() ?: 0L
+                            playbackFrames = VoicePlaybackFrames(played, received - concealed)
+                        }
+                    }
                 }
             }
-            deferred.complete(CodexRealtimeAudioLevels(inputLevel, outputLevel))
+            deferred.complete(CodexRealtimeAudioLevels(inputLevel, outputLevel, playbackFrames))
         }
         return deferred.await()
     }
@@ -508,6 +528,7 @@ class CodexRealtimeVoiceTransport(
     private var userTranscriptInProgress = false
     private var assistantTranscriptInProgress = false
     private var audioLevels = CodexRealtimeAudioLevels()
+    override val playbackFrames get() = audioLevels.playbackFrames.takeUnless { playbackInterrupted }
     override val isAssistantOutputActive: Boolean
         get() = assistantTranscriptInProgress || audioLevels.outputLevel > 0.04f
     private val busySpeaking: Boolean
@@ -529,7 +550,7 @@ class CodexRealtimeVoiceTransport(
             scope.launch { callbacks?.onAudioRouteChanged?.invoke(route) }
         }
         peerEngine.onConnectionLost = { reason ->
-            scope.launch { handleUnexpectedDisconnect(reason) }
+            scope.launch { handleUnexpectedDisconnect(reason, reason != FOCUS_LOST && VoiceCallReconnectPolicy.isRecoverable(reason)) }
         }
 
         try {
@@ -583,8 +604,23 @@ class CodexRealtimeVoiceTransport(
         peerEngine.setInputMuted(muted)
     }
 
+    private var playbackInterrupted = false
+    private var requestedVolume = 1.0
+
     override fun setRemoteVolume(value: Double) {
-        peerEngine.setRemoteVolume(value)
+        requestedVolume = value
+        if (!playbackInterrupted) peerEngine.setRemoteVolume(value)
+    }
+
+    override fun interruptPlayback() {
+        playbackInterrupted = true
+        peerEngine.setRemoteVolume(0.0)
+    }
+
+    private fun resumePlayback() {
+        if (!playbackInterrupted) return
+        playbackInterrupted = false
+        peerEngine.setRemoteVolume(requestedVolume)
     }
 
     override fun toggleSpeakerRoute() {
@@ -729,7 +765,7 @@ class CodexRealtimeVoiceTransport(
                 scope.launch { handleServerEvent(event) }
             },
             onDisconnect = { reason ->
-                scope.launch { handleUnexpectedDisconnect(reason) }
+                scope.launch { handleUnexpectedDisconnect(reason, reason != FOCUS_LOST && VoiceCallReconnectPolicy.isRecoverable(reason)) }
             },
         )
         connectionFailure?.let { throw it }
@@ -754,12 +790,14 @@ class CodexRealtimeVoiceTransport(
                 }
             }
             is CodexRealtimeServerEvent.InputTranscriptAdded -> {
+                resumePlayback()
                 if (event.text.isNotEmpty()) {
                     userTranscriptInProgress = true
                     callbacks?.onUserTranscriptDelta?.invoke(event.text)
                 }
             }
             is CodexRealtimeServerEvent.OutputTranscriptAdded -> {
+                if (playbackInterrupted) return
                 if (event.text.isNotEmpty()) {
                     assistantTranscriptInProgress = true
                     callbacks?.onAssistantTextDelta?.invoke(event.text)
@@ -780,6 +818,7 @@ class CodexRealtimeVoiceTransport(
                         assistantTranscriptInProgress = false
                         callbacks?.onAssistantTranscriptCompleted?.invoke(trimmed)
                         callbacks?.onAssistantTurnCompleted?.invoke()
+                        resumePlayback()
                         callbacks?.onRealtimeOutputFinished?.invoke()
                     }
                     CodexRealtimeServerEvent.TurnRole.UNKNOWN -> Unit
@@ -787,6 +826,7 @@ class CodexRealtimeVoiceTransport(
             }
             CodexRealtimeServerEvent.ResponseDone -> {
                 assistantTranscriptInProgress = false
+                resumePlayback()
                 callbacks?.onRealtimeOutputFinished?.invoke()
             }
             is CodexRealtimeServerEvent.DelegationCreated -> {
@@ -827,7 +867,9 @@ class CodexRealtimeVoiceTransport(
         val trimmedPrompt = prompt.trim()
         if (trimmedPrompt.isEmpty() || !handledDelegationIds.add(itemId)) return
 
-        val control = CodexRealtimePromptBuilder.localVoiceControlAction(trimmedPrompt)
+        val control = if (trimmedPrompt.substringBefore(' ') in app.amber.feature.tools.VOICE_COMPANION_TOOLS) {
+            trimmedPrompt
+        } else CodexRealtimePromptBuilder.localVoiceControlAction(trimmedPrompt)
         if (control != null) {
             val result = delegationExecutor.executeVoiceControl(control)
             if (result != null) {
@@ -1059,8 +1101,8 @@ class CodexRealtimeVoiceTransport(
             while (isActive && !isStopped) {
                 val levels = runCatching { peerEngine.pollAudioLevels() }
                     .getOrDefault(CodexRealtimeAudioLevels())
-                audioLevels = levels
-                callbacks?.onAudioLevelsChanged?.invoke(levels.inputLevel, levels.outputLevel)
+                audioLevels = if (playbackInterrupted) levels.copy(outputLevel = 0f) else levels
+                callbacks?.onAudioLevelsChanged?.invoke(audioLevels.inputLevel, audioLevels.outputLevel)
                 delay(120L)
             }
         }

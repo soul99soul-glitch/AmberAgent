@@ -14,6 +14,7 @@ import app.amber.ai.ui.isEphemeralInterjectionMessage
 import app.amber.ai.ui.isVirtualScreenHandoffTrigger
 import app.amber.ai.ui.isVoiceDelegationTrigger
 import app.amber.ai.ui.isVoiceCallTranscript
+import app.amber.ai.ui.voiceCallTranscriptCallId
 import app.amber.feature.voice.voiceChatMessageId
 import app.amber.core.ai.stripAssistantBubbleSplitMarkers
 import app.amber.core.automation.mainChatScreenProjection
@@ -171,6 +172,7 @@ internal class ManagedLocalTask(
     val handoffSourceTaskId: String? = null,
     val isVoiceTask: Boolean = false,
 ) {
+    val spokenCallId = if (isVoiceTask) anchorUserNode.currentMessage.voiceCallTranscriptCallId else null
     val voiceDelivery = if (isVoiceTask) app.amber.feature.voice.VoiceCallRuntimeRegistry.deliveryFor(conversationId) else null
     val anchorUserNodeId: Uuid = anchorUserNode.id
     val processingStatus: MutableStateFlow<String?> = MutableStateFlow(null)
@@ -402,15 +404,20 @@ class LocalAsyncTaskCoordinator(
         return voiceTaskHandle(task, onStatus)
     }
 
-    /** Visible voice input gets its own task owner and keeps its original timeline attachments. */
+    /** Only microphone turns carry a call ID. Typed messages and attachments stay visible. */
     internal fun submitVoiceMessage(
         conversationId: Uuid,
         content: List<UIMessagePart>,
         title: String,
+        callId: String? = null,
         onStatus: (String?) -> Unit,
     ): VoiceDelegationTaskHandle? {
         if (content.isEmptyInputMessage()) return null
-        val userMessage = UIMessage(role = MessageRole.USER, parts = userInputPreprocessor.process(content))
+        val userMessage = UIMessage(
+            role = MessageRole.USER,
+            parts = userInputPreprocessor.process(content),
+            annotations = listOfNotNull(callId?.let { UIMessageAnnotation.VoiceCallTranscript(it) }),
+        )
         val userNode = userMessage.toMessageNode()
         val userNodePersisted = appendUserNodeImmediately(conversationId, userNode)
         val task = startManagedTask(
@@ -477,7 +484,7 @@ class LocalAsyncTaskCoordinator(
             .asSequence()
             .map { it.currentMessage }
             .filter { msg ->
-                msg.role == MessageRole.ASSISTANT && !msg.isVoiceCallTranscript &&
+                msg.role == MessageRole.ASSISTANT && msg.voiceCallTranscriptCallId == task.spokenCallId &&
                     (msg.id in task.streamedMessageIds || msg.virtualScreenRunId == task.taskId)
             }
             .toList()
@@ -491,7 +498,7 @@ class LocalAsyncTaskCoordinator(
 
         val pendingTools = ownedAssistants.flatMap { message -> message.getTools().filter { it.isPending } }
 
-        val visibleResult = lastAssistant?.mainChatScreenProjection(showPending = true)
+        val visibleResult = lastAssistant?.takeUnless { it.isVoiceCallTranscript }?.mainChatScreenProjection(showPending = true)
         val deliveredMedia = ownedAssistants.flatMap { message ->
             message.getTools().filter { it.isVisibleMainChatMediaDelivery() }
         }
@@ -1172,7 +1179,11 @@ class LocalAsyncTaskCoordinator(
         val followupMessage = UIMessage(
             role = MessageRole.USER,
             parts = processed,
-            annotations = if (voiceSteer) listOf(UIMessageAnnotation.VoiceDelegation("steer_${Uuid.random()}")) else emptyList(),
+            annotations = when {
+                !voiceSteer -> emptyList()
+                task.spokenCallId != null -> listOf(UIMessageAnnotation.VoiceCallTranscript(task.spokenCallId))
+                else -> listOf(UIMessageAnnotation.VoiceDelegation("steer_${Uuid.random()}"))
+            },
         )
         val text = followupMessage.toText().trim()
         val submissionId = Uuid.random().toString()

@@ -12,6 +12,15 @@ class VoiceScreenCommandTest {
     private fun parse(text: String, installed: List<Pair<String, String>> = apps) =
         VoiceScreenCommand.parse(UIMessage.user(text), { installed }, listOf("calc", "wx")) { target }
 
+    @Test fun exactCommandFromPersistedSpokenAnchor() {
+        val spoken = UIMessage.user("打开微信").copy(
+            annotations = listOf(app.amber.ai.ui.UIMessageAnnotation.VoiceCallTranscript("call")),
+        )
+        val cmd = VoiceScreenCommand.parse(spoken, { apps }, listOf("wx")) { null }
+        assertEquals("screen_open_app", cmd?.tool)
+        assertNull(cmd?.round(listOf(UIMessage.user("打开微信"))))
+    }
+
     @Test fun exactSingleCommandOnly() {
         assertEquals("screen_open_app", parse("启动 计算器。")?.tool)
         assertEquals("screen_open_app", parse("打开微信")?.tool)

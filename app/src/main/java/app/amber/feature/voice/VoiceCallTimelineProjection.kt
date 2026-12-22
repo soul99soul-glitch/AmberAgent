@@ -2,6 +2,7 @@ package app.amber.feature.voice
 
 import androidx.compose.runtime.Immutable
 import app.amber.ai.core.MessageRole
+import app.amber.ai.ui.UIMessage
 import app.amber.ai.ui.UIMessageAnnotation
 import app.amber.ai.ui.UIMessagePart
 import app.amber.ai.ui.voiceCallTranscriptCallId
@@ -152,7 +153,7 @@ internal class RealtimeVoiceCallTranscriptSession(
 
     fun onAssistantTextDelta(delta: String): String {
         assistantBuffer.append(delta)
-        return assistantBuffer.toString().takeLast(240)
+        return assistantBuffer.toString()
     }
 
     fun onAssistantTranscriptCompleted(transcript: String) {
@@ -241,5 +242,15 @@ internal class RealtimeVoiceCallTranscriptSession(
             turnCount = countVoiceCallTurns(lines),
             previewLines = buildVoiceCallPreviewLines(lines, agentDisplayName = agentDisplayName),
         )
+    }
+}
+
+/** Called before the first merge. History and independent deliveries keep their own identity. */
+internal fun List<UIMessage>.bindSpokenReply(callId: String?, existing: Set<Uuid>): List<UIMessage> {
+    if (callId == null) return this
+    return map { message ->
+        if (message.role != MessageRole.ASSISTANT || message.id in existing ||
+            message.voiceCallTranscriptCallId != null || message.syncOrigin != null
+        ) message else message.copy(annotations = message.annotations + UIMessageAnnotation.VoiceCallTranscript(callId))
     }
 }

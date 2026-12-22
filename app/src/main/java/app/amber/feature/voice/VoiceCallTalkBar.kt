@@ -7,22 +7,9 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.runtime.rememberCoroutineScope
-import androidx.compose.runtime.saveable.rememberSaveable
-import androidx.compose.ui.platform.LocalContext
-import androidx.core.content.ContextCompat
-import androidx.core.content.FileProvider
-import app.amber.core.files.FilesManager
-import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.NonCancellable
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
-import java.io.File
-import kotlin.uuid.Uuid
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.FastOutSlowInEasing
-import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.infiniteRepeatable
@@ -30,38 +17,37 @@ import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
-import androidx.compose.animation.scaleIn
-import androidx.compose.animation.scaleOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -71,46 +57,53 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import app.amber.core.files.FilesManager
 import app.amber.feature.ui.components.ds.AmberGlassRole
-import kotlinx.coroutines.flow.StateFlow
-import kotlin.math.roundToInt
 import app.amber.feature.ui.components.ds.amberGlass
+import app.amber.feature.ui.components.message.UIGenerationMotion
 import app.amber.feature.ui.theme.LocalAmberTokens
-import androidx.compose.foundation.text.BasicTextField
-import androidx.compose.foundation.text.KeyboardActions
-import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.ui.graphics.SolidColor
-import androidx.compose.ui.text.input.ImeAction
 import com.composables.icons.lucide.ArrowUp
 import com.composables.icons.lucide.AudioLines
-import com.composables.icons.lucide.BookOpen
 import com.composables.icons.lucide.Camera
 import com.composables.icons.lucide.FileText
 import com.composables.icons.lucide.Hand
-import com.composables.icons.lucide.Headphones
 import com.composables.icons.lucide.Image
+import com.composables.icons.lucide.Keyboard
 import com.composables.icons.lucide.Lucide
 import com.composables.icons.lucide.Mic
 import com.composables.icons.lucide.MicOff
-import com.composables.icons.lucide.Minimize2
 import com.composables.icons.lucide.Phone
 import com.composables.icons.lucide.PhoneOff
 import com.composables.icons.lucide.Plus
+import com.composables.icons.lucide.RefreshCw
 import com.composables.icons.lucide.Send
 import com.composables.icons.lucide.Sparkles
 import com.composables.icons.lucide.TriangleAlert
-import com.composables.icons.lucide.Volume2
 import com.composables.icons.lucide.Wrench
 import com.composables.icons.lucide.X
+import java.io.File
+import kotlin.uuid.Uuid
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /**
  * In-place TalkBar replacing the chat composer input row while a voice call is active or failed,
@@ -122,7 +115,6 @@ fun VoiceCallTalkBar(
     onExpandOrb: () -> Unit,
     onInterrupt: () -> Unit,
     onToggleMute: () -> Unit,
-    onToggleSpeaker: () -> Unit,
     onTogglePushToTalk: () -> Unit,
     onEndCall: () -> Unit,
     onRetry: () -> Unit,
@@ -158,101 +150,22 @@ fun VoiceCallTalkBar(
             },
         verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
-        val caption = floatingCaption(uiState)
-        AnimatedVisibility(
-            visible = caption != null && uiState.phase != VoiceCallPhase.FAILED,
-            enter = fadeIn(tween(180)) + slideInVertically { it / 2 },
-            exit = fadeOut(tween(140)) + slideOutVertically { it / 2 },
-        ) {
-            if (caption != null) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .amberGlass(RoundedCornerShape(14.dp), AmberGlassRole.Control)
-                        .padding(horizontal = 12.dp, vertical = 7.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    if (caption.isNotice) {
-                        Icon(
-                            imageVector = Lucide.TriangleAlert,
-                            contentDescription = null,
-                            tint = tokens.accent,
-                            modifier = Modifier.size(13.dp),
-                        )
-                    } else if (caption.isStatus &&
-                        (uiState.phase == VoiceCallPhase.ACTING ||
-                            uiState.phase == VoiceCallPhase.THINKING ||
-                            uiState.phase == VoiceCallPhase.RECONNECTING)
-                    ) {
-                        CircularProgressIndicator(
-                            modifier = Modifier.size(13.dp),
-                            strokeWidth = 1.8.dp,
-                            color = tokens.accent,
-                        )
-                    }
-                    Text(
-                        text = caption.text,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = if (caption.isStatus &&
-                            (uiState.phase == VoiceCallPhase.ACTING || uiState.phase == VoiceCallPhase.RECONNECTING)
-                        ) {
-                            tokens.accent
-                        } else {
-                            tokens.ink2
-                        },
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-            }
+        uiState.compactTranscript?.let { transcript ->
+            Text(
+                text = transcript,
+                modifier = Modifier.fillMaxWidth().amberGlass(RoundedCornerShape(14.dp))
+                    .padding(horizontal = 12.dp, vertical = 7.dp),
+                style = MaterialTheme.typography.bodySmall,
+                color = tokens.ink2,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
         }
-
-        val readingProgress = uiState.readingProgress
-        AnimatedVisibility(
-            visible = !readingProgress.isNullOrBlank() && uiState.phase != VoiceCallPhase.FAILED,
-            enter = fadeIn(tween(160)) + slideInVertically { it / 2 },
-            exit = fadeOut(tween(120)) + slideOutVertically { it / 2 },
-        ) {
-            if (!readingProgress.isNullOrBlank()) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .amberGlass(RoundedCornerShape(14.dp), AmberGlassRole.Control)
-                        .padding(horizontal = 12.dp, vertical = 6.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    Icon(
-                        imageVector = Lucide.BookOpen,
-                        contentDescription = null,
-                        tint = tokens.accent,
-                        modifier = Modifier.size(13.dp),
-                    )
-                    Text(
-                        text = readingProgress,
-                        style = MaterialTheme.typography.labelMedium,
-                        color = tokens.ink2,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f),
-                    )
-                    if (onStopReading != null) {
-                        Box(
-                            modifier = Modifier
-                                .size(22.dp)
-                                .clip(CircleShape)
-                                .clickable(onClick = onStopReading),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            Icon(
-                                imageVector = Lucide.X,
-                                contentDescription = "停止朗读",
-                                tint = tokens.ink3,
-                                modifier = Modifier.size(13.dp),
-                            )
-                        }
-                    }
+        val context = LocalContext.current
+        LaunchedEffect(uiState.fallbackNotice) {
+            if (uiState.presentationMode == VoiceCallPresentationMode.INLINE_TALK_BAR) {
+                uiState.fallbackNotice?.takeIf { it.isNotBlank() }?.let {
+                    android.widget.Toast.makeText(context, it, android.widget.Toast.LENGTH_SHORT).show()
                 }
             }
         }
@@ -263,6 +176,13 @@ fun VoiceCallTalkBar(
             exit = fadeOut(tween(120)) + slideOutVertically { it / 2 },
         ) {
             VoiceVisualShareStrip(
+                onKeyboard = if (canTypeInCall && !isTypingMode) ({
+                    photoMenuExpanded = false
+                    isTypingMode = true
+                }) else null,
+                onStop = onStopReading?.takeIf { uiState.readingCount > 0 }?.let { stop ->
+                    { photoMenuExpanded = false; stop() }
+                },
                 onPickDocument = onPickDocument?.let { cb ->
                     {
                         photoMenuExpanded = false
@@ -327,7 +247,6 @@ fun VoiceCallTalkBar(
                 onExpandOrb = onExpandOrb,
                 onInterrupt = onInterrupt,
                 onToggleMute = onToggleMute,
-                onToggleSpeaker = onToggleSpeaker,
                 onTogglePushToTalk = onTogglePushToTalk,
                 onEndCall = onEndCall,
             )
@@ -431,112 +350,92 @@ private fun VoiceCallTextInputRow(
 
 @Composable
 private fun VoiceVisualShareStrip(
-    onPickDocument: (() -> Unit)? = null,
+    onPickDocument: (() -> Unit)?,
     onCapturePhoto: (() -> Unit)?,
     onPickPhoto: (() -> Unit)?,
-    modifier: Modifier = Modifier,
+    onStop: (() -> Unit)?,
+    onKeyboard: (() -> Unit)?,
 ) {
     val tokens = LocalAmberTokens.current
     Row(
-        modifier = modifier
-            .fillMaxWidth()
-            .amberGlass(RoundedCornerShape(16.dp), AmberGlassRole.Control)
-            .padding(horizontal = 10.dp, vertical = 7.dp),
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        modifier = Modifier.fillMaxWidth().amberGlass(RoundedCornerShape(16.dp)),
+        horizontalArrangement = Arrangement.SpaceEvenly,
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Text(
-            text = "通话附件",
-            style = MaterialTheme.typography.labelMedium,
-            color = tokens.ink3,
-            modifier = Modifier.weight(1f),
-        )
-        if (onPickDocument != null) {
-            Surface(
-                modifier = Modifier
-                    .height(30.dp)
-                    .clip(CircleShape)
-                    .clickable(onClick = onPickDocument),
-                shape = CircleShape,
-                color = tokens.accent.copy(alpha = 0.14f),
-            ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 10.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp),
-                ) {
-                    Icon(
-                        imageVector = Lucide.FileText,
-                        contentDescription = "选文档朗读",
-                        tint = tokens.accent,
-                        modifier = Modifier.size(14.dp),
-                    )
-                    Text(
-                        text = "朗读文档",
-                        style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
-                        color = tokens.accent,
-                    )
-                }
-            }
-        }
-        if (onCapturePhoto != null) {
-            Surface(
-                modifier = Modifier
-                    .height(30.dp)
-                    .clip(CircleShape)
-                    .clickable(onClick = onCapturePhoto),
-                shape = CircleShape,
-                color = tokens.accent.copy(alpha = 0.14f),
-            ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 11.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(5.dp),
-                ) {
-                    Icon(
-                        imageVector = Lucide.Camera,
-                        contentDescription = "拍一张",
-                        tint = tokens.accent,
-                        modifier = Modifier.size(14.dp),
-                    )
-                    Text(
-                        text = "拍一张",
-                        style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
-                        color = tokens.accent,
-                    )
-                }
-            }
-        }
-        if (onPickPhoto != null) {
-            Surface(
-                modifier = Modifier
-                    .height(30.dp)
-                    .clip(CircleShape)
-                    .clickable(onClick = onPickPhoto),
-                shape = CircleShape,
-                color = tokens.surface.copy(alpha = 0.9f),
-                border = BorderStroke(0.5.dp, tokens.floatingOutline),
-            ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 11.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(5.dp),
-                ) {
-                    Icon(
-                        imageVector = Lucide.Image,
-                        contentDescription = "选图",
-                        tint = tokens.ink2,
-                        modifier = Modifier.size(14.dp),
-                    )
-                    Text(
-                        text = "选图",
-                        style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Medium),
-                        color = tokens.ink,
-                    )
-                }
-            }
-        }
+        if (onStop != null) CompactAction(Lucide.X, "停止朗读", tokens.ink, action = onStop)
+        if (onKeyboard != null) CompactAction(Lucide.Keyboard, "通话中发文字", tokens.ink, action = onKeyboard)
+        if (onCapturePhoto != null) CompactAction(Lucide.Camera, "拍照", tokens.ink, action = onCapturePhoto)
+        if (onPickPhoto != null) CompactAction(Lucide.Image, "相册", tokens.ink, action = onPickPhoto)
+        if (onPickDocument != null) CompactAction(Lucide.FileText, "文件朗读", tokens.ink, action = onPickDocument)
     }
+}
+
+internal val VoiceCallUiState.compactTranscript: String?
+    get() = liveUserTranscript.trim().takeIf { showLiveTranscript && phase.isActive && it.isNotEmpty() }
+
+internal val VoiceCallUiState.usesPushToTalk: Boolean
+    get() = !isRealtimeFullDuplex && interruptMode == VoiceCallInterruptMode.PUSH_TO_TALK
+
+internal val VoiceCallUiState.pushToTalkLabel: String
+    get() = when {
+        isPushToTalkCommitting -> "正在提交语音"
+        isPushToTalkActive -> "说完发送"
+        else -> "点按说话"
+    }
+
+internal val VoiceCallUiState.callStatus: String
+    get() = when {
+        phase == VoiceCallPhase.RECONNECTING -> phase.displayTitle
+        isMuted -> "已静音"
+        usesPushToTalk && (phase.acceptsUserSpeech || isPushToTalkCommitting) -> pushToTalkLabel
+        phase == VoiceCallPhase.LISTENING && isCompanionModeActive -> "正在陪聊"
+        else -> phase.displayTitle
+    }
+
+@Composable
+internal fun VoiceCallGlyph(state: VoiceCallUiState, size: Dp, description: String?) {
+    val companion = state.isCompanionModeActive && !state.isMuted && !state.phase.isConnecting
+    val rotation = if (companion && !reduceVoiceMotion()) {
+        rememberInfiniteTransition(label = "companion").animateFloat(
+            0f, 360f, infiniteRepeatable(tween(3600, easing = LinearEasing)), label = "cycle",
+        )
+    } else null
+    Icon(
+        if (companion) Lucide.RefreshCw else phaseBrandIcon(state.phase, state.isMuted),
+        contentDescription = description,
+        tint = Color.White,
+        modifier = Modifier.size(size).graphicsLayer { rotationZ = rotation?.value ?: 0f },
+    )
+}
+
+@Composable
+internal fun reduceVoiceMotion(): Boolean {
+    val context = LocalContext.current
+    return remember(context) { UIGenerationMotion.isReduceMotionEnabled(context) }
+}
+
+@Composable
+private fun CompactAction(
+    icon: ImageVector,
+    description: String,
+    tint: Color,
+    enabled: Boolean = true,
+    action: () -> Unit,
+) {
+    Box(
+        Modifier.size(40.dp).clip(CircleShape).clickable(enabled = enabled, onClick = action),
+        contentAlignment = Alignment.Center,
+    ) {
+        Icon(icon, description, Modifier.size(19.dp), tint = if (enabled) tint else tint.copy(alpha = 0.4f))
+    }
+}
+
+// Budget the optional buttons only after reserving the orb, clock, mute, attachments and hangup.
+internal data class TalkBarLayout(val width: Float, val fontScale: Float, val actions: Int) {
+    private val available = width - 12 - 44 - 40 * (3 + actions) - 82 * fontScale.coerceIn(1f, 1.3f)
+    val separateKeyboard = available >= 40
+    val textHangup = available >= 64 && fontScale <= 1.2f
+    val mergeAction = available < 0
 }
 
 @Composable
@@ -546,248 +445,85 @@ private fun ActiveTalkBarRow(
     accentColor: Color,
     photoMenuExpanded: Boolean,
     showVisualButton: Boolean,
-    showTextInputButton: Boolean = false,
+    showTextInputButton: Boolean,
     onTogglePhotoMenu: () -> Unit,
-    onOpenTextInput: () -> Unit = {},
+    onOpenTextInput: () -> Unit,
     onExpandOrb: () -> Unit,
     onInterrupt: () -> Unit,
     onToggleMute: () -> Unit,
-    onToggleSpeaker: () -> Unit,
     onTogglePushToTalk: () -> Unit,
     onEndCall: () -> Unit,
 ) {
     val tokens = LocalAmberTokens.current
-    val pillShape = RoundedCornerShape(29.dp)
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .amberGlass(pillShape, AmberGlassRole.Control)
-            .padding(start = 6.dp, end = 10.dp, top = 6.dp, bottom = 6.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
-    ) {
-        // 48dp brand orb badge -> tap to expand immersive orb
-        Box(
-            modifier = Modifier
-                .size(46.dp)
-                .clip(CircleShape)
-                .background(
-                    Brush.radialGradient(
-                        colors = listOf(accentColor.copy(alpha = 0.95f), accentColor.copy(alpha = 0.55f))
+    val interrupt = uiState.phase.canBeInterrupted
+    val ptt = uiState.usesPushToTalk
+    BoxWithConstraints(Modifier.fillMaxWidth().amberGlass(CircleShape)) {
+        val scale = LocalDensity.current.fontScale
+        val layout = TalkBarLayout(maxWidth.value, scale, listOf(interrupt, ptt).count { it })
+        val keyboard = showTextInputButton && (layout.separateKeyboard || !showVisualButton)
+        val mergeInterrupt = interrupt && layout.mergeAction
+        val mergePtt = ptt && layout.mergeAction && !interrupt
+        val canTalk = !uiState.isMuted && !uiState.isPushToTalkCommitting
+        Row(
+            Modifier.fillMaxWidth().padding(6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Box(
+                Modifier.size(44.dp).clip(CircleShape)
+                    .background(Brush.radialGradient(listOf(accentColor, accentColor.copy(alpha = 0.6f))))
+                    .clickable(onClick = onExpandOrb),
+                contentAlignment = Alignment.Center,
+            ) { VoiceCallGlyph(uiState, 21.dp, "展开全屏通话") }
+
+            Column(
+                Modifier.weight(1f).then(when {
+                    mergeInterrupt -> Modifier.clickable(onClickLabel = "打断", onClick = onInterrupt)
+                    mergePtt -> Modifier.clickable(enabled = canTalk, onClickLabel = uiState.pushToTalkLabel, onClick = onTogglePushToTalk)
+                    else -> Modifier
+                }).padding(start = 6.dp),
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    if (!mergeInterrupt && !mergePtt && scale <= 1.3f) {
+                        VoiceTalkBarFiveBars(uiState, audioLevelsFlow, accentColor)
+                    }
+                    Text(
+                        if (mergeInterrupt) "打断" else uiState.callStatus,
+                        style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                        color = if (mergeInterrupt || mergePtt) tokens.accent else tokens.ink,
+                        maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis,
                     )
+                }
+                Text(
+                    VoiceCallSummaryFormatter.formatDuration(uiState.durationSeconds),
+                    style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace, letterSpacing = 0.sp),
+                    color = tokens.ink3, maxLines = 1, softWrap = false,
                 )
-                .clickable(onClick = onExpandOrb),
-            contentAlignment = Alignment.Center,
-        ) {
-            Icon(
-                imageVector = phaseBrandIcon(uiState.phase, uiState.isMuted),
-                contentDescription = "展开全屏声波球",
-                tint = Color.White,
-                modifier = Modifier.size(19.dp),
+            }
+            if (ptt && !mergePtt) {
+                CompactAction(if (uiState.isPushToTalkActive) Lucide.Send else Lucide.AudioLines,
+                    uiState.pushToTalkLabel, tokens.accent, canTalk, onTogglePushToTalk)
+            }
+            if (interrupt && !mergeInterrupt) CompactAction(Lucide.Hand, "打断", tokens.accent, action = onInterrupt)
+            if (keyboard) CompactAction(Lucide.Keyboard, "通话中发文字", tokens.ink, action = onOpenTextInput)
+            if (showVisualButton) {
+                CompactAction(Lucide.Plus, "附件", if (photoMenuExpanded) tokens.accent else tokens.ink, action = onTogglePhotoMenu)
+            }
+            CompactAction(
+                if (uiState.isMuted) Lucide.MicOff else Lucide.Mic,
+                if (uiState.isMuted) "取消静音" else "静音",
+                if (uiState.isMuted) Color(0xFFE5484D) else tokens.ink, action = onToggleMute,
             )
-        }
-
-        // 5 reactive bars + phase title + timer + badge
-        Column(
-            modifier = Modifier.weight(1f),
-            verticalArrangement = Arrangement.spacedBy(2.dp),
-        ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                VoiceTalkBarFiveBars(
-                    phase = uiState.phase,
-                    isMuted = uiState.isMuted,
-                    fallbackInputLevel = uiState.inputLevel,
-                    fallbackOutputLevel = uiState.outputLevel,
-                    audioLevelsFlow = audioLevelsFlow,
-                    tint = accentColor,
-                )
-                Text(
-                    text = if (uiState.isMuted) "已静音" else uiState.phase.displayTitle,
-                    style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
-                    color = tokens.ink,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(5.dp),
-            ) {
-                Text(
-                    text = VoiceCallSummaryFormatter.formatDuration(uiState.durationSeconds),
-                    style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
-                    color = tokens.ink3,
-                )
-                Text(
-                    text = "·",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = tokens.ink3,
-                )
-                Text(
-                    text = uiState.executionTargetLabel,
-                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
-                    color = tokens.accent,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
-        }
-
-        // Push-to-talk button in cascaded PTT mode
-        if (!uiState.isRealtimeFullDuplex && uiState.interruptMode == VoiceCallInterruptMode.PUSH_TO_TALK) {
             Box(
-                modifier = Modifier
-                    .size(36.dp)
-                    .clip(CircleShape)
-                    .background(
-                        if (uiState.isPushToTalkActive) tokens.accent else tokens.accent.copy(alpha = 0.14f)
-                    )
-                    .clickable(enabled = !uiState.isPushToTalkCommitting, onClick = onTogglePushToTalk),
+                Modifier.size(if (layout.textHangup) 64.dp else 40.dp, 40.dp)
+                    .clip(CircleShape).background(Color(0xFFE5484D)).clickable(onClick = onEndCall),
                 contentAlignment = Alignment.Center,
             ) {
-                Icon(
-                    imageVector = if (uiState.isPushToTalkActive) Lucide.AudioLines else Lucide.Mic,
-                    contentDescription = when {
-                        uiState.isPushToTalkCommitting -> "正在提交语音"
-                        uiState.isPushToTalkActive -> "说完发送"
-                        else -> "点按说话"
-                    },
-                    tint = when {
-                        uiState.isPushToTalkCommitting -> tokens.ink4
-                        uiState.isPushToTalkActive -> Color.White
-                        else -> tokens.accent
-                    },
-                    modifier = Modifier.size(16.dp),
-                )
-            }
-        }
-
-        // Speaking state one-tap barge-in button
-        AnimatedVisibility(
-            visible = uiState.phase == VoiceCallPhase.SPEAKING,
-            enter = fadeIn(tween(150)) + scaleIn(initialScale = 0.75f),
-            exit = fadeOut(tween(120)) + scaleOut(targetScale = 0.75f),
-        ) {
-            Box(
-                modifier = Modifier
-                    .size(36.dp)
-                    .clip(CircleShape)
-                    .background(tokens.accent.copy(alpha = 0.15f))
-                    .clickable(onClick = onInterrupt),
-                contentAlignment = Alignment.Center,
-            ) {
-                Icon(
-                    imageVector = Lucide.Hand,
-                    contentDescription = "打断说话",
-                    tint = tokens.accent,
-                    modifier = Modifier.size(16.dp),
-                )
-            }
-        }
-
-        // Compact mid-call text input button
-        if (showTextInputButton) {
-            Box(
-                modifier = Modifier
-                    .size(36.dp)
-                    .clip(CircleShape)
-                    .background(tokens.surface.copy(alpha = 0.8f))
-                    .clickable(onClick = onOpenTextInput),
-                contentAlignment = Alignment.Center,
-            ) {
-                Icon(
-                    imageVector = Lucide.Send,
-                    contentDescription = "通话中发文字",
-                    tint = tokens.ink2,
-                    modifier = Modifier.size(15.dp),
-                )
-            }
-        }
-
-        // Compact visual share button (capture / pick photo / pick reading document while staying on call)
-        if (showVisualButton) {
-            Box(
-                modifier = Modifier
-                    .size(36.dp)
-                    .clip(CircleShape)
-                    .background(
-                        if (photoMenuExpanded) tokens.accent.copy(alpha = 0.16f) else tokens.surface.copy(alpha = 0.8f)
-                    )
-                    .clickable(onClick = onTogglePhotoMenu),
-                contentAlignment = Alignment.Center,
-            ) {
-                Icon(
-                    imageVector = Lucide.Camera,
-                    contentDescription = "拍一张或选图",
-                    tint = if (photoMenuExpanded) tokens.accent else tokens.ink2,
-                    modifier = Modifier.size(16.dp),
-                )
-            }
-        }
-
-        // Audio route button
-        Box(
-            modifier = Modifier
-                .size(36.dp)
-                .clip(CircleShape)
-                .background(tokens.surface.copy(alpha = 0.8f))
-                .clickable(onClick = onToggleSpeaker),
-            contentAlignment = Alignment.Center,
-        ) {
-            Icon(
-                imageVector = when (uiState.audioRoute) {
-                    VoiceAudioRoute.BLUETOOTH, VoiceAudioRoute.HEADPHONES -> Lucide.Headphones
-                    VoiceAudioRoute.SPEAKER -> Lucide.Volume2
-                    VoiceAudioRoute.RECEIVER -> Lucide.Phone
-                },
-                contentDescription = uiState.audioRoute.displayTitle,
-                tint = if (uiState.audioRoute == VoiceAudioRoute.SPEAKER) tokens.accent else tokens.ink2,
-                modifier = Modifier.size(16.dp),
-            )
-        }
-
-        // Mute toggle
-        val redAccent = Color(0xFFE5484D)
-        Box(
-            modifier = Modifier
-                .size(36.dp)
-                .clip(CircleShape)
-                .background(
-                    if (uiState.isMuted) redAccent.copy(alpha = 0.15f) else tokens.surface.copy(alpha = 0.8f)
-                )
-                .clickable(onClick = onToggleMute),
-            contentAlignment = Alignment.Center,
-        ) {
-            Icon(
-                imageVector = if (uiState.isMuted) Lucide.MicOff else Lucide.Mic,
-                contentDescription = if (uiState.isMuted) "取消静音" else "静音",
-                tint = if (uiState.isMuted) redAccent else tokens.ink2,
-                modifier = Modifier.size(16.dp),
-            )
-        }
-
-        // Prominent red End pill
-        Surface(
-            modifier = Modifier
-                .height(36.dp)
-                .clip(CircleShape)
-                .clickable(onClick = onEndCall),
-            shape = CircleShape,
-            color = redAccent,
-            contentColor = Color.White,
-        ) {
-            Box(
-                modifier = Modifier.padding(horizontal = 14.dp),
-                contentAlignment = Alignment.Center,
-            ) {
-                Text(
-                    text = "挂断",
-                    style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
-                    color = Color.White,
-                )
+                if (layout.textHangup) {
+                    Text("挂断", color = Color.White, maxLines = 1, softWrap = false,
+                        style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold))
+                } else {
+                    Icon(Lucide.PhoneOff, "挂断", Modifier.size(18.dp), tint = Color.White)
+                }
             }
         }
     }
@@ -930,386 +666,42 @@ fun VoiceCallTimelineBottomGlow(
     }
 }
 
-/**
- * Optional full-screen immersive breathing Amber Orb view toggleable from the TalkBar orb badge.
- */
-@Composable
-fun VoiceCallImmersiveOrbOverlay(
-    uiState: VoiceCallUiState,
-    onCollapseToBar: () -> Unit,
-    onInterrupt: () -> Unit,
-    onToggleMute: () -> Unit,
-    onToggleSpeaker: () -> Unit,
-    onEndCall: () -> Unit,
-    onCapturePhoto: (() -> Unit)? = null,
-    onPickPhoto: (() -> Unit)? = null,
-    audioLevelsFlow: StateFlow<VoiceAudioLevels>? = null,
-) {
-    val tokens = LocalAmberTokens.current
-    var photoMenuExpanded by remember(uiState.conversationId) { mutableStateOf(false) }
-    val hasVisualActions = onCapturePhoto != null || onPickPhoto != null
-    val accent = phaseAccentColor(uiState.phase, uiState.isMuted, tokens.accent, tokens.ink3)
-
-    Box(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(tokens.bg.copy(alpha = 0.96f))
-            .statusBarsPadding()
-            .navigationBarsPadding()
-            .padding(horizontal = 24.dp, vertical = 16.dp),
-    ) {
-        // Top bar
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .align(Alignment.TopCenter),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween,
-        ) {
-            Column {
-                Text(
-                    text = uiState.agentName.ifBlank { "Amber" },
-                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
-                    color = tokens.ink,
-                )
-                Text(
-                    text = "${VoiceCallSummaryFormatter.formatDuration(uiState.durationSeconds)} · ${uiState.executionTargetLabel}",
-                    style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
-                    color = tokens.ink3,
-                )
-            }
-            Surface(
-                modifier = Modifier
-                    .clip(CircleShape)
-                    .clickable(onClick = onCollapseToBar),
-                shape = CircleShape,
-                color = tokens.surface,
-                border = BorderStroke(0.5.dp, tokens.floatingOutline),
-            ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    Icon(
-                        imageVector = Lucide.Minimize2,
-                        contentDescription = "回到聊天",
-                        tint = tokens.ink2,
-                        modifier = Modifier.size(15.dp),
-                    )
-                    Text(
-                        text = "回到聊天",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = tokens.ink2,
-                    )
-                }
-            }
-        }
-
-        // Center breathing orb + live caption
-        Column(
-            modifier = Modifier.align(Alignment.Center),
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(22.dp),
-        ) {
-            VoiceCallImmersiveOrbCircle(
-                phase = uiState.phase,
-                isMuted = uiState.isMuted,
-                accent = accent,
-                fallbackInputLevel = uiState.inputLevel,
-                fallbackOutputLevel = uiState.outputLevel,
-                audioLevelsFlow = audioLevelsFlow,
-                onInterrupt = onInterrupt,
-            )
-
-            Text(
-                text = if (uiState.isMuted) "已静音" else uiState.phase.displayTitle,
-                style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
-                color = tokens.ink,
-            )
-
-            val readingProgress = uiState.readingProgress
-            if (!readingProgress.isNullOrBlank()) {
-                Text(
-                    text = readingProgress,
-                    style = MaterialTheme.typography.labelMedium,
-                    color = tokens.accent,
-                    textAlign = TextAlign.Center,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.padding(horizontal = 16.dp),
-                )
-            }
-
-            val caption = floatingCaptionLine(uiState)
-            if (!caption.isNullOrBlank()) {
-                Text(
-                    text = caption,
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = tokens.ink2,
-                    textAlign = TextAlign.Center,
-                    maxLines = 4,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.padding(horizontal = 16.dp),
-                )
-            }
-        }
-
-        // Bottom controls
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .align(Alignment.BottomCenter)
-                .padding(bottom = 16.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
-        ) {
-            AnimatedVisibility(
-                visible = photoMenuExpanded && hasVisualActions,
-                enter = fadeIn(tween(150)) + slideInVertically { it / 2 },
-                exit = fadeOut(tween(120)) + slideOutVertically { it / 2 },
-            ) {
-                VoiceVisualShareStrip(
-                    onCapturePhoto = onCapturePhoto?.let { cb ->
-                        {
-                            photoMenuExpanded = false
-                            cb()
-                        }
-                    },
-                    onPickPhoto = onPickPhoto?.let { cb ->
-                        {
-                            photoMenuExpanded = false
-                            cb()
-                        }
-                    },
-                )
-            }
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceEvenly,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                if (hasVisualActions) {
-                    OrbActionCircle(
-                        icon = Lucide.Camera,
-                        label = "发图",
-                        active = photoMenuExpanded,
-                        onClick = { photoMenuExpanded = !photoMenuExpanded },
-                    )
-                }
-                OrbActionCircle(
-                    icon = when (uiState.audioRoute) {
-                        VoiceAudioRoute.BLUETOOTH, VoiceAudioRoute.HEADPHONES -> Lucide.Headphones
-                        VoiceAudioRoute.SPEAKER -> Lucide.Volume2
-                        VoiceAudioRoute.RECEIVER -> Lucide.Phone
-                    },
-                    label = uiState.audioRoute.displayTitle,
-                    active = uiState.audioRoute == VoiceAudioRoute.SPEAKER,
-                    onClick = onToggleSpeaker,
-                )
-                OrbActionCircle(
-                    icon = if (uiState.isMuted) Lucide.MicOff else Lucide.Mic,
-                    label = if (uiState.isMuted) "取消静音" else "静音",
-                    active = uiState.isMuted,
-                    danger = uiState.isMuted,
-                    onClick = onToggleMute,
-                )
-                OrbActionCircle(
-                    icon = Lucide.PhoneOff,
-                    label = "挂断",
-                    active = true,
-                    danger = true,
-                    onClick = onEndCall,
-                )
-            }
-        }
-    }
-}
-
-@Composable
-private fun OrbActionCircle(
-    icon: androidx.compose.ui.graphics.vector.ImageVector,
-    label: String,
-    active: Boolean,
-    danger: Boolean = false,
-    onClick: () -> Unit,
-) {
-    val tokens = LocalAmberTokens.current
-    val red = Color(0xFFE5484D)
-    val bg = when {
-        danger && active -> red
-        active -> tokens.accent.copy(alpha = 0.16f)
-        else -> tokens.surface
-    }
-    val tint = when {
-        danger && active -> Color.White
-        active -> tokens.accent
-        else -> tokens.ink2
-    }
-    Column(
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.spacedBy(6.dp),
-    ) {
-        Box(
-            modifier = Modifier
-                .size(56.dp)
-                .clip(CircleShape)
-                .background(bg)
-                .clickable(onClick = onClick),
-            contentAlignment = Alignment.Center,
-        ) {
-            Icon(imageVector = icon, contentDescription = label, tint = tint, modifier = Modifier.size(22.dp))
-        }
-        Text(
-            text = label,
-            style = MaterialTheme.typography.labelSmall.copy(fontSize = 11.sp),
-            color = tokens.ink3,
-        )
-    }
-}
-
-@Composable
-private fun VoiceCallImmersiveOrbCircle(
-    phase: VoiceCallPhase,
-    isMuted: Boolean,
-    accent: Color,
-    fallbackInputLevel: Float,
-    fallbackOutputLevel: Float,
-    audioLevelsFlow: StateFlow<VoiceAudioLevels>?,
-    onInterrupt: () -> Unit,
-) {
-    val infinite = rememberInfiniteTransition(label = "orbBreath")
-    val breathState = infinite.animateFloat(
-        initialValue = 0.96f,
-        targetValue = 1.06f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(1_600, easing = FastOutSlowInEasing),
-            repeatMode = RepeatMode.Reverse,
-        ),
-        label = "orbBreathScale",
-    )
-    val liveLevelsState = audioLevelsFlow?.collectAsStateWithLifecycle()
-    val orbBrush = remember(accent) {
-        Brush.radialGradient(
-            colors = listOf(
-                accent.copy(alpha = 0.95f),
-                accent.copy(alpha = 0.55f),
-                accent.copy(alpha = 0.16f),
-            ),
-        )
-    }
-
-    Box(
-        modifier = Modifier
-            .size(164.dp)
-            .graphicsLayer {
-                val levels = liveLevelsState?.value
-                val activeEnergy = when (phase) {
-                    VoiceCallPhase.SPEAKING -> levels?.outputLevel ?: fallbackOutputLevel
-                    VoiceCallPhase.HEARING, VoiceCallPhase.LISTENING -> levels?.inputLevel ?: fallbackInputLevel
-                    else -> 0.18f
-                }.coerceIn(0f, 1f)
-                val orbScale = breathState.value + activeEnergy * 0.18f
-                scaleX = orbScale
-                scaleY = orbScale
-            }
-            .clip(CircleShape)
-            .background(orbBrush)
-            .clickable(enabled = phase == VoiceCallPhase.SPEAKING, onClick = onInterrupt),
-        contentAlignment = Alignment.Center,
-    ) {
-        Icon(
-            imageVector = phaseBrandIcon(phase, isMuted),
-            contentDescription = null,
-            tint = Color.White,
-            modifier = Modifier.size(44.dp),
-        )
-    }
-}
-
 private val FIVE_BAR_WEIGHTS = floatArrayOf(0.55f, 0.85f, 1.0f, 0.80f, 0.50f)
+
+internal fun VoiceCallUiState.audioEnergy(levels: VoiceAudioLevels?): Float {
+    val amplitude = when {
+        isMuted -> 0f
+        phase == VoiceCallPhase.SPEAKING || readingState == VoiceReadingState.READING -> levels?.outputLevel ?: outputLevel
+        usesPushToTalk && !isPushToTalkActive -> 0f
+        phase == VoiceCallPhase.HEARING || phase == VoiceCallPhase.LISTENING -> levels?.inputLevel ?: inputLevel
+        else -> 0f
+    }
+    return kotlin.math.sqrt(amplitude.coerceIn(0f, 1f))
+}
 
 @Composable
 private fun VoiceTalkBarFiveBars(
-    phase: VoiceCallPhase,
-    isMuted: Boolean,
-    fallbackInputLevel: Float,
-    fallbackOutputLevel: Float,
+    state: VoiceCallUiState,
     audioLevelsFlow: StateFlow<VoiceAudioLevels>?,
     tint: Color,
 ) {
-    val infinite = rememberInfiniteTransition(label = "fiveBars")
-    val pulseState = infinite.animateFloat(
-        initialValue = 0f,
-        targetValue = 1f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(900, easing = FastOutSlowInEasing),
-            repeatMode = RepeatMode.Reverse,
-        ),
-        label = "fiveBarsPulse",
-    )
-    val liveLevelsState = audioLevelsFlow?.collectAsStateWithLifecycle()
-    val barsWidth = with(LocalDensity.current) {
-        (5 * 2.5.dp.roundToPx() + 4 * 2.dp.roundToPx()).toDp()
-    }
-    Canvas(Modifier.width(barsWidth).height(16.dp)) {
-        val pulse = pulseState.value
-        val levels = liveLevelsState?.value
-        val inputLevel = levels?.inputLevel ?: fallbackInputLevel
-        val outputLevel = levels?.outputLevel ?: fallbackOutputLevel
-        val level = when {
-            isMuted -> 0.08f
-            phase == VoiceCallPhase.SPEAKING -> outputLevel.coerceAtLeast(0.28f)
-            phase == VoiceCallPhase.HEARING -> inputLevel.coerceAtLeast(0.32f)
-            phase == VoiceCallPhase.LISTENING -> inputLevel.coerceAtLeast(0.14f)
-            phase == VoiceCallPhase.THINKING || phase == VoiceCallPhase.ACTING -> 0.24f + pulse * 0.25f
-            else -> 0.12f
-        }
-        val barWidthPx = 2.5.dp.roundToPx().toFloat()
-        val gapPx = 2.dp.roundToPx().toFloat()
-        val cornerRadius = CornerRadius(barWidthPx * 0.5f, barWidthPx * 0.5f)
-        val centerY = size.height * 0.5f
+    val levels = audioLevelsFlow?.collectAsStateWithLifecycle()
+    Canvas(Modifier.width(20.dp).height(16.dp)) {
+        val energy = state.audioEnergy(levels?.value)
+        val bar = size.width / 8f
         for (idx in FIVE_BAR_WEIGHTS.indices) {
-            val weight = FIVE_BAR_WEIGHTS[idx]
-            val phaseWave = if (idx % 2 == 0) pulse else (1f - pulse)
-            val fraction = (level * weight * (0.72f + 0.28f * phaseWave)).coerceIn(0.2f, 1f)
-            val barHeightPx = (4f + 12f * fraction).dp.roundToPx().toFloat()
-            val left = idx * (barWidthPx + gapPx)
+            val height = size.height * (0.22f + 0.78f * energy * FIVE_BAR_WEIGHTS[idx])
             drawRoundRect(
                 color = tint,
-                topLeft = Offset(left, (centerY - barHeightPx * 0.5f).roundToInt().toFloat()),
-                size = Size(barWidthPx, barHeightPx),
-                cornerRadius = cornerRadius,
+                topLeft = Offset(idx * (size.width - bar) / 4, (size.height - height) / 2),
+                size = Size(bar, height),
+                cornerRadius = CornerRadius(bar / 2, bar / 2),
             )
         }
     }
 }
 
-private data class FloatingCaption(
-    val text: String,
-    val isStatus: Boolean = false,
-    val isNotice: Boolean = false,
-)
-
-private fun floatingCaption(uiState: VoiceCallUiState): FloatingCaption? {
-    uiState.fallbackNotice?.takeIf { it.isNotBlank() }?.let {
-        return FloatingCaption(text = it, isNotice = true)
-    }
-    uiState.activeStatusLine?.takeIf { it.isNotBlank() }?.let {
-        return FloatingCaption(text = it, isStatus = true)
-    }
-    if (!uiState.showLiveTranscript) return null
-    if (uiState.phase == VoiceCallPhase.SPEAKING && uiState.liveAgentCaption.isNotBlank()) {
-        return FloatingCaption(text = uiState.liveAgentCaption)
-    }
-    if (uiState.liveUserTranscript.isNotBlank()) {
-        return FloatingCaption(text = uiState.liveUserTranscript)
-    }
-    return null
-}
-
-private fun floatingCaptionLine(uiState: VoiceCallUiState): String? = floatingCaption(uiState)?.text
-
-private fun phaseAccentColor(
+internal fun phaseAccentColor(
     phase: VoiceCallPhase,
     isMuted: Boolean,
     accent: Color,

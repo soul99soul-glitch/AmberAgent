@@ -488,6 +488,7 @@ class DefaultRunKernel(
                     budgetOwnerId = session.screenRunId ?: runId,
                     transientInternalUserPrompt = session.transientInternalUserPrompt?.takeIf { stepIndex == 0 },
                     extraSystemPrompt = session.extraSystemPrompt,
+                    projectQuoteIds = session.projectQuoteIds,
                     useConversationContinuity = session.useConversationContinuity,
                 )
                 val nativePreview = if (genUiArbiter.checkpoint().winnerKind == null) {

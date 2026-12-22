@@ -23,6 +23,7 @@ internal class VoiceCallControls(
     @Volatile
     var generation = 0L
         private set
+    val ending get() = hangupTimeout != null
     private var hangupTimeout: Job? = null
     private var hangupAfterPlayback: Job? = null
     private var cascadedTurn = 0L

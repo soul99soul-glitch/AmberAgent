@@ -3,6 +3,8 @@ package app.amber.feature.voice
 import android.content.Context
 import android.media.AudioAttributes
 import android.media.MediaPlayer
+import android.media.AudioManager
+import android.media.audiofx.Visualizer
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -26,6 +28,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.withTimeout
 import java.io.File
 import java.util.Locale
@@ -59,6 +62,8 @@ internal class SystemSpeechResult(val id: String, private val started: () -> Uni
         if (utteranceId == id) done.complete(false)
     }
 }
+
+data class VoiceSentence(val index: Int, val text: String)
 
 data class TtsPlaybackState(
     val isSpeaking: Boolean = false,
@@ -108,6 +113,7 @@ class AmberTtsPlayer(
         messageId: String? = null,
         useCommunicationAudio: Boolean = false,
         onPlaybackStarted: ((Long) -> Unit)? = null,
+        onSentenceStarted: ((VoiceSentence) -> Unit)? = null,
         onFinished: ((Boolean) -> Unit)? = null,
     ) {
         val normalized = SpeechTextNormalizer.normalizeForSpeech(text)
@@ -123,9 +129,15 @@ class AmberTtsPlayer(
             messageId = messageId,
             useCommunicationAudio = useCommunicationAudio,
             onPlaybackStarted = onPlaybackStarted,
+            onSentenceStarted = onSentenceStarted,
             onDrained = onFinished,
         )
-        appendStreamingDelta(normalized)
+        if (onSentenceStarted == null) {
+            appendStreamingDelta(normalized)
+        } else {
+            // A streaming chunk can contain several short sentences. Give each call lyric its own start.
+            for (line in voiceSentences(normalized)) sentenceChannel?.trySend(line)
+        }
         finishStreamingSession()
     }
 
@@ -136,6 +148,7 @@ class AmberTtsPlayer(
         messageId: String? = null,
         useCommunicationAudio: Boolean = false,
         onPlaybackStarted: ((Long) -> Unit)? = null,
+        onSentenceStarted: ((VoiceSentence) -> Unit)? = null,
         onDrained: ((Boolean) -> Unit)? = null,
     ) {
         stopInternal(clearNotices = true)
@@ -152,16 +165,17 @@ class AmberTtsPlayer(
             outputLevel = 0f,
         )
 
-        var notified = false
-        val started: () -> Unit = {
-            if (onPlaybackStarted != null) {
-                val at = android.os.SystemClock.elapsedRealtime()
-                mainHandler.post {
-                    if (!notified && sessionSeq.get() == mySession) {
-                        notified = true
-                        onPlaybackStarted(at)
-                    }
-                }
+        var lastStarted = -1
+        fun notifyStart(index: Int, text: String) {
+            if (onPlaybackStarted == null && onSentenceStarted == null) return
+            val at = android.os.SystemClock.elapsedRealtime()
+            mainHandler.post {
+                // Cloud playback can fail after start and replay the same sentence via system TTS.
+                if (sessionSeq.get() != mySession || index <= lastStarted) return@post
+                val first = lastStarted < 0
+                lastStarted = index
+                if (first) onPlaybackStarted?.invoke(at)
+                onSentenceStarted?.invoke(VoiceSentence(index, text))
             }
         }
         var playedAll = false
@@ -201,14 +215,15 @@ class AmberTtsPlayer(
                 }
             }
 
-            var playedAny = false
+            var nextIndex = 0
             var failed = false
             try {
                 for ((sentence, deferred) in audioQueue) {
                     if (sessionSeq.get() != mySession || !isActive) break
                     val result = deferred.await()
                     if (sessionSeq.get() != mySession || !isActive) break
-                    playedAny = true
+                    val index = nextIndex++
+                    val started = { notifyStart(index, sentence) }
                     val chunk = result.getOrNull()
                     if (chunk != null) {
                         val played = playAudioChunk(chunk, useCommunicationAudio, mySession, started)
@@ -216,7 +231,7 @@ class AmberTtsPlayer(
                             _state.value = _state.value.copy(
                                 fallbackNotice = "云端音频播放异常，已无感降级到系统语音。",
                             )
-                            if (!speakWithSystemTts(sentence, profile.clampedSpeed.toFloat(), mySession, started)) failed = true
+                            if (!speakWithSystemTts(sentence, profile.clampedSpeed.toFloat(), mySession, useCommunicationAudio, started)) failed = true
                         }
                     } else {
                         val failure = result.exceptionOrNull()
@@ -225,10 +240,10 @@ class AmberTtsPlayer(
                                 fallbackNotice = "${failure.message ?: "云端语音异常"}，已自动切换系统语音。",
                             )
                         }
-                        if (!speakWithSystemTts(sentence, profile.clampedSpeed.toFloat(), mySession, started)) failed = true
+                        if (!speakWithSystemTts(sentence, profile.clampedSpeed.toFloat(), mySession, useCommunicationAudio, started)) failed = true
                     }
                 }
-                playedAll = playedAny && !failed
+                playedAll = nextIndex > 0 && !failed
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Throwable) {
@@ -276,6 +291,7 @@ class AmberTtsPlayer(
     }
 
     fun fadeOutAndStop(durationMs: Long = 50L) {
+        val fadingSession = sessionSeq.get()
         val player = currentMediaPlayer
         if (player != null && durationMs > 0L) {
             scope.launch {
@@ -286,7 +302,9 @@ class AmberTtsPlayer(
                     runCatching { player.setVolume(vol, vol) }
                     delay(stepMs)
                 }
-                stopInternal(clearNotices = false)
+                mainHandler.post {
+                    if (sessionSeq.get() == fadingSession) stopInternal(clearNotices = false)
+                }
             }
         } else {
             stopInternal(clearNotices = false)
@@ -308,8 +326,11 @@ class AmberTtsPlayer(
                 mp.release()
             }
         }
-        mainHandler.post {
-            runCatching { systemTts?.stop() }
+        val engine = systemTts
+        val lastUtterance = utteranceSeq.get()
+        if (Looper.myLooper() == Looper.getMainLooper()) runCatching { engine?.stop() }
+        else mainHandler.post {
+            if (utteranceSeq.get() == lastUtterance) runCatching { engine?.stop() }
         }
         _outputLevel.value = 0f
         _state.value = if (clearNotices) {
@@ -366,20 +387,11 @@ class AmberTtsPlayer(
             player.start()
             started()
 
-            val meterJob = launch {
-                var phase = 0f
-                while (isActive && !completion.isCompleted && sessionSeq.get() == mySession) {
-                    phase += 0.45f
-                    val level = (0.35f + 0.45f * kotlin.math.abs(kotlin.math.sin(phase.toDouble())).toFloat())
-                    _outputLevel.value = level
-                    delay(65L)
-                }
-            }
-
+            val meterJob = if (useCommunicationAudio) measurePlayback(player.audioSessionId, mySession) else null
             try {
-                completion.await()
+                withTimeoutOrNull(player.duration.coerceAtLeast(0).toLong() + 15_000L) { completion.await() } ?: false
             } finally {
-                meterJob.cancel()
+                meterJob?.cancel()
                 if (currentMediaPlayer === player) {
                     currentMediaPlayer = null
                 }
@@ -398,10 +410,31 @@ class AmberTtsPlayer(
         }
     }
 
+    // Measure only the call's own playback session. Session 0 would capture the global mix.
+    private fun measurePlayback(audioSession: Int, generation: Long) = scope.launch {
+        if (audioSession <= 0) return@launch
+        val meter = runCatching { Visualizer(audioSession) }.getOrNull() ?: return@launch
+        try {
+            if (meter.setMeasurementMode(Visualizer.MEASUREMENT_MODE_PEAK_RMS) != Visualizer.SUCCESS ||
+                meter.setEnabled(true) != Visualizer.SUCCESS) return@launch
+            val sample = Visualizer.MeasurementPeakRms()
+            while (isActive && generation == sessionSeq.get()) {
+                if (meter.getMeasurementPeakRms(sample) != Visualizer.SUCCESS) break
+                _outputLevel.value = ((sample.mRms + 6000f) / 6000f).coerceIn(0f, 1f)
+                delay(75L)
+            }
+        } catch (_: RuntimeException) {
+            // Some devices do not support this effect on communication tracks.
+        } finally {
+            meter.release()
+        }
+    }
+
     private suspend fun speakWithSystemTts(
         text: String,
         rate: Float,
         mySession: Long,
+        useCommunicationAudio: Boolean,
         started: () -> Unit,
     ): Boolean {
         val engine = ensureSystemTts()
@@ -410,11 +443,17 @@ class AmberTtsPlayer(
 
         val utterance = SystemSpeechResult("amber-tts-${utteranceSeq.incrementAndGet()}", started)
         val done = utterance.done
+        val audioSession = if (useCommunicationAudio) {
+            appContext.getSystemService(AudioManager::class.java)?.generateAudioSessionId() ?: -1
+        } else -1
         withContext(Dispatchers.Main) {
             if (engine == null || sessionSeq.get() != mySession) {
                 utterance.submitted(null)
                 return@withContext
             }
+            engine.setAudioAttributes(AudioAttributes.Builder()
+                .setUsage(if (useCommunicationAudio) AudioAttributes.USAGE_VOICE_COMMUNICATION else AudioAttributes.USAGE_MEDIA)
+                .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build())
             engine.setOnUtteranceProgressListener(utterance)
             engine.setSpeechRate(rate.coerceIn(0.5f, 2.0f))
             val locale = Locale.getDefault()
@@ -422,24 +461,22 @@ class AmberTtsPlayer(
                 engine.language = locale
             }
             val params = Bundle().apply {
+                if (audioSession > 0) putInt(TextToSpeech.Engine.KEY_PARAM_SESSION_ID, audioSession)
                 putFloat(TextToSpeech.Engine.KEY_PARAM_VOLUME, 1.0f)
             }
             utterance.submitted(engine.speak(text, TextToSpeech.QUEUE_FLUSH, params, utterance.id))
         }
 
-        val meterJob = scope.launch {
-            var phase = 0f
-            while (isActive && !done.isCompleted && sessionSeq.get() == mySession) {
-                phase += 0.4f
-                val level = (0.30f + 0.40f * kotlin.math.abs(kotlin.math.sin(phase.toDouble())).toFloat())
-                _outputLevel.value = level
-                delay(75L)
-            }
-        }
+        val meterJob = if (audioSession > 0) measurePlayback(audioSession, mySession) else null
         return try {
-            done.await()
+            withTimeoutOrNull(12_000L + (text.length * 500L / rate.coerceAtLeast(0.5f)).toLong()) {
+                done.await()
+            } ?: withContext(Dispatchers.Main) {
+                if (sessionSeq.get() == mySession) engine?.stop()
+                false
+            }
         } finally {
-            meterJob.cancel()
+            meterJob?.cancel()
             if (sessionSeq.get() == mySession) _outputLevel.value = 0f
         }
     }

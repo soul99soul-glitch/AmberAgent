@@ -16,6 +16,8 @@ enum class VoiceReadingState {
 }
 
 enum class VoiceReadingCommand {
+    PAUSE,
+    PREVIOUS,
     RESUME,
     REPEAT_CHUNK,
     SKIP,
@@ -67,6 +69,8 @@ data class VoiceReading(
     fun apply(command: VoiceReadingCommand): VoiceReading {
         if (chunks.isEmpty()) return this
         return when (command) {
+            VoiceReadingCommand.PAUSE -> pause()
+            VoiceReadingCommand.PREVIOUS -> copy(currentIndex = (currentIndex - 1).coerceAtLeast(0), state = VoiceReadingState.READING)
             VoiceReadingCommand.STOP -> VoiceReading()
             VoiceReadingCommand.RESUME, VoiceReadingCommand.REPEAT_CHUNK ->
                 copy(state = VoiceReadingState.READING)

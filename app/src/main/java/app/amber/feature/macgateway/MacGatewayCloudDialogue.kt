@@ -4,7 +4,7 @@ import app.amber.agent.data.db.entity.ProactiveCardEntity
 import app.amber.ai.ui.DEFAULT_CLOUD_ORIGIN_LEDGER_ID
 import app.amber.ai.ui.MESSAGE_REACTION_ACTOR_AGENT
 import app.amber.ai.ui.PROACTIVE_MESSAGE_REACTION_WHITELIST
-import app.amber.ai.ui.MESSAGE_REACTION_WHITELIST
+import app.amber.core.ai.tools.isAgentEmoji
 import app.amber.ai.ui.MESSAGE_REACTION_ACTOR_USER
 import app.amber.ai.ui.MessageOriginRef
 import app.amber.ai.ui.MessageReactionState
@@ -370,6 +370,7 @@ data class CloudDialogueSubmission(
     val originRef: MessageOriginRef? = null,
     val replyTo: MessageReplyTo? = null,
     val finalReplyRef: MessageOriginRef? = null,
+    val voiceCallId: String? = null,
     val hasAttachments: Boolean = false,
 )
 
@@ -689,6 +690,7 @@ class CloudDialogueCoordinator(
         expectedConnectionGeneration: Long? = null,
         replyTo: MessageReplyTo? = null,
         voiceDelegationItemId: String? = null,
+        voiceCallId: String? = null,
         attachments: List<DialogueAttachmentWire> = emptyList(),
         localParts: List<UIMessagePart>? = null,
         onLocalEcho: () -> Unit = {},
@@ -724,6 +726,7 @@ class CloudDialogueCoordinator(
                 requestId = requestId,
                 conversationId = conversationId,
                 kind = CloudSubmissionKind.MESSAGE,
+                voiceCallId = voiceCallId,
                 text = text,
                 state = CloudInputDisposition.RECEIVED,
                 createdAtMs = now,
@@ -742,6 +745,7 @@ class CloudDialogueCoordinator(
                     eventId = sub.eventId,
                     requestId = requestId,
                     voiceDelegationItemId = voiceDelegationItemId,
+                    voiceCallId = sub.voiceCallId,
                     replyTo = effectiveReplyTo,
                     parts = localParts,
                 ) ?: run {
@@ -787,6 +791,7 @@ class CloudDialogueCoordinator(
         requestId: String,
         expectedConnectionGeneration: Long? = null,
         replyTo: MessageReplyTo? = null,
+        voiceCallId: String? = null,
         attachments: List<DialogueAttachmentWire> = emptyList(),
         localParts: List<UIMessagePart>? = null,
         onLocalEcho: () -> Unit = {},
@@ -831,6 +836,7 @@ class CloudDialogueCoordinator(
                 topicId = task?.topicId,
                 conversationId = targetConv,
                 kind = CloudSubmissionKind.FOLLOWUP,
+                voiceCallId = voiceCallId,
                 text = text,
                 targetWorkItemId = workItemId,
                 workItemIds = listOf(workItemId),
@@ -851,6 +857,7 @@ class CloudDialogueCoordinator(
                     eventId = sub.eventId,
                     requestId = requestId,
                     replyTo = effectiveReplyTo,
+                    voiceCallId = sub.voiceCallId,
                     parts = localParts,
                 ) ?: run {
                     timelineSink.appendLocalUserMessage(targetConv, text, sub.eventId, requestId)
@@ -1158,6 +1165,7 @@ class CloudDialogueCoordinator(
         val submission = sendMessage(
             conversationId = conversationId,
             text = originalInput.text,
+            voiceCallId = originalInput.voiceCallId,
             replyTo = originalInput.replyTo,
             requestId = retryId,
             expectedConnectionGeneration = expectedConnectionGeneration,
@@ -1752,6 +1760,7 @@ class CloudDialogueCoordinator(
                         replyTo = resolvedReplyTo,
                         initialReactions = foldedReactionMapForTargetLocked(originRef),
                         attachmentParts = replyAttachments,
+                        voiceCallId = submission?.voiceCallId,
                     ) ?: timelineSink.appendAssistantReply(
                         conversationId = resolvedConvId,
                         text = event.text,
@@ -1992,13 +2001,13 @@ class CloudDialogueCoordinator(
             return ApplyEventOutcome.Applied
         }
         val actor = payload?.actor ?: event.actor
-        val emoji = if (payload != null) payload.emoji else event.emoji
+        val emoji = (if (payload != null) payload.emoji else event.emoji)?.takeIf { it.isNotEmpty() }
         val allowed = when (actor) {
-            MESSAGE_REACTION_ACTOR_USER -> PROACTIVE_MESSAGE_REACTION_WHITELIST
-            MESSAGE_REACTION_ACTOR_AGENT -> MESSAGE_REACTION_WHITELIST
+            MESSAGE_REACTION_ACTOR_USER -> emoji == null || emoji in PROACTIVE_MESSAGE_REACTION_WHITELIST
+            MESSAGE_REACTION_ACTOR_AGENT -> emoji == null || isAgentEmoji(emoji)
             else -> return ApplyEventOutcome.Applied
         }
-        if (emoji != null && emoji !in allowed) return ApplyEventOutcome.Applied
+        if (!allowed) return ApplyEventOutcome.Applied
         val updatedAtMs = (payload?.updatedAtMs ?: event.updatedAtMs)?.takeIf { it > 0L } ?: nextMonotonicTimestampLocked()
         val sourceLedgerId = event.resolvedLedgerId(defaultOriginLedgerId)
         if (sourceLedgerId != target.originLedgerId) return ApplyEventOutcome.Applied

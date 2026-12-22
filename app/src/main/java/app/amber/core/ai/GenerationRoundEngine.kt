@@ -79,4 +79,5 @@ class GenerationRoundRequest(
     /** Optional per-turn dynamic system instruction (never persisted). */
     val extraSystemPrompt: String? = null,
     val useConversationContinuity: Boolean = true,
+    val projectQuoteIds: ((List<UIMessage>) -> List<UIMessage>)? = null,
 )

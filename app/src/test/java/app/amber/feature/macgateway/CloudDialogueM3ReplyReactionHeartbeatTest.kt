@@ -157,7 +157,7 @@ class CloudDialogueM3ReplyReactionHeartbeatTest {
                     {"seq":2,"id":"rx","kind":"message_reaction","originLedgerId":"cloud-main","conversationId":"$conv",
                      "target":{"conversationId":"$conv","originLedgerId":"cloud-main","eventId":"original"},
                      "actor":"user","emoji":"👎","updatedAtMs":1000},
-                    {"seq":3,"id":"rx-invalid","kind":"message_reaction","originLedgerId":"cloud-main","conversationId":"$conv",
+                    {"seq":3,"id":"rx-agent","kind":"message_reaction","originLedgerId":"cloud-main","conversationId":"$conv",
                      "target":{"conversationId":"$conv","originLedgerId":"cloud-main","eventId":"original"},
                      "actor":"agent","emoji":"👎","updatedAtMs":1001}],
                  "nextCursor":3}
@@ -182,7 +182,7 @@ class CloudDialogueM3ReplyReactionHeartbeatTest {
                 cursor = 5L, privateCursors = mapOf(conv to 5L), negotiatedFeatures = listOf("reply-ref-v1")))
             coordinator.bindActiveConversation(conv)
             coordinator.pollOnce(reportFailure = true)
-            assertEquals(mapOf("user" to "👎"), sink.messages.single().reactions.mapValues { it.value.emoji })
+            assertEquals(mapOf("user" to "👎", "agent" to "👎"), sink.messages.single().reactions.mapValues { it.value.emoji })
             assertTrue(ui.recentlyAnimatedReactionKeys.isEmpty())
             val saved = coordinator.persistedStateSnapshotForTest()
             assertEquals(5L, saved.privateCursors[conv])
@@ -903,7 +903,54 @@ class CloudDialogueM3ReplyReactionHeartbeatTest {
         }
     }
 
+    @Test
+    fun voiceReplyUsesCausalSubmissionAcrossRestoreAndLeavesOtherRepliesVisible() = runBlocking {
+        val conv = Uuid.random().toString()
+        val req = Uuid.random().toString()
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        server.createContext("/") { exchange ->
+            val bytes = """{"items":[
+                {"id":"spoken","seq":1,"kind":"assistant_reply","topicId":"t","text":"相同","conversationId":"$conv","causedByRequestId":"$req"},
+                {"id":"written","seq":2,"kind":"assistant_reply","topicId":"t","text":"相同","conversationId":"$conv","causedByRequestId":"other"}
+                ],"nextCursor":2}""".trimIndent().toByteArray()
+            exchange.sendResponseHeaders(200, bytes.size.toLong())
+            exchange.responseBody.use { it.write(bytes) }
+        }
+        server.start()
+        try {
+            val client = MacGatewayClient(listOf("127.0.0.1"), server.address.port, "fp", "tok", scheme = "http")
+            val sink = InMemoryM3TimelineSink()
+            val spoken = CloudDialogueSubmission(requestId = req, conversationId = conv, text = "口语",
+                kind = CloudSubmissionKind.MESSAGE, voiceCallId = "call-1")
+            val coordinator = CloudDialogueCoordinator(clientProvider = { client }, timelineSink = sink, persistState = {})
+            val conn = MacGatewayConnection("gw", "cloud", listOf("127.0.0.1"), server.address.port, "fp", "dev")
+            coordinator.restore(true, conn, CloudDialoguePersistedState(gatewayId = "gw", deviceId = "dev", submissions = listOf(spoken)))
+            coordinator.pollOnce(reportFailure = true)
+            assertEquals(listOf("call-1", null), sink.replyCallIds)
+        } finally {
+            server.stop(0)
+        }
+    }
+
     private class InMemoryM3TimelineSink : RichCloudDialogueTimelineSink {
+        val replyCallIds = mutableListOf<String?>()
+
+        override suspend fun appendAssistantReplyWithParts(
+            conversationId: String,
+            text: String,
+            eventId: String,
+            topicId: String,
+            originRef: MessageOriginRef?,
+            replyTo: MessageReplyTo?,
+            initialReactions: Map<String, MessageReactionState>,
+            hasProactiveSignal: Boolean,
+            attachmentParts: List<UIMessagePart>,
+            voiceCallId: String?,
+        ) {
+            replyCallIds.add(voiceCallId)
+            appendAssistantReplyWithMeta(conversationId, text, eventId, topicId, originRef, replyTo, initialReactions, hasProactiveSignal)
+        }
+
         val messages = mutableListOf<UIMessage>()
         private var gatewayId: String? = null
 

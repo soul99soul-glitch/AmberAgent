@@ -118,5 +118,6 @@ class GenerationRunSession(
     /** Optional per-turn dynamic system instruction appended on every step of this run. */
     val extraSystemPrompt: String? = null,
     val useConversationContinuity: Boolean = true,
+    val projectQuoteIds: ((List<UIMessage>) -> List<UIMessage>)? = null,
     val localVoiceRound: ((List<UIMessage>) -> UIMessage?)? = null,
 )

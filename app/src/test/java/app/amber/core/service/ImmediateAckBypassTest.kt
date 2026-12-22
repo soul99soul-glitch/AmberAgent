@@ -4,13 +4,16 @@ import app.amber.ai.core.MessageRole
 import app.amber.ai.core.ReasoningLevel
 import app.amber.ai.provider.BuiltInTools
 import app.amber.ai.provider.Model
+import app.amber.ai.ui.MessageChunk
 import app.amber.ai.ui.UIMessage
+import app.amber.ai.ui.UIMessageChoice
 import app.amber.ai.ui.UIMessagePart
 import app.amber.core.ai.prompts.SoulPromptV2Catalog
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.uuid.Uuid
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -19,6 +22,23 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class ImmediateAckBypassTest {
+
+    @Test
+    fun `discard truncated ack even if the terminal chunk follows a newline`() = runBlocking {
+        val model = Model(modelId = "mini", displayName = "Mini")
+        fun chunk(text: String?, reason: String? = null) = MessageChunk(
+            "ack", model.modelId, listOf(UIMessageChoice(0, text?.let { UIMessage.assistant(it) }, null, reason))
+        )
+        val partial = "成，俺这就去跟太"
+        assertEquals(partial, cleanImmediateAck(partial))
+        for (reason in listOf("length", " MAX_TOKENS ", "max_output_tokens")) {
+            assertNull(collectImmediateAckFromStream(flowOf(chunk(partial, reason)), model))
+            assertNull(collectImmediateAckFromStream(flowOf(chunk("$partial\n"), chunk(null, reason)), model))
+        }
+        val complete = "我先去问问"
+        assertEquals(complete, collectImmediateAckFromStream(flowOf(chunk("$complete\n"), chunk(null, "stop")), model))
+        assertEquals(complete, collectImmediateAckFromStream(flowOf(chunk(complete)), model))
+    }
 
     @Test
     fun `immediateAckParams uses 64 tokens, zero tools, and OFF or LOW reasoning`() {

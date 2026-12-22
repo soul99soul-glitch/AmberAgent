@@ -153,10 +153,11 @@ class VoiceCallControlsTest {
 
     @Test
     fun replyDuringTemporaryFocusLossFinishesWithoutSpeechAndResumesOnlyAutoListening() = runTest {
-        for ((muted, mode) in listOf(
-            false to VoiceCallInterruptMode.AUTO,
-            true to VoiceCallInterruptMode.AUTO,
-            false to VoiceCallInterruptMode.PUSH_TO_TALK,
+        for ((muted, mode, ready) in listOf(
+            Triple(false, VoiceCallInterruptMode.AUTO, true),
+            Triple(true, VoiceCallInterruptMode.AUTO, true),
+            Triple(false, VoiceCallInterruptMode.PUSH_TO_TALK, true),
+            Triple(false, VoiceCallInterruptMode.AUTO, false),
         )) {
             val call = Fixture(this)
             call.start()
@@ -179,12 +180,13 @@ class VoiceCallControlsTest {
             val patience = VoiceBargeInPatience().apply { confirm(0) }
             ReflectionFixture.set(manager, "patience", patience)
             ReflectionFixture.set(manager, "speechRecognizer", recognizer)
+            ReflectionFixture.set(manager, "asrReady", ready)
             ReflectionFixture.set(manager, "activeTransport", ReflectionFixture.allocate<CascadedVoiceCallTransport>())
             ReflectionFixture.set(manager, "cascadedRouteController", ReflectionFixture.allocate<VoiceAudioRouteController>())
             VoiceCallSessionManager::class.java.getDeclaredMethod("handleCascadedAssistantCompleted").apply {
                 isAccessible = true
             }.invoke(manager)
-            assertEquals(VoiceCallPhase.LISTENING, state.value.phase)
+            assertEquals(if (ready) VoiceCallPhase.LISTENING else VoiceCallPhase.RECONNECTING, state.value.phase)
             assertEquals(0L, patience.floorMs)
             assertEquals(if (!muted && mode == VoiceCallInterruptMode.AUTO) 1 else 0, resumes)
         }
@@ -196,6 +198,7 @@ class VoiceCallControlsTest {
         val manager = ReflectionFixture.allocate<VoiceCallSessionManager>()
         ReflectionFixture.set(manager, "_uiState", state)
         ReflectionFixture.set(manager, "patience", VoiceBargeInPatience())
+        ReflectionFixture.set(manager, "pacing", VoiceCompanion())
         ReflectionFixture.set(manager, "systemEndpoint", SystemSpeechEndpoint(this) { error("unexpected new turn") })
         val partial = VoiceCallSessionManager::class.java.getDeclaredMethod(
             "handleCascadedPartialTranscript", String::class.java, Boolean::class.javaObjectType,

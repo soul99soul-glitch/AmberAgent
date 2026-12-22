@@ -3332,8 +3332,13 @@ private fun ChatScaffoldVoiceOrbHost(
         onToggleMute = voiceCallManager::toggleMute,
         onToggleSpeaker = voiceCallManager::toggleSpeakerRoute,
         onEndCall = voiceCallManager::endCall,
-        onCapturePhoto = voiceVisualLaunchers.capturePhoto,
-        onPickPhoto = voiceVisualLaunchers.pickPhoto,
+        onToggleTranscript = voiceCallManager::toggleLiveTranscript,
+        onTogglePushToTalk = voiceCallManager::togglePushToTalk,
+        onInterruptMode = voiceCallManager::updateInterruptMode,
+        onReadingCommand = { voiceCallManager.applyReadingCommand(it) },
+        onReadingSpeed = voiceCallManager::setReadingSpeed,
+        onReadingJump = { voiceCallManager.jumpToReadingChunk(it) },
+        attachments = voiceVisualLaunchers,
         audioLevelsFlow = voiceCallManager.audioLevels,
     )
 }

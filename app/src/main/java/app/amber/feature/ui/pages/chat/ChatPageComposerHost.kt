@@ -815,7 +815,6 @@ private fun ChatComposerVoiceTalkBarHost(
         },
         onInterrupt = voiceCallManager::interruptAndListen,
         onToggleMute = voiceCallManager::toggleMute,
-        onToggleSpeaker = voiceCallManager::toggleSpeakerRoute,
         onTogglePushToTalk = voiceCallManager::togglePushToTalk,
         onEndCall = voiceCallManager::endCall,
         onRetry = voiceCallManager::retryLastCall,
