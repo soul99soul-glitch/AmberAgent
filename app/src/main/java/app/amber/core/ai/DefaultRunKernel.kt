@@ -1,5 +1,6 @@
 package app.amber.core.ai
 
+import app.amber.feature.voice.voiceClip
 import app.amber.ai.core.MessageRole
 import android.content.Context
 import android.util.Log
@@ -1018,8 +1019,11 @@ class DefaultRunKernel(
                 val resultsByCallId = executedTools.associateBy(UIMessagePart.Tool::toolCallId)
                 val currentAssistant = messages.last()
                 val mergedAssistant = currentAssistant.copy(
-                    parts = currentAssistant.parts.map { part ->
-                        if (part is UIMessagePart.Tool) resultsByCallId[part.toolCallId] ?: part else part
+                    parts = currentAssistant.parts.flatMap { part ->
+                        val settled = (part as? UIMessagePart.Tool)?.let { resultsByCallId[it.toolCallId] }
+                        val clip = settled?.sentVoice()
+                        if (clip == null) listOf(settled ?: part)
+                        else listOf(settled.copy(output = listOf(UIMessagePart.Text("语音已发送"))), clip)
                     },
                 )
                 messages = messages.dropLast(1) + mergedAssistant
@@ -1075,6 +1079,9 @@ class DefaultRunKernel(
             if (steerMessages.isNotEmpty()) {
                 messages = appendUniqueMessages(messages, steerMessages)
                 emit(GenerationChunk.Messages(messages))
+            } else if (executedTools.singleOrNull()?.sentVoice() != null) {
+                brokeEarly = true
+                break
             }
             stepIndex++
         }
@@ -1156,3 +1163,8 @@ class DefaultRunKernel(
         return if (fresh.isEmpty()) current else current + fresh
     }
 }
+
+private fun UIMessagePart.Tool.sentVoice(): UIMessagePart.Audio? =
+    (output.singleOrNull() as? UIMessagePart.Audio)?.takeIf {
+        toolName == app.amber.feature.tools.SEND_VOICE_MESSAGE && it.voiceClip() != null
+    }

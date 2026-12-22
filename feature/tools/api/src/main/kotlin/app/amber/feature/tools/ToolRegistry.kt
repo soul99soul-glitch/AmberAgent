@@ -479,7 +479,7 @@ fun Tool.invocationPolicy(input: JsonElement?): ToolInvocationPolicy {
             concurrencySafe = true
         }
 
-        "agent_soul_update", "react_to_message", "quote_reply", "bot_create", "bot_send_message", "todo_add", "todo_complete", "leave_note" -> {
+        SEND_VOICE_MESSAGE, "agent_soul_update", "react_to_message", "quote_reply", "bot_create", "bot_send_message", "todo_add", "todo_complete", "leave_note" -> {
             mutates = false
             risk = ToolRisk.Normal
             riskExplicit = true
@@ -772,7 +772,7 @@ private fun Tool.mutatesState(): Boolean {
     if (name in EXTERNAL_ACTION_TOOLS || name in SSH_PROFILE_WRITE_TOOL_NAMES) return true
     if (isExternalMcpCall()) return true
     if (name == "memory_tool") return true
-    if (name == "run_plan_update" || name == "agent_soul_update" || name == "agent_soul_get" || name == "react_to_message" || name == "quote_reply" || name in setOf("bot_create", "bot_list", "bot_send_message", "todo_add", "todo_complete", "todo_list", "leave_note")) return false
+    if (name == "run_plan_update" || name == "agent_soul_update" || name == "agent_soul_get" || name == SEND_VOICE_MESSAGE || name == "react_to_message" || name == "quote_reply" || name in setOf("bot_create", "bot_list", "bot_send_message", "todo_add", "todo_complete", "todo_list", "leave_note")) return false
     // screen_stop 只结束本次自控会话，不改用户数据；把它当写入会让"停手"也需要审批。
     if (name == "screen_stop") return false
     // screen_add_app 落盘一个可被 screen_run_goal 进入的应用（扩权），
@@ -840,7 +840,7 @@ private fun Tool.hasMutatingNameHint(): Boolean {
 }
 
 private fun Tool.riskProfile(): RiskProfile = when {
-    name == VOICE_CALL_TOOL_NAME || name in VOICE_COMPANION_TOOLS -> RiskProfile(ToolRisk.Normal, explicit = true)
+    name == SEND_VOICE_MESSAGE || name == VOICE_CALL_TOOL_NAME || name in VOICE_COMPANION_TOOLS -> RiskProfile(ToolRisk.Normal, explicit = true)
     name in setOf("send_to_chat", "save_to_gallery", "save_to_downloads", "view_image") -> RiskProfile(ToolRisk.Normal, explicit = true)
     name == "relay_receive_item" -> RiskProfile(ToolRisk.Normal, explicit = true)
     name == "http_request" -> RiskProfile(ToolRisk.High, explicit = true)

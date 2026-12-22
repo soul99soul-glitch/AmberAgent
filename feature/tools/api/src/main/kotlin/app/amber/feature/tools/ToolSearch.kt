@@ -622,7 +622,7 @@ class ToolExposureState private constructor(
             "jev_status",
             "agent_soul_get",
             "agent_soul_update",
-            VOICE_CALL_TOOL_NAME, SET_VOICE_COMPANION, GET_VOICE_COMPANION,
+            SEND_VOICE_MESSAGE, VOICE_CALL_TOOL_NAME, SET_VOICE_COMPANION, GET_VOICE_COMPANION,
             "react_to_message", "quote_reply",
             "miniapp_list",
             "bot_create",

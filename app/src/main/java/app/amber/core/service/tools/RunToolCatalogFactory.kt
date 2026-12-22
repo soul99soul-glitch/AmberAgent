@@ -76,6 +76,7 @@ private const val WEBVIEW_SEARCH_OPEN_TOOL_NAME = "webview_search_open"
 
 /** Composes each run's tool surface without owning conversation or execution state. */
 class RunToolCatalogFactory(
+    private val voiceMessages: app.amber.feature.voice.VoiceMessageService? = null,
     private val context: Context,
     private val settingsStore: SettingsAggregator,
     private val conversationRepo: ConversationRepository,
@@ -273,6 +274,7 @@ class RunToolCatalogFactory(
             .tools
             .any { it.name == WEBVIEW_SEARCH_OPEN_TOOL_NAME }
         val rawTools = buildList {
+            if (!isVoiceTask && conversationId != null) voiceMessages?.let { add(it.tool(conversationId)) }
             if (miniApps != null) addAll(miniApps.tools())
             if (settings.enableWebSearch) {
                 addAll(
@@ -586,7 +588,7 @@ private val parentExcludedTools = SSH_PROFILE_WRITE_TOOL_NAMES +
     PERSONAL_TODO_TOOL_NAMES +
     LEAVE_NOTE_TOOL_NAME
 
-private val subAgentExcludedTools = parentExcludedTools + BOT_COLLABORATION_TOOL_NAMES +
+private val subAgentExcludedTools = parentExcludedTools + app.amber.feature.tools.SEND_VOICE_MESSAGE + BOT_COLLABORATION_TOOL_NAMES +
     REACT_TO_MESSAGE_TOOL_NAME + QUOTE_REPLY_TOOL_NAME
 
 internal fun List<Tool>.forParentWithSubAgents(): List<Tool> = filterNot { it.name in parentExcludedTools }

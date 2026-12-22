@@ -1,5 +1,7 @@
 package app.amber.feature.ui.pages.proactive
 
+import app.amber.feature.voice.voiceClip
+import app.amber.feature.ui.components.message.VoiceMessageBar
 import android.text.format.DateUtils
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
@@ -605,7 +607,10 @@ fun ProactiveCardView(
                     )
                 }
 
-                if (presentation.body.isNotBlank()) {
+                val audio = card.meta.localVoice
+                val clip = audio?.voiceClip()
+                if (audio != null && clip != null) VoiceMessageBar(audio, clip)
+                if (presentation.body.isNotBlank() && (clip == null || !card.meta.hideVoiceBody)) {
                     Text(
                         text = presentation.body,
                         style = MaterialTheme.typography.bodyMedium.copy(

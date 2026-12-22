@@ -3,6 +3,7 @@ package app.amber.feature.tools
 import app.amber.ai.core.Tool
 import app.amber.core.model.MainAgentToolProfile
 
+const val SEND_VOICE_MESSAGE = "send_voice_message"
 const val VOICE_CALL_TOOL_NAME = "voice_call"
 const val SET_VOICE_COMPANION = "set_voice_companion_mode"
 const val GET_VOICE_COMPANION = "get_voice_companion_status"
@@ -83,7 +84,7 @@ object ToolProfileFilter {
         "jev_status",
         "agent_soul_get",
         "agent_soul_update",
-        VOICE_CALL_TOOL_NAME, SET_VOICE_COMPANION, GET_VOICE_COMPANION,
+        SEND_VOICE_MESSAGE, VOICE_CALL_TOOL_NAME, SET_VOICE_COMPANION, GET_VOICE_COMPANION,
         "react_to_message", "quote_reply",
         "bot_create",
         "bot_list",

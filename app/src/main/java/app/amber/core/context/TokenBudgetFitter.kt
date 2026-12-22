@@ -1,5 +1,6 @@
 package app.amber.core.context
 
+import app.amber.feature.voice.voiceClip
 import app.amber.ai.core.InputSchema
 import app.amber.ai.core.MessageRole
 import app.amber.ai.core.Tool
@@ -288,7 +289,7 @@ object TokenBudgetFitter {
             parts = parts.map { part ->
                 when (part) {
                     is UIMessagePart.Video -> UIMessagePart.Text(part.earlierTurnMediaPlaceholder())
-                    is UIMessagePart.Audio -> UIMessagePart.Text(part.earlierTurnMediaPlaceholder())
+                    is UIMessagePart.Audio -> UIMessagePart.Text(part.voiceClip()?.history() ?: part.earlierTurnMediaPlaceholder())
                     else -> part
                 }
             }

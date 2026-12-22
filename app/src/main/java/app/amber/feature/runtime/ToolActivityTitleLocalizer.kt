@@ -28,6 +28,7 @@ class ToolActivityTitleLocalizer(
             "apps_installed_list" -> title(R.string.tool_activity_apps_installed_list, input.value("query"))
             "app_info" -> title(R.string.tool_activity_app_info, input.value("package_name"))
             "audio_record_once" -> title(R.string.tool_activity_audio_record_once)
+            app.amber.feature.tools.SEND_VOICE_MESSAGE -> "在录语音呢"
             VOICE_CALL_TOOL_NAME -> title(voiceCallTitleResource(input.value("action")))
             "calendar_list" -> title(R.string.tool_activity_calendar_list)
             "calendar_create" -> title(R.string.tool_activity_calendar_create)

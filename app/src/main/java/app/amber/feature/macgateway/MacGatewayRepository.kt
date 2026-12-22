@@ -110,6 +110,7 @@ class MacGatewayRepository(
     private val deviceToolDelegate: AndroidDeviceToolDelegate? = null,
     private val appVersion: String = BuildConfig.VERSION_NAME,
     private val filesManager: FilesManager? = null,
+    private val voiceMessages: app.amber.feature.voice.VoiceMessageService? = null,
     private val personalTodoStore: PersonalTodoStore? = null,
     deviceContextCollector: DeviceContextPresenceCollector? = null,
     deviceContextPrefStore: DeviceContextPreferenceStore? = null,
@@ -213,6 +214,7 @@ class MacGatewayRepository(
             root = this,
             backgroundDispatcher = backgroundDispatcher,
             filesManager = filesManager,
+            voiceMessages = voiceMessages,
             localDeviceNameProvider = localDeviceNameProvider,
         )
     }
@@ -768,6 +770,7 @@ class MacGatewayRepository(
             memorySyncCoordinator?.onRemoteMemoryRev(rev, source)
         },
         persistScope = backgroundScope,
+        voiceMessages = voiceMessages,
         loadAttachments = { source, conversationId, gatewayId, attachments ->
             filesManager?.let {
                 receiveCloudDialogueAttachments(source, it, conversationId, gatewayId, attachments)

@@ -164,6 +164,7 @@ val chatModule = module {
     }
     single {
         RunToolCatalogFactory(
+            voiceMessages = get(),
             context = get(),
             settingsStore = get(),
             conversationRepo = get(),

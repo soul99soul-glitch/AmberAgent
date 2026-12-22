@@ -1,5 +1,6 @@
 package app.amber.feature.ui.components.message
 
+import app.amber.feature.voice.voiceClip
 import android.content.Intent
 import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.Animatable
@@ -961,7 +962,10 @@ internal fun MessagePartsBlock(
                             part.url.startsWith("file:", ignoreCase = true) &&
                                 localFileFromUrl(part.url)?.let { !it.exists() || !it.isFile } != false
                         }
-                        if (localUnavailable) {
+                        val voice = part.voiceClip()
+                        if (voice != null) {
+                            VoiceMessageBar(part, voice)
+                        } else if (localUnavailable) {
                             val chatTheme = app.amber.feature.ui.pages.chat.LocalChatTheme.current
                             Surface(
                                 shape = RoundedCornerShape(50),

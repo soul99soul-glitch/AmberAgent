@@ -1,5 +1,6 @@
 package app.amber.feature.macgateway
 
+import app.amber.feature.voice.voiceClip
 import app.amber.agent.data.db.entity.ProactiveCardEntity
 import app.amber.ai.ui.DEFAULT_CLOUD_ORIGIN_LEDGER_ID
 import app.amber.ai.ui.MESSAGE_REACTION_ACTOR_AGENT
@@ -214,6 +215,8 @@ data class ProactiveEventMeta(
     val wakeupId: String? = null,
     val originSignalId: String? = null,
     val expiresAtMs: Long? = null,
+    val localVoice: UIMessagePart.Audio? = null,
+    val hideVoiceBody: Boolean = false,
 )
 
 /**
@@ -247,6 +250,7 @@ object LenientProactiveEventMetaSerializer : KSerializer<ProactiveEventMeta?> {
         if (element is JsonNull || element !is JsonObject) return null
         return runCatching {
             decoder.json.decodeFromJsonElement(ProactiveEventMeta.serializer(), element)
+                .copy(localVoice = null, hideVoiceBody = false)
         }.getOrNull()
     }
 }
@@ -300,6 +304,7 @@ data class CloudDialogueEvent(
     val createdAtMs: Long? = null,
     val updatedAtMs: Long? = null,
     val attachments: List<DialogueAttachmentWire>? = null,
+    val voiceMessage: CloudVoiceMessage? = null,
 ) {
     internal fun resolvedLedgerId(default: String = DEFAULT_CLOUD_ORIGIN_LEDGER_ID): String =
         originLedgerId?.trim()?.takeIf { it.isNotEmpty() }
@@ -487,6 +492,7 @@ class CloudDialogueCoordinator(
     private val onDiagnostic: (String) -> Unit = { message ->
         runCatching { android.util.Log.w("CloudDialogue", message) }
     },
+    private val voiceMessages: app.amber.feature.voice.VoiceMessageService? = null,
     private val loadAttachments: suspend (MacGatewayClient, String, String?, List<DialogueAttachmentWire>) -> List<UIMessagePart> =
         { _, _, _, _ -> emptyList() },
 ) {
@@ -1569,22 +1575,43 @@ class CloudDialogueCoordinator(
     ): Map<String, List<UIMessagePart>> {
         val pending = mutex.withLock {
             if (!isGenerationCurrentLocked(generation)) return emptyMap()
-            events.filter { event ->
+            events.mapNotNull { event ->
                 val key = eventKey(event.resolvedLedgerId(defaultOriginLedgerId), event.id)
                 val isUserEvent = event.kind == "user_message" || event.kind == "followup"
                 val isRemoteOutput = event.kind == "assistant_reply" || event.kind == "task_result"
-                !event.attachments.isNullOrEmpty() &&
-                    (isUserEvent || isRemoteOutput) &&
-                    event.conversationId != null && key !in seenEventIds && key !in localEchoedEventIds &&
-                    (!isUserEvent || causalSubmissionLocked(event) == null)
+                if (key in seenEventIds || key in localEchoedEventIds) return@mapNotNull null
+                if (isUserEvent && causalSubmissionLocked(event) != null) return@mapNotNull null
+                val voice = event.voicePayload()
+                if (voice == null && (event.attachments.isNullOrEmpty() || !(isUserEvent || isRemoteOutput))) {
+                    return@mapNotNull null
+                }
+                val conversationId = event.conversationId ?: when {
+                    voice == null -> null
+                    isRemoteOutput -> causalSubmissionLocked(event)?.conversationId
+                        ?: resolveConversationIdLocked(event.topicId, event.workItemId)
+                    !event.privateAudienceOnly -> java.util.UUID.nameUUIDFromBytes(
+                        "proactive/${generation.gatewayId}".toByteArray()
+                    ).toString()
+                    else -> null
+                }
+                conversationId?.let { event to it }
             }
         }
-        return pending.associate { event ->
+        return pending.associate { (event, conversationId) ->
             requireCurrentSession(generation)
             val key = eventKey(event.resolvedLedgerId(defaultOriginLedgerId), event.id)
-            val conversationId = requireNotNull(event.conversationId)
             val parts = if (runCatching { Uuid.parse(conversationId) }.isSuccess) {
-                loadAttachments(client, conversationId, generation.gatewayId, event.attachments.orEmpty())
+                val wires = event.attachments.orEmpty()
+                val loaded = when {
+                    wires.isEmpty() -> emptyList()
+                    event.voicePayload()?.audioAttachmentId != null -> app.amber.feature.voice.voiceOrNull {
+                        loadAttachments(client, conversationId, generation.gatewayId, wires)
+                    }.orEmpty()
+                    else -> loadAttachments(client, conversationId, generation.gatewayId, wires)
+                }
+                event.projectVoice(loaded) { text, audio ->
+                    voiceMessages?.receive(Uuid.parse(conversationId), "${generation.gatewayId}/$key", text, audio)
+                }
             } else emptyList()
             key to parts
         }
@@ -1614,7 +1641,7 @@ class CloudDialogueCoordinator(
         // Intercept proactive_message before any causal submission, conversation resolution,
         // topic mapping, timeline sink, receipt consumption, waiting state, or soul handling.
         if (event.kind == PROACTIVE_MESSAGE_KIND) {
-            return handleProactiveEventLocked(event, pollGen)
+            return handleProactiveEventLocked(event, pollGen, attachments)
         }
         // Intercept message_reaction before any causal submission, task update, or memory handling:
         // reaction events never create chat bubbles, never trigger generation, and never enter memory.
@@ -1749,11 +1776,11 @@ class CloudDialogueCoordinator(
                 } else {
                     attachments
                 }
-                if (resolvedConvId != null && (event.text.isNotBlank() || replyAttachments.isNotEmpty())) {
+                if (resolvedConvId != null && (event.voiceText(attachments).isNotBlank() || replyAttachments.isNotEmpty())) {
                     val originRef = provenConversation?.let { MessageOriginRef(it, resolvedLedger, event.id) }
                     richTimelineSink?.appendAssistantReplyWithParts(
                         conversationId = resolvedConvId,
-                        text = event.text,
+                        text = event.voiceText(attachments),
                         eventId = event.id,
                         topicId = event.topicId,
                         originRef = originRef,
@@ -1763,7 +1790,7 @@ class CloudDialogueCoordinator(
                         voiceCallId = submission?.voiceCallId,
                     ) ?: timelineSink.appendAssistantReply(
                         conversationId = resolvedConvId,
-                        text = event.text,
+                        text = event.voiceText(emptyList()),
                         eventId = event.id,
                         topicId = event.topicId,
                     )
@@ -1850,7 +1877,7 @@ class CloudDialogueCoordinator(
                         conversationId = provenConversation ?: existing?.conversationId.orEmpty(),
                         active = false,
                         outcome = outcome,
-                        resultText = event.text,
+                        resultText = event.voiceText(emptyList()),
                         progressText = null,
                         outcomeUnknown = event.outcomeUnknown,
                         outcomeUnknownAbandoned = existing?.outcomeUnknownAbandoned ?: false,
@@ -1888,7 +1915,7 @@ class CloudDialogueCoordinator(
                         workItemId = workId,
                         taskTitle = title,
                         outcome = outcome,
-                        text = event.text,
+                        text = event.voiceText(attachments),
                         eventId = event.id,
                         topicId = event.topicId,
                         sourceRefs = mergedRefs,
@@ -1903,7 +1930,7 @@ class CloudDialogueCoordinator(
                         workItemId = workId,
                         taskTitle = title,
                         outcome = outcome,
-                        text = event.text,
+                        text = event.voiceText(emptyList()),
                         eventId = event.id,
                         topicId = event.topicId,
                         sourceRefs = mergedRefs,
@@ -1928,6 +1955,7 @@ class CloudDialogueCoordinator(
     private suspend fun handleProactiveEventLocked(
         event: CloudDialogueEvent,
         pollGen: PollGeneration,
+        attachments: List<UIMessagePart>,
     ): ApplyEventOutcome {
         if (!isGenerationCurrentLocked(pollGen)) return ApplyEventOutcome.StaleGeneration
         val meta = event.proactive
@@ -1951,23 +1979,29 @@ class CloudDialogueCoordinator(
             it.conversationId == conversationId && !it.toOriginRef().isLocalLedger()
         }?.copy(targetGatewayId = gatewayId)
         if (event.privateAudienceOnly || reply != null) {
-            if (conversationId == null || event.text.isBlank() || (event.replyTo != null && reply == null)) {
+            if (conversationId == null || (event.text.isBlank() && event.voicePayload() == null) || (event.replyTo != null && reply == null)) {
                 return ApplyEventOutcome.SkippedMalformedProactive
             }
             val ref = MessageOriginRef(conversationId, event.resolvedLedgerId(defaultOriginLedgerId), event.id)
-            richTimelineSink?.appendAssistantReplyWithMeta(conversationId, event.text, event.id, event.topicId,
+            richTimelineSink?.appendAssistantReplyWithParts(conversationId, event.voiceText(attachments), event.id, event.topicId,
+                attachmentParts = attachments,
                 originRef = ref, replyTo = reply, initialReactions = foldedReactionMapForTargetLocked(ref), hasProactiveSignal = true)
-                ?: timelineSink.appendAssistantReply(conversationId, event.text, event.id, event.topicId)
+                ?: timelineSink.appendAssistantReply(conversationId, event.voiceText(emptyList()), event.id, event.topicId)
             if (event.privateAudienceOnly) return ApplyEventOutcome.AppliedProactive
         }
+        val localVoice = attachments.filterIsInstance<UIMessagePart.Audio>().firstOrNull { it.voiceClip() != null }
         val entity = ProactiveCardEntity(
             gatewayId = gatewayId,
             deviceId = deviceId,
             eventId = event.id.ifBlank { "proactive:${meta.signalId}" },
             signalId = meta.signalId,
             seq = event.seq,
-            text = event.text.take(ProactiveContract.MAX_CARD_TEXT_LENGTH),
-            metaJson = MacGatewayJson.encodeToString(ProactiveEventMeta.serializer(), meta),
+            text = (if (localVoice == null) event.voiceText(emptyList()) else event.text)
+                .take(ProactiveContract.MAX_CARD_TEXT_LENGTH),
+            metaJson = MacGatewayJson.encodeToString(ProactiveEventMeta.serializer(), meta.copy(
+                localVoice = localVoice,
+                hideVoiceBody = localVoice != null && event.voiceText(attachments).isBlank(),
+            )),
             receivedAt = event.createdAtMs?.takeIf { it > 0L } ?: nextMonotonicTimestampLocked(),
             notifiedAt = null,
             feedbackState = null,

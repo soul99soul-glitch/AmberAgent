@@ -1,5 +1,6 @@
 package app.amber.core.ai
 
+import app.amber.feature.voice.voiceClip
 import android.content.Context
 import android.util.Log
 import kotlinx.coroutines.currentCoroutineContext
@@ -768,6 +769,7 @@ internal fun prepareOutboundMediaMessages(
                     }
 
                     is UIMessagePart.Audio -> {
+                        part.voiceClip()?.let { return@map UIMessagePart.Text(it.history()) }
                         val missingLocalFile = part.url.startsWith("file:", ignoreCase = true) &&
                             localFileFromUrl(part.url)?.let { !it.exists() || !it.isFile } != false
                         when {

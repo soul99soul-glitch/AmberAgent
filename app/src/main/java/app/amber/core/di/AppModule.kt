@@ -109,6 +109,7 @@ val appModule = module {
             context = context,
             appScope = get<AppScope>(),
             timelineSink = ConversationStoreCloudDialogueSink(get()),
+            voiceMessages = get(),
             chatSync = app.amber.feature.macgateway.ChatSyncConversations(get(), get(), get(), get()),
             agentSoulStore = get<AgentSoulStore>(),
             memoryRepository = get<MemoryRepository>(),
@@ -201,6 +202,8 @@ val appModule = module {
             secretStore = get<SecretStore>(),
         )
     }
+
+    single { app.amber.feature.voice.VoiceMessageService(get(), get(), get(), get(), get()) }
 
     single<CloudTtsSynthesizer> {
         CloudTtsClient(baseClient = get<OkHttpClient>())
