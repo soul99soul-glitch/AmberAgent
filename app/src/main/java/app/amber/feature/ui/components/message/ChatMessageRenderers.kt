@@ -503,7 +503,7 @@ internal fun String.reasoningWidgetSource(): String? {
 }
 
 @Composable
-private fun AssistantBubbleSegment(
+internal fun AssistantBubbleSegment(
     first: Boolean,
     last: Boolean,
     content: @Composable () -> Unit,

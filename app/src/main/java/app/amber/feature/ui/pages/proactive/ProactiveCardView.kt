@@ -2,6 +2,7 @@ package app.amber.feature.ui.pages.proactive
 
 import app.amber.feature.voice.voiceClip
 import app.amber.feature.ui.components.message.VoiceMessageBar
+import app.amber.feature.ui.components.message.rememberChatMessageTextStyle
 import android.text.format.DateUtils
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
@@ -24,6 +25,7 @@ import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ProvideTextStyle
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -609,7 +611,11 @@ fun ProactiveCardView(
 
                 val audio = card.meta.localVoice
                 val clip = audio?.voiceClip()
-                if (audio != null && clip != null) VoiceMessageBar(audio, clip)
+                if (audio != null && clip != null) {
+                    ProvideTextStyle(rememberChatMessageTextStyle()) {
+                        VoiceMessageBar(audio, clip)
+                    }
+                }
                 if (presentation.body.isNotBlank() && (clip == null || !card.meta.hideVoiceBody)) {
                     Text(
                         text = presentation.body,
