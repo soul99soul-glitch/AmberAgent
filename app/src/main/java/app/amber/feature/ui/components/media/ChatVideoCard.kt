@@ -48,6 +48,11 @@ internal fun ChatVideoCard(part: UIMessagePart.Video) {
 
 @Composable
 internal fun ChatVideoCard(video: ChatVideo, modifier: Modifier = Modifier) {
+    val youtube = remember(video.url, video.title) { youtubeVideo(video.url, video.title) }
+    if (youtube != null) {
+        YouTubeCard(youtube, modifier)
+        return
+    }
     val theme = LocalChatTheme.current
     val context = LocalContext.current
     val title = video.title ?: stringResource(R.string.video)

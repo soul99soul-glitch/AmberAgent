@@ -37,13 +37,12 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import app.amber.ai.ui.UIMessagePart
 import app.amber.feature.ui.theme.LocalAmberTokens
 import app.amber.feature.voice.VoiceCallRuntimeRegistry
+import app.amber.feature.ui.components.media.ChatMediaPlayback
 import app.amber.feature.voice.VoiceClip
 import com.composables.icons.lucide.Captions
 import com.composables.icons.lucide.Lucide
 import kotlin.random.Random
 import kotlinx.coroutines.delay
-
-private var stopCurrentVoice: (() -> Unit)? = null
 
 @Composable
 internal fun VoiceMessageBar(part: UIMessagePart.Audio, clip: VoiceClip) = key(part.url) {
@@ -59,31 +58,35 @@ internal fun VoiceMessageBar(part: UIMessagePart.Audio, clip: VoiceClip) = key(p
     var playing by remember { mutableStateOf(false) }
     var progress by remember { mutableFloatStateOf(0f) }
     var failed by remember { mutableStateOf(false) }
-    fun stop() {
-        player?.release()
-        player = null
-        ready = false
-        playing = false
-        progress = 0f
+    val stop = remember {
+        object : () -> Unit {
+            override fun invoke() {
+                ChatMediaPlayback.release(this)
+                val old = player
+                player = null
+                old?.release()
+                ready = false
+                playing = false
+                progress = 0f
+            }
+        }
     }
-    val release = remember { { stop() } }
     DisposableEffect(lifecycle) {
         val observer = LifecycleEventObserver { _, event -> if (event == Lifecycle.Event.ON_STOP) stop() }
         lifecycle.addObserver(observer)
         onDispose {
             lifecycle.removeObserver(observer)
-            if (stopCurrentVoice === release) stopCurrentVoice = null
             stop()
         }
     }
-    LaunchedEffect(playing) {
-        while (playing) {
+    LaunchedEffect(player, playing, ready) {
+        while (player != null && (playing || !ready)) {
             val current = player ?: break
             if (VoiceCallRuntimeRegistry.hasActiveCall) {
                 stop()
                 break
             }
-            progress = current.currentPosition.toFloat() / current.duration.coerceAtLeast(1)
+            if (playing) progress = current.currentPosition.toFloat() / current.duration.coerceAtLeast(1)
             delay(100)
         }
     }
@@ -104,6 +107,7 @@ internal fun VoiceMessageBar(part: UIMessagePart.Audio, clip: VoiceClip) = key(p
     }
     fun toggle() {
         if (VoiceCallRuntimeRegistry.hasActiveCall) {
+            stop()
             expanded = true
             return
         }
@@ -115,8 +119,7 @@ internal fun VoiceMessageBar(part: UIMessagePart.Audio, clip: VoiceClip) = key(p
             } else if (ready) start(current) else stop()
             return
         }
-        stopCurrentVoice?.invoke()
-        stopCurrentVoice = release
+        if (!ChatMediaPlayback.claim(stop)) return
         failed = false
         runCatching {
             val next = MediaPlayer()

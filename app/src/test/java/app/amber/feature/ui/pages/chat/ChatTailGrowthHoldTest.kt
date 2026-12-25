@@ -887,6 +887,81 @@ class ChatTailGrowthHoldTest {
      * loading/awaiting/grace end, so a later Coil-sized jump still holds.
      */
     @Test
+    fun settledMediaReflowKeepsBottomAboveComposerAndLeavesHistoryAlone() {
+        var streaming by mutableStateOf(true)
+        var height by mutableIntStateOf(80)
+        lateinit var state: LazyListState
+        var bottom = 0f
+        var limit = 0f
+        compose.setContent {
+            state = rememberLazyListState()
+            LazyColumn(
+                state = state, reverseLayout = true,
+                contentPadding = androidx.compose.foundation.layout.PaddingValues(bottom = 80.dp),
+                modifier = Modifier.height(400.dp).onGloballyPositioned {
+                    limit = it.positionInRoot().y + it.size.height * .8f
+                },
+            ) {
+                item(key = "tail") {
+                    Box(Modifier.streamingTailLayout(state, 0, 24, streaming, "tail")
+                        .height(height.dp).fillMaxWidth().onGloballyPositioned {
+                            bottom = it.positionInRoot().y + it.size.height
+                        })
+                }
+                items(12) { Box(Modifier.height(90.dp).fillMaxWidth()) }
+            }
+        }
+        compose.runOnIdle {
+            streaming = false
+            height = 550
+        }
+        compose.waitForIdle()
+        assertEquals(limit, bottom, 2f)
+        compose.runOnIdle { runBlocking { state.scrollToItem(0, 120) } }
+        compose.waitForIdle()
+        compose.runOnIdle { height = 700 }
+        compose.waitForIdle()
+        assertTrue(state.firstVisibleItemScrollOffset >= 120)
+        compose.runOnIdle { runBlocking { state.scrollToItem(4, 20) } }
+        compose.waitForIdle()
+        compose.runOnIdle { height = 820 }
+        compose.waitForIdle()
+        assertEquals(4, state.firstVisibleItemIndex)
+        assertEquals(20, state.firstVisibleItemScrollOffset)
+    }
+
+    @Test
+    fun staleZeroOffsetCannotPinAnAlreadyScrolledLayout() {
+        val tail = FakeItem(0, "tail", 0, 100)
+        assertTrue(settledTailPinned(listOf(tail), -80, 0, 0))
+        assertFalse(settledTailPinned(listOf(tail.copy(offset = -1)), -80, 0, 0))
+        assertFalse(settledTailPinned(listOf(tail.copy(index = 1)), 0, 0, 0))
+        assertFalse(settledTailPinned(listOf(tail), 0, 0, 1))
+    }
+
+    @Test
+    fun upperVirtualSliceGrowthCannotDisplaceReadingSlice() {
+        var height by mutableIntStateOf(90)
+        lateinit var state: LazyListState
+        compose.setContent {
+            state = rememberLazyListState()
+            LazyColumn(Modifier.height(400.dp), state = state, reverseLayout = true) {
+                items(8, key = { "part-$it" }) { index ->
+                    Box(Modifier.streamingTailLayout(state, index, 24, false, "part-$index", virtualSlice = true)
+                        .fillMaxWidth().height(if (index == 3) height.dp else 120.dp))
+                }
+            }
+        }
+        compose.runOnIdle { runBlocking { state.scrollToItem(2, 36) } }
+        compose.waitForIdle()
+        val before = state.layoutInfo.visibleItemsInfo.first { it.index == 2 }.offset
+        compose.runOnIdle { height = 310 }
+        compose.waitForIdle()
+        assertEquals(2, state.firstVisibleItemIndex)
+        assertEquals(before, state.layoutInfo.visibleItemsInfo.first { it.index == 2 }.offset)
+    }
+
+    @Test
     fun lastMessageHoldCoversImageGrowthAfterLoadingFlagDrops() {
         var streamHeight by mutableIntStateOf(180)
         var loading by mutableStateOf(true)

@@ -41,6 +41,8 @@ import app.amber.core.ai.generative.GenerativeWidgetCopy
 import app.amber.core.ai.generative.GenerativeWidgetParser
 import app.amber.core.ai.generative.GenerativeWidgetSegment
 import app.amber.core.ai.generative.StreamingFrontendArtifact
+import app.amber.feature.ui.components.media.assistantMediaDisplay
+import app.amber.feature.ui.components.media.LinkedMediaCards
 import app.amber.feature.ui.components.richtext.MarkdownBlock
 import app.amber.feature.ui.components.richtext.MarkdownTopLevelBlock
 import app.amber.feature.ui.components.richtext.SegmentedBlockEntranceScope
@@ -90,47 +92,43 @@ internal fun VirtualizedAssistantText(
                     BlockAttachments(attachments)
                 }
             }
-            if (showAssistantBubble) {
-                AssistantBubbleSegment(
-                    first = markdownChild.blockIndex == 0,
-                    last = lastBlockIndex == markdownChild.parseResult.topLevelBlockCount() - 1,
-                    content = blockContent,
-                )
-            } else {
-                blockContent()
+            val last = lastBlockIndex == markdownChild.parseResult.topLevelBlockCount() - 1
+            Column(verticalArrangement = Arrangement.spacedBy(7.dp)) {
+                if (showAssistantBubble) {
+                    AssistantBubbleSegment(first = markdownChild.blockIndex == 0, last = last, content = blockContent)
+                } else {
+                    blockContent()
+                }
+                if (last) LinkedMediaCards(remember(markdownChild.content) { assistantMediaDisplay(markdownChild.content) })
             }
         } else {
-            if (showAssistantBubble) {
-                val amberTokens = LocalAmberTokens.current
-                val themeRadius = themeBubbleRadius()
-                val themeBorderWidth = themeBubbleBorderWidth()
-                val assistantBubbleShape = RoundedCornerShape(themeRadius ?: 18.dp)
-                val assistantWidthFraction = resolveAssistantBubbleMaxWidthFraction(
-                    LocalSettings.current.displaySetting.agentBubbleWidthMode,
-                )
-                val bubbleBorder = if (themeBorderWidth == null) {
-                    BorderStroke(0.5.dp, amberTokens.line)
-                } else {
-                    themeBorderWidth.takeIf { it > 0.dp }?.let { BorderStroke(it, amberTokens.line) }
-                }
-                val visualText = MessageRenderCache.visualRegexText(
-                    text = part.text,
-                    regexes = regexes,
-                    scope = AssistantAffectScope.ASSISTANT,
-                )
-                val isPersonalAgentStage =
-                    app.amber.feature.ui.pages.chat.LocalPersonalAgentStage.current != null
-                val bubbleSegments = if (isPersonalAgentStage) {
-                    remember(visualText) { splitConversationalAssistantBubbles(visualText) }
-                } else {
-                    remember(visualText) {
-                        listOf(app.amber.core.ai.stripAssistantBubbleSplitMarkers(visualText))
+            val media = remember(part.text, regexes) {
+                assistantMediaDisplay(MessageRenderCache.visualRegexText(part.text, regexes, AssistantAffectScope.ASSISTANT))
+            }
+            Column(verticalArrangement = Arrangement.spacedBy(7.dp)) {
+                if (showAssistantBubble) {
+                    val amberTokens = LocalAmberTokens.current
+                    val themeRadius = themeBubbleRadius()
+                    val themeBorderWidth = themeBubbleBorderWidth()
+                    val assistantBubbleShape = RoundedCornerShape(themeRadius ?: 18.dp)
+                    val assistantWidthFraction = resolveAssistantBubbleMaxWidthFraction(
+                        LocalSettings.current.displaySetting.agentBubbleWidthMode,
+                    )
+                    val bubbleBorder = if (themeBorderWidth == null) {
+                        BorderStroke(0.5.dp, amberTokens.line)
+                    } else {
+                        themeBorderWidth.takeIf { it > 0.dp }?.let { BorderStroke(it, amberTokens.line) }
                     }
-                }
-                Column(
-                    verticalArrangement = Arrangement.spacedBy(7.dp),
-                    horizontalAlignment = androidx.compose.ui.Alignment.Start,
-                ) {
+                    val visualText = media.text
+                    val isPersonalAgentStage =
+                        app.amber.feature.ui.pages.chat.LocalPersonalAgentStage.current != null
+                    val bubbleSegments = if (isPersonalAgentStage) {
+                        remember(visualText) { splitConversationalAssistantBubbles(visualText) }
+                    } else {
+                        remember(visualText) {
+                            listOf(app.amber.core.ai.stripAssistantBubbleSplitMarkers(visualText))
+                        }
+                    }
                     bubbleSegments.forEach { segmentText ->
                         Surface(
                             modifier = Modifier.chatBubbleWidth(assistantWidthFraction),
@@ -151,23 +149,18 @@ internal fun VirtualizedAssistantText(
                             }
                         }
                     }
-                }
-            } else {
-                val strippedContent = remember(part.text, regexes) {
-                    app.amber.core.ai.stripAssistantBubbleSplitMarkers(
-                        MessageRenderCache.visualRegexText(
-                            text = part.text,
-                            regexes = regexes,
-                            scope = AssistantAffectScope.ASSISTANT,
-                        ),
+                } else {
+                    val strippedContent = remember(media.text) {
+                        app.amber.core.ai.stripAssistantBubbleSplitMarkers(media.text)
+                    }
+                    AssistantMarkdownBlockOrWidgets(
+                        content = strippedContent,
+                        streaming = false,
+                        onClickCitation = handleClickCitation,
+                        onGenerativeWidgetAction = onGenerativeWidgetAction,
                     )
                 }
-                AssistantMarkdownBlockOrWidgets(
-                    content = strippedContent,
-                    streaming = false,
-                    onClickCitation = handleClickCitation,
-                    onGenerativeWidgetAction = onGenerativeWidgetAction,
-                )
+                LinkedMediaCards(media)
             }
         }
     }

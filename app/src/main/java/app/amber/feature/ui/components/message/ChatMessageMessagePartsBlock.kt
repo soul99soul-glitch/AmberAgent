@@ -89,6 +89,9 @@ import app.amber.core.ai.generative.GenerativeWidgetParser
 import app.amber.core.ai.generative.StreamingFrontendArtifact
 import app.amber.feature.ui.components.media.ChatVideoCard
 import app.amber.feature.ui.components.media.ChatAudioPlaybackDialog
+import app.amber.feature.ui.components.media.ChatAudioCard
+import app.amber.feature.ui.components.media.LinkedMediaCards
+import app.amber.feature.ui.components.media.assistantMediaDisplay
 import app.amber.feature.ui.components.richtext.GlobalSegmentedBlockEntranceRegistry
 import app.amber.feature.ui.components.richtext.LocalConversationPresentationReveal
 import app.amber.feature.ui.components.richtext.MarkdownBlock
@@ -569,11 +572,15 @@ internal fun MessagePartsBlock(
                                     val isStreamingText = loading && blockIdx == lastBlockIdx
                                     val isSegmentedDelivery =
                                         settings.displaySetting.replyDeliveryMode == ReplyDeliveryMode.SEGMENTED_BLOCKS
-                                    val assistantDisplayText = MessageRenderCache.displayMarkdownText(
+                                    val visualText = MessageRenderCache.displayMarkdownText(
                                         text = part.text,
                                         regexes = regexes,
                                         role = MessageRole.ASSISTANT,
                                     )
+                                    val media = remember(visualText, isStreamingText, role) {
+                                        if (!isStreamingText && role == MessageRole.ASSISTANT) assistantMediaDisplay(visualText) else null
+                                    }
+                                    val assistantDisplayText = media?.text ?: visualText
                                     val streamingFrontendHint = LocalStreamingFrontendHint.current
                                     val isStreamingFrontendArtifact = isStreamingText &&
                                         StreamingFrontendArtifact.classify(
@@ -609,7 +616,7 @@ internal fun MessagePartsBlock(
                                             settledContent = visibleAssistantText,
                                         )
                                         val streamingMarkdownContent: (@Composable () -> Unit)? =
-                                            if (!isSegmentedDelivery &&
+                                            if (!isSegmentedDelivery && assistantDisplayText == visualText &&
                                                 (isStreamingText || presentationLifetime.retained) &&
                                                 !deferStreamingParse
                                             ) {
@@ -950,6 +957,7 @@ internal fun MessagePartsBlock(
                                                 },
                                             )
                                         }
+                                        if (media != null) LinkedMediaCards(media)
                                     }
                                 }
                         }
@@ -991,6 +999,8 @@ internal fun MessagePartsBlock(
                                     }
                                 }
                             }
+                        } else if (role == MessageRole.ASSISTANT) {
+                            ChatAudioCard(part)
                         } else {
                             var showPlayer by remember(part.url) { mutableStateOf(false) }
                             val displayName = remember(part.fileName, part.url, part.metadata) {

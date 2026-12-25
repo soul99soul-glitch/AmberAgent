@@ -427,15 +427,19 @@ class ChatGenerationRoundEngine(
                 (settings.agentSoulMarkdown.isNotBlank() || tools.any { it.name == "agent_soul_update" }),
         )
 
+        val lastUserText = messages.lastOrNull { it.role == MessageRole.USER }?.toText().orEmpty()
+        val hasMediaTools = tools.any { it.name == "search_web" || it.name == "generate_image" }
         val staticPrompt = listOf(
             identitySections.executionDisciplinePrompt,
             settings.systemPrompt,
             settings.specialistBotPrompt.orEmpty(),
-            "可播放的 HTTP(S) 视频直链（mp4、mov、m4v、m3u8）可单独成段，用 [视频说明](视频直链) 展示播放卡片。视频网页保留普通链接，遵守用户要求的输出格式。",
+            "可播放的 HTTP(S) 视频直链（mp4、mov、m4v、m3u8）可单独成段，用 [视频说明](视频直链) 展示播放卡片。其他视频网页保留普通链接，遵守用户要求的输出格式。",
+            if (hasMediaTools) LINKED_MEDIA_GUIDANCE else "",
             ASSISTANT_BUBBLE_SPLIT_PROMPT,
         ).filter { it.isNotBlank() }.joinToString("\n\n")
 
         val dynamicPrompt = buildList {
+            if (!hasMediaTools && requestsLinkedMedia(lastUserText)) add(LINKED_MEDIA_GUIDANCE)
             identitySections.personaPrompt.takeIf { it.isNotBlank() }?.let(::add)
             if (memoryContextPrompt.isNotBlank()) add(memoryContextPrompt)
             if (continuityContextPrompt.isNotBlank()) add(continuityContextPrompt)
@@ -449,7 +453,6 @@ class ChatGenerationRoundEngine(
             val hasLiveWidgetTool = tools.any {
                 it.name == app.amber.core.ai.generative.GenUiNativeContract.RENDER_LIVE_WIDGET_TOOL_NAME
             }
-            val lastUserText = messages.lastOrNull { it.role == MessageRole.USER }?.toText().orEmpty()
             val hasMiniAppCompetition = settings.transformers.miniAppEnabled &&
                 app.amber.core.ai.transformers.MiniAppPromptTransformer.isExplicitMiniAppRequest(lastUserText)
             val hasActiveSurfaceInTurn = run {
@@ -829,4 +832,14 @@ internal fun UIMessage.withChatSyncSource(): UIMessage {
     val origin = syncOrigin ?: return this
     val first = parts.firstOrNull() as? UIMessagePart.Text ?: return this
     return copy(parts = listOf(first.copy(text = "[来自 ${origin.originDeviceName}] ${first.text}")) + parts.drop(1))
+}
+
+private const val LINKED_MEDIA_GUIDANCE =
+    "YouTube 视频（watch、短链、Shorts）和独立音频直链直接给真实的 [标题](链接)，聊天会展示播放卡片。" +
+        "不要重复贴链接或生成 show-widget、iframe、HTML。来源可能限制内嵌播放，可打开原链接，不提取 YouTube 音轨。"
+
+private fun requestsLinkedMedia(lastUserText: String): Boolean {
+    val requested = lastUserText.lowercase()
+    return listOf("youtube", "youtu.be", "播放器", "视频", "音频", "图片", "video", "audio",
+        ".mp3", ".m4a", ".wav", ".flac", ".aac", ".aiff", ".caf").any(requested::contains)
 }

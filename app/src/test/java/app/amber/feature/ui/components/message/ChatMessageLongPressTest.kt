@@ -3,6 +3,7 @@ package app.amber.feature.ui.components.message
 import android.app.Application
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.size
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
@@ -32,6 +33,7 @@ import app.amber.ai.ui.MESSAGE_REACTION_ACTOR_USER
 import app.amber.ai.ui.MessageOriginRef
 import app.amber.ai.ui.MessageReactionState
 import app.amber.ai.ui.UIMessage
+import app.amber.ai.ui.UIMessagePart
 import app.amber.agent.R
 import app.amber.core.model.MessageNode
 import app.amber.core.settings.Settings
@@ -91,6 +93,67 @@ class ChatMessageLongPressTest {
             text = "one\n\ntwo\n\n### Heading\n\n---"
         }
         compose.onNodeWithText("1").assertExists()
+    }
+
+    @Test
+    fun assistantMediaInNarrowChatRetainsOriginalLinkAndOnlyOneOpenAction() {
+        val id = "Test_123-45"
+        val raw = """
+            前文
+
+            <amber-split/>
+
+            [演示](https://youtu.be/$id)
+
+            ~~~show-widget
+            {"renderer":"html","html":"<iframe src='https://www.youtube.com/embed/$id'></iframe>"}
+            ~~~
+
+            结尾
+        """.trimIndent()
+        val node = MessageNode.of(UIMessage.assistant(raw))
+        content {
+            Box(Modifier.width(205.dp)) {
+                ChatMessage(
+                    node = node, onFork = {}, onRegenerate = {}, onEdit = {},
+                    onShare = {}, onDelete = {}, onQuote = {}, onUpdate = {},
+                )
+            }
+        }
+        compose.onNodeWithText("在 YouTube 打开").assertExists()
+        compose.onNodeWithContentDescription("演示").assertDoesNotExist()
+        compose.onNodeWithText("结尾", substring = true).assertExists()
+        assertEquals(raw, node.currentMessage.toText())
+    }
+
+    @Test
+    fun longVirtualizedReplyKeepsOnlyTheMatchingNativePlayer() {
+        val id = "Test_123-45"
+        val raw = "历史段落。".repeat(520) + """
+
+            [演示](https://youtu.be/$id)
+
+            ~~~show-widget
+            {"html":"<iframe src='https://www.youtube.com/embed/$id'></iframe>"}
+            ~~~
+        """.trimIndent()
+        val original = UIMessage.assistant(raw)
+        val node = MessageNode.of(original.copy(parts = original.parts + listOf(
+            UIMessagePart.Audio("file:///first.mp3"), UIMessagePart.Audio("file:///second.mp3"),
+        )))
+        val item = checkNotNull(buildChatMessageVirtualItems(node, emptyList(), true, false, true))
+            .filterIsInstance<ChatMessageVirtualItem.Content>().first { it.block.part is UIMessagePart.Text }
+        content {
+            Box(Modifier.width(205.dp)) {
+                ChatMessageVirtualItemContent(
+                    node = node, item = item,
+                    onFork = {}, onRegenerate = {}, onEdit = {}, onShare = {}, onDelete = {}, onQuote = {}, onUpdate = {},
+                )
+            }
+        }
+        compose.onNodeWithText("在 YouTube 打开").assertExists()
+        compose.onNodeWithText("show-widget", substring = true).assertDoesNotExist()
+        assertEquals(raw, (node.currentMessage.parts.first() as UIMessagePart.Text).text)
     }
 
     @Test

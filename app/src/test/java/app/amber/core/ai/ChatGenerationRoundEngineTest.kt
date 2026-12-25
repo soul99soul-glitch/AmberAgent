@@ -955,6 +955,29 @@ class ChatGenerationRoundEngineTest : DurableRuntimeTestBase() {
     }
 
     @Test
+    fun linkedMediaGuidanceUsesOnlyLatestRequestWithoutTools() = runBlocking {
+        val model = visionModel()
+        val history = listOf(UIMessage.user("播放 https://example.org/clip.m4a"))
+        val prefixes = mutableListOf<String>()
+        for (messages in listOf(history, history + UIMessage.assistant("好") + UIMessage.user("早上好"))) {
+            val gateway = ScriptedGateway(listOf(ScriptedGateway.Attempt(listOf(completeChunk("ok")))))
+            engine(gateway).generateRound(request(model, settings(model, providerSetting(model)), messages, stream = false)) {}
+            val system = gateway.received.single().filter { it.role == MessageRole.SYSTEM }.joinToString { it.toText() }
+            assertEquals(messages.size == 1, system.contains("YouTube 视频"))
+            val parts = gateway.received.single().filter { it.role == MessageRole.SYSTEM }
+                .flatMap { it.parts }.filterIsInstance<UIMessagePart.Text>()
+            fun block(tag: String) = parts.singleOrNull {
+                it.metadata?.get("system_prompt_block")?.jsonPrimitive?.content == tag
+            }?.text.orEmpty()
+            prefixes += block("static")
+            assertTrue(prefixes.last().contains("视频直链"))
+            assertFalse(prefixes.last().contains("YouTube 视频"))
+            assertEquals(messages.size == 1, block("dynamic").contains("YouTube 视频"))
+        }
+        assertEquals(prefixes.first(), prefixes.last())
+    }
+
+    @Test
     fun `complete plain length without repair reports output limit`() = runBlocking {
         val model = visionModel()
         val gateway = ScriptedGateway(listOf(

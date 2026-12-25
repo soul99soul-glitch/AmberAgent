@@ -257,6 +257,7 @@ object VoiceCallRuntimeRegistry {
         } else {
             anonymousCount.incrementAndGet()
         }
+        app.amber.feature.ui.components.media.ChatMediaPlayback.stopActive()
     }
 
     fun deactivate(conversationId: String?) {

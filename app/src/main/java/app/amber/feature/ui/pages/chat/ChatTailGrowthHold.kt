@@ -38,6 +38,7 @@ internal fun Modifier.streamingTailLayout(
     followBottomPx: Int,
     animate: Boolean,
     itemKey: Any?,
+    virtualSlice: Boolean = false,
 ): Modifier {
     val sendStage = LocalChatSendStage.current
     val animateHeight by remember(state, followBottomPx, animate, sendStage) {
@@ -49,7 +50,9 @@ internal fun Modifier.streamingTailLayout(
             )
         }
     }
-    return holdReadingOnTailGrowth(state, lazyIndex, followBottomPx, itemKey, sendStage).then(
+    return holdReadingOnTailGrowth(
+        state, lazyIndex, followBottomPx, itemKey, sendStage, settled = !animate, virtualSlice = virtualSlice,
+    ).then(
         if (animateHeight) Modifier.animateContentSize(
             spring(dampingRatio = Spring.DampingRatioNoBouncy, stiffness = Spring.StiffnessMedium),
         ) else Modifier,
@@ -266,7 +269,11 @@ internal fun Modifier.holdReadingOnTailGrowth(
     followBottomPx: Int,
     itemKey: Any? = null,
     sendStage: ChatSendStageState? = null,
-): Modifier = this then HoldReadingOnTailGrowthElement(state, lazyIndex, followBottomPx, itemKey, sendStage)
+    settled: Boolean = false,
+    virtualSlice: Boolean = false,
+): Modifier = this then HoldReadingOnTailGrowthElement(
+    state, lazyIndex, followBottomPx, itemKey, sendStage, settled, virtualSlice,
+)
 
 private data class HoldReadingOnTailGrowthElement(
     val state: LazyListState,
@@ -274,8 +281,10 @@ private data class HoldReadingOnTailGrowthElement(
     val followBottomPx: Int,
     val itemKey: Any? = null,
     val sendStage: ChatSendStageState? = null,
+    val settled: Boolean,
+    val virtualSlice: Boolean,
 ) : ModifierNodeElement<HoldReadingOnTailGrowthNode>() {
-    override fun create() = HoldReadingOnTailGrowthNode(state, lazyIndex, followBottomPx, itemKey, sendStage)
+    override fun create() = HoldReadingOnTailGrowthNode(state, lazyIndex, followBottomPx, itemKey, sendStage, settled, virtualSlice)
 
     override fun update(node: HoldReadingOnTailGrowthNode) {
         node.state = state
@@ -283,6 +292,8 @@ private data class HoldReadingOnTailGrowthElement(
         node.followBottomPx = followBottomPx
         node.itemKey = itemKey
         node.sendStage = sendStage
+        node.settled = settled
+        node.virtualSlice = virtualSlice
     }
 }
 
@@ -292,6 +303,8 @@ private class HoldReadingOnTailGrowthNode(
     var followBottomPx: Int,
     var itemKey: Any? = null,
     var sendStage: ChatSendStageState? = null,
+    var settled: Boolean,
+    var virtualSlice: Boolean,
 ) : Modifier.Node(), LayoutModifierNode, GlobalPositionAwareModifierNode {
     private var lastHeight = -1
     private var applyingHold = false
@@ -504,10 +517,17 @@ private class HoldReadingOnTailGrowthNode(
         val previous = lastHeight
         val holding = shouldHold()
         if (previous < 0 || !holding) {
+            // The node keeps its baseline through the streaming -> settled frame. Never
+            // use a lagging 0/0 alone to pull an already displaced row back to the tail.
+            val sync = settled && previous >= 0 && height > previous && requestedIndex < 0 &&
+                !state.isScrollInProgress && !state.canScrollBackward &&
+                settledTailPinned(state.layoutInfo.visibleItemsInfo, state.layoutInfo.viewportStartOffset,
+                    state.firstVisibleItemIndex, state.firstVisibleItemScrollOffset)
             lastHeight = height
             requestedIndex = -1
             requestedOffset = -1
             programmaticScroll = false
+            if (sync) state.requestScrollToItem(0)
             return
         }
         val delta = height - previous
@@ -581,7 +601,11 @@ private class HoldReadingOnTailGrowthNode(
             requestedIndex = requestedIndex,
             requestedOffset = requestedOffset,
         )
-        val growingVisible = itemKey?.let { key -> visible.any { it.key == key } }
+        // A virtual slice above the reading anchor expands upward by itself. Whole
+        // messages still compensate across the timeline's bottom status/spacer items.
+        val growingIndex = itemKey?.let { key -> visible.firstOrNull { it.key == key }?.index }
+        if (virtualSlice && (growingIndex ?: lazyIndex) > anchor.first) return false
+        val growingVisible = itemKey?.let { growingIndex != null }
             ?: (visible.any { it.index == lazyIndex } ||
                 (requestedIndex >= 0 && visible.any { it.index == requestedIndex }))
         return shouldHoldReadingOnTailGrowth(
@@ -592,4 +616,13 @@ private class HoldReadingOnTailGrowthNode(
             sendStageActive = sendStage?.isActive == true,
         )
     }
+}
+
+internal fun settledTailPinned(
+    visible: List<LazyListItemInfo>, viewportStart: Int, index: Int, offset: Int,
+): Boolean {
+    if (index != 0 || offset != 0) return false
+    val first = visible.minByOrNull { it.index } ?: return false
+    return first.index == 0 && first.offset >= viewportStart.coerceAtLeast(0) &&
+        readingAnchorFromLayout(visible, viewportStart, index, offset, -1, -1) == (0 to 0)
 }

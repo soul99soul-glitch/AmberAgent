@@ -561,7 +561,12 @@ internal fun LazyListScope.chatTimelineItems(
                     else -> TimelineMessageInnerSpacing
                 }
                 Column(
-                    modifier = Modifier.padding(bottom = bottomPadding),
+                    modifier = (if (isLastMessage && sliceBelow == null) {
+                        Modifier.streamingTailLayout(
+                            state, planIndex, bottomPinBufferPx, animate = false,
+                            itemKey = "${node.id}:${virtualItem.keySuffix}", virtualSlice = true,
+                        )
+                    } else Modifier).padding(bottom = bottomPadding),
                 ) {
                     if (entry.virtualIndex == 0) {
                         TimelineCompactMarkers(
