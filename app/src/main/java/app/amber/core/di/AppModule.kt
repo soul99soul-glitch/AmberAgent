@@ -116,6 +116,13 @@ val appModule = module {
             secretStore = get<SecretStore>(),
             onProactiveCard = receipts::insertEvent,
             deviceToolDelegate = delegate,
+            blockRecords = {
+                if (get<app.amber.core.settings.CapabilityFlags>().isEnabled(app.amber.core.settings.Capability.RecipeRuntime))
+                    get<app.amber.feature.recipe.RecipeRegistry>().installed() else emptyList()
+            },
+            blockJsEnabled = {
+                get<app.amber.core.settings.CapabilityFlags>().isEnabled(app.amber.core.settings.Capability.JSCellRuntime)
+            },
             filesManager = get(),
             personalTodoStore = get(),
         ).also { gateway ->

@@ -609,6 +609,27 @@ fun ProactiveCardView(
                     )
                 }
 
+                card.meta.anchorMessageId?.let { anchor ->
+                    val owner = card.ownerConversationId
+                    val preview by androidx.compose.runtime.produceState<String?>(null, owner, anchor, card.gatewayId) {
+                        val repo = GlobalContext.getOrNull()?.getOrNull<app.amber.core.repository.ConversationRepository>()
+                            ?: return@produceState
+                        val id = owner?.let { kotlin.uuid.Uuid.parseOrNull(it) } ?: return@produceState
+                        val message = try {
+                            val node = repo.findNodeIdContainingMessage(id, anchor) ?: return@produceState
+                            repo.selectedSyncMessage(id, node) ?: return@produceState
+                        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                            throw cancelled
+                        } catch (_: Exception) {
+                            return@produceState
+                        }
+                        if (message.id.toString() == anchor && message.role == app.amber.ai.core.MessageRole.USER &&
+                            message.originGatewayId == null && message.syncOrigin == null
+                        ) value = app.amber.core.context.ContextFactRedaction.redact(message.toText()).trim().take(96)
+                    }
+                    if (!preview.isNullOrBlank()) Text("「$preview」", style = MaterialTheme.typography.bodySmall,
+                        color = tokens.ink2, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                }
                 val audio = card.meta.localVoice
                 val clip = audio?.voiceClip()
                 if (audio != null && clip != null) {

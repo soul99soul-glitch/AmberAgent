@@ -118,6 +118,8 @@ class AndroidDeviceToolExecutor(
     private val deviceNameProvider: () -> String? = { null },
     private val nowMs: () -> Long = { System.currentTimeMillis() },
     private val peerDirectInfoProvider: () -> PeerDirectInfo? = { null },
+    private val blockRecords: suspend () -> List<app.amber.feature.recipe.RecipeRecord> = { emptyList() },
+    private val blockJsEnabled: suspend () -> Boolean = { false },
 ) {
     fun buildCapabilitiesRequest(appVersion: String): DeviceCapabilitiesRequest {
         val consent = consentProvider()
@@ -173,6 +175,9 @@ class AndroidDeviceToolExecutor(
             withTimeoutOrNull(budget) {
                 if (!consentProvider().isAllowed(consentKey)) throw SecurityException()
                 when (tool) {
+                    DeviceToolContract.TOOL_BLOCK_RUN -> executeBlock(item, blockRecords, blockJsEnabled) {
+                        consentProvider().isAllowed(consentKey) && (item.deadlineAt <= 0L || nowMs() < item.deadlineAt)
+                    }
                     DeviceToolContract.TOOL_DEVICE_STATUS -> {
                         val statusJson = delegate.readDeviceStatus(isForegroundProvider())
                         val keyguardSecure = statusJson.flag("keyguardSecure") ?: false
@@ -423,6 +428,7 @@ class AndroidDeviceToolExecutor(
         }
 
         private fun specForAndroidTool(tool: String): DeviceToolSpec? = when (tool) {
+            DeviceToolContract.TOOL_BLOCK_RUN -> blockSpec()
             DeviceToolContract.TOOL_DEVICE_STATUS -> DeviceToolSpec(
                 name = tool,
                 description = "Read Android battery, network, lock state, and active virtual screen status.",

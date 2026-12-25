@@ -64,6 +64,8 @@ import androidx.compose.ui.unit.sp
 import app.amber.agent.R
 import app.amber.feature.bot.SpecialistBot
 import app.amber.feature.bot.SpecialistBotStore
+import app.amber.feature.macgateway.CloudSilentNote
+import app.amber.feature.macgateway.isLegacySilentNote
 import app.amber.feature.macgateway.ProactiveCard
 import app.amber.feature.macgateway.ProactiveEventMeta
 import app.amber.feature.notes.AgentNoteSourceKind
@@ -844,7 +846,7 @@ private fun visibleWallEntries(
                 if (!entry.pinned && winners.any { existing ->
                         val sameBucket = if (candidate.insight) existing.insight else existing.schedule
                         val time = existing.entry.createdAtMs
-                        sameBucket && (time == 0L || entry.createdAtMs == 0L ||
+                        existing.entry.conversationId == entry.conversationId && sameBucket && (time == 0L || entry.createdAtMs == 0L ||
                             abs(time - entry.createdAtMs) < NOTES_WALL_INSIGHT_RETENTION_MS) &&
                             isNearDuplicateNotesWallEntry(existing, candidate)
                     }
@@ -880,6 +882,7 @@ internal fun buildNotesWallProjection(
     mainPersonaName: String = AgentSoulStore.DEFAULT_DISPLAY_NAME,
     specialistBots: List<SpecialistBot> = emptyList(),
     nowMs: Long = System.currentTimeMillis(),
+    silentNotes: List<CloudSilentNote> = emptyList(),
     formatPreview: (String) -> AnnotatedString = { formatNotePreviewMarkdown(it) },
 ): NotesWallProjection {
     val resolvedMainName = mainPersonaName.trim().ifEmpty { AgentSoulStore.DEFAULT_DISPLAY_NAME }
@@ -922,9 +925,16 @@ internal fun buildNotesWallProjection(
 
     // 2. Cloud Proactive cards projected directly onto the wall (deduplicated by signalId, latest wins).
     val latestBySignalId = LinkedHashMap<String, ProactiveCard>()
+    val seen = mutableSetOf<String>()
     cloudCards.forEach { card ->
         val sid = card.signalId.trim()
         if (sid.isEmpty()) return@forEach
+        if (card.privateReplyTo == null && card.meta.isLegacySilentNote) {
+            when (card.feedbackState?.trim()?.lowercase()) {
+                "dismiss", "mute_topic" -> seen.add(sid)
+            }
+            return@forEach
+        }
         val prev = latestBySignalId[sid]
         if (prev == null || card.receivedAt > prev.receivedAt || (card.receivedAt == prev.receivedAt && card.seq >= prev.seq)) {
             latestBySignalId[sid] = card
@@ -936,22 +946,50 @@ internal fun buildNotesWallProjection(
         if (feedback == "dismiss" || feedback == "mute_topic") return@forEach
         if (card.signalId in notesState.archivedCloudSignalIds) return@forEach
 
+        val owner = card.ownerConversationId ?: mainConversationId
+        val bot = specialistBots.firstOrNull { it.conversationId == owner }
+        if (owner != mainConversationId && bot == null) return@forEach
         val isRead = feedback != null || card.signalId in notesState.readCloudSignalIds
         val isPinned = card.signalId in notesState.pinnedCloudSignalIds
         allEntries += NotesWallEntry(
             id = "cloud:${card.signalId}",
             rawId = card.signalId,
             isCloudCard = true,
-            authorName = resolvedMainName,
-            isMainPersona = true,
+            authorBotId = bot?.id,
+            authorName = bot?.name ?: resolvedMainName,
+            authorAvatarEmoji = bot?.avatarEmoji,
+            isMainPersona = bot == null,
             title = card.meta.title,
             body = card.text,
             createdAtMs = card.receivedAt,
-            conversationId = card.privateReplyTo?.conversationId.validNoteConvId() ?: mainConversationId.validNoteConvId(),
+            conversationId = owner.validNoteConvId(),
             pinned = isPinned,
             read = isRead,
             sourceKind = AgentNoteSourceKind.CLOUD_PROACTIVE,
             cloudCard = card,
+        )
+    }
+
+    // Public silent progress has no dialogue event or feedback target. A delivered card wins.
+    seen.addAll(latestBySignalId.keys)
+    silentNotes.sortedByDescending { it.recordedAtEpochMs }.forEach { note ->
+        val id = note.signalId.trim()
+        if (id.isEmpty() || note.isPrivate || id in notesState.archivedCloudSignalIds || !seen.add(id)) return@forEach
+        allEntries += NotesWallEntry(
+            id = "cloud:$id",
+            rawId = id,
+            isCloudCard = true,
+            authorBotId = null,
+            authorName = resolvedMainName,
+            authorAvatarEmoji = null,
+            isMainPersona = true,
+            title = note.title,
+            body = note.summary,
+            createdAtMs = note.recordedAtEpochMs,
+            conversationId = mainConversationId.validNoteConvId(),
+            pinned = id in notesState.pinnedCloudSignalIds,
+            read = true,
+            sourceKind = AgentNoteSourceKind.CLOUD_PROACTIVE,
         )
     }
 

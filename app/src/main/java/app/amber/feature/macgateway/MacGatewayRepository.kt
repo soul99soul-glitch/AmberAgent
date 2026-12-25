@@ -116,6 +116,8 @@ class MacGatewayRepository(
     deviceContextPrefStore: DeviceContextPreferenceStore? = null,
     todoSyncStateStore: TodoSyncStateStore? = null,
     private val chatSync: ChatSyncConversations? = null,
+    private val blockRecords: suspend () -> List<app.amber.feature.recipe.RecipeRecord> = { emptyList() },
+    private val blockJsEnabled: suspend () -> Boolean = { false },
     private val localDeviceNameProvider: () -> String = { AndroidDeviceNameResolver.resolve(context) },
 ) {
     internal val receipts: CrossDeviceReceipts = root?.receipts ?: CrossDeviceReceipts(nowMs)
@@ -187,6 +189,26 @@ class MacGatewayRepository(
     @Volatile
     private var client: MacGatewayClient? = null
 
+    internal val storylines = CloudStorylines { client }
+
+    private fun refreshStories(source: MacGatewayClient?, poll: Boolean = false) {
+        if (source == null || client !== source || endpointRole != GatewayEndpointRole.CLOUD) return
+        backgroundScope.launch {
+            ready.await()
+            if (client !== source) return@launch
+            if (poll) requestImmediatePoll("storylines")
+            storylines.refresh(source)
+        }
+    }
+
+    internal suspend fun submitStoryline(generation: Long, request: StorylineRequest) {
+        val source = requireClient(generation)
+        check(endpointRole == GatewayEndpointRole.CLOUD && state.value.connection?.deviceId == request.localDeviceId)
+        source.createStoryline(request)
+        check(client === source)
+        refreshStories(source)
+    }
+
     private val pollLock = Any()
     private var cloudPollJob: Job? = null
     private val pollWakeup = Channel<Unit>(Channel.CONFLATED)
@@ -253,6 +275,8 @@ class MacGatewayRepository(
                 deviceNameProvider = { resolveLocalDeviceName() },
                 nowMs = nowMs,
                 peerDirectInfoProvider = { peerDirectRouter?.currentLocalPeerDirectInfo() },
+                blockRecords = blockRecords,
+                blockJsEnabled = blockJsEnabled,
             )
         } else {
             null
@@ -755,6 +779,7 @@ class MacGatewayRepository(
         },
         onUnauthorized = { rejectedClient -> forget(rejectedClient, MacGatewayException.Unauthorized()) },
         onProactiveCard = onProactiveCard,
+        onStoryline = { refreshStories(client) },
         onDialogueSupport = ::recordDialogueSupport,
         onDialogueFeatures = ::recordDialogueFeatures,
         defaultOriginLedgerId = endpointRole.defaultOriginLedgerId,
@@ -815,6 +840,7 @@ class MacGatewayRepository(
                     }
                 }
                 if (foreground) {
+                    refreshStories(client)
                     requestChatSync(client)
                     requestImmediatePoll(REASON_FOREGROUND)
                     deviceToolLoop?.onForeground()
@@ -972,6 +998,7 @@ class MacGatewayRepository(
                         refreshDeviceCheckpoints()
                     }
                 }
+                refreshStories(client)
                 requestChatSync(client)
                 soulSyncCoordinator?.reconcile(AgentSoulCloudSyncCoordinator.TRIGGER_COLD_START)
                 memorySyncCoordinator?.syncMemory(MemoryCloudSyncCoordinator.TRIGGER_COLD_START)
@@ -1008,6 +1035,7 @@ class MacGatewayRepository(
         val pairedClient = pairRequestMutex.withLock { establishPairing(payload) }
         reconcileCloudPolling()
         runCatching { uploadPushToken(pairedClient) }.onFailure { Log.w(TAG, "push token upload after pairing failed") }
+        refreshStories(pairedClient)
         requestChatSync(pairedClient)
         refresh(pairedClient)
         soulSyncCoordinator?.reconcile(
@@ -1072,6 +1100,7 @@ class MacGatewayRepository(
                     val next = _connectionGeneration.value + 1L
                     _connectionGeneration.value = next
                     client = pairedClient
+                    storylines.clear()
                     agentSoulStore?.bindActiveGateway(connection.gatewayId)
                     soulSyncCoordinator?.resetConnectionSession()
                     memorySyncCoordinator?.resetConnectionSession()
@@ -1217,6 +1246,27 @@ class MacGatewayRepository(
         }
     }
 
+    internal suspend fun continueInCloud(
+        plan: ChatCloudContinuation,
+        generation: Long,
+        allowed: () -> Boolean,
+    ): Boolean {
+        if (endpointRole != GatewayEndpointRole.CLOUD || !allowed()) return false
+        return try {
+            val sub = cloudCoordinator.sendMessage(
+                conversationId = plan.conversationId, text = plan.text, requestId = plan.requestId,
+                expectedConnectionGeneration = generation, continuationAllowed = allowed,
+            )
+            sub.state != CloudInputDisposition.CANCELLED
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            false
+        } finally {
+            if (connectionGeneration.value == generation) requestImmediatePoll("background_continuation")
+        }
+    }
+
     suspend fun sendCloudMessage(
         conversationId: String,
         text: String,
@@ -1227,6 +1277,7 @@ class MacGatewayRepository(
         voiceCallId: String? = null,
         attachments: List<DialogueAttachmentWire> = emptyList(),
         localParts: List<UIMessagePart>? = null,
+        bindActiveConversation: Boolean = true,
         onLocalEcho: () -> Unit = {},
     ): CloudDialogueSubmission {
         ready.await()
@@ -1241,6 +1292,7 @@ class MacGatewayRepository(
             voiceCallId = voiceCallId,
             attachments = attachments,
             localParts = localParts,
+            bindActiveConversation = bindActiveConversation,
             onLocalEcho = onLocalEcho,
         )
         reconcileCloudPolling()
@@ -2818,6 +2870,7 @@ class MacGatewayRepository(
                 }.getOrNull() ?: return
                 when (hint.domain.trim().lowercase()) {
                     "soul" -> soulSyncCoordinator?.onRemoteSoulRevision(hint.revision, sourceClient)
+                    "proactive" -> refreshStories(sourceClient, poll = true)
                     "memory" -> memorySyncCoordinator?.onRemoteMemoryRev(hint.revision, sourceClient)
                     "todos" -> todoSyncCoordinator?.syncTodos(
                         trigger = PersonalTodoCloudSyncCoordinator.TRIGGER_MANUAL,
@@ -2837,6 +2890,7 @@ class MacGatewayRepository(
             }
 
             CrossDeviceEventType.STREAM_RESET -> {
+                refreshStories(sourceClient)
                 requestChatSync(sourceClient)
                 requestMemorySync(sourceClient)
                 val generation = pairingMutex.withLock {
@@ -4180,6 +4234,7 @@ class MacGatewayRepository(
                     val next = _connectionGeneration.value + 1L
                     _connectionGeneration.value = next
                     client = null
+                    storylines.clear()
                     immediatePollRequested.set(false)
                     immediatePollForceWhenDisabled.set(false)
                     agentSoulStore?.bindActiveGateway(null)
@@ -4244,12 +4299,6 @@ class MacGatewayRepository(
 
     private fun CloudDialogueUiState.hasActiveTasks(): Boolean =
         tasks.any { it.active }
-
-    private fun CloudDialogueUiState.hasPendingSubmissions(): Boolean =
-        submissions.any { sub ->
-            (sub.state == CloudInputDisposition.RECEIVED && (sub.eventId != null || sub.error == null)) ||
-                (sub.eventId != null && sub.kind == CloudSubmissionKind.MESSAGE && !sub.receiptSyncedAfterConsumed)
-        }
 
     internal suspend fun awaitReady() {
         root?.ready?.await()

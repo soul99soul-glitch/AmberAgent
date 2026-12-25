@@ -78,6 +78,7 @@ import kotlin.uuid.Uuid
  */
 @Immutable
 data class ChatMessageInteractionCallbacks(
+    val onFollowPublicTopic: ((UIMessage) -> Unit)? = null,
     val canReply: (UIMessage) -> Boolean = { false },
     val canReact: (UIMessage) -> Boolean = { false },
     val onReplyToMessage: ((UIMessage, Uuid) -> Unit)? = null,

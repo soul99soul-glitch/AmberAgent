@@ -1,6 +1,10 @@
 package app.amber.feature.macgateway
 
 import app.amber.agent.data.db.entity.ProactiveCardEntity
+import app.amber.ai.ui.UIMessage
+import app.amber.feature.chat.impl.chatTurnGuidance
+import kotlin.uuid.Uuid
+import kotlinx.serialization.json.jsonObject
 import com.sun.net.httpserver.HttpServer
 import java.net.InetSocketAddress
 import java.util.concurrent.CopyOnWriteArrayList
@@ -58,6 +62,181 @@ class CloudProactiveEventProjectionTest {
         }
         server.start()
         return server
+    }
+
+    @Test
+    fun storylineWireScopeAndPublicContext() = runBlocking {
+        val conversation = Uuid.random()
+        val user = UIMessage.user("只在本地保存的用户原话")
+        val request = StorylineRequest.explicit("航天", "发射日期", "已立项", "device", conversation, user)
+        assertTrue(runCatching { StorylineRequest.explicit(user.toText(), "日期", "", "device", conversation, user) }.isFailure)
+        assertTrue(runCatching { StorylineRequest.explicit("航天", "日期", "password=secret123", "device", conversation, user) }.isFailure)
+        val line = """{"id":"loop:1","subjectKey":"航天","facet":"发射日期","origin":"local","canManage":true,
+            "localDeviceId":"device","localConversationId":"$conversation","localAnchorMessageId":"${user.id}"}"""
+        val fact = """{"storylineId":"loop:1","eventId":"event","summary":"<已发布>","sourceLabel":"公告"}"""
+        val calls = CopyOnWriteArrayList<String>()
+        val server = startServer { method, path, body ->
+            calls += "$method $path $body"
+            200 to when {
+                method == "GET" -> """{"storylines":[$line],"deliveredFacts":[$fact,$fact],"silentNotes":[]}"""
+                method == "DELETE" -> """{"id":"loop:1","deleted":true}"""
+                path.endsWith("/mute") -> """{"id":"loop:1","muted":true}"""
+                else -> """{"storyline":$line}"""
+            }
+        }
+        try {
+            val client = MacGatewayClient(listOf("127.0.0.1"), server.address.port, "fp", "token", scheme = "http")
+            val saved = client.createStoryline(request)
+            val sent = calls.single().substringAfter("POST /v2/proactive/storylines ")
+            assertFalse(sent.contains(user.toText()))
+            assertEquals(setOf("subjectKey", "facet", "questionSummary", "searchQuery", "knownFacts", "mode",
+                "localDeviceId", "localConversationId", "localAnchorMessageId"), Json.parseToJsonElement(sent).jsonObject.keys)
+            val store = CloudStorylines { client }
+            store.refresh(client)
+            val feed = store.feed.value!!
+            assertNull(feed.context("device", "other", true))
+            assertNull(feed.context("another", conversation.toString(), false))
+            val context = feed.context("device", conversation.toString(), false)!!
+            assertEquals(2, context.lines().size)
+            assertTrue(context.contains("＜已发布＞"))
+            assertFalse(chatTurnGuidance(emptySet(), false, emptyList(), null).contains("send_voice_message"))
+            assertTrue(chatTurnGuidance(setOf("send_voice_message"), false, emptyList(), null).contains("send_voice_message"))
+            assertTrue(runCatching { store.stop(client, saved.copy(canManage = false), false) }.isFailure)
+            val compact = CloudStoryline(id = saved.id, canManage = true)
+            assertTrue(runCatching { store.stop(client, compact.copy(id = "other"), false) }.isFailure)
+            store.stop(client, compact, false)
+            assertTrue(store.feed.value!!.deliveredFacts.isEmpty())
+            store.refresh(client)
+            store.stop(client, compact, true)
+            assertTrue(store.feed.value!!.storylines.isEmpty())
+            assertEquals(listOf("GET /v2/proactive/storylines", "POST /v2/proactive/storylines/loop:1/mute",
+                "GET /v2/proactive/storylines", "DELETE /v2/proactive/storylines/loop:1"), calls.drop(1).map { it.trim() })
+            val cards = InMemoryProactiveCardStore()
+            var wakes = 0
+            val coordinator = CloudDialogueCoordinator({ client }, CloudDialogueTimelineSink.NoOp, {},
+                onStoryline = { wakes++ }, onProactiveCard = { cards.insert(it) }, onDiagnostic = {})
+            coordinator.restore(false, MacGatewayConnection("gw", "cloud", listOf("127.0.0.1"), server.address.port, "fp", "device"), null)
+            val event = CloudDialogueEvent(seq = 1, id = "proactive:x", kind = PROACTIVE_MESSAGE_KIND,
+                text = "新进展", conversationId = CLOUD_PRIMARY_ID, localDeviceId = "device",
+                localConversationId = conversation.toString(), localAnchorMessageId = user.id.toString(),
+                sourceKind = "open_loop_storyline", proactive = ProactiveEventMeta("x", "topic", "OPEN_LOOP", "航天"))
+            coordinator.applyStreamDialogueEvent(client, event)
+            coordinator.applyStreamDialogueEvent(client, event)
+            val card = ProactiveCard.fromEntityOrNull(cards.all().single())!!
+            assertTrue(card.belongsTo(conversation.toString(), false))
+            assertFalse(card.belongsTo("other", true))
+            assertEquals(user.id.toString(), card.meta.anchorMessageId)
+            assertEquals(1, wakes)
+            assertNull(event.scopedProactive("other"))
+            assertNull(event.copy(proactive = event.proactive!!.copy(silent = true, urgency = "digest")).scopedProactive("device"))
+        } finally { server.stop(0) }
+    }
+
+    @Test
+    fun continuationDoesNotEchoSwitchOrSubmitTwiceAndReplyReturnsToOwner() = runBlocking {
+        val request = CONTINUATION_PREFIX + "run"
+        val sent = CopyOnWriteArrayList<String>()
+        val server = startServer { _, _, body ->
+            sent += body
+            200 to """{"eventId":"input","requestId":"$request","conversationId":"origin","topicId":"topic","state":"received"}"""
+        }
+        try {
+            val client = MacGatewayClient(listOf("127.0.0.1"), server.address.port, "fp", "token", scheme = "http")
+            val timeline = mutableListOf<String>()
+            val sink = object : CloudDialogueTimelineSink by CloudDialogueTimelineSink.NoOp {
+                override suspend fun appendLocalUserMessage(conversationId: String, text: String, eventId: String?, requestId: String) {
+                    timeline += "unexpected echo"
+                }
+                override suspend fun appendAssistantReply(conversationId: String, text: String, eventId: String, topicId: String) {
+                    timeline += "$conversationId:$text"
+                }
+            }
+            var state = CloudDialogueUiState()
+            val coordinator = CloudDialogueCoordinator({ client }, sink, {}, onStateChanged = { state = it })
+            coordinator.restore(false, MacGatewayConnection("gw", "cloud", listOf("127.0.0.1"), server.address.port, "fp", "device"), null)
+            coordinator.bindActiveConversation("other")
+            repeat(2) { coordinator.sendMessage("origin", "公开目标", request, continuationAllowed = { true }) }
+            assertEquals(1, sent.size)
+            val reply = CloudDialogueEvent(seq = 1, id = "reply:input:0", kind = "assistant_reply",
+                text = "已完成", topicId = "topic", causedByInputId = "input")
+            repeat(2) { coordinator.applyStreamDialogueEvent(client, reply) }
+            assertEquals(listOf("origin:已完成"), timeline)
+            assertEquals("other", state.activeConversationId)
+            assertEquals("origin", state.submissions.single().finalReplyRef?.conversationId)
+        } finally { server.stop(0) }
+    }
+
+    @Test
+    fun continuationJournalFailureKeepsLocalOwnershipAndLostResponseReconciles() = runBlocking {
+        val request = CONTINUATION_PREFIX + "once"
+        val posts = AtomicInteger()
+        val server = startServer { method, path, _ ->
+            when {
+                method == "POST" -> { posts.incrementAndGet(); 200 to "{}" }
+                path.startsWith("/v2/dialogue/events") -> 200 to """{"items":[],"nextCursor":0}"""
+                path.startsWith("/v2/dialogue/receipts/") -> 200 to
+                    """{"requestId":"$request","conversationId":"origin","eventId":"input","topicId":"topic","state":"consumed"}"""
+                else -> 404 to "{}"
+            }
+        }
+        try {
+            val client = MacGatewayClient(listOf("127.0.0.1"), server.address.port, "fp", "token", scheme = "http")
+            var persisted: CloudDialoguePersistedState? = null
+            var failSave = true
+            val coordinator = CloudDialogueCoordinator({ client }, CloudDialogueTimelineSink.NoOp, {
+                if (failSave) error("storage unavailable")
+                persisted = it
+            })
+            val conn = MacGatewayConnection("gw", "cloud", listOf("127.0.0.1"), server.address.port, "fp", "device")
+            coordinator.restore(false, conn, null)
+            suspend fun submit() = coordinator.sendMessage("origin", "公开目标", request, continuationAllowed = { true })
+            assertTrue(runCatching { submit() }.isFailure)
+            assertEquals(0, posts.get())
+            failSave = false
+            assertTrue(submit().outcomeUnknown)
+            coordinator.restore(false, conn, persisted)
+            submit()
+            coordinator.pollOnce(reportFailure = true)
+            assertEquals(1, posts.get())
+            val recovered = checkNotNull(persisted)
+            assertEquals("input", recovered.submissions.single().eventId)
+            assertEquals("origin", recovered.topicToConversation["topic"])
+            assertEquals("origin", recovered.submissions.single().originRef?.conversationId)
+            assertTrue("input" in recovered.localEchoedEventIds)
+        } finally { server.stop(0) }
+    }
+
+    @Test
+    fun continuationLostPostAndMissingReceiptStopsPollingAfterRestart() = runBlocking {
+        val checks = AtomicInteger()
+        val server = startServer { method, path, _ ->
+            when {
+                method == "POST" -> 503 to "{}"
+                path.startsWith("/v2/dialogue/events") -> 200 to """{"items":[],"nextCursor":0}"""
+                path.startsWith("/v2/dialogue/receipts/") -> { checks.incrementAndGet(); 404 to "{}" }
+                else -> 404 to "{}"
+            }
+        }
+        try {
+            val client = MacGatewayClient(listOf("127.0.0.1"), server.address.port, "fp", "token", scheme = "http")
+            val conn = MacGatewayConnection("gw", "cloud", listOf("127.0.0.1"), server.address.port, "fp", "device")
+            var persisted: CloudDialoguePersistedState? = null
+            var state = CloudDialogueUiState()
+            val coordinator = CloudDialogueCoordinator({ client }, CloudDialogueTimelineSink.NoOp, { persisted = it },
+                onStateChanged = { state = it })
+            coordinator.restore(false, conn, null)
+            val sub = coordinator.sendMessage("origin", "公开目标", CONTINUATION_PREFIX + "lost", continuationAllowed = { true })
+            assertTrue(sub.outcomeUnknown)
+            assertNotNull(persisted!!.submissions.single().error)
+            assertTrue(state.hasPendingSubmissions())
+            coordinator.pollOnce(reportFailure = true)
+            assertEquals(CloudInputDisposition.CANCELLED, checkNotNull(persisted).submissions.single().state)
+            assertFalse(state.hasPendingSubmissions())
+            coordinator.restore(false, conn, persisted)
+            assertFalse(state.hasPendingSubmissions())
+            coordinator.pollOnce(reportFailure = true)
+            assertEquals(1, checks.get())
+        } finally { server.stop(0) }
     }
 
     @Test

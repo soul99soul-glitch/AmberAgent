@@ -88,6 +88,7 @@ class ChatSessionResolverImpl(
     private val personalTodoStore: PersonalTodoStore? = null,
     private val agentNotesStore: AgentNotesStore? = null,
     private val screenAutomation: app.amber.feature.tools.ScreenAutomationTools? = null,
+    private val cloudGateway: app.amber.feature.macgateway.MacGatewayRepository? = null,
 ) : ChatSessionResolver {
 
     override suspend fun resolve(
@@ -312,7 +313,29 @@ class ChatSessionResolverImpl(
             Log.d("AmberChatPerf", "resolve.tools count=${tools.size} elapsedMs=${(System.nanoTime() - toolsStartedAt) / 1_000_000.0}")
         }
 
+        val primary = conversationId.toString() == mainSessionStore.localMainConversationId()
+        val ordinaryChat = (primary || specialistBot != null) && !isCrossDeviceRoundtrip &&
+            managedTask?.isVoiceTask != true && managedTask?.isVirtualScreenHandoff != true &&
+            managedTask?.botCompletion == null && currentRelayHop == 0 && miniTurn == null &&
+            messages.lastOrNull { it.role == MessageRole.USER }?.parts.orEmpty().none {
+                it.metadata?.containsKey("cron_task_id") == true || it.metadata?.containsKey(CRON_SPECIALIST_BOT_ID_METADATA_KEY) == true
+            } &&
+            input.transientInternalUserPrompt == null && input.messageRangeStart == null &&
+            !app.amber.feature.voice.VoiceCallRuntimeRegistry.hasActiveCall
+        val guidance = if (ordinaryChat) {
+            val state = cloudGateway?.state?.value
+            val connection = state?.connection
+            val online = connection != null && state.reachable == true
+            val peers = if (primary && connection != null) cloudGateway.projectPairedDevices().filter {
+                it.deviceId != connection.deviceId && (it.peerDirectConnected || online && it.live)
+            } else emptyList()
+            val facts = if (connection != null && settings.agentRuntime.enableCoreMemory)
+                cloudGateway.storylines.feed.value?.context(connection.deviceId, conversationId.toString(), primary) else null
+            if (primary) chatTurnGuidance(tools.mapTo(hashSetOf()) { it.name }, online, peers, facts) else facts
+        } else null
+
         return ChatSession(
+            mayContinueInCloud = mayContinueInCloud(primary, ordinaryChat, hasConcurrentTasks, input.regenerateOf != null, tools),
             localVoiceRound = voiceCommand?.takeIf { cmd -> tools.any { it.name == cmd.tool } }?.let { it::round },
             settings = settings,
             model = model,
@@ -353,12 +376,21 @@ class ChatSessionResolverImpl(
             hooks = hooks,
             specialistBotPrompt = specialistPrompt,
             transientInternalUserPrompt = input.transientInternalUserPrompt,
-            extraSystemPrompt = input.extraSystemPrompt,
+            extraSystemPrompt = listOfNotNull(input.extraSystemPrompt, guidance).joinToString("\n").ifEmpty { null },
             crossDeviceRoundtrip = isCrossDeviceRoundtrip,
         )
     }
 
 }
+
+internal fun mayContinueInCloud(
+    primary: Boolean,
+    ordinaryChat: Boolean,
+    hasConcurrentTasks: Boolean,
+    regenerating: Boolean,
+    tools: List<app.amber.ai.core.Tool>,
+): Boolean = primary && ordinaryChat && !hasConcurrentTasks && !regenerating &&
+    tools.any { it.name == app.amber.feature.tools.TOOL_DELEGATE_TO }
 
 internal fun Settings.forVoiceBot(bot: SpecialistBot?): Settings {
     if (bot == null) return this

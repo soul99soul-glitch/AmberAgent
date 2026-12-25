@@ -10,6 +10,10 @@ import app.amber.core.settings.secret.SecretCipher
 import app.amber.core.settings.secret.SecretStore
 import app.amber.core.settings.secret.SharedPrefsSecretStoreBackend
 import app.amber.feature.macgateway.GatewayTokenVault
+import app.amber.feature.macgateway.CloudProactiveRepository
+import app.amber.feature.macgateway.ProactiveCard
+import app.amber.feature.macgateway.ProactiveDeliveryReceipts
+import app.amber.feature.macgateway.ProactiveEventMeta
 import app.amber.feature.macgateway.MacGatewayConnection
 import app.amber.feature.macgateway.MacGatewayRepository
 import app.amber.feature.macgateway.SseFrameParser
@@ -269,6 +273,21 @@ class ConversationStoreTest : DurableRuntimeTestBase() {
         val persisted = reopened.repo.getConversationById(original.id)!!.currentMessages.flatMap { it.parts }
         assertEquals(listOf(completed), persisted.filterIsInstance<UIMessagePart.CrossDeviceCard>())
         assertEquals(other.messageNodes, reopened.repo.getConversationById(other.id)!!.messageNodes)
+    }
+
+    @Test
+    fun cloudHandoffPersistsChangesAfterCheckpointWithoutRunningSuccessActions() = runBlocking {
+        val f = fixture()
+        val original = conversation(2)
+        f.repo.insertConversation(original)
+        f.store.ensureInitialized(original.id)
+        val checkpoint = f.store.getConversationFlow(original.id).value
+        val load = f.store.getTimelineLoadStateFlow(original.id).value
+        assertTrue(f.store.checkpointConversation(original.id, checkpoint, force = true))
+        val final = checkpoint.copy(messageNodes = checkpoint.messageNodes + MessageNode.of(UIMessage.user("补充")))
+        f.store.updateConversation(original.id, final)
+        assertNull(f.store.persistLocalGeneration(true, true, checkpoint, load))
+        assertEquals(final.messageNodes, f.repo.getConversationById(original.id)!!.messageNodes)
     }
 
     @Test
@@ -838,6 +857,54 @@ class ConversationStoreTest : DurableRuntimeTestBase() {
             incoming[2] + anchor + waiting, stored)
         assertEquals(stored, f.store.getConversationFlow(original.id).value.messageNodes)
         assertEquals(DialogueNodeAppendResult.AlreadyPresent, f.store.insertSyncedHistory(original.id, incoming) { true })
+    }
+
+    @Test
+    fun proactiveActKeepsActiveConversationAndSendsToOriginalOwner() = runBlocking {
+        val f = fixture()
+        val prefs = PreferenceDataStoreFactory.create(scope = f.scope) { queueDirectory.root.resolve("card.preferences_pb") }
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        server.createContext("/v2/") { ex ->
+            val body = when (ex.requestURI.path) {
+                "/v2/dialogue/messages" -> {
+                    val sent = Json.parseToJsonElement(ex.requestBody.bufferedReader().readText()).jsonObject
+                    val request = sent.getValue("requestId")
+                    val owner = sent.getValue("conversationId")
+                    """{"eventId":$request,"requestId":$request,"conversationId":$owner,"topicId":$owner,"state":"consumed"}"""
+                }
+                "/v2/dialogue/events" -> """{"items":[],"nextCursor":0}"""
+                else -> """{"ok":true,"action":"replied","applied":true}"""
+            }
+            val bytes = body.toByteArray()
+            ex.sendResponseHeaders(200, bytes.size.toLong())
+            ex.responseBody.use { it.write(bytes) }
+        }
+        server.start()
+        try {
+            val conn = MacGatewayConnection("gw", "Cloud", listOf("127.0.0.1"), server.address.port, "unused", "local", GatewayEndpointRole.CLOUD)
+            val secrets = SecretStore(SharedPrefsSecretStoreBackend(context, "card-test"), object : SecretCipher {
+                override fun encrypt(plaintext: String) = plaintext
+                override fun decrypt(stored: String) = stored
+            })
+            GatewayTokenVault(secrets).write("gw", "test")
+            prefs.edit { it[stringPreferencesKey("connection")] = Json.encodeToString(conn) }
+            val client = MacGatewayClient(conn.addrs, conn.port, conn.fingerprint, "test", scheme = "http")
+            val gateway = MacGatewayRepository(
+                context, f.scope, secretStore = secrets, dataStore = prefs, foregroundFlow = MutableStateFlow(false),
+                clientFactory = { _, _ -> client }, localDeviceNameProvider = { "Android" },
+            )
+            gateway.sendCloudMessage("active", "前台消息")
+            val dao = database.proactiveCardDao()
+            val proactive = CloudProactiveRepository(dao, gateway, ProactiveDeliveryReceipts(dao, null))
+            val card = ProactiveCard("gw", "local", "event", "signal", 1, "新进展",
+                ProactiveEventMeta("signal", "topic", "OPEN_LOOP", "提醒", ownerConversationId = "owner"), 100)
+            assertTrue(proactive.act(card, "active"))
+            val state = gateway.cloudDialogueState.value
+            assertEquals("active", state.activeConversationId)
+            assertEquals("owner", state.submissions.single { it.text == card.buildActPrompt() }.conversationId)
+        } finally {
+            server.stop(0)
+        }
     }
 
     @Test

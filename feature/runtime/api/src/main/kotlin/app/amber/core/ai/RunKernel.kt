@@ -120,4 +120,13 @@ class GenerationRunSession(
     val useConversationContinuity: Boolean = true,
     val projectQuoteIds: ((List<UIMessage>) -> List<UIMessage>)? = null,
     val localVoiceRound: ((List<UIMessage>) -> UIMessage?)? = null,
+    val backgroundContinuation: BackgroundContinuation? = null,
 )
+
+
+/** Only the chat owner can surrender this run. The kernel supplies its live tool policy. */
+interface BackgroundContinuation {
+    val atRiskFlow: Flow<Boolean> get() = kotlinx.coroutines.flow.emptyFlow()
+    fun atRisk(): Boolean
+    suspend fun transfer(messages: List<UIMessage>, mayDelegate: (String) -> Boolean): Boolean
+}

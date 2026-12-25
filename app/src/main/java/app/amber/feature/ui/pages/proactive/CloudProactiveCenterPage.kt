@@ -195,6 +195,21 @@ internal fun CloudProactiveCenterBody(
                 }
 
                 val summary = state.summary
+                val stories = state.stories ?: summary?.storylines.orEmpty()
+                if (stories.isNotEmpty()) item("storylines") {
+                    SettingCardGroup(title = "替你挂着的事") {
+                        stories.forEach { line ->
+                            item(
+                                modifier = Modifier.settingTwoLine(),
+                                headlineContent = { Text(line.title, maxLines = 2, overflow = TextOverflow.Ellipsis) },
+                                supportingContent = { Text(line.detail, maxLines = 2, overflow = TextOverflow.Ellipsis) },
+                                trailingContent = {
+                                    if (line.canManage) StorylineMenu(line, "story:${line.id}" in state.mutatingKeys, vm::stopStory)
+                                },
+                            )
+                        }
+                    }
+                }
                 if (state.loading && summary == null) {
                     item("loading") {
                         Box(

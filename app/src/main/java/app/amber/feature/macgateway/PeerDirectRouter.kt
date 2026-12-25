@@ -431,6 +431,7 @@ class PeerDirectInvocationArbiter(
                     tool = tool,
                     args = normalizedArgs,
                     deadlineAt = effectiveDeadline,
+                    requesterDeviceId = requesterId,
                 ),
                 onAccepted = onAccepted,
                 executorBlock = executorBlock,

@@ -24,6 +24,7 @@ data class DeviceToolConsentState(
     val virtualScreen: Boolean = false,
     val screenRecord: Boolean = false,
     val remoteWake: Boolean = false,
+    val blocks: Boolean = false,
 ) {
     fun toConsentMap(): Map<String, Boolean> = mapOf(
         DeviceToolContract.CONSENT_DEVICE_STATUS to (enabled && deviceStatus),
@@ -32,6 +33,7 @@ data class DeviceToolConsentState(
         DeviceToolContract.CONSENT_VIRTUAL_SCREEN to (enabled && virtualScreen),
         DeviceToolContract.CONSENT_SCREEN_SNAPSHOT to (enabled && virtualScreen),
         DeviceToolContract.CONSENT_SCREEN_RECORD to (enabled && screenRecord),
+        DeviceToolContract.TOOL_BLOCK_RUN to (enabled && blocks),
         DeviceToolContract.CONSENT_REMOTE_WAKE to (enabled && remoteWake),
     )
 
@@ -72,6 +74,7 @@ class DataStoreDeviceToolConsentStore(
             prefs[KEY_VIRTUAL_SCREEN] = next.virtualScreen
             prefs[KEY_SCREEN_RECORD] = next.screenRecord
             prefs[KEY_REMOTE_WAKE] = next.remoteWake
+            prefs[KEY_BLOCKS] = next.blocks
         }.readConsent().also { _state.value = it }
     }
 
@@ -84,6 +87,7 @@ class DataStoreDeviceToolConsentStore(
             mediaBridge = this[KEY_MEDIA_BRIDGE] ?: defaults.mediaBridge,
             virtualScreen = this[KEY_VIRTUAL_SCREEN] ?: defaults.virtualScreen,
             screenRecord = this[KEY_SCREEN_RECORD] ?: defaults.screenRecord,
+            blocks = this[KEY_BLOCKS] ?: defaults.blocks,
             remoteWake = this[KEY_REMOTE_WAKE] ?: defaults.remoteWake,
         )
     }
@@ -95,6 +99,7 @@ class DataStoreDeviceToolConsentStore(
         private val KEY_MEDIA_BRIDGE = booleanPreferencesKey("device_tool_consent_media_bridge")
         private val KEY_VIRTUAL_SCREEN = booleanPreferencesKey("device_tool_consent_virtual_screen")
         private val KEY_SCREEN_RECORD = booleanPreferencesKey("device_tool_consent_screen_record")
+        private val KEY_BLOCKS = booleanPreferencesKey("device_tool_consent_block_run")
         private val KEY_REMOTE_WAKE = booleanPreferencesKey("device_tool_consent_remote_wake")
     }
 }

@@ -471,7 +471,7 @@ class MacGatewayClient(
             body = payload,
             headers = dialogueHeaders(normalizedConversationId),
             recordDialogueFeatures = true,
-            requireFixedPeer = attachments.isNotEmpty(),
+            requireFixedPeer = attachments.isNotEmpty() || requestId.startsWith(CONTINUATION_PREFIX),
         )
         if (attachments.isNotEmpty() && !supportsDialogueFeature(CloudDialogueContract.FEATURE_ATTACHMENTS_V1)) {
             throw MacGatewayException.Server("dialogue_attachments_unavailable")
@@ -732,7 +732,27 @@ class MacGatewayClient(
             rawJsonBodyProvider = { MemorySyncWireJson.encodeToString(MemoryBatchRequestDto.serializer(), request) },
         )
 
-    /** `GET /v2/proactive/summary` — fetch monitors, webhooks, restraint, recent runs, and pending wakeups. */
+    internal suspend fun storylines(): StorylineFeed = sendAndDecode(
+        method = "GET", segments = listOf("v2", "proactive", "storylines"), requireFixedPeer = true,
+    )
+
+    internal suspend fun createStoryline(request: StorylineRequest): CloudStoryline {
+        val receipt = sendAndDecode<StorylineReceipt>(
+            method = "POST", segments = listOf("v2", "proactive", "storylines"), requireFixedPeer = true,
+            rawJsonBodyProvider = { MacGatewayJson.encodeToString(StorylineRequest.serializer(), request) },
+        )
+        return receipt.storyline.takeIf { it.id.isNotBlank() } ?: throw MacGatewayException.InvalidResponse()
+    }
+
+    internal suspend fun stopStoryline(id: String, delete: Boolean) {
+        val path = listOf("v2", "proactive", "storylines", ProactiveContract.requireValidResourceId(id))
+        val receipt = sendAndDecode<StopStorylineReceipt>(
+            method = if (delete) "DELETE" else "POST",
+            segments = if (delete) path else path + "mute", requireFixedPeer = true,
+        )
+        if (receipt.id != id || !(if (delete) receipt.deleted else receipt.muted)) throw MacGatewayException.InvalidResponse()
+    }
+
     suspend fun proactiveSummary(): CloudProactiveSummary =
         sendAndDecode(
             method = "GET",

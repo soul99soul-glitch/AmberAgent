@@ -256,7 +256,11 @@ object VoiceInteractiveDecisionMatcher {
 
     fun isHighRiskTool(toolName: String, input: String = ""): Boolean {
         val normalizedName = toolName.trim().lowercase(Locale.ROOT)
-        if (normalizedName in highRiskToolNames) return true
+        if (normalizedName in highRiskToolNames || normalizedName.startsWith("script__") ||
+            normalizedName == "block_call" || normalizedName.startsWith("recipe__")) return true
+        if (normalizedName == "device_call" && runCatching {
+                json.parseToJsonElement(input).jsonObject["tool"]?.jsonPrimitive?.contentOrNull?.trim() == "block_run"
+            }.getOrDefault(false)) return true
         if (capabilityForTool(toolName)?.riskFloor == ToolRisk.High) return true
         if (highRiskNameTokens.any { normalizedName.contains(it) }) return true
         val loweredInput = input.lowercase(Locale.ROOT)

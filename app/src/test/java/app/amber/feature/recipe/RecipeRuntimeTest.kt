@@ -179,6 +179,173 @@ class RecipeRuntimeTest {
         assertTrue("expected Applied but was $applied", applied is RecipeImportTransaction.ApplyResult.Applied)
     }
 
+    @Test
+    fun namedBlocksBindTypedValuesRespectBranchesAndRejectCycles() = runBlocking {
+        val child = """{"schema":"amber.recipe.v2","name":"child","description":"read","version":"1",
+            "inputs":{"targets":"array","verbose":{"type":"boolean","default":false}},
+            "steps":[{"id":"read","tool":"prim_read","arguments":{},"when":{"nonEmpty":"${'$'}{input.targets}"}},
+                     {"id":"skip","tool":"prim_write","when":"${'$'}{input.verbose}"}],
+            "outputs":{"title":"${'$'}{step.read.output.content}:${'$'}{input.targets[0]}","number":"${'$'}{input.targets[1]}","skipped":"${'$'}{step.skip.output}"}}"""
+        install(child)
+        val wrapper = """{"schema":"amber.recipe.v2","name":"wrapper","description":"test","version":"1",
+            "inputs":{},"steps":[{"id":"child","tool":"recipe__child","arguments":{"targets":["mac",9]}}],
+            "outputs":{"value":"${'$'}{step.child.output.outputs}"}}"""
+        install(wrapper)
+        val ctx = runContext(registry.installed(), "blocks", effectLedger = FakeToolEffectLedger(), autoApprove = true)
+        val tool = RecipeToolFactory(registry, json).createTools(ctx, null) { primitives() }.single { it.name == "block_call" }
+        suspend fun invoke(name: String) = json.parseToJsonElement((tool.execute(
+            buildJsonObject { put("name", name); put("inputs", buildJsonObject {}) }
+        ).single() as UIMessagePart.Text).text).jsonObject
+        val result = invoke("wrapper")
+        assertEquals(result.toString(), "ok", result.stringField("status"))
+        val exported = result.getValue("outputs").jsonObject.getValue("value").jsonObject
+        assertEquals("hello:mac", exported.stringField("title"))
+        assertEquals(json.parseToJsonElement("9"), exported["number"])
+        assertEquals(kotlinx.serialization.json.JsonNull, exported["skipped"])
+        val restricted = ctx.copy(excludedToolNames = setOf("recipe__child"))
+        val nested = RecipeRunner(json).run(requireNotNull(definitionOf("wrapper")), buildJsonObject {}, restricted) { primitives() }
+        assertEquals("failed", nested.stringField("status"))
+        assertTrue(writeCalls.isEmpty())
+        rejected(transaction(), child.replace("input.targets[0]", "step.future.output"))
+        val cycle = wrapper.replace("recipe__child", "recipe__wrapper")
+        val recursive = RecipeManifestParser.parse(cycle).toDefinition(cycle, primitives())
+        val stopped = RecipeRunner(json).run(recursive, buildJsonObject {}, ctx) { primitives() }
+        assertEquals("failed", stopped.stringField("status"))
+        assertTrue(stopped.toString().contains("cycle_detected"))
+    }
+
+    @Test
+    fun uncertainOrDeniedDeviceResultsStopBeforeWriteEvenWithContinue() = runBlocking {
+        val manifest = """{"schema":"amber.recipe.v2","name":"check","description":"test","version":"1","inputs":{},
+            "steps":[{"id":"first","tool":"device_call","onError":"continue"},
+                     {"id":"side","tool":"prim_write"}],"outputs":{}}"""
+        val ctx = runContext(runId = "test", effectLedger = FakeToolEffectLedger(), autoApprove = true, autoApproveHighRisk = true)
+        val replies = listOf("""{"status":"pending"}""", """{"status":"completed","result":{"status":"denied"}}""",
+            """{"status":"completed","result":{"error":{"code":"device_timeout"}}}""",
+            """{"status":"completed","result":{"may_have_applied":true}}""", """{"status":"completed","result":{"ok":false}}""",
+            """{"status":"completed","result":{"exitCode":1}}""", "not JSON", """{"status":"completed","result":{"ok":true}}""")
+        for ((i, reply) in replies.withIndex()) {
+            val registry = ToolRegistry.from(listOf(primRead.copy(name = "device_call", execute = {
+                listOf(UIMessagePart.Text(reply))
+            }), primWrite()))
+            val definition = RecipeManifestParser.parse(manifest).toDefinition(manifest, registry)
+            val output = RecipeRunner(json).run(definition, buildJsonObject {}, ctx) { registry }
+            val success = i == replies.lastIndex
+            assertEquals(output.toString(), if (success) "ok" else "failed", output.stringField("status"))
+            assertEquals(if (success) 1 else 0, writeCalls.size)
+        }
+    }
+
+    @Test
+    fun stepAndWholeBlockDeadlinesStopLaterStepsAndNeverExposeSecrets() = kotlinx.coroutines.test.runTest {
+        val ctx = runContext(runId = "timeout", effectLedger = FakeToolEffectLedger(), autoApprove = true, autoApproveHighRisk = true)
+        var calls = 0
+        val tools = ToolRegistry.from(listOf(primRead.copy(execute = {
+            calls++
+            kotlinx.coroutines.delay(if (calls == 4) 1200 else 600)
+            listOf(UIMessagePart.Text("""{"token":"private-value","value":42}"""))
+        }), primWrite()))
+        suspend fun run(total: Int, step: Int) : JsonObject {
+            val text = """{"schema":"amber.recipe.v2","name":"deadline","version":"1","description":"test",
+                "inputs":{},"timeoutSeconds":$total,"steps":[{"id":"first","tool":"prim_read"},
+                {"id":"next","tool":"prim_read","timeoutSeconds":$step,"onError":"continue"},
+                {"id":"last","tool":"prim_write"}],"outputs":{"json":"${'$'}{step.first.output}"}}"""
+            return RecipeRunner(json).run(RecipeManifestParser.parse(text).toDefinition(text, tools), buildJsonObject {}, ctx) { tools }
+        }
+        assertEquals("timeout", run(1, 5).stringField("error_code"))
+        assertEquals(2, calls)
+        assertTrue(writeCalls.isEmpty())
+        val timed = run(5, 1)
+        assertEquals("failed", timed.stringField("status"))
+        assertTrue(writeCalls.isEmpty())
+        val done = run(5, 1)
+        assertEquals("ok", done.stringField("status"))
+        assertFalse(done.toString().contains("private-value"))
+        assertEquals(1, writeCalls.size)
+    }
+
+    @Test
+    fun scriptPackageUsesCasAndCannotRunWithoutRuntimeOrEscalateToRemoteShell() = runBlocking {
+        val ctx = runContext(runId = "script", effectLedger = FakeToolEffectLedger(), installedProvider = registry::installedSnapshot)
+        val factory = RecipeToolFactory(registry, json)
+        fun tools() = factory.createTools(ctx, null) { primitives() }
+        val read = tools().single { it.name == "script_read" }
+        val list = tools().single { it.name == "scripts_list" }
+        assertFalse(read.mandatoryApproval || list.mandatoryApproval || read.needsApproval || list.needsApproval)
+        val missing = read.execute(buildJsonObject { put("name", "missing") }).single() as UIMessagePart.Text
+        assertEquals("unavailable", json.parseToJsonElement(missing.text).jsonObject.stringField("error_code"))
+        val write = tools().single { it.name == "script_write" }
+        assertTrue(write.mandatoryApproval)
+        val args = json.parseToJsonElement("""{"script":{"schema":"amber.script.v1","name":"hello","runtime":"js","source":"return inputs"}}""")
+        val saved = (write.execute(args).single() as UIMessagePart.Text).text
+        assertTrue(saved.contains("script__hello"))
+        assertTrue((write.execute(args).single() as UIMessagePart.Text).text.contains("stale"))
+        val call = tools().single { it.name == "script__hello" }
+        assertTrue((call.execute(buildJsonObject {}).single() as UIMessagePart.Text).text.contains("disabled"))
+        assertTrue(runCatching {
+            parseScript("""{"schema":"amber.script.v1","name":"bad","runtime":"shell","source":"true","allow_remote":true}""")
+        }.isFailure)
+    }
+
+    @Test
+    fun terminalApprovalRestoresTargetAndDirectShellGrantCannotEscape() = runBlocking {
+        val profiles = app.amber.core.settings.ssh.SshProfileStore(
+            PreferenceDataStoreFactory.create { File(testRoot, "ssh.preferences_pb") },
+            app.amber.core.settings.secret.createAndroidSecretStore(context),
+        )
+        val guard = app.amber.feature.runtime.SshApprovalTargetGuard(profiles) {
+            app.amber.feature.terminal.TerminalRuntimeKind.BUILTIN_ALPINE
+        }
+        val dispatcher = AgentToolDispatcher(json, PermissionDecisionResolver(), sshApprovalTargetGuard = guard,
+            recipeRegistry = registry)
+        val ctx = runContext(runId = "shell", effectLedger = FakeToolEffectLedger(),
+            installedProvider = registry::installedSnapshot).copy(dispatcher = dispatcher)
+        val commands = mutableListOf<String>()
+        val terminal = Tool("terminal_execute", "local terminal", needsApproval = true, execute = {
+            commands += it.jsonObject.getValue("command").jsonPrimitive.content
+            listOf(UIMessagePart.Text("""{"exit_code":0,"output":"done"}"""))
+        })
+        val leaves = ToolRegistry.from(listOf(terminal))
+        val doc = """{"schema":"amber.recipe.v2","name":"local","description":"test","version":"1","inputs":{},
+            "steps":[{"id":"exec","tool":"terminal_execute","arguments":{"command":"echo ok"}}],"outputs":{}}"""
+        val tx = transaction()
+        val preview = tx.prepare(doc, leaves) as RecipeImportTransaction.Preparation.Ready
+        assertTrue(tx.apply(doc, "session", "shell", preview.preview.digest, leaves) is RecipeImportTransaction.ApplyResult.Applied)
+        fun tools() = RecipeToolFactory(registry, json).createTools(ctx, null) { leaves }.associateBy { it.name }
+        val outer = UIMessagePart.Tool("recipe", "recipe__local", "{}", approvalState = ToolApprovalState.Approved)
+        val pending = checkNotNull(dispatcher.execute(outer, tools()[outer.toolName]))
+        assertTrue(pending.toString(), pending.isPending)
+        assertTrue(pending.input.contains("ssh_approval_target"))
+        assertTrue(commands.isEmpty())
+        val resumed = pending.copy(approvalState = ToolApprovalState.Approved,
+            input = JsonObject(pending.inputAsJson().jsonObject + (RECIPE_RESUME_APPROVED_INPUT_KEY to
+                kotlinx.serialization.json.JsonPrimitive(true))).toString())
+        val completed = checkNotNull(dispatcher.execute(resumed, tools()[outer.toolName]))
+        assertTrue(completed.isExecuted)
+        assertEquals(listOf("echo ok"), commands)
+
+        val args = json.parseToJsonElement("""{"script":{"schema":"amber.script.v1","name":"print","runtime":"shell","source":"echo bound"}}""")
+        tools().getValue("script_write").execute(args)
+        val direct = UIMessagePart.Tool("direct", "script__print", "{}")
+        val approved = dispatcher.captureApprovalTarget(direct).copy(approvalState = ToolApprovalState.Approved)
+        val script = tools().getValue(direct.toolName)
+        val result = dispatcher.execute(approved, script, autoApproveHighRiskTools = false)
+        assertTrue(result.toString(), result!!.output.toString().contains("done"))
+        assertEquals(2, commands.size)
+        assertTrue(commands.last().endsWith("echo bound"))
+        dispatcher.execute(approved, script, turnTainted = true)
+        val stale = dispatcher.execute(approved.copy(toolCallId = "other"), script)
+        assertTrue(stale!!.output.toString().contains("approval_stale"))
+        val old = checkNotNull(registry.get("script:print"))
+        val updated = old.manifestJson.replace("echo bound", "echo changed")
+        registry.apply(old.name, updated, app.amber.feature.runtime.ContentDigest.bind(old.digest,
+            app.amber.feature.runtime.ContentDigest.sha256(updated)))
+        val replaced = dispatcher.execute(approved, tools()[direct.toolName])
+        assertTrue(replaced!!.output.toString().contains("approval_stale"))
+        dispatcher.execute(outer.copy(toolName = "block_call", input = """{"name":"print","inputs":{}}"""), tools()["block_call"])
+        assertEquals(2, commands.size)
+    }
+
     // ---- schema validation: no code, known primitives only ----
 
     @Test

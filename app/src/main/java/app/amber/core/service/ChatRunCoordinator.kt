@@ -1349,7 +1349,10 @@ class ChatRunCoordinator(
                     reportRoundtripApprovals(conversationId, handle.runId.value, roundtrip)
                 }
             } else {
-                _lastRunOutcomes.update { it + (conversationId to status) }
+                val bubbleStatus = if (status == RunStatus.INTERRUPTED) {
+                    bubbleRunStatus(status, runTerminalStore?.get(handle.runId.value)?.pauseReason)
+                } else status
+                _lastRunOutcomes.update { it + (conversationId to bubbleStatus) }
                 if (pluginEvents != null && transientInternalUserPrompt == null) {
                     val artifact = endedSnapshot.artifact as? app.amber.feature.chat.api.ChatTurnArtifact
                     val turn = app.amber.feature.plugin.PluginTurn(
@@ -2349,3 +2352,7 @@ private fun List<MessageNode>.findRoundtripAnchor(record: PendingRoundtripReply)
 
 private fun KernelTurnOutcome.didFinishRoundtrip(): Boolean =
     noModelConfigured || status?.isTerminal == true
+
+/** CANCELLED dismisses the local bubble without a success or failure banner. The durable state stays INTERRUPTED. */
+internal fun bubbleRunStatus(status: RunStatus, reason: PauseReason?): RunStatus =
+    if (status == RunStatus.INTERRUPTED && reason == PauseReason.CLOUD_CONTINUATION) RunStatus.CANCELLED else status

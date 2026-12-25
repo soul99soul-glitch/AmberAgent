@@ -224,7 +224,7 @@ fun capabilityForTool(name: String): Capability? = when (name) {
     -> Capability.SOUL_UPDATE
 
     // ---- recipe.import: import / roll back / delete declarative recipes (P4-01) & dynamic plugins ----
-    "recipe_import", "recipe_rollback", "recipe_delete",
+    "recipe_import", "recipe_rollback", "recipe_delete", "script_write", "script_delete",
     "plugin_import", "plugin_enable", "plugin_disable", "plugin_delete",
     -> Capability.RECIPE_IMPORT
 

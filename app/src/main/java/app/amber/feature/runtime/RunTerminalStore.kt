@@ -71,6 +71,9 @@ enum class PauseReason {
     /** The process died while the run was active. */
     PROCESS_RESTART,
 
+    /** The local run yielded to the cloud. Its receipt owns the remaining work. */
+    CLOUD_CONTINUATION,
+
     /** The tool loop exhausted its step budget. */
     STEP_LIMIT_EXHAUSTED,
 

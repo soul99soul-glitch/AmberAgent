@@ -348,14 +348,20 @@ fun Tool.invocationPolicy(input: JsonElement?): ToolInvocationPolicy {
         name in ACCESSIBILITY_L3_ACTION_TOOLS ||
         name == "handoff_to_device" ||
         name == "delegate_to" ||
-        (name == "device_call" && input.stringValue("tool")?.trim() == "mac_run_task")
+        (name == "device_call" && input.stringValue("tool")?.trim() in setOf("mac_run_task", "block_run"))
+    if (name == "device_call" && input.stringValue("tool")?.trim() == "block_run") {
+        risk = ToolRisk.High
+        riskExplicit = true
+        mutates = true
+    }
     val externalMcpCall = isExternalMcpCall()
     var needsApproval = mandatoryApprovalEffective || externalMcpCall ||
         needsApproval ||
         (baseMutates && name !in APPROVAL_FREE_MUTATION_TOOLS) ||
         baseRisk == ToolRisk.High
     var autoApprovable = !mandatoryApprovalEffective && !externalMcpCall && allowsAutoApproval && baseRisk != ToolRisk.High
-    var concurrencySafe = concurrencySafe() && !name.startsWith("plugin__")
+    var concurrencySafe = concurrencySafe() && !name.startsWith("plugin__") &&
+        !(name == "device_call" && input.stringValue("tool")?.trim() == "block_run")
 
     when (name) {
         "plugin_trigger_control" -> {
@@ -787,7 +793,8 @@ private fun Tool.mutatesState(): Boolean {
     // models merges a fetched catalog, set_model_slot rewrites a settings
     // slot. provider_config_status stays read-only (its name carries "status").
     if (name in setOf("plugins_list", "plugin_sdk", "plugin_validate", "plugin_test", "plugin_read")) return false
-    if (name.startsWith("plugin__")) return needsApproval
+    if (name.startsWith("script__") || name in setOf("block_call", "script_write", "script_delete")) return true
+    if (name.startsWith("recipe__") || name.startsWith("plugin__")) return needsApproval
     if (name in setOf(
             "provider_config_apply",
             "provider_refresh_models",
@@ -855,6 +862,8 @@ private fun Tool.riskProfile(): RiskProfile = when {
     // model slots — High risk so plain auto-approval can never silently run
     // them (provider.config capability floor keeps this true flag-off too).
     name in setOf("provider_config_apply", "provider_refresh_models", "settings_set_model_slot") ->
+        RiskProfile(ToolRisk.High, explicit = true)
+    name.startsWith("script__") || name in setOf("block_call", "script_write", "script_delete") ->
         RiskProfile(ToolRisk.High, explicit = true)
     name in setOf("theme_pack_import", "recipe_import", "recipe_rollback", "recipe_delete", "plugin_import", "plugin_delete") ->
         RiskProfile(ToolRisk.High, explicit = true)
@@ -1094,6 +1103,8 @@ fun Tool.effectClass(input: String? = null): ToolEffectClass = when {
     // recovery semantics, so classify it explicitly without changing
     // mutatesState()/approval policy.
     // Even a local-only script can change persistent KV. Never replay it as a read.
+    name == "device_call" && input != null && invocationPolicy(input).mutates -> ToolEffectClass.NON_IDEMPOTENT_WRITE
+    name.startsWith("script__") || name in setOf("block_call", "script_write", "script_delete") -> ToolEffectClass.NON_IDEMPOTENT_WRITE
     name == "generate_image" || name.startsWith("plugin__") -> ToolEffectClass.NON_IDEMPOTENT_WRITE
     // HTTP tools support both reads and writes. Recovery needs the actual
     // invocation method; without args, static metadata cannot promise a read.

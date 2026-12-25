@@ -496,6 +496,91 @@ class DeviceToolMailboxAndRelayWireTest {
     }
 
     @Test
+    fun blockMailboxRetainsCallerAndEnforcesExportLeafConsentAndDepth() = runBlocking {
+        var consent = DeviceToolConsentState(enabled = true, blocks = true, deviceStatus = true)
+        fun record(name: String, tool: String, key: String, export: Boolean = true): app.amber.feature.recipe.RecipeRecord {
+            val doc = """{"schema":"amber.recipe.v2","name":"$name","version":"1","description":"test",
+                "inputs":{},"allow_remote":$export,"steps":[{"id":"read","tool":"$tool","arguments":{}}],
+                "outputs":{"battery":"${'$'}{step.read.output.$key}"}}"""
+            return app.amber.feature.recipe.RecipeRecord(name, doc, app.amber.feature.runtime.ContentDigest.sha256(doc))
+        }
+        var records = listOf(record("status", "device_status", "batteryPercent"),
+            record("wrapper", "recipe__status", "outputs.battery"))
+        val executor = AndroidDeviceToolExecutor({ consent }, FakeDeviceToolDelegate(), nowMs = { 1_000_000L }, blockRecords = { records })
+        val caps = executor.buildCapabilitiesRequest("1")
+        assertTrue("block_run" in caps.tools && caps.consent["block_run"] == true)
+        assertTrue(caps.toolSpecs.orEmpty().any { it.name == "block_run" })
+        var clock = 1_000_000L
+        val arbiter = PeerDirectInvocationArbiter(consentProvider = { consent }, nowMs = { clock })
+        suspend fun run(depth: String, requester: String? = "cloud", extra: String = ""): DeviceCallResultRequest {
+            val args = Json.parseToJsonElement("""{"name":"recipe__wrapper","inputs":{},"depth":$depth$extra}""").jsonObject
+            return arbiter.executeOrJoin(PeerDirectInvocationArbiter.InboundExecutionRequest(
+                "domain", "local", requester, null, "id", "block_run", args, 0L, false,
+            )) { executor.executeWithArtifact(it) }.result
+        }
+        val success = run("3")
+        assertEquals(success.toString(), "ok", success.status)
+        assertEquals("90", success.result.jsonObject.getValue("outputs").jsonObject.getValue("battery").jsonPrimitive.content)
+        assertFalse(success.result.toString().contains("foreground"))
+        assertTrue(run("4").status != "ok")
+        assertTrue(run("\"1\"").status != "ok")
+        assertTrue(run("1", extra = ",\"source\":\"untrusted\"").status != "ok")
+        assertTrue(run("1", null).status != "ok")
+        clock += 61_000L
+        consent = consent.copy(deviceStatus = false)
+        assertEquals("denied", run("1").status)
+        consent = consent.copy(deviceStatus = true)
+        records = listOf(record("status", "device_status", "batteryPercent", false), records.last())
+        assertEquals("denied", run("1").status)
+        consent = consent.copy(blocks = false)
+        assertTrue("block_run" !in executor.buildCapabilitiesRequest("1").tools)
+        assertTrue(run("1").status != "ok")
+    }
+
+    @Test
+    fun blockStopsOnWakeFailureForbiddenLeafAndRevocation() = runBlocking {
+        var consent = DeviceToolConsentState(enabled = true, blocks = true, remoteWake = true, clipboard = true)
+        var first = "device_wake"
+        var writes = 0
+        var wakes = 0
+        val delegate = object : AndroidDeviceToolDelegate by FakeDeviceToolDelegate() {
+            override suspend fun wakeDevice(bringToForeground: Boolean, isForeground: Boolean): DeviceToolExecutionOutcome {
+                wakes++
+                return DeviceToolExecutionOutcome("ok", buildJsonObject { put("woken", true); put("unlocked", false) })
+            }
+            override suspend fun readClipboard(isForeground: Boolean, maxChars: Int): DeviceToolExecutionOutcome {
+                consent = consent.copy(clipboard = false)
+                return DeviceToolExecutionOutcome("ok", buildJsonObject { put("text", "must-not-escape") })
+            }
+            override suspend fun writeClipboard(text: String): DeviceToolExecutionOutcome {
+                writes++
+                return DeviceToolExecutionOutcome("ok", buildJsonObject { put("written", true) })
+            }
+        }
+        val executor = AndroidDeviceToolExecutor({ consent }, delegate, blockRecords = {
+            val doc = """{"schema":"amber.recipe.v2","name":"guard","version":"1","description":"test",
+                "inputs":{},"allow_remote":true,"steps":[{"id":"first","tool":"$first","onError":"continue"},
+                {"id":"write","tool":"device_clipboard_write","arguments":{"text":"side effect"}}],"outputs":{}}"""
+            listOf(app.amber.feature.recipe.RecipeRecord("guard", doc, app.amber.feature.runtime.ContentDigest.sha256(doc)))
+        })
+        val call = DeviceCallPollItem("request", "block_run", buildJsonObject {
+            put("name", "guard"); put("inputs", buildJsonObject {})
+        }, requesterDeviceId = "cloud")
+        val wake = executor.execute(call)
+        assertEquals(1, wakes)
+        assertEquals("error", wake.status)
+        assertTrue(wake.result.toString().contains("wake_failed"))
+        first = "terminal_execute"
+        assertEquals("denied", executor.execute(call).status)
+        first = "device_clipboard_read"
+        val revoked = executor.execute(call)
+        assertFalse(consent.clipboard)
+        assertEquals("denied", revoked.status)
+        assertFalse(revoked.result.toString().contains("must-not-escape"))
+        assertEquals(0, writes)
+    }
+
+    @Test
     fun executorHonorsCloudMediaIdAndRejectsExpiredCallBeforeReading() = runBlocking {
         val paths = mutableListOf<String>()
         val delegate = FakeDeviceToolDelegate(onMediaRead = { paths += it })

@@ -39,6 +39,9 @@ import app.amber.feature.macgateway.LanTicketRequest
 import app.amber.feature.macgateway.LanTicketResponse
 import app.amber.feature.macgateway.MacGatewayException
 import app.amber.feature.macgateway.MacGatewayRepository
+import app.amber.feature.macgateway.MacGatewayConnection
+import app.amber.feature.macgateway.standby
+import kotlinx.serialization.json.booleanOrNull
 import app.amber.feature.macgateway.MacGatewayWireJson
 import app.amber.feature.macgateway.OrchestrationFinalResult
 import app.amber.feature.macgateway.OrchestrationStepItem
@@ -99,6 +102,7 @@ enum class CrossDeviceOutboundAction {
     HANDOFF_RETURN_RESULT,
     DELEGATE,
     DEVICE_TASK,
+    DEVICE_BLOCK,
 }
 
 enum class CrossDeviceOutboundScope {
@@ -106,6 +110,7 @@ enum class CrossDeviceOutboundScope {
     CONVERSATION_HISTORY_AND_ATTACHMENTS,
     RETURN_RESULT_TO_ORIGIN,
     DELEGATE_TASK_BODY,
+    BLOCK_INPUTS,
 }
 
 /**
@@ -118,6 +123,7 @@ data class CrossDeviceOutboundAuthorization(
     val target: String?,
     val scope: CrossDeviceOutboundScope,
     val targetConversationId: String? = null,
+    val blockDigest: String? = null,
 ) : AbstractCoroutineContextElement(Key) {
     fun matches(
         expectedAction: CrossDeviceOutboundAction,
@@ -206,8 +212,15 @@ internal fun buildCrossDeviceOutboundAuthorization(
             )
         }
         TOOL_DEVICE_CALL -> {
-            if (obj.optPrimitive("tool") != "mac_run_task") return null
             val deviceId = obj.optPrimitive("deviceId") ?: return null
+            if (obj.optPrimitive("tool") == DeviceToolContract.TOOL_BLOCK_RUN) {
+                val fields = obj["arguments"] as? JsonObject ?: return null
+                return CrossDeviceOutboundAuthorization(
+                    CrossDeviceOutboundAction.DEVICE_BLOCK, conversationId, deviceId, CrossDeviceOutboundScope.BLOCK_INPUTS,
+                    blockDigest = app.amber.feature.runtime.ContentDigest.sha256(fields.toString()),
+                )
+            }
+            if (obj.optPrimitive("tool") != "mac_run_task") return null
             CrossDeviceOutboundAuthorization(
                 CrossDeviceOutboundAction.DEVICE_TASK, conversationId, deviceId, CrossDeviceOutboundScope.DELEGATE_TASK_BODY,
             )
@@ -248,9 +261,14 @@ internal fun describeCrossDeviceOutboundConfirmation(
             val scopeText = if (withContext) "本次消息及近期对话背景" else "仅发送本次消息正文"
             "目标：$target · 范围：$scopeText"
         }
-        TOOL_DEVICE_CALL -> if (obj.optPrimitive("tool") == "mac_run_task") {
-            "目标：${obj.optPrimitive("deviceId").orEmpty()} · 范围：本次 Mac 任务的参数"
-        } else null
+        TOOL_DEVICE_CALL -> when (obj.optPrimitive("tool")) {
+            "mac_run_task" -> "目标：${obj.optPrimitive("deviceId").orEmpty()} · 范围：本次 Mac 任务的参数"
+            DeviceToolContract.TOOL_BLOCK_RUN -> {
+                val name = (obj["arguments"] as? JsonObject)?.optPrimitive("name").orEmpty()
+                "目标：${obj.optPrimitive("deviceId").orEmpty()} · 范围：发送本次输入并运行命名积木 $name"
+            }
+            else -> null
+        }
         TOOL_HANDOFF_TO_DEVICE -> {
             val kind = CrossDeviceWave2Contract.normalizeHandoffKind(
                 (obj["kind"] as? JsonPrimitive)?.contentOrNull,
@@ -270,11 +288,15 @@ internal fun describeCrossDeviceOutboundConfirmation(
                 "cloud" -> "Amber 云端"
                 else -> "远端设备"
             }
-            "目标：$targetLabel · 范围：仅发送本次委派的任务正文（不含完整本地历史）"
+            if ((obj["ifBackgroundExpires"] as? JsonPrimitive)?.booleanOrNull == true)
+                "预留给$targetLabel：仅在后台保活失效时发送本次公开目标及检索次数，不含聊天历史"
+            else "目标：$targetLabel · 范围：仅发送本次委派的任务正文（不含完整本地历史）"
         }
         else -> null
     }
 }
+
+private fun blockError(code: String) = listOf(UIMessagePart.Text(app.amber.feature.recipe.blockFailure(code).toString()))
 
 private fun outboundAuthorizationRequiredPart(message: String): List<UIMessagePart> = listOf(
     UIMessagePart.Text(
@@ -301,11 +323,19 @@ interface CrossDeviceToolGateway {
     suspend fun getRelayItem(relayId: String): RelayItemDetail
     suspend fun createHandoff(request: ConversationHandoffCreateRequest): ConversationHandoffItem
     suspend fun delegateTask(target: GatewayEndpointRole, conversationId: String, task: String): DelegateOutcome
+    fun onlineCloudConnection(): MacGatewayConnection? = null
     fun localDeviceId(): String
     fun localDeviceName(): String
     fun localCapabilities(): List<String>
 
     fun cachedOnlineDevices(): List<DeviceCapabilitiesSnapshot> = emptyList()
+    fun cachedBlockTargets(): List<DeviceCapabilitiesSnapshot> = cachedOnlineDevices()
+
+    suspend fun blockTarget(deviceId: String): DeviceCapabilitiesSnapshot? {
+        val cached = cachedBlockTargets().filter { it.deviceId == deviceId }
+        val matches = cached.ifEmpty { listDevices().filter { it.deviceId == deviceId } }
+        return matches.singleOrNull()?.takeIf { it.isDirectlyOrCloudReachable || it.pushReachable }
+    }
     fun observeCallApproval(callId: String): Flow<Boolean> = emptyFlow()
     suspend fun requestLanTicket(targetDeviceId: String, request: LanTicketRequest): LanTicketResponse? = null
     suspend fun lanUploadFile(ticket: LanTicketResponse, file: File, mimeType: String): Boolean = false
@@ -357,6 +387,9 @@ internal class MacGatewayCrossDeviceToolGateway(
         repository.crossDeviceApprovals.map { entries ->
             entries.any { it.slotRole == GatewayEndpointRole.CLOUD && it.item.toolCallId == callId }
         }
+
+    override fun cachedBlockTargets(): List<DeviceCapabilitiesSnapshot> =
+        cloudSlot().projectPairedDevices().filter { it.isDirectlyOrCloudReachable || it.pushReachable }
 
     override fun cachedOnlineDevices(): List<DeviceCapabilitiesSnapshot> =
         cloudSlot().projectPairedDevices().filter { it.isDirectlyOrCloudReachable }
@@ -536,6 +569,7 @@ internal class MacGatewayCrossDeviceToolGateway(
         val generation = slot.connectionGeneration.value
         val requestId = UUID.randomUUID().toString()
         val submission = slot.sendCloudMessage(
+            bindActiveConversation = false,
             conversationId = conversationId,
             text = task,
             requestId = requestId,
@@ -594,6 +628,9 @@ internal class MacGatewayCrossDeviceToolGateway(
             hasTimelineResult = hasTimelineResult,
         )
     }
+
+    override fun onlineCloudConnection(): MacGatewayConnection? =
+        cloudSlot().state.value.takeIf { it.reachable == true }?.connection
 
     override fun localDeviceId(): String =
         repository.slot(GatewayEndpointRole.CLOUD).state.value.connection?.deviceId
@@ -784,7 +821,7 @@ class CrossDeviceTools(
                 properties = buildJsonObject {
                     put("deviceId", strProp("Target paired deviceId from device_list."))
                     put("tool", strProp("Tool name declared in target device capabilities."))
-                    put("arguments", objProp("JSON object of tool arguments."))
+                    put("arguments", objProp("JSON object of tool arguments. For block_run send only name and inputs (object). The host sets depth."))
                     put("orchestrationId", strProp("Optional shared task id for multi-step cross-device orchestration (updates one orchestration card in-place)."))
                     put("orchestrationTitle", strProp("Optional overall title for the orchestration progress card."))
                     put("stepId", strProp("Optional step identifier inside the orchestration card (e.g. 's1', 's2')."))
@@ -808,7 +845,21 @@ class CrossDeviceTools(
                 if (tool == "mac_run_task") {
                     return@trackTool listOf(UIMessagePart.Text("给 Mac 的 Amber 交代事情请使用跨端发消息工具。"))
                 }
-                val arguments = (input.jsonObject["arguments"] as? JsonObject) ?: JsonObject(emptyMap())
+                val raw = input.jsonObject["arguments"] as? JsonObject ?: JsonObject(emptyMap())
+                val arguments = if (tool == DeviceToolContract.TOOL_BLOCK_RUN) {
+                    val grant = currentCoroutineContext()[CrossDeviceOutboundAuthorization]
+                    if (grant == null || !grant.matches(CrossDeviceOutboundAction.DEVICE_BLOCK, conversationId?.toString(),
+                            deviceId, CrossDeviceOutboundScope.BLOCK_INPUTS) ||
+                        grant.blockDigest != app.amber.feature.runtime.ContentDigest.sha256(raw.toString())
+                    ) return@trackTool outboundAuthorizationRequiredPart("需要确认目标设备、命名积木和本次输入。")
+                    val depth = (currentCoroutineContext()[app.amber.feature.recipe.BlockPath]?.names?.size ?: 0) + 1
+                    val normalized = app.amber.feature.macgateway.blockArguments(raw, depth)
+                        ?: return@trackTool blockError(if (depth > 4) "depth_exceeded" else "invalid_args")
+                    val target = gateway.blockTarget(deviceId)
+                    if (deviceId == gateway.localDeviceId() || target == null || tool !in target.tools ||
+                        target.consent[tool] != true) return@trackTool blockError("device_denied")
+                    normalized
+                } else raw
                 val orchestrationId = input.optString("orchestrationId")
                 val orchestrationTitle = input.optString("orchestrationTitle")
                 val stepId = input.optString("stepId")
@@ -898,7 +949,14 @@ class CrossDeviceTools(
                 }
 
                 val resultObj = response.result as? JsonObject
-                val succeeded = response.status == CrossDeviceUnifiedContract.CALL_STATUS_COMPLETED
+                val succeeded = response.status == CrossDeviceUnifiedContract.CALL_STATUS_COMPLETED &&
+                    when (tool) {
+                        DeviceToolContract.TOOL_BLOCK_RUN -> resultObj?.get("ok") == JsonPrimitive(true) &&
+                            app.amber.feature.recipe.blockFailureCode(resultObj) == null && response.error == null
+                        DeviceToolContract.TOOL_DEVICE_WAKE -> resultObj?.get("woken") == JsonPrimitive(true) &&
+                            resultObj["unlocked"] != JsonPrimitive(false) && response.error == null
+                        else -> true
+                    }
                 val outputSummary = resultObj?.get("summary")?.let { (it as? JsonPrimitive)?.contentOrNull }
                     ?: resultObj?.get("text")?.let { (it as? JsonPrimitive)?.contentOrNull }
                     ?: if (succeeded) "已完成" else "设备未能完成这一步"
@@ -942,7 +1000,8 @@ class CrossDeviceTools(
                     if (orchCard != null && (conversationId == null || conversationStore == null)) {
                         orchCard?.let { add(it) }
                     }
-                    add(UIMessagePart.Text(json.toString()))
+                    val safe = if (tool == DeviceToolContract.TOOL_BLOCK_RUN) app.amber.feature.plugin.redactPluginData(json) else json
+                    add(UIMessagePart.Text(safe.toString()))
                     if (screenshotPart != null) add(screenshotPart)
                 }
             }
@@ -2191,6 +2250,10 @@ class CrossDeviceTools(
                 properties = buildJsonObject {
                     put("target", enumProp("Execution target: 'cloud' only (for paired devices including Mac, use send_to_device).", listOf("cloud")))
                     put("task", strProp("Clear task instruction to execute on Amber Cloud."))
+                    put("ifBackgroundExpires", buildJsonObject {
+                        put("type", "boolean")
+                        put("description", "仅限独立公开目标。true 时继续本机执行，仅当后台保活失效时尝试交给云端。默认立即委派。")
+                    })
                 },
                 required = listOf("target", "task"),
             )
@@ -2217,6 +2280,14 @@ class CrossDeviceTools(
                     return@trackTool outboundAuthorizationRequiredPart("需要你先确认委派目标与发送范围后，才能发出任务。")
                 }
                 val convIdStr = requireNotNull(conversationId).toString()
+                val option = input.jsonObject["ifBackgroundExpires"]
+                if (option != null) {
+                    require(option is JsonPrimitive && !option.isString && option.booleanOrNull != null)
+                    if (option.booleanOrNull == true) {
+                        val cloud = gateway.onlineCloudConnection() ?: error("云端未在线，未预留接力")
+                        return@trackTool listOf(UIMessagePart.Text(cloud.standby(convIdStr, task)))
+                    }
+                }
                 val outcome = gateway.delegateTask(role, convIdStr, task)
                 // Spec §5.2: no standalone `result` card; return structured outcome so the Agent
                 // responds directly (and async completions land as normal attributed assistant replies).

@@ -142,6 +142,7 @@ val toolExecutionModule = module {
             permissionDecisionResolver = get(),
             hooks = defaultToolInvocationHooks(),
             sshApprovalTargetGuard = get(),
+            recipeRegistry = get(),
             observabilityStore = get(),
         )
     }

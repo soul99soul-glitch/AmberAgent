@@ -6,6 +6,7 @@ import app.amber.feature.macgateway.CloudProactiveMonitorRecord
 import app.amber.feature.macgateway.CloudProactiveRestraintPatch
 import app.amber.feature.macgateway.CloudProactiveRestraintSnapshot
 import app.amber.feature.macgateway.CloudProactiveSummary
+import app.amber.feature.macgateway.CloudStoryline
 import app.amber.feature.macgateway.CloudProactiveWebhookRecord
 import app.amber.feature.macgateway.MacGatewayClient
 import app.amber.feature.macgateway.MacGatewayException
@@ -131,6 +132,7 @@ data class CloudProactiveCenterUiState(
     val refreshing: Boolean = false,
     val mutatingKeys: Set<String> = emptySet(),
     val summary: CloudProactiveSummary? = null,
+    val stories: List<CloudStoryline>? = null,
     val loadError: ProactiveCenterError? = null,
     val notice: ProactiveCenterNotice? = null,
     val unsupportedFeatures: Set<ProactiveFeature> = emptySet(),
@@ -161,8 +163,10 @@ class CloudProactiveCenterVM internal constructor(
     pairings: Flow<ProactiveCenterPairing?>,
     gatewayFor: (ProactiveCenterPairing?) -> CloudProactiveCenterGateway,
     ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    repository: MacGatewayRepository? = null,
 ) : ViewModel() {
     constructor(repository: MacGatewayRepository) : this(
+        repository = repository,
         pairings = combine(repository.state, repository.connectionGeneration) { state, generation ->
             state.connection?.let { ProactiveCenterPairing(it.gatewayId, it.deviceId, generation, it.name) }
         }.distinctUntilChanged(),
@@ -187,7 +191,7 @@ class CloudProactiveCenterVM internal constructor(
                 val job = SupervisorJob(coroutineContext[Job])
                 requests = job
                 val session = ProactiveCenterSession(
-                    CoroutineScope(coroutineContext + job), gatewayFor(pairing), pairing, ioDispatcher,
+                    CoroutineScope(coroutineContext + job), gatewayFor(pairing), pairing, ioDispatcher, repository,
                 )
                 _session.value = session
                 if (pairing != null) session.loadSummary()
@@ -200,13 +204,50 @@ class CloudProactiveCenterVM internal constructor(
 internal class ProactiveCenterSession(
     private val scope: CoroutineScope,
     private val gateway: CloudProactiveCenterGateway,
-    pairing: ProactiveCenterPairing?,
+    private val pairing: ProactiveCenterPairing?,
     private val ioDispatcher: CoroutineDispatcher,
+    private val repository: MacGatewayRepository? = null,
 ) {
     private val _uiState = MutableStateFlow(
         CloudProactiveCenterUiState(isPaired = pairing != null, gatewayName = pairing?.name),
     )
     val uiState = _uiState.asStateFlow()
+
+    init {
+        if (repository != null && pairing != null) scope.launch {
+            repository.storylines.feed.collect { feed ->
+                if (pairing.generation == repository.connectionGeneration.value) {
+                    _uiState.update { it.copy(stories = feed?.storylines) }
+                }
+            }
+        }
+    }
+
+    fun stopStory(line: CloudStoryline, delete: Boolean) {
+        val source = pairing ?: return
+        val repo = repository ?: return
+        val key = "story:${line.id}"
+        if (!line.canManage || key in _uiState.value.mutatingKeys) return
+        scope.launch {
+            _uiState.update { it.copy(mutatingKeys = it.mutatingKeys + key, notice = null) }
+            try {
+                val client = repo.clientForPairing(source.gatewayId, source.deviceId, source.generation) ?: return@launch
+                repo.storylines.stop(client, line, delete)
+                _uiState.update { state ->
+                    state.copy(summary = state.summary?.let { summary ->
+                        val remaining = summary.storylines.filterNot { it.id == line.id }
+                        summary.copy(storylines = remaining, activeStorylinesCount = remaining.size)
+                    })
+                }
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                _uiState.update { it.copy(notice = ProactiveCenterNotice.Error(classifyError(error))) }
+            } finally {
+                _uiState.update { it.copy(mutatingKeys = it.mutatingKeys - key) }
+            }
+        }
+    }
 
     fun clearNotice() {
         _uiState.update { it.copy(notice = null) }
@@ -219,6 +260,11 @@ internal class ProactiveCenterSession(
 
     fun loadSummary(isRefresh: Boolean = false) {
         if (!_uiState.value.isPaired) return
+        if (pairing != null && repository != null) scope.launch {
+            repository.clientForPairing(pairing.gatewayId, pairing.deviceId, pairing.generation)?.let {
+                repository.storylines.refresh(it)
+            }
+        }
         scope.launch {
             _uiState.update {
                 it.copy(

@@ -67,7 +67,10 @@ class CloudProactiveRepository internal constructor(
         val generation = currentGeneration()
         val local = dao.findBySignal(connection.gatewayId, connection.deviceId, trimmed)
             ?.let(ProactiveCard::fromEntityOrNull)
-        if (local != null) return local.takeIf { currentGeneration() == generation && currentConnection() == connection }
+        if (local != null) return local.takeIf {
+            currentGeneration() == generation && currentConnection() == connection &&
+                (request.conversationId == null || it.ownerConversationId == null || it.ownerConversationId == request.conversationId)
+        }
 
         val client = resolveClient(connection, generation) ?: return null
         val event = try {
@@ -83,7 +86,7 @@ class CloudProactiveRepository internal constructor(
             gatewayId = connection.gatewayId,
             deviceId = connection.deviceId,
             receivedAt = event.createdAtMs?.takeIf { it > 0L } ?: nowMs(),
-        )
+        )?.takeIf { request.conversationId == null || it.ownerConversationId == null || it.ownerConversationId == request.conversationId }
     }
 
     /**
@@ -131,7 +134,7 @@ class CloudProactiveRepository internal constructor(
         card: ProactiveCard,
         conversationId: String? = null,
     ): Boolean {
-        val targetConversationId = card.privateReplyTo?.conversationId
+        val targetConversationId = card.ownerConversationId
             ?: conversationId?.trim()?.takeIf { it.isNotEmpty() }
             ?: currentActiveConversationId()?.trim()?.takeIf { it.isNotEmpty() }
             ?: return false
@@ -162,7 +165,7 @@ class CloudProactiveRepository internal constructor(
         targetRole: GatewayEndpointRole,
         sendToTarget: suspend () -> CloudDialogueSubmission,
     ): Boolean {
-        if (card != null && (card.privateReplyTo != null || targetRole == GatewayEndpointRole.CLOUD)) {
+        if (card != null && (card.ownerConversationId != null || targetRole == GatewayEndpointRole.CLOUD)) {
             return act(card, conversationId)
         }
         val submission = sendToTarget()
@@ -213,7 +216,10 @@ class CloudProactiveRepository internal constructor(
     private suspend fun submitCloudMainMessage(conversationId: String, text: String, generation: Long, replyTo: MessageReplyTo?): Boolean {
         sendCloudMainMessageOverride?.let { return it(conversationId, text, replyTo) }
         val repo = gateway ?: return false
-        val submission = repo.sendCloudMessage(conversationId = conversationId, text = text, replyTo = replyTo, expectedConnectionGeneration = generation)
+        val submission = repo.sendCloudMessage(
+            conversationId = conversationId, text = text, replyTo = replyTo,
+            expectedConnectionGeneration = generation, bindActiveConversation = false,
+        )
         return submission.error == null && !submission.eventId.isNullOrBlank()
     }
 

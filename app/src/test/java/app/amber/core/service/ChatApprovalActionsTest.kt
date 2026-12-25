@@ -130,6 +130,56 @@ class ChatApprovalActionsTest : DurableRuntimeTestBase() {
     }
 
     @Test
+    fun nestedRecipeCannotApproveSensitiveStepsFromLockScreenOrBubble() = runBlocking {
+        val fixture = fixture()
+        val keyguard = org.robolectric.Shadows.shadowOf(context.getSystemService(android.app.KeyguardManager::class.java))
+        val cases = listOf(
+            Triple("http_request", "high", "mandatory"),
+            Triple("share_text", "normal", "taint_outbound_gate"),
+            Triple("device_call", "normal", "cross_device_approval"),
+            Triple("terminal_execute", "normal", "manual"),
+            Triple("terminal_job_start", "normal", "manual"),
+            Triple("ssh_key_generate", "normal", "manual"),
+        )
+        val pending = cases.mapIndexed { i, (leaf, risk, source) ->
+            val checkpoint = buildJsonObject {
+                put("pending_step", "inner")
+                putJsonObject("step_results") {
+                    putJsonObject("inner") {
+                        putJsonObject("permission_trace") {
+                            put("source", source)
+                            put("tool_name", leaf)
+                            putJsonObject("policy") { put("risk", risk) }
+                        }
+                    }
+                }
+            }
+            tool("nested-$i", "recipe__read").copy(
+                input = buildJsonObject { put(app.amber.feature.recipe.RECIPE_CHECKPOINT_INPUT_KEY, checkpoint) }.toString(),
+                metadata = buildJsonObject {
+                    putJsonObject("permission_trace") {
+                        putJsonObject("policy") { put("risk", "normal"); put("approval_tier", "l1") }
+                    }
+                },
+            )
+        } + listOf(tool("shell", "script__local"), tool("block", "block_call"), tool("unknown", "recipe__missing"))
+        val conversation = Conversation.ofId(Uuid.random()).copy(messageNodes = listOf(assistantTools(*pending.toTypedArray())))
+        fixture.repo.insertConversation(conversation)
+        keyguard.setKeyguardLocked(true)
+        try {
+            for (call in pending) {
+                assertTrue(call.toolCallId, app.amber.feature.runtime.AgentLiveStatusNotifier.requiresInAppApprovalOnly(call))
+                assertTrue(call.toolCallId, app.amber.feature.bubble.AgentBubbleReducer.requiresInAppApproval(call))
+                assertFalse(call.toolCallId, fixture.actions.canApproveSensitiveTool(call))
+            }
+            assertNull(fixture.actions.approvePendingAutoApprovableTools(conversation.id))
+            assertFalse(fixture.actions.applyToolApprovalDecision(conversation.id, "nested-3", true, "", null).applied)
+            assertTrue(fixture.actions.applyToolApprovalDecision(conversation.id, "nested-3", false, "deny", null).applied)
+        } finally { keyguard.setKeyguardLocked(false) }
+        assertTrue(fixture.actions.canApproveSensitiveTool(pending.first()))
+    }
+
+    @Test
     fun `approval revalidates the selected pending tool at persistence`() = runBlocking {
         val fixture = fixture()
         val tool = tool("reissued", "screen_click")

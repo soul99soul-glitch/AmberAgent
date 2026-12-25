@@ -179,14 +179,16 @@ private fun rememberScopedProactiveCards(conversationId: String): List<Proactive
             )
         }
     }
-    val cardsFlow = remember(proactiveRepository, scopedGatewayId, deviceId) {
-        if (scopedGatewayId != null && deviceId != null) {
-            proactiveRepository.cards(scopedGatewayId, deviceId)
+    val cardsFlow = remember(proactiveRepository, pairedGatewayId, deviceId, conversationId, scopedGatewayId) {
+        if (pairedGatewayId != null && deviceId != null) {
+            proactiveRepository.cards(pairedGatewayId, deviceId).map { cards ->
+                cards.filter { it.belongsTo(conversationId, main = scopedGatewayId != null) }
+            }
         } else {
             flowOf(emptyList())
         }
     }
-    return key(scopedGatewayId, deviceId) {
+    return key(pairedGatewayId, deviceId, conversationId) {
         val cards by cardsFlow.collectAsStateWithLifecycle(initialValue = emptyList())
         cards
     }

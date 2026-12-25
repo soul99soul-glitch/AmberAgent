@@ -20,6 +20,9 @@ import app.amber.feature.runtime.RunTerminalState
 import app.amber.feature.runtime.RunTerminalStore
 import app.amber.feature.runtime.ToolEffectLedger
 import app.amber.feature.runtime.TurnTaintPolicy
+import app.amber.feature.runtime.AgentLiveStatusNotifier
+import app.amber.feature.runtime.SshApprovalTargetGuard
+import app.amber.feature.runtime.pendingRecipeApprovalStep
 import app.amber.feature.runtime.argsDigest
 import app.amber.core.utils.withSettledCredentialArgumentsRedacted
 import app.amber.feature.runtime.requiresIndividualScreenApproval
@@ -125,7 +128,7 @@ class ChatApprovalActions(
             ?: return ApprovalDecisionResult(shouldResume = false, applied = false)
         if (!matchesPending(pendingTool)) return ApprovalDecisionResult(shouldResume = false, applied = false)
         val approvedToolName = pendingTool.toolName
-        if (approved && (!canApproveSensitiveTool(approvedToolName) ||
+        if (approved && (!canApproveSensitiveTool(pendingTool) ||
                 (approvedToolName == ASK_USER_TOOL_NAME && answer == null))
         ) {
             return ApprovalDecisionResult(shouldResume = false, applied = false)
@@ -268,6 +271,7 @@ class ChatApprovalActions(
         if (toolName == ASK_USER_TOOL_NAME || toolName == TOOL_THEME_PACK_IMPORT || requiresIndividualScreenApproval()) {
             return false
         }
+        if (pendingRecipeApprovalStep() != null && AgentLiveStatusNotifier.requiresInAppApprovalOnly(this)) return false
         val trace = metadata?.get("permission_trace") as? JsonObject ?: return false
         if (trace["source"] == JsonPrimitive("capability") || TurnTaintPolicy.requiresIndividualApproval(this)) return false
         val policy = trace["policy"] as? JsonObject ?: return false
@@ -449,6 +453,8 @@ class ChatApprovalActions(
         val explicitApproval = message.isToolApprovalContinuation()
         if (explicitApproval && blockingTools.any {
                 it.isPending && (it.toolName == TOOL_THEME_PACK_IMPORT || it.requiresIndividualScreenApproval() ||
+                    it.toolName.startsWith("script__") || it.toolName == "block_call" ||
+                    (it.pendingRecipeApprovalStep() != null && AgentLiveStatusNotifier.requiresInAppApprovalOnly(it)) ||
                     TurnTaintPolicy.requiresIndividualApproval(it))
             }
         ) {
@@ -472,7 +478,7 @@ class ChatApprovalActions(
                             part.copy(approvalState = ToolApprovalState.Answered(userAnswer))
                         }
 
-                        explicitApproval && part.isPending && !canApproveSensitiveTool(part.toolName) -> part
+                        explicitApproval && part.isPending && !canApproveSensitiveTool(part) -> part
 
                         explicitApproval && part.isPending -> {
                             changed = true
@@ -523,8 +529,14 @@ class ChatApprovalActions(
         )
     }
 
-    private fun canApproveSensitiveTool(toolName: String?): Boolean {
-        if (toolName?.startsWith("ssh_") != true && toolName != "terminal_execute" && toolName != "terminal_job_start") return true
+    internal fun canApproveSensitiveTool(tool: UIMessagePart.Tool): Boolean {
+        fun sensitive(name: String) = name.startsWith("ssh_") || SshApprovalTargetGuard.handles(name) ||
+            name.startsWith("script__") || name == "block_call"
+        val trace = tool.pendingRecipeApprovalStep()?.get("permission_trace") as? JsonObject
+        val nestedName = (trace?.get("tool_name") as? JsonPrimitive)?.contentOrNull
+        if (!sensitive(tool.toolName) && nestedName?.let(::sensitive) != true &&
+            !(tool.toolName.startsWith("recipe_") && AgentLiveStatusNotifier.requiresInAppApprovalOnly(tool))
+        ) return true
         val keyguard = context.getSystemService(android.app.KeyguardManager::class.java) ?: return false
         return !keyguard.isDeviceLocked && !keyguard.isKeyguardLocked
     }

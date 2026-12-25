@@ -1323,7 +1323,23 @@ internal fun ChatPageScaffold(
         closeHeaderPanels()
         jumpToLiveKey += 1
     }
+    var followAnchor by remember(conversation.id, cloudGatewayState.generation) {
+        mutableStateOf<app.amber.ai.ui.UIMessage?>(null)
+    }
+    val pairedCloud = cloudGatewayState.connection
+    followAnchor?.let { anchor ->
+        val current = conversation.currentMessages.firstOrNull { it.id == anchor.id && it.role == MessageRole.USER }
+        if (pairedCloud != null && current != null) {
+            val generation = cloudGatewayState.generation
+            app.amber.feature.ui.pages.proactive.FollowPublicTopicDialog(
+                current, conversation.id, pairedCloud.deviceId,
+                submit = { cloudSlot.submitStoryline(generation, it) },
+                onDismiss = { followAnchor = null },
+            )
+        }
+    }
     val messageInteraction = remember(
+        pairedCloud, cloudGatewayState.generation,
         conversationIdString,
         conversation.messageNodes,
         remoteGateway,
@@ -1336,6 +1352,9 @@ internal fun ChatPageScaffold(
         setting.providers,
     ) {
         app.amber.feature.ui.components.message.ChatMessageInteractionCallbacks(
+            onFollowPublicTopic = if (pairedCloud != null && remoteGateway == null) {
+                { message -> followAnchor = message }
+            } else null,
             canReply = { msg ->
                 canOfferQuoteReply(
                     message = msg,

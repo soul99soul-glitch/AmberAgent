@@ -33,11 +33,11 @@ class RecipeToolFactory(
     private val registry: RecipeRegistry,
     private val json: Json,
 ) {
-    private val runner = RecipeRunner(json)
 
     fun createTools(
         context: RecipeRunContext,
         casLedger: CasLedger?,
+        jsEnabled: Boolean = false,
         primitivesProvider: () -> ToolRegistry,
     ): List<Tool> {
         val transaction = RecipeImportTransaction(registry, casLedger)
@@ -47,27 +47,23 @@ class RecipeToolFactory(
             add(recipeImportTool(transaction, context, primitivesProvider))
             add(recipeRollbackTool(transaction, context))
             add(recipeDeleteTool(transaction, context))
-            installed.forEach { record ->
-                val definition = runCatching {
-                    RecipeManifestParser.parse(record.manifestJson).toDefinition(record.manifestJson, primitivesProvider())
-                }.getOrNull()
-                // A write recipe is never exposed on the legacy/non-durable
-                // path. Read-only recipes can still be useful there, while
-                // every mutating primitive remains behind the real ledger.
-                if (definition != null && (!definition.hasWriteSteps || context.runId != null && context.ledger != null)) {
-                    add(recipeRunTool(definition, context, primitivesProvider))
-                }
+            val primitives = primitivesProvider()
+            fun newCall() = BlockCatalog(installed, primitives, context, jsEnabled)
+            val catalog = newCall()
+            val durable = context.runId != null && context.ledger != null
+            if (durable) addAll(scriptTools(registry, catalog, ::newCall))
+            catalog.recipes.forEach { definition ->
+                if (!definition.hasWriteSteps || durable) add(recipeRunTool(definition, ::newCall))
             }
         }
     }
 
     private fun recipeRunTool(
         definition: RecipeDefinition,
-        context: RecipeRunContext,
-        primitivesProvider: () -> ToolRegistry,
+        newCall: () -> BlockCatalog,
     ): Tool {
         val write = definition.hasWriteSteps
-        val toolName = if (write) "recipe_write_${definition.name}" else "recipe_run_${definition.name}"
+        val toolName = definition.toolId
         return Tool(
             name = toolName,
             description = buildString {
@@ -101,7 +97,7 @@ class RecipeToolFactory(
             ledgerManaged = false,
             execute = { input ->
                 val inputs = (input as? JsonObject) ?: JsonObject(emptyMap())
-                val result = runner.run(definition, inputs, context, primitivesProvider)
+                val result = newCall().call("recipe__" + definition.name, inputs, direct = true)
                 if (result["status"]?.jsonPrimitive?.contentOrNull == "waiting_user") {
                     val checkpoint = result["checkpoint"]?.jsonObject
                         ?: error("Recipe approval checkpoint is missing")
@@ -122,7 +118,7 @@ class RecipeToolFactory(
         primitivesProvider: () -> ToolRegistry,
     ) = Tool(
         name = "recipe_preview",
-        description = "Preview a declarative recipe manifest before importing: schema validation, primitive checks, mutation risk, per-step tool+args summaries and digests. Returns the digest to pass to recipe_import.",
+        description = "Preview Android v1 or amber.recipe.v2 (typed inputs, steps with arguments, when, onError, timeoutSeconds, outputs, allow_remote default false, bindings like \${step.id.output.field}): schema validation, primitive checks, mutation risk, per-step tool+args summaries and digests. Returns the digest to pass to recipe_import.",
         parameters = {
             InputSchema.Obj(
                 properties = buildJsonObject {
@@ -148,6 +144,7 @@ class RecipeToolFactory(
                                 put("description", preview.description)
                                 put("is_new", preview.isNew)
                                 put("step_count", preview.stepCount)
+                                put("allow_remote", preparation.definition.allowRemote)
                                 put("write_step_count", preview.writeStepCount)
                                 put("has_compensate_steps", preview.hasCompensateSteps)
                                 put("on_failure", preview.onFailure.name.lowercase())
@@ -163,7 +160,7 @@ class RecipeToolFactory(
                                         add(buildJsonObject {
                                             put("id", step.id)
                                             put("tool", step.tool)
-                                            put("args_preview", step.args.toString().take(ARGS_PREVIEW_CHARS))
+                                            put("args_preview", app.amber.feature.plugin.redactPluginData(step.args).toString().take(ARGS_PREVIEW_CHARS))
                                         })
                                     }
                                 })
@@ -252,6 +249,7 @@ class RecipeToolFactory(
         mandatoryApproval = true,
         execute = { input ->
             val name = input.jsonObject["name"]?.jsonPrimitive?.contentOrNull ?: error("name is required")
+            require(RECIPE_NAME_REGEX.matches(name))
             val sessionId = context.conversationId.orEmpty()
             when (val result = transaction.rollback(name, sessionId, context.runId)) {
                 is RecipeImportTransaction.RollbackResult.NoPrevious -> error(result.reason)
@@ -292,6 +290,7 @@ class RecipeToolFactory(
         mandatoryApproval = true,
         execute = { input ->
             val name = input.jsonObject["name"]?.jsonPrimitive?.contentOrNull ?: error("name is required")
+            require(RECIPE_NAME_REGEX.matches(name))
             val expectedDigest = input.jsonObject["expected_digest"]?.jsonPrimitive?.contentOrNull
                 ?: error("expected_digest is required")
             val sessionId = context.conversationId.orEmpty()
@@ -317,7 +316,8 @@ class RecipeToolFactory(
     private fun String.wireType(): String = when (this) {
         "number" -> "number"
         "boolean" -> "boolean"
-        "json" -> "object"
+        "array" -> "array"
+        "json", "object" -> "object"
         else -> "string"
     }
 

@@ -157,6 +157,7 @@ private fun formatFileSizeHuman(bytes: Long?): String? {
 }
 
 private fun remoteDeviceCallActionLabel(remoteTool: String?): String = when (remoteTool?.trim()?.lowercase(Locale.ROOT)) {
+    "block_run" -> "命名积木"
     "mac_run_task" -> "执行任务"
     DeviceToolContract.TOOL_SCREEN_SNAPSHOT,
     DeviceToolContract.TOOL_VIRTUAL_SCREEN_SCREENSHOT,
@@ -210,6 +211,7 @@ internal fun formatCrossDeviceToolTitle(toolName: String, arguments: JsonElement
         val remoteTool = arguments.strArg("tool")
         val action = remoteDeviceCallActionLabel(remoteTool)
         when (remoteTool?.lowercase(Locale.ROOT)) {
+            "block_run" -> "在 $target 上运行命名积木"
             "mac_run_task" -> "交给 $target 处理"
             DeviceToolContract.TOOL_SCREEN_SNAPSHOT,
             DeviceToolContract.TOOL_VIRTUAL_SCREEN_SCREENSHOT,
@@ -306,6 +308,7 @@ internal fun formatApprovalCardSummary(
         val nestedArgs = arguments?.jsonObjectOrNull?.get("arguments")?.jsonObjectOrNull
         val task = nestedArgs.rawStrArg("task")?.compactPreview(48)
         when (remoteTool?.lowercase(Locale.ROOT)) {
+            "block_run" -> "将本次输入交给 $target 的命名积木"
             "mac_run_task" -> if (task != null) "让 $target 执行：$task" else "让 $target 执行本次任务"
             DeviceToolContract.TOOL_SCREEN_SNAPSHOT,
             DeviceToolContract.TOOL_VIRTUAL_SCREEN_SCREENSHOT,

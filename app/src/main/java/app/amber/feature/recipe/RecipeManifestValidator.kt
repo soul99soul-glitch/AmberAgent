@@ -31,7 +31,8 @@ object RecipeManifestValidator {
         }
         // The dynamically registered tool name must not collide with an
         // already-registered tool.
-        if (primitiveRegistry.metadataFor("recipe_run_${manifest.name}") != null ||
+        if (primitiveRegistry.metadataFor("recipe__${manifest.name}") != null ||
+            primitiveRegistry.metadataFor("recipe_run_${manifest.name}") != null ||
             primitiveRegistry.metadataFor("recipe_write_${manifest.name}") != null
         ) {
             errors += "A tool named 'recipe_${manifest.name}' is already registered"
@@ -59,7 +60,7 @@ object RecipeManifestValidator {
             if (!RECIPE_STEP_ID_REGEX.matches(input.name)) {
                 errors += "Input name '${input.name}' is invalid"
             }
-            if (input.type !in INPUT_TYPES) {
+            if (input.type !in INPUT_TYPES && !(manifest.bindings != null && input.type in setOf("array", "object"))) {
                 errors += "Input '${input.name}' has unsupported type '${input.type}'"
             }
         }
@@ -88,6 +89,8 @@ object RecipeManifestValidator {
                 primitiveRegistry = primitiveRegistry,
                 inputNames = inputNames,
                 allowedStepIds = stepIds.take(index).toSet(),
+                block = manifest.bindings != null,
+                exported = manifest.allowRemote,
             )
         }
         manifest.outputs.forEach { output ->
@@ -121,6 +124,8 @@ object RecipeManifestValidator {
         primitiveRegistry: ToolRegistry,
         inputNames: Set<String>,
         allowedStepIds: Set<String>,
+        block: Boolean = false,
+        exported: Boolean = false,
     ): List<String> {
         val errors = mutableListOf<String>()
         if (!RECIPE_STEP_ID_REGEX.matches(step.id)) {
@@ -129,14 +134,15 @@ object RecipeManifestValidator {
         if (step.tool in ARBITRARY_CODE_TOOLS) {
             errors += "$label references '${step.tool}', an arbitrary-code primitive — recipes are declarative and cannot carry code"
         }
-        if (primitiveRegistry.metadataFor(step.tool) == null) {
+        if (primitiveRegistry.metadataFor(step.tool) == null && !(block && (step.tool.isNamedBlock() ||
+                exported && step.tool in DEVICE_BLOCK_LEAVES))) {
             errors += "$label references unknown primitive tool '${step.tool}'"
         }
         if (step.timeoutSeconds != null && (step.timeoutSeconds < 1 || step.timeoutSeconds > 3600)) {
             errors += "$label timeoutSeconds must be within 1..3600"
         }
         val refs = mutableListOf<String>()
-        RecipeRefs.collect(step.args, refs)
+        if (!block) RecipeRefs.collect(step.args, refs)
         step.condition?.let { condition ->
             if (RecipeRefs.parse(condition.field) == null) {
                 errors += "$label condition field '${condition.field}' is not a valid reference"

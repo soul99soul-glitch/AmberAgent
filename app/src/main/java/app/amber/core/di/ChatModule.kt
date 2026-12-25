@@ -125,6 +125,7 @@ val chatModule = module {
     }
     single {
         ChatRunHooksFactory(
+            cloudGateway = get(),
             context = get(),
             appScope = get(),
             settingsStore = get(),

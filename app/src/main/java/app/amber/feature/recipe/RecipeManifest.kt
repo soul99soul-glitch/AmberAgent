@@ -72,6 +72,8 @@ data class RecipeManifest(
     val onFailure: RecipeFailureStrategy = RecipeFailureStrategy.STOP,
     /** Compensate steps executed after a failure when onFailure == COMPENSATE. */
     val compensate: List<RecipeStep> = emptyList(),
+    @kotlinx.serialization.Transient val bindings: JsonObject? = null,
+    @kotlinx.serialization.Transient val allowRemote: Boolean = false,
 )
 
 @Serializable
@@ -81,6 +83,7 @@ data class RecipeInput(
     val type: String = "string",
     val description: String = "",
     val required: Boolean = false,
+    @kotlinx.serialization.Transient val fallback: JsonElement? = null,
 )
 
 /** Declared recipe output: the JSON output of [step] exposed as [name]. */
@@ -118,6 +121,8 @@ data class RecipeStep(
     val condition: RecipeCondition? = null,
     /** Per-step timeout in seconds; falls back to the manifest default. */
     val timeoutSeconds: Long? = null,
+    @kotlinx.serialization.Transient val predicate: JsonElement? = null,
+    @kotlinx.serialization.Transient val continueOnError: Boolean = false,
 )
 
 @Serializable
@@ -145,6 +150,8 @@ data class RecipeDefinition(
     /** Raw manifest — snapshot identity; the tool never re-reads the store. */
     val manifestJson: String,
     val digest: String,
+    val bindings: JsonObject? = null,
+    val allowRemote: Boolean = false,
 )
 
 /**
@@ -153,13 +160,12 @@ data class RecipeDefinition(
  * is pre-read leniently so an unsupported future version gets a clear message.
  */
 object RecipeManifestParser {
-    private val lenient = Json { ignoreUnknownKeys = true }
-    private val strict = Json { ignoreUnknownKeys = false }
-
+    private val strict = Json
     fun parse(text: String): RecipeManifest {
-        val schemaVersion = runCatching {
-            lenient.parseToJsonElement(text).jsonObject["schemaVersion"]?.jsonPrimitive?.intOrNull ?: 1
-        }.getOrDefault(1)
+        require(text.length <= MAX_RECIPE_MANIFEST_CHARS)
+        val root = strict.parseToJsonElement(text).jsonObject
+        if ("schema" in root) return strict.decodeFromJsonElement(RecipeV2.serializer(), root).manifest()
+        val schemaVersion = root["schemaVersion"]?.jsonPrimitive?.intOrNull ?: 1
         require(schemaVersion == RECIPE_SCHEMA_VERSION) {
             "Unsupported recipe schemaVersion $schemaVersion (supported: $RECIPE_SCHEMA_VERSION)"
         }
@@ -211,11 +217,19 @@ object RecipeRefs {
 /** Digest of the installed-state "nothing" (empty base for a new recipe). */
 val EMPTY_RECIPE_DIGEST: String by lazy { ContentDigest.sha256("") }
 
+internal val RecipeDefinition.toolId: String
+    get() = when {
+        bindings != null -> "recipe__$name"
+        hasWriteSteps -> "recipe_write_$name"
+        else -> "recipe_run_$name"
+    }
+
 /** Write-step / capability analysis used by the import preview and tool metadata. */
 fun RecipeManifest.toDefinition(manifestJson: String, primitiveRegistry: ToolRegistry): RecipeDefinition {
     val writeCount = (steps + compensate).count { step ->
-        primitiveRegistry.evaluateInvocation(step.tool, step.args)?.mutates
-            ?: primitiveRegistry.metadataFor(step.tool)?.mutates == true
+        step.tool.isNamedBlock() || step.tool == "device_call" && (bindings != null || step.args.stringField("tool") == "block_run") ||
+            (primitiveRegistry.evaluateInvocation(step.tool, step.args)?.mutates
+            ?: primitiveRegistry.metadataFor(step.tool)?.mutates == true)
     }
     return RecipeDefinition(
         name = name,
@@ -232,5 +246,7 @@ fun RecipeManifest.toDefinition(manifestJson: String, primitiveRegistry: ToolReg
         writeStepCount = writeCount,
         manifestJson = manifestJson,
         digest = ContentDigest.sha256(manifestJson),
+        bindings = bindings,
+        allowRemote = allowRemote,
     )
 }

@@ -184,13 +184,15 @@ fun PersonalAgentPage(
             else flowOf(emptyList())
         }
         val cards = cardsFlow.collectAsStateWithLifecycle(initialValue = null).value
+        val silentNotes = macGatewayRepository.storylines.feed.collectAsStateWithLifecycle().value
+            ?.takeIf { activeConnection != null }?.silentNotes.orEmpty()
         val bots = specialistBots
         // Keep minute-aligned card expiry inside produceState so PersonalAgentPage does NOT
         // recompose every 60s when nothing expired (and runs zero timer loop when cards is empty).
-        produceState<NotesWallProjection?>(null, notesState, cards, mainId, personaName, bots, lifecycleOwner) {
+        produceState<NotesWallProjection?>(null, notesState, cards, silentNotes, mainId, personaName, bots, lifecycleOwner) {
             if (cards == null) return@produceState
             val initial = withContext(Dispatchers.Default) {
-                buildNotesWallProjection(notesState, cards, mainId, personaName, bots, alignToMinuteMs(System.currentTimeMillis()))
+                buildNotesWallProjection(notesState, cards, mainId, personaName, bots, alignToMinuteMs(System.currentTimeMillis()), silentNotes)
             }
             if (value != initial) value = initial
             if (cards.isEmpty()) return@produceState
@@ -200,7 +202,7 @@ fun PersonalAgentPage(
                     val nextMinuteDelayMs = (60_000L - (now % 60_000L)).coerceAtLeast(1_000L)
                     delay(nextMinuteDelayMs)
                     val refreshed = withContext(Dispatchers.Default) {
-                        buildNotesWallProjection(notesState, cards, mainId, personaName, bots, alignToMinuteMs(System.currentTimeMillis()))
+                        buildNotesWallProjection(notesState, cards, mainId, personaName, bots, alignToMinuteMs(System.currentTimeMillis()), silentNotes)
                     }
                     if (value != refreshed) value = refreshed
                 }

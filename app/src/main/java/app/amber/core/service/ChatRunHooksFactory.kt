@@ -85,6 +85,7 @@ class ChatRunHooksFactory(
     private val recapStore: ConversationRecapStore? = null,
     private var localAsyncTaskCoordinator: LocalAsyncTaskCoordinator? = null,
     private val specialistBotStore: app.amber.feature.bot.SpecialistBotStore? = null,
+    private val cloudGateway: app.amber.feature.macgateway.MacGatewayRepository? = null,
 ) {
     internal fun bindLocalAsyncTaskCoordinator(coordinator: LocalAsyncTaskCoordinator) {
         localAsyncTaskCoordinator = coordinator
@@ -115,7 +116,47 @@ class ChatRunHooksFactory(
         val clearedTools = ConcurrentHashMap<String, UIMessagePart.Tool>()
         var runReply: UIMessage? = null
         val managedTask = localAsyncTaskCoordinator?.findTaskForRun(runIdHint, anchorNodeId)
+        val pairing = cloudGateway?.state?.value
+        val connection = pairing?.connection
+        var transferred = false
+        val continuation = if (durable && runIdHint != null && anchorNodeId != null &&
+            cloudGateway != null && connection != null && toolEffectLedger != null && runTerminalStore != null
+        ) object : app.amber.core.ai.BackgroundContinuation {
+            override val atRiskFlow = AgentGenerationForegroundService.atRiskFlow(conversationId.toString(), runPresenter.isForeground)
+            override fun atRisk(): Boolean = !runPresenter.isForeground.value &&
+                !AgentGenerationForegroundService.protects(conversationId.toString())
+
+            override suspend fun transfer(messages: List<UIMessage>, mayDelegate: (String) -> Boolean): Boolean {
+                fun eligible(): Boolean {
+                    val state = cloudGateway.state.value
+                    return atRisk() && state.connection == connection && state.generation == pairing.generation &&
+                        state.reachable == true && state.cloudDialogueSupported != false &&
+                        !app.amber.feature.voice.VoiceCallRuntimeRegistry.hasActiveCall &&
+                        managedTask?.backgroundScreen != true && managedTask?.cancelledByUser != true &&
+                        managedTask?.followups.isNullOrEmpty() &&
+                        !hasQueuedContinuation(conversationId, runIdHint) &&
+                        restoreWriteGate?.isWriteAllowed(generationRestoreEpoch) != false
+                }
+                if (!eligible()) return false
+                val terminal = runTerminalStore.get(runIdHint) ?: return false
+                if (terminal.conversationId != conversationId.toString() || terminal.state != RunTerminalState.RUNNING) return false
+                val local = conversationStore.getConversationFlow(conversationId).value
+                val anchorIndex = local.messageNodes.indexOfLast { it.id == anchorNodeId }
+                if (anchorIndex < 0) return false
+                val anchor = local.currentMessages.take(anchorIndex + 1).lastOrNull { it.role == MessageRole.USER } ?: return false
+                if (local.currentMessages.lastOrNull { it.role == MessageRole.USER }?.id != anchor.id) return false
+                val plan = app.amber.feature.macgateway.planCloudContinuation(
+                    runIdHint, conversationId.toString(), anchor, messages, toolEffectLedger.listByRun(runIdHint), connection,
+                ) ?: return false
+                fun authorized() = eligible() && (!plan.needsAutomaticGrant ||
+                    settingsStore.settingsFlow.value.agentRuntime.autoApproveHighRiskToolCalls && mayDelegate(plan.text))
+                if (!authorized()) return false
+                transferred = cloudGateway.continueInCloud(plan, pairing.generation, ::authorized)
+                return transferred
+            }
+        } else null
         return app.amber.feature.chat.impl.ChatRunHooks(
+            backgroundContinuation = continuation,
             durable = durable,
             screenOwnerId = managedTask?.taskId,
             backgroundScreenId = { managedTask?.takeIf { it.backgroundScreen }?.taskId },
@@ -274,11 +315,13 @@ class ChatRunHooksFactory(
                         val (state, reason) = terminalForFlowEnd(cause, reportedTerminal)
                         val serverCancelPending = storedResponseStopCancel?.consumeStopUnconfirmed(runId) == true
                         val target = when {
+                            transferred -> RunTerminalState.INTERRUPTED
                             serverCancelPending -> RunTerminalState.WAITING_EXTERNAL
                             !conversationCheckpointed && cause == null -> RunTerminalState.RESUMABLE
                             else -> state
                         }
                         val targetReason = when {
+                            transferred -> PauseReason.CLOUD_CONTINUATION
                             serverCancelPending -> PauseReason.USER_STOP
                             target == RunTerminalState.RESUMABLE -> null
                             else -> reason
@@ -400,18 +443,18 @@ class ChatRunHooksFactory(
                     }
 
                     conversationStore.clearCheckpoint(conversationId)
-                    generationTaskId?.let { runPresenter.finishGenerationTask(it, cause, runId) }
+                    generationTaskId?.let { runPresenter.finishGenerationTask(it, cause, runId, transferred) }
                     cleanupRunResourcesIfDone(conversationId, updatedConversation, runId)
 
                     check(terminalOwnerSucceeded) {
                         "Chat terminal state was not durably committed for $conversationId"
                     }
 
-                    if (cause == null) {
+                    if (transferred || cause == null) {
                         // The green live "done" card already covers completion
                         // (and alerts when backgrounded); the plain completion
                         // notification remains for live status turned off.
-                        if (completed && alertOnCompletion && !completedCardShown) {
+                        if (!transferred && completed && alertOnCompletion && !completedCardShown) {
                             runPresenter.sendGenerationDoneNotification(
                                 conversationId, conversationStore.getConversationFlow(conversationId).value.currentMessages,
                                 senderName, runId.takeIf { durable },
@@ -419,12 +462,12 @@ class ChatRunHooksFactory(
                         }
                         // Success side-effects (legacy onSuccess parity):
                         // window persistence, title, suggestions, memory.
-                        val finalConversation = conversationStore.persistFinalWindow(
-                            conversationId = conversationId,
+                        val finalConversation = conversationStore.persistLocalGeneration(
+                            transferred = transferred,
                             checkpointed = conversationCheckpointed,
                             checkpointConversation = updatedConversation,
                             checkpointLoadState = checkpointLoadState,
-                        )
+                        ) ?: return@finalizeChatGeneration
                         val reply = runReply
                         if (completed && reply != null && terminalForFlowEnd(cause, reportedTerminal).first == RunTerminalState.COMPLETED) {
                             val node = finalConversation.getMessageNodeByMessageId(reply.id)
@@ -647,3 +690,13 @@ private fun Conversation.hasPendingOrUnexecutedTools(): Boolean =
     lastLocalDialogueNode()?.currentMessage
         ?.getTools()
         ?.any { !it.isExecuted || it.isPending } == true
+
+/** Persist late window changes even when the cloud owns the reply and all further side effects. */
+internal suspend fun ConversationStore.persistLocalGeneration(
+    transferred: Boolean,
+    checkpointed: Boolean,
+    checkpointConversation: Conversation,
+    checkpointLoadState: ConversationTimelineLoadState,
+): Conversation? = persistFinalWindow(
+    checkpointConversation.id, checkpointed, checkpointConversation, checkpointLoadState,
+).takeUnless { transferred }

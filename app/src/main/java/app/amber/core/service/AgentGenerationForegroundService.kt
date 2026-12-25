@@ -17,8 +17,19 @@ import app.amber.agent.R
 import app.amber.agent.RouteActivity
 import app.amber.core.utils.NotificationUtil
 import java.util.concurrent.ConcurrentHashMap
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 
 class AgentGenerationForegroundService : Service() {
+    override fun onDestroy() {
+        activeGenerations.clear()
+        activeOwners.value = emptySet()
+        super.onDestroy()
+    }
+
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -36,13 +47,15 @@ class AgentGenerationForegroundService : Service() {
                     title = title.ifBlank { getString(R.string.app_name) },
                     destination = GenerationDestination.Chat(conversationId),
                 )
-                activeGenerations[generation.ownerKey] = generation
                 startForegroundCompat(buildNotification(generation, title, content))
+                activeGenerations[generation.ownerKey] = generation
+                activeOwners.value = activeGenerations.keys.toSet()
             }
 
             ACTION_STOP -> {
                 val conversationId = intent.getStringExtra(EXTRA_CONVERSATION_ID).orEmpty()
                 activeGenerations.removeChatGeneration(conversationId)
+                activeOwners.value = activeGenerations.keys.toSet()
                 restoreForegroundOrStop(startId)
             }
 
@@ -130,6 +143,16 @@ class AgentGenerationForegroundService : Service() {
         private const val EXTRA_CONTENT = "content"
         private const val NOTIFICATION_ID = 4106
         private val activeGenerations = ConcurrentHashMap<String, ActiveGeneration>()
+
+        private val activeOwners = MutableStateFlow<Set<String>>(emptySet())
+        internal val activeKeys = activeOwners.asStateFlow()
+
+        internal fun protects(conversationId: String) = chatGenerationOwnerKey(conversationId) in activeKeys.value
+
+        internal fun atRiskFlow(conversationId: String, foreground: StateFlow<Boolean>) =
+            combine(foreground, activeKeys) { visible, owners ->
+                !visible && chatGenerationOwnerKey(conversationId) !in owners
+            }.distinctUntilChanged()
 
         fun start(
             context: Context,

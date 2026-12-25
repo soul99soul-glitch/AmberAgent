@@ -84,6 +84,7 @@ class ChatTurnAgent(
                     model = session.model,
                     messages = session.messages,
                     localVoiceRound = session.localVoiceRound,
+                    backgroundContinuation = hooks?.backgroundContinuation?.takeIf { session.mayContinueInCloud },
                     inputTransformers = session.inputTransformers,
                     outputTransformers = session.outputTransformers,
                     memories = session.memories,
@@ -540,6 +541,7 @@ interface ChatSessionResolver {
  * the same run.
  */
 class ChatRunHooks(
+    val backgroundContinuation: app.amber.core.ai.BackgroundContinuation? = null,
     /**
      * True when the durable runtime flags are on for this turn: the runId,
      * the in-loop terminal signal and the responses-resume gate are
@@ -610,4 +612,5 @@ data class ChatSession(
     val projectQuoteIds: ((List<UIMessage>) -> List<UIMessage>)? = null,
     val attachQuote: ((List<UIMessage>, Set<Uuid>) -> List<UIMessage>)? = null,
     val localVoiceRound: ((List<UIMessage>) -> UIMessage?)? = null,
+    val mayContinueInCloud: Boolean = false,
 )

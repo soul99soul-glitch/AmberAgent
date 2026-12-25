@@ -43,7 +43,7 @@ import org.junit.Test
 @org.robolectric.annotation.Config(sdk = [34], application = android.app.Application::class)
 class CrossDeviceSecurityHotfixTest {
 
-    private class CountingGateway : CrossDeviceToolGateway {
+    private open class CountingGateway : CrossDeviceToolGateway {
         val listDevicesCalls = AtomicInteger(0)
         val relayUploadCalls = AtomicInteger(0)
         val handoffUploadCalls = AtomicInteger(0)
@@ -118,9 +118,60 @@ class CrossDeviceSecurityHotfixTest {
             )
         }
 
+        override fun onlineCloudConnection() = MacGatewayConnection("gw", "Cloud", listOf("127.0.0.1"), 1, "fp", "android-self")
         override fun localDeviceId(): String = "android-self"
         override fun localDeviceName(): String = "Android"
         override fun localCapabilities(): List<String> = emptyList()
+    }
+
+    @Test
+    fun blockRunRequiresBoundGrantAndUsesHostDepth() = runBlocking {
+        val calls = mutableListOf<DeviceCallCreateRequest>()
+        val gateway = object : CountingGateway() {
+            var cached = true
+            val peer = DeviceCapabilitiesSnapshot(deviceId = "peer", live = true,
+                tools = listOf("block_run"), consent = mapOf("block_run" to true))
+            override fun cachedOnlineDevices() = if (cached) listOf(peer) else emptyList()
+            override suspend fun listDevices(): List<DeviceCapabilitiesSnapshot> {
+                listDevicesCalls.incrementAndGet()
+                return listOf(peer.copy(live = false, pushReachable = true))
+            }
+            override suspend fun createDeviceCall(targetDeviceId: String, request: DeviceCallCreateRequest): DeviceCallStatusResponse {
+                calls += request
+                return DeviceCallStatusResponse("call", "completed", buildJsonObject { put("ok", true) })
+            }
+        }
+        val owner = Uuid.random()
+        val tool = CrossDeviceTools(context = ContextWrapper(null), gateway = gateway, conversationStore = null,
+            workspaceManager = null, filesManager = null, screenAutomationTools = null,
+            activityStore = AgentToolActivityStore()).getTools(owner).single { it.name == "device_call" }
+        val raw = """{"deviceId":"peer","tool":"block_run","arguments":{"name":"recipe__hello","inputs":{},"depth":1}}"""
+        val args = kotlinx.serialization.json.Json.parseToJsonElement(raw)
+        val request = UIMessagePart.Tool("block", tool.name, raw)
+        val decision = PermissionDecisionResolver().resolve(tool, request, true, false)
+        assertEquals(PermissionDecisionAction.ASK, decision.action)
+        assertTrue(decision.reason.contains("命名积木"))
+        assertTrue(app.amber.feature.runtime.AgentLiveStatusNotifier.requiresInAppApprovalOnly(request))
+        assertTrue(app.amber.feature.bubble.AgentBubbleReducer.requiresInAppApproval(request))
+        assertTrue(app.amber.feature.voice.VoiceInteractiveDecisionMatcher.isHighRiskTool("device_call", raw))
+        val grant = checkNotNull(app.amber.feature.tools.buildCrossDeviceOutboundAuthorization(tool.name, owner.toString(), args))
+        tool.execute(args)
+        withContext(grant + app.amber.feature.recipe.BlockPath(List(4) { "parent" })) { tool.execute(args) }
+        withContext(grant) { tool.execute(kotlinx.serialization.json.Json.parseToJsonElement(raw.replace("hello", "wrong"))) }
+        assertTrue(calls.isEmpty())
+        withContext(grant + app.amber.feature.recipe.BlockPath(listOf("one", "two"))) { tool.execute(args) }
+        val sent = calls.single()
+        assertEquals(owner.toString(), sent.conversationId)
+        assertEquals("block_run", sent.tool)
+        assertEquals("3", sent.arguments.getValue("depth").jsonPrimitive.content)
+        assertEquals(0, gateway.listDevicesCalls.get())
+        gateway.cached = false
+        withContext(grant) { tool.execute(args) }
+        assertEquals(1, gateway.listDevicesCalls.get())
+        assertEquals(2, calls.size)
+        assertEquals(PermissionDecisionAction.ASK, PermissionDecisionResolver().resolve(
+            tool, request, true, true, invocationContext = ToolInvocationContext.SubAgent,
+        ).action)
     }
 
     @Test
@@ -302,6 +353,18 @@ class CrossDeviceSecurityHotfixTest {
                     blockedDelegate.filterIsInstance<UIMessagePart.Text>().single().text,
                 ).jsonObject
                 assertEquals("pending_confirmation", blockedDelegateJson["status"]?.jsonPrimitive?.content)
+                assertEquals(0, gateway.delegateCalls.get())
+
+                val standby = withContext(CrossDeviceOutboundAuthorization.forDelegate(convId.toString(), "cloud")) {
+                    toolMap.getValue(TOOL_DELEGATE_TO).execute(buildJsonObject {
+                        put("target", "cloud")
+                        put("task", "公开天气预报")
+                        put("ifBackgroundExpires", true)
+                    })
+                }
+                val receipt = MacGatewayJson.parseToJsonElement((standby.single() as UIMessagePart.Text).text).jsonObject
+                assertEquals("background_standby", receipt["status"]?.jsonPrimitive?.content)
+                assertEquals(gateway.onlineCloudConnection().continuationBinding(convId.toString()), receipt["binding"]?.jsonPrimitive?.content)
                 assertEquals(0, gateway.delegateCalls.get())
 
                 val wrongSession = CrossDeviceOutboundAuthorization.forUserHandoff(Uuid.random().toString(), "mac-1")

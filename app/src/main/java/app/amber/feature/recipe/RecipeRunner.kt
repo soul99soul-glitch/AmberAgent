@@ -18,12 +18,15 @@ import app.amber.feature.runtime.ToolInvocationContext
 import app.amber.feature.runtime.ToolLedgerContext
 import app.amber.feature.runtime.argsDigest
 import app.amber.feature.runtime.TaintedRecipeTurn
+import app.amber.feature.runtime.SshApprovalTargetGuard
 import app.amber.feature.runtime.TurnTaintPolicy
 import app.amber.feature.tools.ToolEffectClass
 import app.amber.feature.tools.ToolRegistry
 import app.amber.feature.tools.effectClass
 import java.util.UUID
 import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.coroutines.CancellationException
+import app.amber.feature.plugin.redactPluginData
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
@@ -84,6 +87,7 @@ data class RecipeRunContext(
     /** Re-reads the registry at the next model round; defaults to this snapshot. */
     val installedProvider: () -> List<RecipeRecord> = { installed },
     val smartRiskReviewEnabled: Boolean = false,
+    val excludedToolNames: Set<String> = emptySet(),
 )
 
 private data class RecipeResumeCheckpoint(
@@ -119,17 +123,39 @@ class RecipeRunner(
         recipe: RecipeDefinition,
         inputs: JsonObject,
         context: RecipeRunContext,
+        jsEnabled: Boolean = false,
         primitivesProvider: () -> ToolRegistry,
     ): JsonObject {
-        val primitiveRegistry = primitivesProvider()
-        val primitives = primitiveRegistry.tools().associateBy { it.name }
-        val effectiveInputs = JsonObject(
+        val registry = primitivesProvider()
+        if (recipe.bindings == null) return runPlan(recipe, inputs, context, registry, null)
+        val records = context.installed.filterNot { it.name == recipe.name } +
+            RecipeRecord(recipe.name, recipe.manifestJson, recipe.digest)
+        return BlockCatalog(records, registry, context, jsEnabled).call("recipe__" + recipe.name, inputs, direct = true)
+    }
+
+    internal suspend fun runPlan(
+        recipe: RecipeDefinition, inputs: JsonObject, context: RecipeRunContext?,
+        registry: ToolRegistry, blocks: BlockCatalog?,
+    ): JsonObject {
+        if (recipe.bindings == null) return executePlan(recipe, inputs, context, registry, blocks)
+        val seconds = recipe.defaultTimeoutSeconds ?: 600L
+        return withTimeoutOrNull(seconds * 1000L) {
+            executePlan(recipe, inputs, context, registry, blocks)
+        } ?: blockFailure("timeout")
+    }
+
+    private suspend fun executePlan(
+        recipe: RecipeDefinition, inputs: JsonObject, context: RecipeRunContext?,
+        primitiveRegistry: ToolRegistry, blocks: BlockCatalog?,
+    ): JsonObject {
+        val supplied = JsonObject(
             inputs.filterKeys {
                 it != RECIPE_CHECKPOINT_INPUT_KEY &&
                     it != RECIPE_RESUME_APPROVED_INPUT_KEY &&
                     it != RECIPE_INVOCATION_INPUT_KEY
             }
         )
+        val effectiveInputs = if (recipe.bindings != null) normalizeBlockInputs(recipe.inputs, supplied) else supplied
         val inputDigest = argsDigest(effectiveInputs.toString())
         val checkpoint = inputs[RECIPE_CHECKPOINT_INPUT_KEY]?.let { checkpointElement ->
             runCatching { parseCheckpoint(checkpointElement, recipe, inputDigest) }.getOrElse { error ->
@@ -154,6 +180,7 @@ class RecipeRunner(
             checkpoint?.stepOutputs?.forEach { (id, output) -> put(id, output) }
         }
         val failedSteps = checkpoint?.failedSteps?.toMutableList() ?: mutableListOf()
+        var stopped = false
         var compensated = false
         var compensationAttempted = false
         var compensationSucceeded = true
@@ -161,7 +188,6 @@ class RecipeRunner(
 
         for ((index, step) in recipe.steps.withIndex()) {
             if (index < (checkpoint?.nextStepIndex ?: 0)) continue
-            if (failedSteps.isNotEmpty() && recipe.onFailure != RecipeFailureStrategy.CONTINUE) break
             val (result, output) = executeStep(
                 recipe = recipe,
                 step = step,
@@ -169,7 +195,7 @@ class RecipeRunner(
                 inputs = effectiveInputs,
                 stepOutputs = stepOutputs,
                 context = context,
-                primitives = primitives,
+                blocks = blocks,
                 primitiveRegistry = primitiveRegistry,
                 invocationId = invocationId,
                 approvalGranted = resumeApproved && index == checkpoint.nextStepIndex,
@@ -177,6 +203,7 @@ class RecipeRunner(
             )
             stepResults[step.id] = result
             if (output != null) stepOutputs[step.id] = output
+            else if (recipe.bindings != null && result.status() == "skipped") stepOutputs[step.id] = JsonNull
             if (result.status() == "waiting_user") {
                 return waitingRun(
                     recipe = recipe,
@@ -190,10 +217,16 @@ class RecipeRunner(
                     invocationId = invocationId,
                 )
             }
-            if (result.isFailure()) failedSteps += step.id
+            if (result.isFailure()) {
+                failedSteps += step.id
+                // Only a determinate local preparation error may use legacy continuation/compensation.
+                stopped = result.status() != "arg_template_error" &&
+                    !(recipe.bindings == null && result.status() == "unknown_primitive")
+                if (stopped || (!step.continueOnError && recipe.onFailure != RecipeFailureStrategy.CONTINUE)) break
+            }
         }
 
-        if (failedSteps.isNotEmpty() &&
+        if (!stopped && failedSteps.isNotEmpty() &&
             recipe.onFailure == RecipeFailureStrategy.COMPENSATE &&
             recipe.compensateSteps.isNotEmpty()
         ) {
@@ -206,7 +239,7 @@ class RecipeRunner(
                     inputs = effectiveInputs,
                     stepOutputs = stepOutputs,
                     context = context,
-                    primitives = primitives,
+                    blocks = blocks,
                     primitiveRegistry = primitiveRegistry,
                     invocationId = invocationId,
                     approvalGranted = false,
@@ -219,7 +252,10 @@ class RecipeRunner(
                         break
                     }
                     "ok", "skipped" -> Unit
-                    else -> compensationSucceeded = false
+                    else -> {
+                        compensationSucceeded = false
+                        break
+                    }
                 }
             }
             compensated = compensationSucceeded && !compensationBlocked
@@ -227,6 +263,8 @@ class RecipeRunner(
 
         return buildJsonObject {
             put("status", if (failedSteps.isEmpty()) "ok" else "failed")
+            if (recipe.bindings != null) put("ok", failedSteps.isEmpty())
+            if (stopped) put("fatal", true)
             put("recipe", recipe.name)
             put("version", recipe.version)
             put("steps", buildJsonObject { stepResults.forEach { (id, result) -> put(id, result) } })
@@ -240,7 +278,10 @@ class RecipeRunner(
             } else if (compensationAttempted && !compensationSucceeded) {
                 put("compensation_failed", true)
             }
-            put("outputs", buildJsonObject {
+            if (recipe.bindings != null) {
+                val values = BlockBindings(effectiveInputs, stepOutputs)
+                put("outputs", if (failedSteps.isEmpty()) redactPluginData(values.resolve(recipe.bindings)) else JsonObject(emptyMap()))
+            } else put("outputs", buildJsonObject {
                 recipe.outputs.forEach { output ->
                     put(output.name, stepOutputs[output.step] ?: JsonNull)
                 }
@@ -254,8 +295,8 @@ class RecipeRunner(
         turnIndex: Int,
         inputs: JsonObject,
         stepOutputs: Map<String, JsonElement>,
-        context: RecipeRunContext,
-        primitives: Map<String, app.amber.ai.core.Tool>,
+        context: RecipeRunContext?,
+        blocks: BlockCatalog?,
         primitiveRegistry: ToolRegistry,
         invocationId: String,
         approvalGranted: Boolean,
@@ -271,11 +312,38 @@ class RecipeRunner(
             }
         }
         val resolvedArgs = try {
-            resolveTemplate(step.args, inputs, stepOutputs)
-        } catch (error: Throwable) {
+            if (recipe.bindings != null) {
+                val values = BlockBindings(inputs, stepOutputs)
+                if (step.predicate != null && !values.matches(step.predicate)) {
+                    return buildJsonObject { put("status", "skipped") } to null
+                }
+                values.resolve(step.args).jsonObject
+            } else resolveTemplate(step.args, inputs, stepOutputs)
+        } catch (error: Exception) {
             return failedStep("arg_template_error", error.message) to null
         }
-        val toolDef = primitives[step.tool]
+        val timeout = step.timeoutSeconds ?: recipe.defaultTimeoutSeconds ?: (Long.MAX_VALUE / 1000)
+        if (step.tool in context?.excludedToolNames.orEmpty()) return failedStep("blocked", "denied") to null
+        if (blocks != null && (blocks.remote || step.tool.isNamedBlock())) {
+            val output = withTimeoutOrNull(timeout * 1000L) { blocks.invoke(step.tool, resolvedArgs) }
+                ?: return failedStep("timeout", "step_timeout") to null
+            return checkedOutput(step.tool, output, resolvedArgs)
+        }
+        val tainted = blocks?.inheritedTaint == true ||
+            recipe.steps.any { it.id in stepOutputs && (TurnTaintPolicy.isUntrustedIngestionTool(it.tool) || it.tool.isNamedBlock()) }
+        return dispatchPrimitive(recipe.name, step, resolvedArgs, turnIndex, requireNotNull(context), primitiveRegistry,
+            invocationId, approvalGranted, parkedStep, tainted, timeout).also { blocks?.observe(step.tool) }
+    }
+
+    internal suspend fun dispatchPrimitive(
+        owner: String, step: RecipeStep, resolvedArgs: JsonObject, turnIndex: Int,
+        context: RecipeRunContext, primitiveRegistry: ToolRegistry, invocationId: String,
+        approvalGranted: Boolean, parkedStep: JsonObject?, tainted: Boolean, timeout: Long,
+    ): Pair<JsonObject, JsonElement?> {
+        if (step.tool in context.excludedToolNames || step.tool in ARBITRARY_CODE_TOOLS) {
+            return failedStep("blocked", "denied") to null
+        }
+        val toolDef = primitiveRegistry.tools().firstOrNull { it.name == step.tool }
         if (toolDef == null) {
             return failedStep("unknown_primitive", "Primitive tool '${step.tool}' is not registered in this round") to null
         }
@@ -289,11 +357,12 @@ class RecipeRunner(
             ) to null
         }
         val toolCall = UIMessagePart.Tool(
-            toolCallId = "recipe:${context.runId ?: "runless"}:$invocationId:${recipe.name}:${step.id}",
+            toolCallId = "recipe:${context.runId ?: "runless"}:$invocationId:$owner:${step.id}",
             toolName = step.tool,
             input = resolvedArgs.toString(),
             metadata = parkedStep?.let { saved ->
                 buildJsonObject {
+                    saved[SshApprovalTargetGuard.METADATA_KEY]?.let { put(SshApprovalTargetGuard.METADATA_KEY, it) }
                     saved[SCREEN_TARGET_PACKAGE]?.let { put(SCREEN_TARGET_PACKAGE, it) }
                     saved[SCREEN_TARGET_CONTROL_ID]?.let { put(SCREEN_TARGET_CONTROL_ID, it) }
                 }
@@ -302,7 +371,7 @@ class RecipeRunner(
         )
         // Include completed steps restored from a checkpoint, and keep the same gate for compensation.
         val turnTainted = kotlin.coroutines.coroutineContext[TaintedRecipeTurn.Key] != null ||
-            recipe.steps.any { it.id in stepOutputs && TurnTaintPolicy.isUntrustedIngestionTool(it.tool) }
+            tainted
         val decision = context.dispatcher.resolveDecision(
             turnTainted = turnTainted,
             smartRiskReviewEnabled = context.smartRiskReviewEnabled,
@@ -323,14 +392,17 @@ class RecipeRunner(
             } to null
         }
         val screenAction = isAccessibilityL3ActionTool(step.tool)
-        // A resumed checkpoint is still bound to the screen originally shown for approval.
-        val dispatchCall = if (screenAction && parkedStep == null) {
+        // Never replace the target shown to the user with the route in effect at resume.
+        val dispatchCall = if ((screenAction || SshApprovalTargetGuard.handles(step.tool)) && parkedStep == null) {
             context.dispatcher.captureApprovalTarget(toolCall, context.runId)
         } else {
             toolCall
         }
         if (decision.action == PermissionDecisionAction.ASK) {
             return buildJsonObject {
+                dispatchCall.metadata?.get(SshApprovalTargetGuard.METADATA_KEY)?.let {
+                    put(SshApprovalTargetGuard.METADATA_KEY, it)
+                }
                 if (screenAction) {
                     dispatchCall.metadata?.get(SCREEN_TARGET_PACKAGE)?.let { put(SCREEN_TARGET_PACKAGE, it) }
                     dispatchCall.metadata?.get(SCREEN_TARGET_CONTROL_ID)?.let { put(SCREEN_TARGET_CONTROL_ID, it) }
@@ -343,35 +415,12 @@ class RecipeRunner(
                 put("permission_trace", decision.trace.toJson())
             } to null
         }
-        val timeoutMs = (step.timeoutSeconds ?: recipe.defaultTimeoutSeconds)?.times(1000)
         val ledgerContext = context.runId?.let { runId ->
             context.ledger?.let { ledger ->
                 ToolLedgerContext(runId = runId, turnId = turnIndex, ledger = ledger, events = context.events)
             }
         }
-        val executed = if (timeoutMs != null) {
-            withTimeoutOrNull(timeoutMs) {
-                context.dispatcher.execute(
-                    turnTainted = turnTainted,
-                    smartRiskReviewEnabled = context.smartRiskReviewEnabled,
-                    tool = dispatchCall,
-                    toolDef = toolDef,
-                    autoApproveTools = context.autoApproveTools,
-                    autoApproveHighRiskTools = context.autoApproveHighRiskTools,
-                    autoApprovedToolNames = context.autoApprovedToolNames,
-                    invocationContext = ToolInvocationContext.Normal,
-                    ledgerContext = ledgerContext,
-                    capabilityPermissions = context.capabilityPermissions,
-                    // The user approved the persisted outer checkpoint. Its
-                    // recipe digest + resolved inputs bind this exact step;
-                    // there is no separate model-issued toolCallId to look up
-                    // in the capability approval history.
-                    approvalHistory = context.approvalHistory.takeUnless { approvalGranted },
-                    permissionContext = context.permissionContext,
-                    executionPolicy = context.executionPolicy,
-                )
-            }
-        } else {
+        val executed = withTimeoutOrNull(timeout * 1000L) {
             context.dispatcher.execute(
                 turnTainted = turnTainted,
                 smartRiskReviewEnabled = context.smartRiskReviewEnabled,
@@ -382,23 +431,48 @@ class RecipeRunner(
                 autoApprovedToolNames = context.autoApprovedToolNames,
                 invocationContext = ToolInvocationContext.Normal,
                 ledgerContext = ledgerContext,
-                    capabilityPermissions = context.capabilityPermissions,
-                    approvalHistory = context.approvalHistory.takeUnless { approvalGranted },
-                    permissionContext = context.permissionContext,
-                    executionPolicy = context.executionPolicy,
-                )
+                capabilityPermissions = context.capabilityPermissions,
+                // The user approved the persisted outer checkpoint. Its
+                // recipe digest + resolved inputs bind this exact step;
+                // there is no separate model-issued toolCallId to look up
+                // in the capability approval history.
+                approvalHistory = context.approvalHistory.takeUnless { approvalGranted },
+                permissionContext = context.permissionContext,
+                executionPolicy = context.executionPolicy,
+            )
+        } ?: return failedStep("timeout", "Step exceeded its ${timeout}s timeout") to null
+        if (executed.approvalState is ToolApprovalState.Denied || executed.isPending ||
+            (executed.output.isEmpty() && owner.startsWith("script__"))
+        ) {
+            return failedStep("blocked", "approval_required") to null
         }
-        if (executed == null) {
-            return failedStep("timeout", "Step exceeded its ${step.timeoutSeconds ?: recipe.defaultTimeoutSeconds}s timeout") to null
+        val parts = executed.output.filterIsInstance<UIMessagePart.Text>()
+        if (parts.size > 1) {
+            for (part in parts) {
+                val value = runCatching { json.parseToJsonElement(part.text) }.getOrNull() ?: continue
+                blockFailureCode(value)?.let { return failedStep("blocked", it) to null }
+            }
         }
-        val output = stepOutput(executed)
-        if (output is JsonObject && (output["code"] as? JsonPrimitive)?.contentOrNull == "approvedTargetChanged") {
-            return failedStep("blocked", (output["error"] as? JsonPrimitive)?.contentOrNull) to null
+        return checkedOutput(step.tool, stepOutput(executed), resolvedArgs)
+    }
+
+    private fun checkedOutput(tool: String, output: JsonElement, args: JsonObject): Pair<JsonObject, JsonElement?> {
+        val error = blockFailureCode(output, device = tool == "device_call")
+        if (error != null) return failedStep("blocked", error) to null
+        if (tool == "device_call") {
+            val result = (output as? JsonObject)?.get("result") as? JsonObject
+            when (args.stringField("tool")?.trim()) {
+                "block_run" -> if (result?.get("ok") != JsonPrimitive(true)) return failedStep("blocked", "block_failed") to null
+                "device_wake" -> if (result?.get("woken") != JsonPrimitive(true) || result["unlocked"] == JsonPrimitive(false)) {
+                    return failedStep("blocked", "wake_failed") to null
+                }
+            }
         }
+        val safe = redactPluginData(output)
         return buildJsonObject {
             put("status", "ok")
-            put("output", output)
-        } to output
+            put("output", safe)
+        } to safe
     }
 
     /** Structured JSON step output — parsed when the tool emitted JSON. */

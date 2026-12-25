@@ -1,6 +1,9 @@
 package app.amber.feature.runtime
 
 import android.util.Log
+import app.amber.feature.recipe.BlockPath
+import app.amber.feature.recipe.DirectScriptApproval
+import app.amber.feature.recipe.RecipeRegistry
 import app.amber.feature.plugin.PluginInvocation
 import app.amber.feature.plugin.PluginNames
 import app.amber.feature.tools.Capability
@@ -112,6 +115,7 @@ class AgentToolDispatcher(
     private val hooks: List<ToolInvocationHook> = emptyList(),
     private val sshApprovalTargetGuard: SshApprovalTargetGuard? = null,
     private val observabilityStore: app.amber.feature.plugin.PluginObservabilityStore? = null,
+    private val recipeRegistry: RecipeRegistry? = null,
     private val activeScreenPackage: suspend () -> String? = {
         AmberAccessibilityService.getActiveService()?.let { service ->
             kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main.immediate) { service.activePackageName() }
@@ -122,6 +126,13 @@ class AgentToolDispatcher(
         name !in setOf("screen_open_app", "screen_add_app", "screen_run_flow", "screen_run_goal", "screen_open_url", "screen_home")
 
     suspend fun captureApprovalTarget(tool: UIMessagePart.Tool, runId: String? = null): UIMessagePart.Tool {
+        if (tool.toolName.startsWith("script__")) {
+            val record = recipeRegistry?.installedSnapshot()?.singleOrNull {
+                it.name == "script:" + tool.toolName.removePrefix("script__")
+            } ?: return tool
+            val target = DirectScriptApproval.target(tool, record.digest)
+            return tool.copy(metadata = JsonObject(tool.metadata.orEmpty() + (DirectScriptApproval.KEY to JsonPrimitive(target))))
+        }
         val sshCaptured = sshApprovalTargetGuard?.capture(tool) ?: tool
         if (!targetsForegroundScreen(sshCaptured.toolName)) return sshCaptured
         val display = app.amber.feature.tools.SharedScreenDisplays.get(runId)
@@ -671,8 +682,12 @@ class AgentToolDispatcher(
                         when {
                             resolved.name == "screen_run_goal" && decision.action == PermissionDecisionAction.ALLOW ->
                                 kotlinx.coroutines.withContext(ApprovedScreenGoal) { resolved.execute(executionArgs) }
-                            turnTainted && resolved.name.startsWith("recipe_") ->
+                            turnTainted && (resolved.name.startsWith("recipe_") || resolved.name.startsWith("script__") || resolved.name == "block_call") ->
                                 kotlinx.coroutines.withContext(TaintedRecipeTurn) { resolved.execute(executionArgs) }
+                            resolved.name.startsWith("script__") && tool.approvalState == ToolApprovalState.Approved &&
+                                invocationContext == ToolInvocationContext.Normal && currentCoroutineContext()[BlockPath] == null &&
+                                currentCoroutineContext()[TaintedRecipeTurn.Key] == null ->
+                                withContext(DirectScriptApproval(tool)) { resolved.execute(executionArgs) }
                             outboundAuth != null ->
                                 kotlinx.coroutines.withContext(outboundAuth) { resolved.execute(executionArgs) }
                             else -> resolved.execute(executionArgs)

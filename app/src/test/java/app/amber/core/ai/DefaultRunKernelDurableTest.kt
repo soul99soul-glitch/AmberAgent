@@ -1,6 +1,8 @@
 package app.amber.core.ai
 
 import android.app.Application
+import android.content.Intent
+import app.amber.core.service.AgentGenerationForegroundService
 import androidx.datastore.preferences.core.PreferenceDataStoreFactory
 import app.amber.ai.core.MessageRole
 import app.amber.ai.core.Tool
@@ -17,8 +19,14 @@ import app.amber.feature.runtime.AgentToolDispatcher
 import app.amber.feature.runtime.DurableRuntimeTestBase
 import app.amber.feature.runtime.PermissionDecisionResolver
 import app.amber.feature.runtime.ToolEffectStatus
+import app.amber.feature.macgateway.MacGatewayConnection
+import app.amber.feature.macgateway.planCloudContinuation
+import app.amber.feature.macgateway.standby
+import app.amber.feature.runtime.argsDigest
+import app.amber.feature.runtime.approvalDigest
 import java.io.File
 import java.util.concurrent.atomic.AtomicInteger
+import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.Json
@@ -131,6 +139,119 @@ class DefaultRunKernelDurableTest : DurableRuntimeTestBase() {
             listOf(UIMessagePart.Text("tool-result"))
         },
     )
+
+    @Test
+    fun cloudTransferRequiresPublicLedgerAndCurrentPermissionAndStopsLocalLoop() = runBlocking {
+        val conn = MacGatewayConnection("gw", "cloud", listOf("localhost"), 1, "fp", "device")
+        val user = UIMessage.user("公开发射日期")
+        val search = Tool(name = "search_web", description = "search", execute = {
+            listOf(UIMessagePart.Text("""{"status":"ok","query":"公开发射日期","items":["原始结果"]}"""))
+        })
+        val delegate = Tool(name = "delegate_to", description = "delegate", needsApproval = true,
+            mandatoryApproval = true, allowsAutoApproval = false, execute = { error("must not dispatch an ordinary delegate") })
+        for ((risk, grant) in listOf(false to true, true to false, true to true)) {
+            val run = "run-$risk-$grant"
+            val engine = ScriptedRoundEngine(listOf(
+                { toolCallAssistant("search-$run", "search_web", """{"query":"公开发射日期"}""") },
+                { textAssistant("本机完成") },
+            ))
+            var offered = false
+            val owner = object : BackgroundContinuation {
+                override fun atRisk() = risk
+                override suspend fun transfer(messages: List<UIMessage>, mayDelegate: (String) -> Boolean): Boolean {
+                    offered = true
+                    val effects = ledger.listByRun(run)
+                    val plan = requireNotNull(planCloudContinuation(run, "chat", user, messages, effects, conn))
+                    assertTrue(plan.needsAutomaticGrant)
+                    assertEquals("公开发射日期\n本机已完成 1 次公开检索，请核实资料后继续。", plan.text)
+                    assertEquals(grant, mayDelegate(plan.text))
+                    assertEquals(null, planCloudContinuation(run, "chat", user.copy(parts = listOf(UIMessagePart.Text("另外还有私事"))), messages, effects, conn))
+                    assertEquals(null, planCloudContinuation(run, "chat", user, messages, effects + effects.single().copy(toolCallId = "hidden", toolName = "file_read"), conn))
+                    assertEquals(null, planCloudContinuation(run, "chat", user, messages + UIMessage.user("打断"), effects, conn))
+                    val standby = UIMessagePart.Tool("standby", "delegate_to",
+                        """{"target":"cloud","task":"公开进度","ifBackgroundExpires":true}""",
+                        output = listOf(UIMessagePart.Text(conn.standby("chat", "公开进度"))))
+                    val digest = argsDigest(standby.input)
+                    val recorded = effects.single().copy(toolCallId = "standby", toolName = "delegate_to", argsDigest = digest,
+                        approvalDigest = approvalDigest(run, "standby", digest))
+                    val approved = listOf(user, UIMessage.assistant("").copy(parts = listOf(standby)))
+                    assertTrue(planCloudContinuation(run, "chat", user, approved, listOf(recorded), conn)?.needsAutomaticGrant == false)
+                    assertEquals(null, planCloudContinuation(run, "chat", user, approved, listOf(recorded), conn.copy(deviceId = "other")))
+                    return mayDelegate(plan.text)
+                }
+            }
+            durableKernel(engine, durableFlags()).run(GenerationRunSession(
+                settings = Settings().toGenerationSettings(sessionModel), model = sessionModel, messages = listOf(user),
+                tools = listOf(search, delegate), runId = run, onTerminal = {}, autoApproveHighRiskTools = grant,
+                backgroundContinuation = owner,
+            )).toList()
+            assertEquals(risk, offered)
+            assertEquals(if (risk && grant) 1 else 2, engine.requests.size)
+        }
+    }
+
+    @Test
+    fun backgroundLossWhileWaitingForModelStopsThatRound() = verifyBackgroundLoss(false)
+
+    @Test
+    fun backgroundLossAfterServiceDestroyWithoutInterjections() = verifyBackgroundLoss(true)
+
+    private fun verifyBackgroundLoss(initiallyProtected: Boolean) = runBlocking {
+        val visible = kotlinx.coroutines.flow.MutableStateFlow(!initiallyProtected)
+        val service = if (initiallyProtected) {
+            org.robolectric.Robolectric.buildService(AgentGenerationForegroundService::class.java).create().also {
+                it.get().onStartCommand(Intent("app.amber.agent.action.GENERATION_KEEPALIVE_START")
+                    .putExtra("conversation_id", "chat"), 0, 1)
+                assertTrue(AgentGenerationForegroundService.protects("chat"))
+            }
+        } else null
+        val transfers = AtomicInteger()
+        val waiting = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val stopped = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val engine = object : GenerationRoundEngine {
+            override suspend fun generateRound(
+                request: GenerationRoundRequest, onUpdateMessages: suspend (GenerationUpdate) -> Unit,
+            ): GenerationRoundOutcome {
+                if (request.stepIndex == 0) {
+                    onUpdateMessages(GenerationUpdate.full(request.messages + toolCallAssistant("search", "search_web")))
+                    return GenerationRoundOutcome(outputLimitReached = false)
+                }
+                assertEquals(0, transfers.get())
+                waiting.complete(Unit)
+                try { kotlinx.coroutines.awaitCancellation() } finally { stopped.complete(Unit) }
+            }
+        }
+        val owner = object : BackgroundContinuation {
+            override val atRiskFlow = AgentGenerationForegroundService.atRiskFlow("chat", visible)
+            override fun atRisk() = !visible.value && !AgentGenerationForegroundService.protects("chat")
+            override suspend fun transfer(messages: List<UIMessage>, mayDelegate: (String) -> Boolean): Boolean {
+                transfers.incrementAndGet()
+                return messages.last().getTools().single().isExecuted
+            }
+        }
+        val controls = object : RunInterjectionController {
+            override fun hasPendingSteer() = false
+            override val steerSignal = kotlinx.coroutines.flow.emptyFlow<Unit>()
+            override suspend fun consumePendingSteer() = emptyList<UIMessage>()
+        }
+        val tools = listOf("search_web", "delegate_to").map { name ->
+            Tool(name = name, description = name, execute = { listOf(UIMessagePart.Text("result")) })
+        }
+        kotlinx.coroutines.withTimeout(5000) {
+            val run = async {
+                durableKernel(engine, durableFlags()).run(GenerationRunSession(
+                    settings = Settings().toGenerationSettings(sessionModel), model = sessionModel,
+                    messages = listOf(UIMessage.user("公开检索")), tools = tools, runId = "run-bg",
+                    onTerminal = {}, backgroundContinuation = owner, interjectionController = controls.takeUnless { initiallyProtected },
+                )).toList()
+            }
+            waiting.await()
+            if (service != null) service.destroy() else visible.value = false
+            run.await()
+        }
+        assertTrue(stopped.isCompleted)
+        assertEquals(1, transfers.get())
+    }
 
     @Test
     fun `durable path never creates a speculative runner even when enabled`() = runBlocking {

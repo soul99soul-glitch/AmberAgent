@@ -225,6 +225,37 @@ class DefaultRunKernel(
         // Steers and host completion prompts append USER messages within the same run.
         val turnStartIndex = TurnTaintPolicy.turnStartIndex(messages, runId)
         fun isCurrentTurnTainted() = TurnTaintPolicy.isTurnTainted(messages, turnStartIndex)
+        val continuation = session.backgroundContinuation?.takeIf {
+            durablePath && responsesResume == null && session.localVoiceRound == null &&
+                invocationContext == app.amber.feature.runtime.ToolInvocationContext.Normal &&
+                executionPolicy == app.amber.feature.runtime.ExecutionPolicy.permissive()
+        }
+        val delegate = session.tools.firstOrNull { it.name == app.amber.feature.tools.TOOL_DELEGATE_TO }
+        var attemptedTransfer = -1
+        suspend fun tryTransfer(snapshot: List<UIMessage>): Boolean {
+            if (continuation == null || delegate == null || attemptedTransfer == completedToolsCount || !continuation.atRisk() ||
+                hasPendingSteer()) return false
+            attemptedTransfer = completedToolsCount
+            return try {
+                continuation.transfer(snapshot) { text ->
+                    val args = buildJsonObject { put("target", "cloud"); put("task", text) }
+                    val call = UIMessagePart.Tool("background-transfer", delegate.name, args.toString())
+                    val decision = toolDispatcher.resolveDecision(
+                        delegate, call, autoApproveTools, autoApproveHighRiskTools, autoApprovedToolNames,
+                        invocationContext, capabilityState, currentPermissions(),
+                        turnTainted = isCurrentTurnTainted(), smartRiskReviewEnabled = session.smartRiskReviewEnabled,
+                    )
+                    autoApproveHighRiskTools && !session.smartRiskReviewEnabled &&
+                        decision.action == app.amber.feature.runtime.PermissionDecisionAction.ALLOW &&
+                        decision.source == "settings_unattended"
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                Log.w(TAG, "Cloud continuation unavailable: ${error.javaClass.simpleName}")
+                false
+            }
+        }
         val approvalPlanner = ApprovalBatchPlanner(
             autoApproveHighRiskTools = autoApproveHighRiskTools,
             invocationContext = invocationContext,
@@ -455,6 +486,10 @@ class DefaultRunKernel(
                     completedToolCount = completedToolsCount,
                 )
                 val preRoundMessages = messages
+                if (stepIndex > 0 && tryTransfer(preRoundMessages)) {
+                    brokeEarly = true
+                    break
+                }
                 val allowsGenUiFence = ModelAbility.TOOL !in model.abilities && toolsInternal.isEmpty() &&
                     mayOfferGenUi(preRoundMessages)
                 val preRoundMessageIds = preRoundMessages.mapTo(hashSetOf()) { it.id }
@@ -544,7 +579,7 @@ class DefaultRunKernel(
                 val roundOutcome = if (useLocal) {
                     emit(transformRoundUpdate(GenerationUpdate.full(messages + checkNotNull(localReply))))
                     GenerationRoundOutcome(outputLimitReached = false)
-                } else if (interjectionController == null) {
+                } else if (interjectionController == null && (continuation == null || stepIndex == 0)) {
                     roundEngine.generateRound(roundRequest) { update ->
                         emit(transformRoundUpdate(update))
                     }
@@ -552,7 +587,7 @@ class DefaultRunKernel(
                     try {
                         coroutineScope {
                             val preempted = CompletableDeferred<Unit>()
-                            val chunkChannel = Channel<GenerationChunk>(Channel.RENDEZVOUS)
+                            val chunkChannel = Channel<GenerationChunk?>(Channel.RENDEZVOUS)
                             val roundJob = async {
                                 try {
                                     roundEngine.generateRound(roundRequest) { update ->
@@ -563,6 +598,7 @@ class DefaultRunKernel(
                                 }
                             }
                             val watcherJob = launch(start = CoroutineStart.UNDISPATCHED) {
+                                if (interjectionController == null) return@launch
                                 if (interjectionController.hasPendingSteer()) {
                                     preempted.complete(Unit)
                                     roundJob.cancel(RoundPreemptedBySteerException())
@@ -576,11 +612,36 @@ class DefaultRunKernel(
                                     }
                                 }
                             }
+                            // Wake the same loop owner if a provider is waiting for its first token.
+                            val backgroundWatcher = continuation?.takeIf { stepIndex > 0 }?.let { owner ->
+                                launch {
+                                    owner.atRiskFlow.collect { atRisk ->
+                                        if (atRisk) try {
+                                            chunkChannel.send(null)
+                                        } catch (_: kotlinx.coroutines.channels.ClosedSendChannelException) {
+                                            // The provider finished before the wake-up was consumed.
+                                            return@collect
+                                        }
+                                    }
+                                }
+                            }
                             try {
                                 // Emit strictly from the flow's own coroutine so SafeCollector's
                                 // context invariant is preserved while roundJob can be preempted.
                                 for (chunk in chunkChannel) {
-                                    emit(chunk)
+                                    // The provider can still yield while Android withdraws background protection.
+                                    // Stop this round before another batch can run or the draft can be finalized.
+                                    val snapshot = (chunk as? GenerationChunk.Messages)?.messages ?: messages
+                                    if (stepIndex > 0 && tryTransfer(snapshot)) {
+                                        watcherJob.cancel()
+                                        roundJob.cancel()
+                                        roundJob.join()
+                                        val drafts = snapshot.map { it.id }.filterNot { it in preRoundMessageIds }.toSet()
+                                        messages = preRoundMessages
+                                        emit(GenerationChunk.Messages(preRoundMessages, retractedMessageIds = drafts))
+                                        return@coroutineScope null
+                                    }
+                                    if (chunk != null) emit(chunk)
                                 }
                                 val outcome = roundJob.await()
                                 watcherJob.cancel()
@@ -595,6 +656,8 @@ class DefaultRunKernel(
                                     throw RoundPreemptedBySteerException()
                                 }
                                 throw cancelled
+                            } finally {
+                                backgroundWatcher?.cancel()
                             }
                         }
                     } catch (_: RoundPreemptedBySteerException) {
@@ -620,6 +683,10 @@ class DefaultRunKernel(
                         }
                         continue
                     }
+                }
+                if (roundOutcome == null) {
+                    brokeEarly = true
+                    break
                 }
                 val finalizedTurn = messages.visualTransforms(
                     transformers = outputTransformers,

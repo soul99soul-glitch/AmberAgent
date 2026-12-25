@@ -50,6 +50,13 @@ import kotlin.uuid.Uuid
  * hookless session must produce the bare non-durable loop.
  */
 class ChatTurnAgentTest {
+    @Test
+    fun specialistChatCannotHandOffEvenWithDelegationTool() {
+        val tools = listOf(Tool(name = "delegate_to", description = "delegate", execute = { emptyList() }))
+        assertTrue(mayContinueInCloud(true, true, false, false, tools))
+        assertTrue(!mayContinueInCloud(false, true, false, false, tools))
+    }
+
 
     private class CapturedCall {
         var runId: String? = null

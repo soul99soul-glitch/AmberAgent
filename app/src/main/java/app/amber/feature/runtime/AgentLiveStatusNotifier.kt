@@ -28,6 +28,7 @@ import app.amber.feature.tools.ToolRisk
 import app.amber.feature.tools.invocationPolicy
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonArray
@@ -865,29 +866,34 @@ class AgentLiveStatusNotifier(
             if (tool.metadata?.containsKey(JevAutoApprovalGate.METADATA_KEY) == true) {
                 return true
             }
-            val tracePolicy = runCatching {
-                tool.metadata
-                    ?.get("permission_trace")
-                    ?.jsonObject
-                    ?.get("policy")
-                    ?.jsonObject
-            }.getOrNull()
-            if (tracePolicy != null) {
-                val traceRisk = tracePolicy["risk"]?.jsonPrimitive?.contentOrNull
-                val traceMandatory = tracePolicy["mandatory_approval"]?.jsonPrimitive?.booleanOrNull == true
-                val traceAlwaysAsk = tracePolicy["always_ask"]?.jsonPrimitive?.booleanOrNull == true
-                if (traceRisk.equals("high", ignoreCase = true) || traceMandatory || traceAlwaysAsk) {
-                    return true
-                }
+            if (TurnTaintPolicy.requiresIndividualApproval(tool)) return true
+            val nested = tool.pendingRecipeApprovalStep()
+            val inner = nested?.get("permission_trace") as? JsonObject
+            val outer = tool.metadata?.get("permission_trace") as? JsonObject
+            if (nested != null && inner == null || tool.toolName.startsWith("recipe__") && inner == null && outer == null) return true
+            for (trace in listOfNotNull(inner, outer)) {
+                val source = (trace["source"] as? JsonPrimitive)?.contentOrNull
+                if (source == TurnTaintPolicy.SOURCE_TAINT_OUTBOUND_GATE || source == "cross_device_approval") return true
+                val policy = trace["policy"] as? JsonObject ?: continue
+                if ((policy["risk"] as? JsonPrimitive)?.contentOrNull.equals("high", ignoreCase = true) ||
+                    (policy["mandatory_approval"] as? JsonPrimitive)?.booleanOrNull == true ||
+                    (policy["always_ask"] as? JsonPrimitive)?.booleanOrNull == true
+                ) return true
             }
-            val syntheticTool = Tool(
-                name = tool.toolName,
+            val nestedName = (inner?.get("tool_name") as? JsonPrimitive)?.contentOrNull
+            if (nested != null && nestedName.isNullOrBlank()) return true
+            if (nestedName != null && (SshApprovalTargetGuard.handles(nestedName) || nestedName.startsWith("ssh_") ||
+                    requiresInApp(nestedName, "{}"))) return true
+            return requiresInApp(tool.toolName, tool.input)
+        }
+
+        private fun requiresInApp(name: String, input: String): Boolean {
+            val policy = Tool(
+                name = name,
                 description = "",
-                mandatoryApproval = tool.toolName in MANDATORY_IN_APP_APPROVAL_TOOLS ||
-                    tool.toolName == "theme_pack_import",
+                mandatoryApproval = name in MANDATORY_IN_APP_APPROVAL_TOOLS || name == "theme_pack_import",
                 execute = { emptyList() },
-            )
-            val policy = syntheticTool.invocationPolicy(tool.input)
+            ).invocationPolicy(input)
             return policy.risk == ToolRisk.High || policy.mandatoryApproval || policy.alwaysAsk
         }
     }

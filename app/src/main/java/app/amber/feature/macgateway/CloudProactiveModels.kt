@@ -298,6 +298,9 @@ data class CloudProactiveSummary(
     val restraint: CloudProactiveRestraintSnapshot = CloudProactiveRestraintSnapshot(),
     val recentRuns: List<CloudProactiveRunHistoryEntry> = emptyList(),
     val wakeups: List<CloudProactiveWakeupRecord> = emptyList(),
+    val activeStorylinesCount: Int = 0,
+    val storylines: List<CloudStoryline> = emptyList(),
+    val silentNotes: List<CloudSilentNote> = emptyList(),
 )
 
 @Serializable
@@ -341,6 +344,11 @@ data class ProactiveCard(
     val feedbackState: String? = null,
     val privateReplyTo: MessageReplyTo? = null,
 ) {
+    val ownerConversationId: String? get() = privateReplyTo?.conversationId ?: meta.ownerConversationId
+
+    fun belongsTo(conversationId: String, main: Boolean): Boolean =
+        ownerConversationId?.let { it == conversationId } ?: main
+
     fun buildActPrompt(): String {
         if (privateReplyTo != null) return "请帮我处理这条提醒"
         val explicit = meta.checkPrompt?.trim()?.takeIf { it.isNotEmpty() }
@@ -374,7 +382,7 @@ data class ProactiveCard(
             deviceId: String,
             receivedAt: Long,
         ): ProactiveCard? {
-            val meta = event.proactive ?: return null
+            val meta = event.scopedProactive(deviceId) ?: return null
             if (!ProactiveContract.isValidSignalId(meta.signalId)) return null
             if (meta.topicKey.isBlank() || meta.category.isBlank() || meta.title.isBlank()) return null
             val resolvedEventId = event.id.ifBlank { "proactive:${meta.signalId}" }

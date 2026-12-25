@@ -445,18 +445,6 @@ class RunToolCatalogFactory(
         // their definition at creation, so mid-round updates never change the
         // current round. Without the recipe_runtime flag the context is null
         // and no recipe tools / import entries exist (existing behavior).
-        val recipeToolsProvider: () -> List<Tool> = if (recipeContext != null && recipeRegistry != null) {
-            {
-                app.amber.feature.recipe.RecipeToolFactory(recipeRegistry, json).createTools(
-                    context = recipeContext,
-                    casLedger = casLedger,
-                    primitivesProvider = { registry },
-                )
-            }
-        } else {
-            { emptyList() }
-        }
-        val recipeTools = recipeToolsProvider()
         lateinit var visibleCatalog: () -> ToolRegistry
         val pluginManagementTools = if (pluginToolFactory != null) {
             ToolProfileFilter.filter(
@@ -479,12 +467,24 @@ class RunToolCatalogFactory(
                         primitivesProvider = { registry },
                     ),
                     AMBER_AGENT_TOOL_PROFILE,
-                ).tools
+                ).tools.filterNot { it.name in excludedToolNames }
             }
         } else {
             { emptyList() }
         }
         val dynamicPluginTools = dynamicPluginToolsProvider()
+        fun recipeToolsFor(plugins: List<Tool>): List<Tool> {
+            if (recipeContext == null || recipeRegistry == null) return emptyList()
+            val leaves = if (plugins.isEmpty()) registry else ToolRegistry.from(finalRawTools + plugins)
+            return app.amber.feature.recipe.RecipeToolFactory(recipeRegistry, json).createTools(
+                context = recipeContext.copy(excludedToolNames = excludedToolNames),
+                casLedger = casLedger,
+                jsEnabled = jsCellEnabled,
+                primitivesProvider = { leaves },
+            ).filterNot { it.name in excludedToolNames }
+        }
+        val recipeTools = recipeToolsFor(dynamicPluginTools)
+
         // Provider 配置工具（provider_config_status / apply / refresh_models /
         // settings_set_model_slot）：仅前台 Chat 注册 —— conversationId != null
         // （createDebugRunTools 走 conversationId=null，smoke receiver 等后台路径
@@ -550,12 +550,12 @@ class RunToolCatalogFactory(
             if (recipeContext != null || pluginToolFactory != null) {
                 {
                     val plugins = ToolRegistry.from(dynamicPluginToolsProvider()).tools().scopedToConversation(conversationId)
-                    recipeToolsProvider() + plugins
+                    recipeToolsFor(plugins) + plugins
                 }
             } else {
                 null
             }
-        fun currentTools() = catalogTools(recipeToolsProvider(), dynamicPluginToolsProvider())
+        fun currentTools() = dynamicPluginToolsProvider().let { catalogTools(recipeToolsFor(it), it) }
         val toolSearch = createToolSearchTool(
             foregroundRegistry,
             profile = AMBER_AGENT_TOOL_PROFILE,

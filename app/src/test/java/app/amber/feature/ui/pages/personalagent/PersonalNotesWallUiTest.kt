@@ -337,6 +337,44 @@ class PersonalNotesWallUiTest {
     )
 
     @Test
+    fun sameTopicInDifferentChatsKeepsEachOriginalOwner() {
+        val main = kotlin.uuid.Uuid.random().toString()
+        val bot = app.amber.feature.bot.SpecialistBotStore().create("研究员", "跟进公开进展")
+        val first = cloudCard("one", "同一主题", "有了新进展", 1234, topicKey = "insight:same")
+        val second = first.copy(signalId = "two", meta = first.meta.copy(signalId = "two", ownerConversationId = bot.conversationId))
+        val wall = buildNotesWallProjection(app.amber.feature.notes.AgentNotesState(), listOf(first, second), main,
+            specialistBots = listOf(bot), nowMs = 1300)
+        val entries = listOfNotNull(wall.focusNote) + wall.gridNotes
+        assertEquals(setOf(main, bot.conversationId), entries.map { it.conversationId }.toSet())
+        assertEquals(bot.id, entries.single { it.conversationId == bot.conversationId }.authorBotId)
+    }
+
+    @Test
+    fun silentProgressKeepsNewestPublicNoteWithoutRestoringHiddenCardsOrUnreadBadge() {
+        val main = Uuid.random().toString()
+        val card = cloudCard("delivered", "主动发现", "正式消息", 1000)
+        val hidden = cloudCard("hidden", "隐藏", "已忽略", 1200).copy(feedbackState = "dismiss")
+        val note = app.amber.feature.macgateway.CloudSilentNote(
+            "silent", title = "发射计划", summary = "发射窗口已确认", recordedAtEpochMs = 1300,
+        )
+        val legacy = cloudCard("silent", "旧摘要", "旧摘要", 900, category = "OPEN_LOOP").let {
+            it.copy(meta = it.meta.copy(silent = true, urgency = "digest"))
+        }
+        val wall = buildNotesWallProjection(
+            AgentNotesState(archivedCloudSignalIds = setOf("archived")), listOf(card, hidden, legacy), main, nowMs = 1400,
+            silentNotes = listOf(note.copy(summary = "旧记录", recordedAtEpochMs = 900), note,
+                note.copy(signalId = "private", isPrivate = true), note.copy(signalId = "archived"),
+                note.copy(signalId = "hidden"), note.copy(signalId = "delivered")),
+        )
+        assertEquals(1, wall.unreadCount)
+        assertEquals("delivered", wall.focusNote?.rawId)
+        val entry = wall.gridNotes.single()
+        assertEquals(note.summary, entry.body)
+        assertEquals(main, entry.conversationId)
+        assertTrue(entry.isCloudCard && entry.read && entry.cloudCard == null)
+    }
+
+    @Test
     fun badgeCountsLocalAndLatestCloudNotesAfterReadAndExpiry() {
         val now = 1_765_000_000_000L
         val store = AgentNotesStore(storageFile = null, clock = { now })

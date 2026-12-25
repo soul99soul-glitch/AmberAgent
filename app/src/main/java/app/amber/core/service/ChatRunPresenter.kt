@@ -181,12 +181,15 @@ class ChatRunPresenter(
         return taskId
     }
 
-    suspend fun finishGenerationTask(taskId: String, cause: Throwable?, runId: String) {
+    suspend fun finishGenerationTask(taskId: String, cause: Throwable?, runId: String, transferred: Boolean = false) {
         val expectedSpec = agentTaskScheduler.read(taskId)?.spec
             ?.takeIf { it["run_id"]?.jsonPrimitive?.contentOrNull == runId }
             ?: return
         runCatching {
             when {
+                transferred -> agentTaskScheduler.complete(
+                    taskId, summary = "本机已停止，云端回执见原对话。", expectedSpec = expectedSpec,
+                )
                 cause == null -> agentTaskScheduler.complete(
                     taskId, summary = "Generation completed.", expectedSpec = expectedSpec,
                 )

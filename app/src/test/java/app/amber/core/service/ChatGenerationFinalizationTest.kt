@@ -5,6 +5,11 @@ import app.amber.ai.ui.ToolApprovalState
 import app.amber.ai.ui.UIMessage
 import app.amber.ai.ui.UIMessagePart
 import app.amber.core.agent.runtime.AgentRunId
+import app.amber.core.agent.runtime.RunStatus
+import app.amber.feature.bubble.AgentBubblePhase
+import app.amber.feature.bubble.AgentBubbleReducer
+import app.amber.feature.bubble.AgentBubbleUiState
+import app.amber.feature.runtime.mergeConversationActivityCandidates
 import app.amber.core.model.Conversation
 import app.amber.core.model.MessageNode
 import app.amber.core.sync.core.SyncRestoreWriteEpoch
@@ -31,6 +36,23 @@ import org.junit.Test
 import kotlin.uuid.Uuid
 
 class ChatGenerationFinalizationTest : DurableRuntimeTestBase() {
+    @Test
+    fun cloudContinuationSuppressesOnlyTheTransferredInterruption() = runBlocking {
+        runTerminalStore.begin("handoff", "chat", null)
+        runTerminalStore.finish("handoff", RunTerminalState.INTERRUPTED, PauseReason.CLOUD_CONTINUATION)
+        val terminal = checkNotNull(runTerminalStore.get("handoff"))
+        assertEquals(PauseReason.CLOUD_CONTINUATION, terminal.pauseReason)
+        assertTrue(mergeConversationActivityCandidates(emptyList(), listOf(terminal)).isEmpty())
+        val status = bubbleRunStatus(RunStatus.INTERRUPTED, terminal.pauseReason)
+        val bubble = AgentBubbleReducer.reduce(
+            AgentBubbleUiState(phase = AgentBubblePhase.RUNNING), null, null, null,
+            cancelled = status == RunStatus.CANCELLED, nowMillis = 10,
+        )
+        assertEquals(AgentBubblePhase.IDLE, bubble.phase)
+        assertFalse(bubble.failed)
+        assertEquals(RunStatus.INTERRUPTED, bubbleRunStatus(RunStatus.INTERRUPTED, PauseReason.PROCESS_RESTART))
+    }
+
     @Test
     fun `auto resume accepts only its live waiting user run`() = runBlocking {
         val conversationId = Uuid.random()

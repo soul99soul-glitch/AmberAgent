@@ -313,6 +313,9 @@ class CloudProactiveRepositoryTest {
             val expectedFallback = "关于这条主动提醒「版本发布」，请帮我处理：\n\n" + "X".repeat(600)
             assertEquals("conv-cloud-main" to expectedFallback, sentMessages.last())
             assertEquals("replied", dao.findBySignal("gw-1", "dev-1", "sig_fallback")?.feedbackState)
+            val anchored = promptCard.copy(meta = promptCard.meta.copy(ownerConversationId = "origin-bot"))
+            assertTrue(repo.act(anchored, "another-chat"))
+            assertEquals("origin-bot", sentMessages.last().first)
         } finally {
             server.stop(0)
         }

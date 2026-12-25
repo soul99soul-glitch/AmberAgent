@@ -258,6 +258,7 @@ internal fun mergeConversationActivityCandidates(
 ): List<ConversationActivityCandidate> {
     val byRunId = LinkedHashMap<String, ConversationActivityCandidate>()
     for (terminal in terminals) {
+        if (terminal.state == RunTerminalState.INTERRUPTED && terminal.pauseReason == PauseReason.CLOUD_CONTINUATION) continue
         val kind = conversationActivityKindFor(terminal.state) ?: continue
         val versionMs = terminal.activityVersionMs
         byRunId[terminal.runId] = ConversationActivityCandidate(

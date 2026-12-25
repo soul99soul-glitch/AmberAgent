@@ -194,11 +194,14 @@ object AgentBubbleReducer {
      * SSH 写工具与无障碍屏幕 L3 动作工具必须在 App 内审批，禁止在悬浮气泡中直接批准。
      */
     fun requiresInAppApproval(tool: UIMessagePart.Tool): Boolean =
-        tool.requiresIndividualScreenApproval() || requiresInAppApproval(tool.toolName)
+        tool.requiresIndividualScreenApproval() || requiresInAppApproval(tool.toolName) ||
+            ((tool.toolName == "device_call" || tool.toolName.startsWith("recipe_")) &&
+                app.amber.feature.runtime.AgentLiveStatusNotifier.requiresInAppApprovalOnly(tool))
 
     fun requiresInAppApproval(toolName: String?): Boolean =
         !toolName.isNullOrBlank() && (
-            toolName in app.amber.feature.tools.SSH_PROFILE_WRITE_TOOL_NAMES ||
+            toolName.startsWith("script__") || toolName in setOf("block_call", "script_write", "script_delete") ||
+                toolName in app.amber.feature.tools.SSH_PROFILE_WRITE_TOOL_NAMES ||
                 toolName in app.amber.feature.tools.ACCESSIBILITY_L3_ACTION_TOOLS
             )
 
