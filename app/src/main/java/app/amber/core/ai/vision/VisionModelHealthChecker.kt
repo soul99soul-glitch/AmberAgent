@@ -10,7 +10,7 @@ import app.amber.ai.ui.UIMessagePart
 import kotlinx.coroutines.CancellationException
 import app.amber.agent.R
 import app.amber.core.settings.Settings
-import app.amber.core.settings.findModelById
+import app.amber.core.settings.enabledModel
 import app.amber.core.settings.findProvider
 
 private const val TINY_PNG =
@@ -78,7 +78,7 @@ object VisionModelHealthChecker {
         providerCatalog: ProviderCatalog,
         strings: VisionModelHealthStrings = VisionModelHealthStrings.english(),
     ): VisionModelHealth {
-        val model = settings.findModelById(settings.ocrModelId)
+        val model = settings.enabledModel(settings.ocrModelId)
             ?: return VisionModelHealth(VisionModelHealthKind.NOT_CONFIGURED, strings.notConfigured)
         if (Modality.IMAGE !in model.inputModalities) {
             return VisionModelHealth(VisionModelHealthKind.UNSUPPORTED, strings.unsupported)

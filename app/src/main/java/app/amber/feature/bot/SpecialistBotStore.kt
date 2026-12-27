@@ -4,6 +4,7 @@ import android.content.Context
 import android.util.Log
 import androidx.compose.runtime.Immutable
 import app.amber.feature.prompts.AgentSoulStore
+import app.amber.feature.prompts.detectAvatarMediaFormat
 import java.io.File
 import java.io.IOException
 import java.nio.file.AtomicMoveNotSupportedException
@@ -49,6 +50,10 @@ data class SpecialistBot(
     val unreadCount: Int = 0,
     val lastMessagePreview: String = "",
     val lastMessageAtMs: Long = 0L,
+    val avatarPath: String? = null,
+    val modelId: String? = null,
+    val pinned: Boolean = false,
+    val archived: Boolean = false,
 )
 
 @Serializable
@@ -80,6 +85,8 @@ class SpecialistBotStore(
 
     private val lock = Any()
     private val persistLock = Any()
+    private val writerLock = Any()
+    private val avatarDir = storageFile?.absoluteFile?.parentFile?.resolve("avatars")
     private val persistScope: CoroutineScope? = if (asyncPersist && storageFile != null) {
         CoroutineScope(SupervisorJob() + persistDispatcher)
     } else {
@@ -102,7 +109,7 @@ class SpecialistBotStore(
         bots = _bots.asStateFlow()
     }
 
-    fun list(): List<SpecialistBot> = synchronized(lock) { _bots.value }
+    fun list(): List<SpecialistBot> = synchronized(lock) { _bots.value.visibleBots() }
 
     fun findById(id: String?): SpecialistBot? {
         val clean = id?.trim()?.takeIf { it.isNotEmpty() } ?: return null
@@ -132,6 +139,7 @@ class SpecialistBotStore(
         instructions: String,
         avatarEmoji: String = DEFAULT_AVATAR_EMOJI,
         tagline: String = "",
+        avatarBytes: ByteArray? = null,
     ): SpecialistBot = synchronized(lock) {
         val cleanName = clamp(name.trim(), MAX_NAME_LENGTH)
         require(cleanName.isNotEmpty()) { "Bot 名称不能为空" }
@@ -157,8 +165,9 @@ class SpecialistBotStore(
             lastMessagePreview = "",
             lastMessageAtMs = 0L,
         )
-        commitLocked(_bots.value + bot)
-        bot
+        val created = bot.copy(avatarPath = avatarBytes?.let(::writeAvatar))
+        commitProfile(_bots.value + created, null, created.avatarPath)
+        created
     }
 
     fun update(
@@ -167,6 +176,11 @@ class SpecialistBotStore(
         avatarEmoji: String? = null,
         tagline: String? = null,
         instructions: String? = null,
+        avatarBytes: ByteArray? = null,
+        clearAvatar: Boolean = false,
+        modelId: String? = null,
+        pinned: Boolean? = null,
+        archived: Boolean? = null,
     ): SpecialistBot? = synchronized(lock) {
         val currentList = _bots.value
         val existingIndex = currentList.indexOfFirst { it.id == id }
@@ -194,28 +208,41 @@ class SpecialistBotStore(
             existing.instructions
         }
 
+        require(avatarBytes == null || !clearAvatar)
         val updated = existing.copy(
+            modelId = (modelId ?: existing.modelId)?.ifBlank { null },
+            pinned = pinned ?: existing.pinned,
+            archived = archived ?: existing.archived,
+            avatarPath = when {
+                clearAvatar -> null
+                avatarBytes != null -> writeAvatar(avatarBytes)
+                else -> existing.avatarPath
+            },
             name = resolvedName,
             avatarEmoji = resolvedEmoji,
             tagline = resolvedTagline,
             instructions = resolvedInstructions,
             updatedAtMs = clock(),
         )
-        if (updated.name == existing.name &&
+        if (updated.modelId == existing.modelId &&
+            updated.pinned == existing.pinned &&
+            updated.archived == existing.archived &&
+            updated.name == existing.name &&
             updated.avatarEmoji == existing.avatarEmoji &&
+            updated.avatarPath == existing.avatarPath &&
             updated.tagline == existing.tagline &&
             updated.instructions == existing.instructions
         ) {
             return@synchronized existing
         }
         val nextList = currentList.toMutableList().apply { set(existingIndex, updated) }
-        commitLocked(nextList)
+        commitProfile(nextList, existing.avatarPath, updated.avatarPath)
         updated
     }
 
     fun delete(id: String): SpecialistBot? = synchronized(lock) {
         val existing = _bots.value.firstOrNull { it.id == id } ?: return@synchronized null
-        commitLocked(_bots.value.filterNot { it.id == id })
+        commitProfile(_bots.value.filterNot { it.id == id }, existing.avatarPath, null)
         recordedReplyMessageIds.remove(id)
         if (_activeViewedConversationId.value == existing.conversationId) {
             _activeViewedConversationId.value = null
@@ -312,7 +339,7 @@ class SpecialistBotStore(
     }
 
     fun hasUnreadExcluding(currentConversationId: String?): Boolean = synchronized(lock) {
-        _bots.value.any { it.conversationId != currentConversationId && it.unreadCount > 0 }
+        _bots.value.any { !it.archived && it.conversationId != currentConversationId && it.unreadCount > 0 }
     }
 
     private fun generateValidUuid(): String {
@@ -338,6 +365,10 @@ class SpecialistBotStore(
                 .map { bot ->
                     bot.copy(
                         avatarEmoji = normalizeEmoji(bot.avatarEmoji),
+                        avatarPath = bot.avatarPath?.takeIf { path ->
+                            val file = File(path)
+                            file.parentFile == avatarDir && file.name.startsWith("avatar-") && file.isFile
+                        },
                         unreadCount = bot.unreadCount.coerceAtLeast(0),
                     )
                 }
@@ -351,6 +382,40 @@ class SpecialistBotStore(
             val hasMore = synchronized(persistLock) { pendingPersistBots != null || persistJob?.isActive == true }
             if (!hasMore) return
         }
+    }
+
+    private fun writeAvatar(bytes: ByteArray): String {
+        val dir = avatarDir ?: throw IOException("Missing bot storage")
+        val format = detectAvatarMediaFormat(bytes) ?: throw IOException("Unsupported avatar")
+        Files.createDirectories(dir.toPath())
+        // A new filename keeps Coil caches and the previous committed profile valid until replacement.
+        val file = File.createTempFile("avatar-", ".${format.extension}", dir)
+        try {
+            file.outputStream().use {
+                it.write(bytes)
+                it.fd.sync()
+            }
+            return file.absolutePath
+        } catch (error: IOException) {
+            file.delete()
+            throw error
+        }
+    }
+
+    private fun commitProfile(next: List<SpecialistBot>, oldPath: String?, newPath: String?) {
+        if (oldPath == newPath) return commitLocked(next)
+        // Serialize with the background writer so an older queued snapshot cannot restore a deleted image.
+        try {
+            synchronized(writerLock) {
+                writeBotsToDisk(requireNotNull(storageFile), next)
+                synchronized(persistLock) { pendingPersistBots = null }
+            }
+        } catch (error: Throwable) {
+            newPath?.let { File(it).delete() }
+            throw error
+        }
+        _bots.value = next
+        oldPath?.let { File(it).delete() }
     }
 
     private fun commitLocked(next: List<SpecialistBot>) {
@@ -377,22 +442,24 @@ class SpecialistBotStore(
 
     private fun drainPersistQueue(file: File) {
         while (true) {
-            val snapshot = synchronized(persistLock) {
-                val pending = pendingPersistBots
-                if (pending == null) {
-                    persistJob = null
-                    return
+            synchronized(writerLock) {
+                val snapshot = synchronized(persistLock) {
+                    val pending = pendingPersistBots
+                    if (pending == null) {
+                        persistJob = null
+                        return
+                    }
+                    pendingPersistBots = null
+                    pending
                 }
-                pendingPersistBots = null
-                pending
-            }
-            try {
-                writeBotsToDisk(file, snapshot)
-            } catch (cancelled: CancellationException) {
-                synchronized(persistLock) { persistJob = null }
-                throw cancelled
-            } catch (error: Throwable) {
-                Log.w("SpecialistBotStore", "Could not persist specialist bots asynchronously", error)
+                try {
+                    writeBotsToDisk(file, snapshot)
+                } catch (cancelled: CancellationException) {
+                    synchronized(persistLock) { persistJob = null }
+                    throw cancelled
+                } catch (error: Throwable) {
+                    Log.w("SpecialistBotStore", "Could not persist specialist bots asynchronously", error)
+                }
             }
         }
     }
@@ -500,3 +567,5 @@ fun buildSpecialistBotSystemPrompt(
     }
     appendLine("- 如需与其他专职 Bot 配合，可调用 `bot_list` 查看成员并用 `bot_send_message` 协作；如需向主化身「$safeMainName」汇报，可调用 `bot_send_message(target=\"main\", ...)`。你无权创建新的专职 Bot。")
 }.trim()
+
+internal fun List<SpecialistBot>.visibleBots() = filterNot { it.archived }.sortedByDescending { it.pinned }

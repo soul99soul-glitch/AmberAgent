@@ -46,6 +46,7 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import app.amber.agent.R
+import app.amber.core.settings.AMBER_MANUAL
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import app.amber.core.ai.mcp.McpImportPreview
 import com.composables.icons.lucide.ChevronDown
@@ -80,6 +81,7 @@ import kotlinx.coroutines.CancellationException
 @Composable
 fun SkillDetailPage(skillName: String) {
     val vm = koinViewModel<SkillDetailVM>()
+    val readOnly = skillName == AMBER_MANUAL
     LaunchedEffect(skillName) { vm.init(skillName) }
 
     val tree by vm.tree.collectAsStateWithLifecycle()
@@ -143,6 +145,7 @@ fun SkillDetailPage(skillName: String) {
             }
             item(key = "files_header") {
                 SkillFilesHeader(
+                    readOnly = readOnly,
                     fileCount = fileCount,
                     empty = fileRows.isEmpty(),
                     onAdd = { showAddDialog = true },
@@ -160,6 +163,7 @@ fun SkillDetailPage(skillName: String) {
                     },
                 ) { index, row ->
                     SkillFileTreeRowSurface(
+                        readOnly = readOnly,
                         row = row,
                         modifier = Modifier.animateItem(),
                         isLast = index == fileRows.lastIndex,
@@ -193,6 +197,7 @@ fun SkillDetailPage(skillName: String) {
         }
         initialContent?.let { loadedContent ->
             EditFileDialog(
+                readOnly = readOnly,
                 skillFile = skillFile,
                 initialContent = loadedContent,
                 onDismiss = { editingFile = null },
@@ -310,6 +315,7 @@ private fun SkillMcpConfigCard(
 
 @Composable
 private fun SkillFilesHeader(
+    readOnly: Boolean,
     fileCount: Int,
     empty: Boolean,
     onAdd: () -> Unit,
@@ -349,7 +355,7 @@ private fun SkillFilesHeader(
                     color = tokens.ink2,
                     modifier = Modifier.weight(1f),
                 )
-                WorkspaceTextButton(
+                if (!readOnly) WorkspaceTextButton(
                     text = "+ " + stringResource(R.string.skill_detail_page_new_file),
                     onClick = onAdd,
                     tone = WorkspaceTone.Accent,
@@ -376,6 +382,7 @@ private fun SkillFilesHeader(
 
 @Composable
 private fun SkillFileTreeRowSurface(
+    readOnly: Boolean,
     row: SkillFileTreeRow,
     modifier: Modifier,
     isLast: Boolean,
@@ -399,6 +406,7 @@ private fun SkillFileTreeRowSurface(
     ) {
         when (val node = row.node) {
             is SkillFileNode.FileNode -> FileItem(
+                readOnly = readOnly,
                 skillFile = node.skillFile,
                 depth = row.depth,
                 onEdit = { onEdit(node.skillFile) },
@@ -417,6 +425,7 @@ private fun SkillFileTreeRowSurface(
 
 @Composable
 private fun FileItem(
+    readOnly: Boolean,
     skillFile: SkillFile,
     depth: Int,
     onEdit: () -> Unit,
@@ -453,7 +462,7 @@ private fun FileItem(
                 modifier = Modifier.weight(1f),
             )
             WorkspaceStatusPill(text = "${skillFile.sizeBytes} B")
-            WorkspaceIconButton(
+            if (!readOnly) WorkspaceIconButton(
                 onClick = onEdit,
                 icon = Lucide.FilePen,
                 contentDescription = stringResource(R.string.edit),
@@ -462,7 +471,7 @@ private fun FileItem(
                 showBorder = false,
                 containerColor = Color.Transparent,
             )
-            if (skillFile.relativePath != "SKILL.md") {
+            if (!readOnly && skillFile.relativePath != "SKILL.md") {
                 WorkspaceIconButton(
                     onClick = onDelete,
                     icon = Lucide.Trash2,
@@ -524,6 +533,7 @@ private fun DirItem(
 
 @Composable
 private fun EditFileDialog(
+    readOnly: Boolean,
     skillFile: SkillFile,
     initialContent: String,
     onDismiss: () -> Unit,
@@ -540,6 +550,7 @@ private fun EditFileDialog(
         title = { Text(skillFile.relativePath, style = type.sessionTitle.copy(fontFamily = FontFamily.Monospace)) },
         text = {
             OutlinedTextField(
+                readOnly = readOnly,
                 value = content,
                 onValueChange = { content = it },
                 label = { Text(stringResource(R.string.skill_detail_page_content)) },
@@ -552,7 +563,7 @@ private fun EditFileDialog(
             )
         },
         confirmButton = {
-            TextButton(onClick = { onConfirm(content) }) { Text(stringResource(R.string.skill_detail_page_save)) }
+            if (!readOnly) TextButton(onClick = { onConfirm(content) }) { Text(stringResource(R.string.skill_detail_page_save)) }
         },
         dismissButton = {
             TextButton(onClick = onDismiss) { Text(stringResource(R.string.cancel)) }

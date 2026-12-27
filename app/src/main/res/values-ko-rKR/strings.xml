@@ -471,7 +471,7 @@
   <string name="setting_model_page_suggestion_model">채팅 제안 모델</string>
   <string name="setting_model_page_suggestion_model_desc">대화 제안 생성에 사용되는 모델. 빠르고 저렴한 모델 사용을 권장합니다</string>
   <string name="setting_model_page_suggestion_prompt_vars">변수: 대화 내용: {content}, 언어: {locale}</string>
-  <string name="setting_model_page_title">모델 설정</string>
+  <string name="setting_model_page_title">기본 모델</string>
   <string name="setting_model_page_chat_section">채팅</string>
   <string name="setting_model_page_auxiliary_section">어시스턴트 작업</string>
   <string name="setting_model_page_advanced_section">고급</string>
@@ -508,7 +508,7 @@
   <string name="setting_page_config_api_desc">API 및 모델을 아직 구성하지 않았습니다. 먼저 설정해 주세요</string>
   <string name="setting_page_config_api_title">API와 모델을 설정하세요</string>
   <string name="setting_page_data_settings">데이터 설정</string>
-  <string name="setting_page_default_model">기본 모델 및 프롬프트</string>
+  <string name="setting_page_default_model">기본 모델</string>
   <string name="setting_page_display_setting">디스플레이 설정</string>
   <string name="setting_page_appearance">Appearance</string>
   <string name="setting_page_extensions">확장 기능</string>

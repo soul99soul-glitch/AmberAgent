@@ -1416,6 +1416,11 @@ class ConversationStore(
         }
     }
 
+    internal suspend fun setPinnedStatus(conversationId: Uuid, pinned: Boolean) = withConversationWrite {
+        conversationRepo.setPinStatus(conversationId, pinned)
+        sessionOrNull(conversationId)?.state?.update { it.copy(isPinned = pinned) }
+    }
+
     suspend fun togglePinnedStatus(conversationId: Uuid) {
         withConversationWrite {
             conversationRepo.togglePinStatus(conversationId)

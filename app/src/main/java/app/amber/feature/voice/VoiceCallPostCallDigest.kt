@@ -1,5 +1,7 @@
 package app.amber.feature.voice
 
+import app.amber.core.settings.voiceModel
+import app.amber.core.settings.TaskSlot
 import app.amber.ai.core.MessageRole
 import app.amber.ai.core.ReasoningLevel
 import app.amber.ai.provider.ProviderCatalog
@@ -62,6 +64,8 @@ fun interface VoiceCallDigestLlmClient {
     fun isAvailable(): Boolean = true
 
 
+    suspend fun companion(conversationId: Uuid, prompt: String): String? = complete(conversationId, prompt, 1024)
+
     suspend fun complete(
         conversationId: Uuid,
         prompt: String,
@@ -87,9 +91,15 @@ class ProviderVoiceCallDigestLlmClient(
         conversationId: Uuid,
         prompt: String,
         maxTokens: Int,
-    ): String? {
+    ): String? = request(conversationId, prompt, maxTokens, companion = false)
+
+    override suspend fun companion(conversationId: Uuid, prompt: String): String? =
+        request(conversationId, prompt, null, companion = true)
+
+    private suspend fun request(conversationId: Uuid, prompt: String, maxTokens: Int?, companion: Boolean): String? {
         val settings = settingsStore.settingsFlow.first()
-        val model = settings.resolveTaskChatModel(settings.suggestionModelId) ?: return null
+        val model = (if (companion) settings.voiceModel() else settings.resolveTaskChatModel(settings.suggestionModelId))
+            ?: return null
         val provider = model.findProvider(settings.providers) ?: return null
         val handler = providerCatalog.text(provider)
         val result = handler.complete(
@@ -99,10 +109,10 @@ class ProviderVoiceCallDigestLlmClient(
                 model = model,
                 temperature = 0.2f,
                 maxTokens = maxTokens,
-                reasoningLevel = ReasoningLevel.OFF,
+                reasoningLevel = if (companion) TaskSlot.VOICE.resolve(settings, model) else ReasoningLevel.OFF,
                 customHeaders = model.customHeaders,
                 customBody = model.customBodies,
-                sessionId = "voice-digest-$conversationId",
+                sessionId = if (companion) "voice-companion-$conversationId" else "voice-digest-$conversationId",
             ),
         )
         return result.choices.firstOrNull()?.message?.toText()?.trim()
@@ -603,7 +613,7 @@ object VoiceCallPostCallSettler {
         val savedTodos = mutableListOf<String>()
         if (todoStore != null && digest.todos.isNotEmpty()) {
             val existingKeys = todoStore.list().asSequence()
-                .filter { !it.isDoneBucket && it.kind == PersonalTodoKind.TODO }
+                .filter { !it.archived && !it.isDoneBucket && it.kind == PersonalTodoKind.TODO }
                 .map { VoiceCallPostCallExtractor.normalizeKey(it.title) }
                 .toMutableSet()
             for (todoTitle in digest.todos) {

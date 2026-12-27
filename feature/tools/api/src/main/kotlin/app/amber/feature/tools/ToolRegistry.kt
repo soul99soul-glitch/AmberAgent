@@ -20,6 +20,8 @@ import java.net.Inet6Address
 import java.net.InetAddress
 import java.util.Locale
 
+const val CLOUD_STORYLINE_MANAGE = "cloud_storyline_manage"
+
 val EXTERNAL_CLI_COUNCIL_RUNNER_TYPES: Set<String> = setOf(
     "external_cli",
     "cli",
@@ -422,18 +424,33 @@ fun Tool.invocationPolicy(input: JsonElement?): ToolInvocationPolicy {
             concurrencySafe = false
         }
 
+        "app_config", "data_manage" -> {
+            val read = input.stringValue("action") in setOf("list_domains", "get", "list", "read", "sync_status")
+            val confirm = alwaysAsk(input)
+            mutates = !read
+            risk = if (confirm) ToolRisk.High else ToolRisk.Normal
+            riskExplicit = true
+            needsApproval = !read
+            mandatoryApprovalEffective = confirm
+            autoApprovable = !confirm
+            concurrencySafe = read
+        }
+
         "memory_tool" -> {
             val op = input.stringValue("action")
                 ?: input.stringValue("operation")
                 ?: input.stringValue("op")
                 ?: input.stringValue("type")
                 ?: "read"
-            val readOnly = op.lowercase(Locale.ROOT) in setOf("read", "get", "list", "search", "status", "query")
+            val readOnly = op.lowercase(Locale.ROOT) in setOf("read", "get", "list", "search", "status", "query", "history")
             mutates = !readOnly
-            risk = if (readOnly) ToolRisk.Normal else ToolRisk.High
+            val reversible = op in setOf("create", "edit", "merge", "archive", "unarchive", "pin", "unpin")
+            val confirm = alwaysAsk(input)
+            mandatoryApprovalEffective = mandatoryApprovalEffective || confirm
+            risk = if (!confirm && (readOnly || reversible)) ToolRisk.Normal else ToolRisk.High
             riskExplicit = true
             needsApproval = !readOnly
-            autoApprovable = readOnly || (allowsAutoApproval && risk != ToolRisk.High)
+            autoApprovable = !confirm && (readOnly || (allowsAutoApproval && reversible))
             concurrencySafe = readOnly
         }
 
@@ -485,7 +502,7 @@ fun Tool.invocationPolicy(input: JsonElement?): ToolInvocationPolicy {
             concurrencySafe = true
         }
 
-        SEND_VOICE_MESSAGE, "agent_soul_update", "react_to_message", "quote_reply", "bot_create", "bot_send_message", "todo_add", "todo_complete", "leave_note" -> {
+        MEDIA_PLAYBACK, SEND_VOICE_MESSAGE, "agent_soul_update", "react_to_message", "quote_reply", "bot_create", "bot_set_avatar", "bot_send_message", "todo_add", "todo_complete", "leave_note" -> {
             mutates = false
             risk = ToolRisk.Normal
             riskExplicit = true
@@ -740,10 +757,11 @@ internal fun Tool.category(): String = when {
     else -> "utility"
 }
 
-// On-device proactive task mutations (cron tasks & L1 automatic check-in) are
+// Proactive task mutations (including paired cloud storylines) are
 // directly actionable from chat without an approval prompt while remaining
 // classified as mutations for serialization, speculative blocking, and ledgering.
 private val PROACTIVE_APPROVAL_FREE_MUTATION_TOOLS = setOf(
+    CLOUD_STORYLINE_MANAGE,
     "cron_task_create",
     "cron_task_update",
     "cron_task_delete",
@@ -777,8 +795,8 @@ private fun Tool.mutatesState(): Boolean {
     if (name.startsWith("miniapp_")) return name in setOf("miniapp_data_write", "miniapp_update", "miniapp_bind")
     if (name in EXTERNAL_ACTION_TOOLS || name in SSH_PROFILE_WRITE_TOOL_NAMES) return true
     if (isExternalMcpCall()) return true
-    if (name == "memory_tool") return true
-    if (name == "run_plan_update" || name == "agent_soul_update" || name == "agent_soul_get" || name == SEND_VOICE_MESSAGE || name == "react_to_message" || name == "quote_reply" || name in setOf("bot_create", "bot_list", "bot_send_message", "todo_add", "todo_complete", "todo_list", "leave_note")) return false
+    if (name in setOf("memory_tool", "app_config", "data_manage")) return true
+    if (name == "run_plan_update" || name == "agent_soul_update" || name == "agent_soul_get" || name == MEDIA_PLAYBACK || name == SEND_VOICE_MESSAGE || name == "react_to_message" || name == "quote_reply" || name in setOf("bot_create", "bot_set_avatar", "bot_list", "bot_send_message", "todo_add", "todo_complete", "todo_list", "leave_note")) return false
     // screen_stop 只结束本次自控会话，不改用户数据；把它当写入会让"停手"也需要审批。
     if (name == "screen_stop") return false
     // screen_add_app 落盘一个可被 screen_run_goal 进入的应用（扩权），
@@ -847,11 +865,13 @@ private fun Tool.hasMutatingNameHint(): Boolean {
 }
 
 private fun Tool.riskProfile(): RiskProfile = when {
-    name == SEND_VOICE_MESSAGE || name == VOICE_CALL_TOOL_NAME || name in VOICE_COMPANION_TOOLS -> RiskProfile(ToolRisk.Normal, explicit = true)
+    name == CLOUD_STORYLINE_MANAGE -> RiskProfile(ToolRisk.Normal, explicit = true)
+    name == MEDIA_PLAYBACK || name == SEND_VOICE_MESSAGE || name == VOICE_CALL_TOOL_NAME || name in VOICE_COMPANION_TOOLS -> RiskProfile(ToolRisk.Normal, explicit = true)
     name in setOf("send_to_chat", "save_to_gallery", "save_to_downloads", "view_image") -> RiskProfile(ToolRisk.Normal, explicit = true)
     name == "relay_receive_item" -> RiskProfile(ToolRisk.Normal, explicit = true)
     name == "http_request" -> RiskProfile(ToolRisk.High, explicit = true)
-    name == "memory_tool" -> RiskProfile(ToolRisk.High, explicit = true)
+    name in setOf("app_config", "data_manage") -> RiskProfile(ToolRisk.Normal, explicit = true)
+    name == "memory_tool" -> RiskProfile(ToolRisk.Normal, explicit = true)
     name in setOf("miniapp_update", "miniapp_bind") -> RiskProfile(ToolRisk.High, explicit = true)
     name.startsWith("miniapp_") -> RiskProfile(ToolRisk.Sensitive, explicit = true)
     isExternalMcpCall() -> RiskProfile(ToolRisk.Sensitive, explicit = true)
@@ -878,7 +898,7 @@ private fun Tool.riskProfile(): RiskProfile = when {
     name == "pdf_render_page" -> RiskProfile(ToolRisk.High, explicit = true)
     name in setOf("agent_task_cancel", "agent_task_retry", "agent_task_cleanup") -> RiskProfile(ToolRisk.Sensitive, explicit = true)
     name == "subagent_start" -> RiskProfile(ToolRisk.Normal, explicit = true)
-    name in setOf("bot_create", "bot_list", "bot_send_message", "todo_add", "todo_complete", "todo_list", "leave_note") -> RiskProfile(ToolRisk.Normal, explicit = true)
+    name in setOf("bot_create", "bot_set_avatar", "bot_list", "bot_send_message", "todo_add", "todo_complete", "todo_list", "leave_note") -> RiskProfile(ToolRisk.Normal, explicit = true)
     name.startsWith("cron_task_") || name.startsWith("proactive_checkin_") -> RiskProfile(ToolRisk.Normal, explicit = true)
     // Q1 parity with iOS explicit L0/L1 risk tiers:
     // - Device SMS/call-log reads are Sensitive read-only (L0, runtime permission still enforced; taint-tracked on sms_*).
@@ -905,6 +925,29 @@ private fun Tool.riskProfile(): RiskProfile = when {
 private fun Tool.isExternalMcpCall(): Boolean = name == "mcp_call_tool" || name.startsWith("mcp__")
 
 private fun Tool.alwaysAsk(input: JsonElement?): Boolean = when {
+    name == "memory_tool" -> input.stringValue("action") == "edit" && input.stringValue("local_only") == "false"
+    name == "data_manage" -> when (input.stringValue("action")) {
+        "clear", "clear_completed", "unpair", "revoke", "bind", "rollback" -> true
+        "delete" -> input.stringValue("domain") in setOf("conversation", "artifact", "miniapp")
+        "update" -> input.stringValue("domain") in setOf("recipe", "miniapp")
+        "enable" -> input.stringValue("domain") == "recipe"
+        else -> false
+    }
+    name == "provider_config_apply" -> (input as? JsonObject)?.keys?.any { it in setOf("api_key", "base_url", "chat_completions_path") } == true
+    name == "app_config" && input.stringValue("action") in setOf("set", "upsert") -> {
+        val enable = input.booleanValue("value")
+        when (input.stringValue("domain")) {
+            "sync", "cloud" -> enable
+            "extensions" -> when (input.stringValue("key")) {
+                "jevEnabled" -> true
+                "mcpEnabled", "pluginEnabled" -> enable
+                else -> false
+            }
+            "permissions" -> if (input.stringValue("key") == "smartRiskReview") !enable else enable
+            "notifications" -> input.stringValue("key") == "hideSensitive" && !enable
+            else -> false
+        }
+    }
     name in ACCESSIBILITY_L3_ACTION_TOOLS -> true
     name == "sms_send" || name == "contacts_write" -> true
     name == "call_phone" -> input.booleanValue("direct_call")
@@ -1092,6 +1135,8 @@ private const val SUB_AGENT_TOOL_OUTPUT_BUDGET_CHARS =
  *    that cannot be safely retried. This is the safety default.
  */
 fun Tool.effectClass(input: String? = null): ToolEffectClass = when {
+    name in setOf("memory_tool", "app_config", "data_manage") && input != null &&
+        !invocationPolicy(input).mutates -> ToolEffectClass.READ_ONLY
     name == GET_VOICE_COMPANION -> ToolEffectClass.READ_ONLY
     name == VOICE_CALL_TOOL_NAME || name == SET_VOICE_COMPANION || name == "plugin_trigger_control" -> if (input != null && !invocationPolicy(input).mutates) {
         ToolEffectClass.READ_ONLY

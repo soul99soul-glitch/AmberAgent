@@ -12,6 +12,7 @@ import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
+import app.amber.feature.ui.pages.personalagent.SpecialistBotAvatar
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -89,6 +90,7 @@ import app.amber.core.settings.prefs.SettingsAggregator
 import app.amber.core.utils.NotificationUtil
 import app.amber.core.utils.appLocale
 import app.amber.feature.bot.SpecialistBot
+import app.amber.feature.bot.visibleBots
 import app.amber.feature.bot.SpecialistBotStore
 import app.amber.feature.cron.AgentCronManager
 import app.amber.feature.cron.AgentCronTask
@@ -161,10 +163,11 @@ internal fun LocalScheduledTasksSection(
     agentSoulStore: AgentSoulStore = koinInject(),
 ) {
     val settings by settingsStore.settingsFlow.collectAsStateWithLifecycle()
-    val specialistBots by specialistBotStore.bots.collectAsStateWithLifecycle()
+    val allBots by specialistBotStore.bots.collectAsStateWithLifecycle()
+    val specialistBots = remember(allBots) { allBots.visibleBots() }
     val soulState by agentSoulStore.state.collectAsStateWithLifecycle()
     val mainPersonaName = soulState.displayName.trim().ifEmpty { AgentSoulStore.DEFAULT_DISPLAY_NAME }
-    val botsById = remember(specialistBots) { specialistBots.associateBy { it.id } }
+    val botsById = remember(allBots) { allBots.associateBy { it.id } }
     val workspace = workspaceColors()
     val tokens = LocalAmberTokens.current
     val type = LocalAmberType.current
@@ -273,27 +276,30 @@ internal fun LocalScheduledTasksSection(
                         supportingContent = {
                             val boundBot = task.targetBotId?.let { botsById[it] }
                             Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                Text(
-                                    text = buildString {
-                                        if (boundBot != null) {
-                                            append("${boundBot.avatarEmoji} ${boundBot.name} · ")
+                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    if (boundBot != null) SpecialistBotAvatar(boundBot.avatarPath, boundBot.avatarEmoji, 18.dp)
+                                    Text(
+                                        text = buildString {
+                                            if (boundBot != null) {
+                                                append("${boundBot.name} · ")
+                                            } else {
+                                                append("$pixelHelper · ")
+                                            }
+                                            append(humanSchedule)
+                                            if (statusSuffix != null) {
+                                                append(" · ")
+                                                append(statusSuffix)
+                                            }
+                                        },
+                                        color = if (task.lastStatus == AgentCronTaskStatus.Failed) {
+                                            workspace.red
                                         } else {
-                                            append("$pixelHelper · ")
-                                        }
-                                        append(humanSchedule)
-                                        if (statusSuffix != null) {
-                                            append(" · ")
-                                            append(statusSuffix)
-                                        }
-                                    },
-                                    color = if (task.lastStatus == AgentCronTaskStatus.Failed) {
-                                        workspace.red
-                                    } else {
-                                        workspace.muted
-                                    },
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
+                                            workspace.muted
+                                        },
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
                                 if (hasError) {
                                     Text(
                                         text = task.lastError.orEmpty(),
@@ -353,7 +359,7 @@ internal fun LocalScheduledTasksSection(
     editingTask?.let { task ->
         LocalTaskEditorSheet(
             initialTask = task,
-            specialistBots = specialistBots,
+            specialistBots = allBots.filter { !it.archived || it.id == task.targetBotId }.sortedByDescending { it.pinned },
             mainPersonaName = mainPersonaName,
             onDismiss = { editingTask = null },
             onSubmit = { title, prompt, expression, targetBotId ->
@@ -673,7 +679,8 @@ private fun LocalTaskEditorSheet(
                             FilterChip(
                                 selected = selectedTargetBotId == bot.id,
                                 onClick = { targetBotDraft = bot.id },
-                                label = { Text("${bot.avatarEmoji} ${bot.name}") },
+                                leadingIcon = { SpecialistBotAvatar(bot.avatarPath, bot.avatarEmoji, 20.dp) },
+                                label = { Text(bot.name) },
                                 modifier = Modifier.heightIn(min = 38.dp),
                             )
                         }
@@ -769,7 +776,7 @@ private fun LocalTaskDetailSheet(
                 )
                 val metaLine = buildString {
                     if (boundBot != null) {
-                        append("${boundBot.avatarEmoji} ${boundBot.name} · ")
+                        append("${boundBot.name} · ")
                     }
                     append(humanSchedule)
                     task.nextRunAtMs?.takeIf { task.enabled && it > 0L }?.let { next ->
@@ -777,11 +784,14 @@ private fun LocalTaskDetailSheet(
                         append(stringResource(R.string.local_proactive_next_preview, formatTimeFriendly(next)))
                     }
                 }
-                Text(
-                    text = metaLine,
-                    style = type.secondary,
-                    color = workspace.muted,
-                )
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    if (boundBot != null) SpecialistBotAvatar(boundBot.avatarPath, boundBot.avatarEmoji, 18.dp)
+                    Text(
+                        text = metaLine,
+                        style = type.secondary,
+                        color = workspace.muted,
+                    )
+                }
             }
 
             Surface(

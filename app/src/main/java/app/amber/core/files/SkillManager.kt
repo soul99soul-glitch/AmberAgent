@@ -2,6 +2,7 @@ package app.amber.core.files
 
 import android.content.Context
 import android.util.Log
+import app.amber.core.settings.AMBER_MANUAL
 import app.amber.agent.R
 import java.io.File
 import kotlinx.coroutines.Dispatchers
@@ -20,6 +21,15 @@ class SkillManager(
         internal const val META_FILE_NAME = ".promotion.json"
     }
 
+    // Startup sync and the first tool catalog may race. Publish only a complete edition.
+    private val manual by lazy {
+        runCatching {
+            installAmberManual(context.noBackupFilesDir) { path ->
+                context.assets.open("$BUILTIN_SKILLS_ASSET_DIR/$AMBER_MANUAL/$path").use { it.readBytes() }
+            }
+        }.onFailure { Log.w(TAG, "Failed to install Amber manual", it) }.getOrNull()
+    }
+
     @Volatile
     private var cachedSkills: List<SkillMetadata>? = null
 
@@ -29,25 +39,23 @@ class SkillManager(
         return dir
     }
 
+    private fun skillDirectories() = getSkillsDir().listFiles().orEmpty()
+        .filter { it.isDirectory && it.name != AMBER_MANUAL } + listOfNotNull(manual)
+
     fun listSkills(): List<SkillMetadata> {
         cachedSkills?.let { return it }
-        val skillsDir = getSkillsDir()
-        return skillsDir.listFiles()
-            ?.filter { it.isDirectory }
-            ?.mapNotNull { dir ->
+        return skillDirectories()
+            .mapNotNull { dir ->
                 val skillFile = dir.resolve("SKILL.md")
                 if (!skillFile.exists()) return@mapNotNull null
-                parseSkillFile(skillFile, dir)
+                parseSkillFile(skillFile, dir)?.takeIf { it.name != AMBER_MANUAL || dir == manual }
             }
-            ?.also { cachedSkills = it }
-            ?: emptyList<SkillMetadata>().also { cachedSkills = it }
+            .also { cachedSkills = it }
     }
 
     fun listSkillIssues(): List<SkillScanIssue> {
-        val skillsDir = getSkillsDir()
-        return skillsDir.listFiles()
-            ?.filter { it.isDirectory }
-            ?.mapNotNull { dir ->
+        return skillDirectories()
+            .mapNotNull { dir ->
                 val skillFile = dir.resolve("SKILL.md")
                 if (!skillFile.exists()) {
                     return@mapNotNull SkillScanIssue(
@@ -77,14 +85,14 @@ class SkillManager(
                     SkillScanIssue(dir.name, context.getString(R.string.skills_page_save_failed))
                 }
             }
-            ?: emptyList()
     }
 
     suspend fun installBuiltinSkillsIfMissing() = withContext(Dispatchers.IO) {
+        manual // Warm the same lazy snapshot used by listSkills and use_skill.
         val builtinSkillNames = context.assets.list(BUILTIN_SKILLS_ASSET_DIR).orEmpty()
         var installedAny = false
         builtinSkillNames.forEach { skillName ->
-            val targetDir = resolveSkillDir(skillName) ?: return@forEach
+            val targetDir = writableSkillDir(skillName) ?: return@forEach
             val marker = targetDir.resolve("SKILL.md")
             if (marker.exists()) return@forEach
 
@@ -104,19 +112,19 @@ class SkillManager(
     }
 
     fun readSkillBody(skillName: String): String? {
-        val skillFile = resolveSkillDir(skillName)?.resolve("SKILL.md") ?: return null
+        val skillFile = getSkillDir(skillName)?.resolve("SKILL.md") ?: return null
         if (!skillFile.exists()) return null
         return SkillFrontmatterParser.extractBody(skillFile.readText())
     }
 
     fun readSkillContent(skillName: String): String? {
-        val skillFile = resolveSkillDir(skillName)?.resolve("SKILL.md") ?: return null
+        val skillFile = getSkillDir(skillName)?.resolve("SKILL.md") ?: return null
         if (!skillFile.exists()) return null
         return skillFile.readText()
     }
 
     fun saveSkill(name: String, content: String): SkillMetadata? {
-        val skillDir = resolveSkillDir(name) ?: return null
+        val skillDir = writableSkillDir(name) ?: return null
         skillDir.mkdirs()
         val skillFile = skillDir.resolve("SKILL.md")
         skillFile.writeText(SkillFrontmatterParser.ensureDescription(content, name))
@@ -125,7 +133,7 @@ class SkillManager(
     }
 
     suspend fun deleteSkill(name: String): Boolean = withContext(Dispatchers.IO) {
-        val skillDir = resolveSkillDir(name) ?: return@withContext false
+        val skillDir = writableSkillDir(name) ?: return@withContext false
         val deleted = skillDir.deleteRecursively()
         if (deleted) {
             invalidateSkillCache()
@@ -138,10 +146,11 @@ class SkillManager(
         deleted
     }
 
-    fun getSkillDir(skillName: String): File? = resolveSkillDir(skillName)
+    fun getSkillDir(skillName: String): File? =
+        if (skillName == AMBER_MANUAL) manual else writableSkillDir(skillName)
 
     fun saveSkillFile(skillName: String, relativePath: String, content: String): Boolean {
-        val skillDir = resolveSkillDir(skillName) ?: return false
+        val skillDir = writableSkillDir(skillName) ?: return false
         val target = SkillPaths.resolveSkillFile(skillDir, relativePath) ?: return false
         target.parentFile?.mkdirs()
         target.writeText(content)
@@ -151,7 +160,7 @@ class SkillManager(
 
     fun saveSkillFilesAtomically(skillName: String, files: Map<String, String>): Boolean {
         val skillsDir = getSkillsDir()
-        val targetDir = resolveSkillDir(skillName) ?: return false
+        val targetDir = writableSkillDir(skillName) ?: return false
         val stagingDir = createTempSkillDir(skillsDir, skillName, "staging") ?: return false
         var backupDir: File? = null
 
@@ -208,7 +217,7 @@ class SkillManager(
      */
     fun promoteSkill(skillName: String, files: Map<String, String>, meta: SkillPreviousMeta): Boolean {
         val skillsDir = getSkillsDir()
-        val targetDir = resolveSkillDir(skillName) ?: return false
+        val targetDir = writableSkillDir(skillName) ?: return false
         val stagingDir = createTempSkillDir(skillsDir, skillName, "staging") ?: return false
         val previousDir = resolvePreviousSkillDir(skillName) ?: return false
         // Whether a real previous version was moved aside (fresh installs keep
@@ -278,7 +287,7 @@ class SkillManager(
     fun rollbackSkill(skillName: String): Boolean {
         val previousDir = resolvePreviousSkillDir(skillName) ?: return false
         if (!previousDir.exists()) return false
-        val targetDir = resolveSkillDir(skillName) ?: return false
+        val targetDir = writableSkillDir(skillName) ?: return false
         val swapDir = createTempSkillDir(getSkillsDir(), skillName, "swap") ?: return false
 
         try {
@@ -329,7 +338,7 @@ class SkillManager(
     }
 
     fun deleteSkillFile(skillName: String, relativePath: String): Boolean {
-        val skillDir = resolveSkillDir(skillName) ?: return false
+        val skillDir = writableSkillDir(skillName) ?: return false
         val target = SkillPaths.resolveSkillFile(skillDir, relativePath) ?: return false
         return target.delete().also { deleted ->
             if (deleted) invalidateSkillCache()
@@ -337,7 +346,7 @@ class SkillManager(
     }
 
     fun resolveSkillFile(skillName: String, relativePath: String): File? {
-        val skillDir = resolveSkillDir(skillName) ?: return null
+        val skillDir = getSkillDir(skillName) ?: return null
         return SkillPaths.resolveSkillFile(skillDir, relativePath)
     }
 
@@ -345,7 +354,7 @@ class SkillManager(
         val skillsDir = getSkillsDir()
         var repaired = 0
         skillsDir.listFiles()
-            ?.filter { it.isDirectory }
+            ?.filter { it.isDirectory && it.name != AMBER_MANUAL }
             ?.forEach { dir ->
                 val skillFile = dir.resolve("SKILL.md")
                 if (!skillFile.exists()) return@forEach
@@ -368,7 +377,8 @@ class SkillManager(
         cachedSkills = null
     }
 
-    private fun resolveSkillDir(skillName: String): File? {
+    private fun writableSkillDir(skillName: String): File? {
+        if (skillName == AMBER_MANUAL) return null
         return SkillPaths.resolveSkillDir(getSkillsDir(), skillName)
     }
 
@@ -486,7 +496,14 @@ object SkillFrontmatterParser {
         if (!content.startsWith("---")) return result
         val endRange = findFrontmatterEndRange(content) ?: return result
         val yaml = content.substring(3, endRange.first).trim()
-        yaml.lines().forEach { line ->
+        val lines = yaml.lines()
+        lines.forEachIndexed { index, line ->
+            // The shared manual uses an indented YAML list. Keep inline manifests compatible.
+            if (line.trimEnd() == "read-resources:") {
+                val paths = lines.drop(index + 1).takeWhile { it.startsWith("  - ") }
+                if (paths.isNotEmpty()) result["read-resources"] = paths.joinToString("\n") { it.removePrefix("  - ").trim() }
+                return@forEachIndexed
+            }
             val colonIdx = line.indexOf(':')
             if (colonIdx > 0) {
                 val key = line.substring(0, colonIdx).trim()

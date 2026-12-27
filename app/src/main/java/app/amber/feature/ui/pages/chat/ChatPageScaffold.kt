@@ -1,5 +1,7 @@
 package app.amber.feature.ui.pages.chat
 
+import app.amber.feature.chat.impl.forChatBot
+import app.amber.feature.ui.components.media.ChatMediaPlayback
 import app.amber.feature.ui.utils.AmberTraceSection
 import app.amber.feature.ui.utils.ChatPerfCommandBridge
 import app.amber.feature.ui.utils.ChatPerfTrace
@@ -95,6 +97,8 @@ import app.amber.ai.ui.UIMessage
 import app.amber.ai.ui.UIMessagePart
 import app.amber.feature.macgateway.CloudDialogueAttachmentUploader
 import app.amber.feature.macgateway.CrossDeviceWave2Contract
+import app.amber.feature.macgateway.belongsInChat
+import app.amber.feature.macgateway.tasksForChat
 import app.amber.feature.macgateway.CrossDeviceInboxCardProjector
 import app.amber.feature.tools.SafeMediaSourceResolver
 import app.amber.feature.macgateway.GatewayEndpointRole
@@ -249,17 +253,21 @@ internal fun ChatPageScaffold(
             remoteGateway.reconcileFoldedReactions(conversationIdString)
         }
     }
-    val activeTaskProgressFlow = remember(conversationIdString, remoteGateway, localAsyncTaskCoordinator) {
+    val segmented = setting.displaySetting.replyDeliveryMode == app.amber.core.settings.ReplyDeliveryMode.SEGMENTED_BLOCKS
+    val activeTaskProgressFlow = remember(conversationIdString, remoteGateway, localAsyncTaskCoordinator, segmented) {
         val sourceFlow = remoteGateway?.cloudDialogueState ?: localAsyncTaskCoordinator.uiState
-        sourceFlow
-            .map { state ->
-                state.activeTasksForConversation(conversationIdString)
-                    .lastOrNull { remoteGateway != null || it.executorKind != VIRTUAL_SCREEN_EXECUTOR }
-                    ?.progressText
-                    ?.trim()
-                    ?.takeIf { it.isNotEmpty() }
-            }
-            .distinctUntilChanged()
+        sourceFlow.map { state ->
+            state.inlineTaskProgress(conversationIdString, remote = remoteGateway != null, segmented = segmented)
+        }.distinctUntilChanged()
+    }
+    val assistantProgressFlow = remember(vm.conversation, loadingJob, segmented, isCloudDialogueActive) {
+        if (loadingJob != null && segmented && !isCloudDialogueActive) {
+            vm.conversation.map { current ->
+                current.messageNodes.lastOrNull()?.currentMessage?.inlineAssistantProgress()
+            }.distinctUntilChanged()
+        } else {
+            kotlinx.coroutines.flow.flowOf(null)
+        }
     }
     val hasActiveTaskProgressFlow = remember(activeTaskProgressFlow) {
         activeTaskProgressFlow.map { it != null }.distinctUntilChanged()
@@ -281,6 +289,7 @@ internal fun ChatPageScaffold(
         processingStatusFlow = vm.processingStatus,
         livingStatusFlow = vm.livingStatus,
         activeTaskProgressFlow = activeTaskProgressFlow,
+        assistantProgressFlow = assistantProgressFlow,
         isCloudDialogueActive = isCloudDialogueActive,
         fallbackStatus = fallbackProcessingStatus,
         resetKey = conversation.id to composerGeneration,
@@ -389,7 +398,8 @@ internal fun ChatPageScaffold(
             toaster.show(context.getString(messageRes), type = ToastType.Error)
         },
         sendMessage = send@{ parts, answer, queueMode, messageId, activeReplyDraft ->
-            if (dialogueRole != stageDialogueRole(macGatewayRepository.selectedDialogueRole.value, stage.activeSpecialistBot)) {
+            if (dialogueRole != stageDialogueRole(macGatewayRepository.selectedDialogueRole.value, stage.activeSpecialistBot,
+                    conversationIdString, stage.mainConversationId)) {
                 return@send null
             }
             val guardResult = evaluateReplySendGuard(
@@ -558,7 +568,21 @@ internal fun ChatPageScaffold(
     val cloudGatewayState by cloudSlot.state.collectAsStateWithLifecycle()
     val cloudConfigState by cloudSlot.cloudConfigurationState.collectAsStateWithLifecycle()
     val crossDeviceFeatures by cloudSlot.crossDeviceFeatures.collectAsStateWithLifecycle()
-    val crossDeviceApprovals by macGatewayRepository.crossDeviceApprovals.collectAsStateWithLifecycle()
+    val allApprovals by macGatewayRepository.crossDeviceApprovals.collectAsStateWithLifecycle()
+    val deviceTasks by cloudSlot.deviceTasks.collectAsStateWithLifecycle()
+    val chatTasks = remember(deviceTasks, conversationIdString) { deviceTasks.values.tasksForChat(conversationIdString) }
+    val crossDeviceApprovals = remember(allApprovals, deviceTasks, conversationIdString, cloudGatewayState.generation) {
+        allApprovals.filter {
+            it.belongsInChat(conversationIdString, cloudGatewayState.connection?.deviceId, deviceTasks.values)
+        }
+    }
+    var taskPanelOpen by remember(conversation.id, cloudGatewayState.generation) { mutableStateOf(false) }
+    var selectedTaskId by remember(conversation.id, cloudGatewayState.generation) { mutableStateOf<String?>(null) }
+    val activeTask = chatTasks.firstOrNull { it.id == selectedTaskId } ?: chatTasks.firstOrNull()
+    LaunchedEffect(activeTask?.id) {
+        if (activeTask == null) taskPanelOpen = false
+        if (activeTask?.id != selectedTaskId) selectedTaskId = null
+    }
     val crossDeviceHandoffs by macGatewayRepository.crossDeviceHandoffs.collectAsStateWithLifecycle()
     val incomingRelayItems by macGatewayRepository.incomingRelayItems.collectAsStateWithLifecycle()
     val remoteCheckpoints by macGatewayRepository.remoteCheckpoints.collectAsStateWithLifecycle()
@@ -1119,6 +1143,8 @@ internal fun ChatPageScaffold(
         emptyList()
     }
     fun closeHeaderPanels() {
+        taskPanelOpen = false
+        selectedTaskId = null
         recapOpen = false
         shelfOpen = false
     }
@@ -1323,23 +1349,7 @@ internal fun ChatPageScaffold(
         closeHeaderPanels()
         jumpToLiveKey += 1
     }
-    var followAnchor by remember(conversation.id, cloudGatewayState.generation) {
-        mutableStateOf<app.amber.ai.ui.UIMessage?>(null)
-    }
-    val pairedCloud = cloudGatewayState.connection
-    followAnchor?.let { anchor ->
-        val current = conversation.currentMessages.firstOrNull { it.id == anchor.id && it.role == MessageRole.USER }
-        if (pairedCloud != null && current != null) {
-            val generation = cloudGatewayState.generation
-            app.amber.feature.ui.pages.proactive.FollowPublicTopicDialog(
-                current, conversation.id, pairedCloud.deviceId,
-                submit = { cloudSlot.submitStoryline(generation, it) },
-                onDismiss = { followAnchor = null },
-            )
-        }
-    }
     val messageInteraction = remember(
-        pairedCloud, cloudGatewayState.generation,
         conversationIdString,
         conversation.messageNodes,
         remoteGateway,
@@ -1352,9 +1362,6 @@ internal fun ChatPageScaffold(
         setting.providers,
     ) {
         app.amber.feature.ui.components.message.ChatMessageInteractionCallbacks(
-            onFollowPublicTopic = if (pairedCloud != null && remoteGateway == null) {
-                { message -> followAnchor = message }
-            } else null,
             canReply = { msg ->
                 canOfferQuoteReply(
                     message = msg,
@@ -1420,7 +1427,7 @@ internal fun ChatPageScaffold(
                 val msgId = msg.id.toString()
                 val currentTts = ttsPlayer.state.value
                 if (currentTts.isSpeaking && currentTts.activeMessageId == msgId) {
-                    ttsPlayer.stop()
+                    ChatMediaPlayback.stopActive()
                 } else {
                     val rawText = msg.parts
                         .filterIsInstance<UIMessagePart.Text>()
@@ -1428,12 +1435,14 @@ internal fun ChatPageScaffold(
                     val profile = voiceSettingsStore.activeTtsProfile()
                     val apiKey = voiceSettingsStore.resolvedTtsApiKey(profile, setting.providers)
                     val baseUrl = voiceSettingsStore.resolvedTtsBaseUrl(profile, setting.providers)
-                    ttsPlayer.speak(
+                    val stop: () -> Unit = { ttsPlayer.stop() }
+                    if (ChatMediaPlayback.claim(stop)) ttsPlayer.speak(
                         text = rawText,
                         profile = profile,
                         apiKey = apiKey,
                         baseUrl = baseUrl,
                         messageId = msgId,
+                        onFinished = { ChatMediaPlayback.release(stop) },
                     )
                 }
             },
@@ -1620,7 +1629,8 @@ internal fun ChatPageScaffold(
                 val requestId = (card.payload["requestId"] as? kotlinx.serialization.json.JsonPrimitive)?.content?.trim()
                     ?.takeIf { it.isNotEmpty() } ?: return@CrossDeviceCardActions
                 val entry = macGatewayRepository.crossDeviceApprovals.value.firstOrNull {
-                    it.item.id == requestId && card.cardId == "approval:${it.slotRole.name}:${it.item.id}"
+                    it.item.id == requestId && card.cardId == "approval:${it.slotRole.name}:${it.item.id}" &&
+                        it.belongsInChat(conversationIdString, cloudSlot.state.value.connection?.deviceId, cloudSlot.deviceTasks.value.values)
                 }
                 if (entry == null) {
                     cloudScope.launch {
@@ -1640,7 +1650,7 @@ internal fun ChatPageScaffold(
                             answer = answer,
                             reason = if (decision == CrossDeviceWave2Contract.DECISION_DENY) "用户在手机上拒绝" else null,
                             verifyForeground = activity?.let { host ->
-                                { host.verifyGatewayApproval(entry.item.riskLevel, entry.item.toolName) }
+                                { host.verifyGatewayApproval(entry) }
                             },
                         )
                         val fb = response.toApprovalFeedback()
@@ -1829,6 +1839,7 @@ internal fun ChatPageScaffold(
                 !it.item.isExpiredAt(continuityNowMs)
             }
             val topRightDynamicSlot = remember(
+                activeTask,
                 topRightApproval,
                 pendingLocalApprovalNode?.id,
                 hasActiveVirtualScreen,
@@ -1848,6 +1859,7 @@ internal fun ChatPageScaffold(
             ) {
                 ChatTopRightDynamicSlotResolver.resolve(
                     TopRightSlotInputs(
+                        deviceTask = activeTask,
                         hasPendingCrossDeviceApproval = topRightApproval != null,
                         primaryCrossDeviceApproval = topRightApproval,
                         hasPendingLocalApproval = pendingLocalApprovalNode != null,
@@ -1890,8 +1902,14 @@ internal fun ChatPageScaffold(
                 }
             }
             fun handleDynamicSlotClick(active: TopRightDynamicSlot.Active) {
+                val wasOpen = taskPanelOpen
                 closeHeaderPanels()
                 when (active.priority) {
+                    TopRightSlotPriority.L1_DEVICE_TASK -> {
+                        continuityPreviewCandidate = null
+                        whisperPanelCandidate = null
+                        taskPanelOpen = !wasOpen
+                    }
                     TopRightSlotPriority.L1_APPROVAL -> {
                         val approvalNode = active.approvalEntry?.let { approval ->
                             val cardId = "approval:${approval.slotRole.name}:${approval.item.id}"
@@ -2001,7 +2019,7 @@ internal fun ChatPageScaffold(
                         sandboxToolName = liveSandboxTool?.toolName,
                         sandboxToolStatus = liveSandboxTool?.status,
                         isHandoffActive = wave2OverlayBusy || handoffDevicePickerChoices != null,
-                        needsInput = outcomeUnknown.isNotEmpty() || crossDeviceApprovals.isNotEmpty(),
+                        needsInput = outcomeUnknown.isNotEmpty() || crossDeviceApprovals.isNotEmpty() || chatTasks.any { it.waiting },
                     ),
                 )
             }
@@ -2010,7 +2028,7 @@ internal fun ChatPageScaffold(
                 sandboxToolName = liveSandboxTool?.toolName,
                 sandboxToolStatus = liveSandboxTool?.status,
                 isHandoffActive = wave2OverlayBusy || handoffDevicePickerChoices != null,
-                needsInput = outcomeUnknown.isNotEmpty() || crossDeviceApprovals.isNotEmpty(),
+                needsInput = outcomeUnknown.isNotEmpty() || crossDeviceApprovals.isNotEmpty() || chatTasks.any { it.waiting },
             )
             SideEffect {
                 if (externalAvatarSignalsFlow.value != latestExternalAvatarSignals) {
@@ -2067,6 +2085,7 @@ internal fun ChatPageScaffold(
                 sandboxOverlayOpen ||
                 quickExportOpen ||
                 continuityPreviewCandidate != null ||
+                taskPanelOpen ||
                 whisperPanelCandidate != null ||
                 (voiceCallSlice.phase.isActive &&
                     voiceCallSlice.presentationMode == app.amber.feature.voice.VoiceCallPresentationMode.IMMERSIVE_ORB)
@@ -2316,7 +2335,7 @@ internal fun ChatPageScaffold(
                             }
                         }
                         CrossDeviceWave2ChatOverlay(
-                            visible = !recapOpen && !shelfOpen && !modeOverlayOpen && continuityPreviewCandidate == null && whisperPanelCandidate == null,
+                            visible = !recapOpen && !shelfOpen && !modeOverlayOpen && continuityPreviewCandidate == null && whisperPanelCandidate == null && !taskPanelOpen,
                             approval = unmaterializedApproval,
                             busy = wave2OverlayBusy,
                             onResolveApproval = { entry, decision, answer ->
@@ -2330,7 +2349,7 @@ internal fun ChatPageScaffold(
                                             answer = answer,
                                             reason = if (decision == CrossDeviceWave2Contract.DECISION_DENY) "用户在手机上拒绝" else null,
                                             verifyForeground = activity?.let { host ->
-                                                { host.verifyGatewayApproval(entry.item.riskLevel, entry.item.toolName) }
+                                                { host.verifyGatewayApproval(entry) }
                                             },
                                         )
                                         val fb = response.toApprovalFeedback()
@@ -2356,6 +2375,32 @@ internal fun ChatPageScaffold(
                                 .fillMaxWidth()
                                 .padding(top = floatingTopInset),
                         )
+
+                        ChatTopPanel(
+                            visible = taskPanelOpen && activeTask != null && !hasActiveVirtualScreen &&
+                                !recapOpen && !shelfOpen && !modeOverlayOpen,
+                            onDismiss = ::closeHeaderPanels,
+                            transformOriginX = 0.92f,
+                            modifier = Modifier.padding(panelOverlayPadding),
+                        ) {
+                            if (activeTask != null) {
+                                DeviceTaskPanel(
+                                    task = activeTask,
+                                    tasks = chatTasks,
+                                    approval = activeTask.approval(allApprovals),
+                                    onResolve = { entry, decision ->
+                                        cloudSlot.resolveCrossDeviceApproval(
+                                            entry = entry, decision = decision, task = activeTask,
+                                            verifyForeground = {
+                                                activity?.verifyGatewayApproval(entry) == true
+                                            },
+                                        )
+                                    },
+                                    onSelect = { selectedTaskId = it },
+                                    onClose = ::closeHeaderPanels,
+                                )
+                            }
+                        }
 
                         // Lightweight L2 Continuity Preview Card
                         val previewCandidate = continuityPreviewCandidate
@@ -3071,7 +3116,7 @@ internal fun ChatPageScaffold(
                                 withContext(Dispatchers.IO) {
                                     app.amber.core.ai.vision.ImageAttachmentValidator.firstBlockingIssueForSend(
                                         parts = parts,
-                                        settings = setting,
+                                        settings = setting.forChatBot(stage.activeSpecialistBot),
                                         providerCatalog = providerCatalog,
                                         strings = attachmentStrings,
                                         isCloudOrMacTarget = false,

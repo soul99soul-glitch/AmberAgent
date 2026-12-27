@@ -1401,7 +1401,7 @@ class MacGatewayClient(
             singleAttempt = true,
             longPoll = clampedWait > 0,
         )
-        return decode(body)
+        return decodeDeviceCall(body)
     }
 
     /** `POST /v2/devices/{targetDeviceId}/calls` — single-attempt idempotent Peer Direct redelivery (Contract §1.3). */
@@ -1429,18 +1429,38 @@ class MacGatewayClient(
             singleAttempt = true,
             longPoll = clampedWait > 0,
         )
-        return decode(body)
+        return decodeDeviceCall(body)
     }
 
     /** `GET /v2/devices/calls/{callId}` — poll status of a client-initiated device call (contract §2.1). */
     suspend fun getDeviceCall(callId: String): DeviceCallStatusResponse {
         val validCallId = RelayContract.validateResourceId(callId)
-        return sendAndDecode(
+        return decodeDeviceCall(send(
             method = "GET",
             segments = listOf("v2", "devices", "calls", validCallId),
             requireFixedPeer = true,
-        )
+        ))
     }
+
+    private fun decodeDeviceCall(body: String): DeviceCallStatusResponse {
+        val fields = decode<JsonObject>(body)
+        val response = runCatching { MacGatewayJson.decodeFromJsonElement(DeviceCallStatusResponse.serializer(), fields) }
+            .getOrElse { throw MacGatewayException.InvalidResponse() }
+        // Older daemons only send status. Optional progress must never invalidate a result.
+        if ("phase" !in fields) return response
+        val progress = runCatching { MacGatewayJson.decodeFromJsonElement(CrossDeviceTaskSnapshot.serializer(), fields) }
+        return response.copy(progress = progress.getOrNull())
+    }
+
+    internal suspend fun activeCrossDeviceTasks(): ActiveCrossDeviceTasks = sendAndDecode(
+        method = "GET", segments = listOf("v2", "cross-device", "tasks", "active"), requireFixedPeer = true,
+    )
+
+    internal suspend fun handoffStatus(roundtripId: String): CrossDeviceTaskSnapshot = sendAndDecode(
+        method = "GET",
+        segments = listOf("v2", "handoffs", RelayContract.validateResourceId(roundtripId), "status"),
+        requireFixedPeer = true,
+    )
 
     /** `POST /v2/devices/screen-peek` — request a screen snapshot from any online device declaring `screen.snapshot` (contract §2.2). */
     suspend fun screenPeek(request: DeviceScreenPeekRequest): DeviceScreenPeekResponse {
@@ -1849,7 +1869,9 @@ class MacGatewayClient(
                     code in 200..299 -> return@withContext onSuccess(response)
                     code == 401 -> throw MacGatewayException.Unauthorized()
                     code == 403 -> throw MacGatewayException.Forbidden(
-                        code = errorMessage ?: humanReadableHttpFallback(code),
+                        code = (errorJson?.get("code") as? JsonPrimitive)?.contentOrNull
+                            ?.takeIf { segments.lastOrNull() == "resolve" || segments.lastOrNull() == "decision" }
+                            ?: errorMessage ?: humanReadableHttpFallback(code),
                         requiresLocalApproval = errorJson?.get("requiresLocalApproval")?.jsonPrimitive?.content?.toBooleanStrictOrNull()
                             ?: (errorMessage == "local_approval_required"),
                         riskLevel = errorJson?.get("riskLevel")?.jsonPrimitive?.content,

@@ -7,11 +7,8 @@ import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
-import androidx.compose.ui.test.performTextInput
-import androidx.compose.ui.test.hasSetTextAction
-import androidx.compose.runtime.mutableStateOf
-import app.amber.ai.ui.UIMessage
-import kotlin.uuid.Uuid
+import androidx.compose.ui.test.onNodeWithContentDescription
+import app.amber.feature.macgateway.CloudStoryline
 import app.amber.feature.macgateway.ProactiveCard
 import app.amber.feature.macgateway.ProactiveEventMeta
 import org.junit.Assert.assertEquals
@@ -29,25 +26,15 @@ class ProactiveCardFeedbackUiTest {
     @get:Rule val compose = createComposeRule()
 
     @Test
-    fun followDialogKeepsEditsForSameMessageAndClearsErrorsAndNewAnchor() {
-        val anchor = mutableStateOf(UIMessage.user("上次聊天的原文"))
-        val conversation = Uuid.random()
+    fun storylineMenuStillStopsFollowingWithoutAForm() {
+        val line = CloudStoryline(id = "loop:1", canManage = true)
+        var stopped: Pair<CloudStoryline, Boolean>? = null
         compose.setContent {
-            FollowPublicTopicDialog(anchor.value, conversation, "device", submit = { error("offline") }, onDismiss = {})
+            StorylineMenu(line, busy = false) { target, delete -> stopped = target to delete }
         }
-        val inputs = compose.onAllNodes(hasSetTextAction())
-        inputs[0].performTextInput("航天")
-        inputs[1].performTextInput("发射日期")
-        compose.onNodeWithText("交给云端").performClick()
-        val error = compose.onNodeWithText("未能确认跟进，请在云端主动关注中核对。")
-        error.assertExists()
-        inputs[2].performTextInput("公开报道")
-        error.assertDoesNotExist()
-        compose.runOnIdle { anchor.value = UIMessage.user("更新").copy(id = anchor.value.id) }
-        compose.onNodeWithText("航天").assertExists()
-        compose.runOnIdle { anchor.value = UIMessage.user("另一条消息") }
-        compose.onNodeWithText("航天").assertDoesNotExist()
-        compose.onNodeWithText("公开报道").assertDoesNotExist()
+        compose.onNodeWithContentDescription("管理跟进").performClick()
+        compose.onNodeWithText("停止跟进").performClick()
+        compose.runOnIdle { assertEquals(line to false, stopped) }
     }
 
     @Test

@@ -98,6 +98,12 @@ class ChatTitleRenameRaceTest : DurableRuntimeTestBase() {
         )
         repo.insertConversation(original)
         store.ensureInitialized(original.id)
+        repeat(2) { store.setPinnedStatus(original.id, true) }
+        assertTrue(store.getConversationFlow(original.id).value.isPinned)
+        assertTrue(repo.getConversationMetadata(original.id)!!.isPinned)
+        assertTrue(repo.recentConversationMetadata(10).first().isPinned)
+        store.setPinnedStatus(original.id, false)
+        assertTrue(!repo.getConversationMetadata(original.id)!!.isPinned)
         val vm = chatViewModel(original.id, settings, repo, store, files)
         models.put("rename", vm)
         // The rename uses the real VM/service/store path. Initial screen collectors,

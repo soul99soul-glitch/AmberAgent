@@ -3,7 +3,12 @@
 /local.properties
 /.idea
 .DS_Store
-/build
+build/
+*.apk
+*.tmp
+*.temp
+*.swp
+*~
 /dist
 /captures
 .externalNativeBuild
@@ -18,8 +23,6 @@ local.properties.bak*
 # Perfetto trace binaries (large, regeneratable). Keep .md analysis reports.
 *.pftrace
 *.perfetto-trace
-core/**/build/
-feature/**/build/
 
 # Design handoff reference (large binaries; keep the .md/.css/.jsx specs tracked)
 /amberagent-handoff.zip

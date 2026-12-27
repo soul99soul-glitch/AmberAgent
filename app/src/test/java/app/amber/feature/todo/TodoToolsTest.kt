@@ -26,6 +26,17 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class TodoToolsTest {
+    @Test
+    fun todoListMasksAllUserText() = runBlocking {
+        val store = PersonalTodoStore()
+        store.add("token=hidden", "Bearer hidden", resultSummary = "password=hidden")
+        val tool = createPersonalTodoTools(store, conversationId = Uuid.random()).single { it.name == "todo_list" }
+        val item = parsePayload(tool.execute(buildJsonObject {}))["todos"]!!.jsonArray.single().jsonObject
+        for (field in listOf("title", "note", "result_summary")) {
+            assertTrue(item.getValue(field).jsonPrimitive.content.contains("[redacted]"))
+        }
+    }
+
     private val json = Json { ignoreUnknownKeys = true }
 
     private fun parsePayload(parts: List<UIMessagePart>): JsonObject =

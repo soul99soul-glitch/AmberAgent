@@ -76,7 +76,6 @@ import app.amber.core.automation.display.ActiveVirtualDisplayRun
 import app.amber.core.automation.display.VirtualDisplayRunControlState
 import app.amber.core.automation.display.VirtualDisplaySessionState
 import app.amber.feature.bot.SpecialistBot
-import app.amber.feature.bot.SpecialistBotStore
 import app.amber.feature.prompts.PersonaAvatarRuntimeState
 import app.amber.feature.prompts.rememberStabilizedPersonaAvatarState
 import app.amber.feature.ui.components.ai.VirtualDisplayOperationPreviewThumbnail
@@ -799,11 +798,7 @@ private fun PersonaAvatarHero(
                                 .border(1.dp, tokens.line2, CircleShape),
                             contentAlignment = Alignment.Center,
                         ) {
-                            Text(
-                                text = bot.avatarEmoji.ifBlank { SpecialistBotStore.DEFAULT_AVATAR_EMOJI },
-                                fontSize = 36.sp,
-                                maxLines = 1,
-                            )
+                            SpecialistBotAvatar(bot.avatarPath, bot.avatarEmoji, 84.dp, 36.sp)
                         }
                     } else {
                         val rawHeroState = heroInfo.runtimeStateFlow

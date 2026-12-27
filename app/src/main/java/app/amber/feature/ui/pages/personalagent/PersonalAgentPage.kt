@@ -32,6 +32,7 @@ import app.amber.core.service.LocalAsyncTaskCoordinator
 import app.amber.feature.notes.AgentNotesStore
 import app.amber.feature.prompts.AgentSoulStore
 import app.amber.feature.bot.SpecialistBot
+import app.amber.feature.bot.visibleBots
 import app.amber.feature.bot.SpecialistBotStore
 import app.amber.feature.todo.PersonalTodoItem
 import app.amber.feature.todo.PersonalTodoStore
@@ -110,7 +111,8 @@ fun PersonalAgentPage(
     val macState by macSlot.state.collectAsStateWithLifecycle()
     val dialogueRole by macGatewayRepository.selectedDialogueRole.collectAsStateWithLifecycle()
     val pendingDetail by proactiveDeepLinkInbox.pending.collectAsStateWithLifecycle()
-    val specialistBots by specialistBotStore.bots.collectAsStateWithLifecycle()
+    val allBots by specialistBotStore.bots.collectAsStateWithLifecycle()
+    val specialistBots = remember(allBots) { allBots.visibleBots() }
     val voiceCallActive by remember(voiceCallManager) {
         voiceCallManager.uiState.map { it.phase.isActive }.distinctUntilChanged()
     }.collectAsStateWithLifecycle(initialValue = voiceCallManager.uiState.value.phase.isActive)
@@ -135,12 +137,12 @@ fun PersonalAgentPage(
     var stageConversationId by rememberSaveable(chat?.id) {
         mutableStateOf(chat?.id ?: mainId)
     }
-    val activeSpecialistBot = remember(specialistBots, stageConversationId) {
-        specialistBots.firstOrNull { it.conversationId == stageConversationId }
+    val activeSpecialistBot = remember(allBots, stageConversationId) {
+        allBots.firstOrNull { it.conversationId == stageConversationId }
     }
     val resolvedId = stageConversationId
     val resolvedUuid = remember(resolvedId) { Uuid.parse(resolvedId) }
-    val effectiveDialogueRole = stageDialogueRole(readyDialogueRole, activeSpecialistBot)
+    val effectiveDialogueRole = stageDialogueRole(readyDialogueRole, activeSpecialistBot, resolvedId, mainId)
 
     LifecycleResumeEffect(resolvedId) {
         specialistBotStore.setActiveViewedConversation(resolvedId)
@@ -186,7 +188,7 @@ fun PersonalAgentPage(
         val cards = cardsFlow.collectAsStateWithLifecycle(initialValue = null).value
         val silentNotes = macGatewayRepository.storylines.feed.collectAsStateWithLifecycle().value
             ?.takeIf { activeConnection != null }?.silentNotes.orEmpty()
-        val bots = specialistBots
+        val bots = allBots
         // Keep minute-aligned card expiry inside produceState so PersonalAgentPage does NOT
         // recompose every 60s when nothing expired (and runs zero timer loop when cards is empty).
         produceState<NotesWallProjection?>(null, notesState, cards, silentNotes, mainId, personaName, bots, lifecycleOwner) {
@@ -416,7 +418,7 @@ fun PersonalAgentPage(
             if (!isWideStage) {
                 activeTab = PersonalAgentModeTab.CHAT
             }
-            if (role != null && activeSpecialistBot != null) {
+            if (role != null && resolvedId != mainId) {
                 stageConversationId = mainId
             }
             val target = role ?: readyDialogueRole
@@ -819,6 +821,7 @@ fun PersonalAgentPage(
         virtualScreenStageBody,
     ) {
         PersonalAgentStage(
+            mainConversationId = mainId,
             dialogueRole = effectiveDialogueRole,
             dialogueGeneration = dialogueGeneration,
             isModeOverlayOpen = isModeOverlayOpen,

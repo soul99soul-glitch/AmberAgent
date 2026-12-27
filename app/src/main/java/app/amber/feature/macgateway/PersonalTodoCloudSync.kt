@@ -218,8 +218,8 @@ class PersonalTodoCloudSyncCoordinator(
                         id = item.id,
                         title = item.title,
                         note = item.notes.orEmpty(),
-                        completed = item.status == CrossDeviceWave2Contract.TODO_STATUS_DONE ||
-                            item.status == CrossDeviceWave2Contract.TODO_STATUS_ARCHIVED,
+                        completed = item.status == CrossDeviceWave2Contract.TODO_STATUS_DONE,
+                        archived = item.status == CrossDeviceWave2Contract.TODO_STATUS_ARCHIVED,
                         updatedAtMs = item.updatedAtMs,
                         sourceLabel = item.sourceDeviceId?.takeIf { it.isNotBlank() }?.let { "跨端同步" },
                         remoteVersions = remoteVersions,
@@ -276,9 +276,8 @@ class PersonalTodoCloudSyncCoordinator(
         meta: TodoRemoteMeta?,
     ): SyncTodoItem {
         val status = when {
+            archived -> CrossDeviceWave2Contract.TODO_STATUS_ARCHIVED
             !isDoneBucket -> CrossDeviceWave2Contract.TODO_STATUS_OPEN
-            meta?.remoteStatus == CrossDeviceWave2Contract.TODO_STATUS_ARCHIVED ->
-                CrossDeviceWave2Contract.TODO_STATUS_ARCHIVED
             else -> CrossDeviceWave2Contract.TODO_STATUS_DONE
         }
         return SyncTodoItem(

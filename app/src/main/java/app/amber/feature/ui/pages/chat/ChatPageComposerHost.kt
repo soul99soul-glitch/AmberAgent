@@ -1,5 +1,6 @@
 package app.amber.feature.ui.pages.chat
 
+import app.amber.feature.chat.impl.forChatBot
 import android.Manifest
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -269,7 +270,8 @@ internal fun ChatPageComposerHost(
     suspend fun validateAttachments(parts: List<UIMessagePart>): Boolean {
         val issue = withContext(Dispatchers.IO) {
             ImageAttachmentValidator.firstBlockingIssueForSend(
-                parts, setting, providerCatalog, attachmentStrings, isCloudOrMacTarget = isCloudOrMacTarget,
+                parts, setting.forChatBot(stage.activeSpecialistBot), providerCatalog, attachmentStrings,
+                isCloudOrMacTarget = isCloudOrMacTarget,
             )
         }
         if (issue != null) toaster.show(issue.message, type = ToastType.Error)

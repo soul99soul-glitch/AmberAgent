@@ -180,6 +180,25 @@ class RecipeRuntimeTest {
     }
 
     @Test
+    fun disabledRecipeLeavesRuntimeAndKeepsStoredVersion() = runBlocking {
+        val manifest = """{"name":"check","version":"1","steps":[{"id":"r","tool":"prim_read","args":{}}]}"""
+        install(manifest)
+        val digest = requireNotNull(registry.get("check")).digest
+        suspend fun visible(): Boolean {
+            val context = runContext(registry.installed(), "r1", effectLedger = FakeToolEffectLedger())
+            return RecipeToolFactory(registry, json).createTools(context, null) { primitives() }
+                .any { it.name == "recipe_run_check" || it.name == "recipe_write_check" }
+        }
+        assertTrue(visible())
+        assertFalse(registry.setEnabled("check", "stale", false))
+        assertTrue(registry.setEnabled("check", digest, false))
+        assertFalse(visible())
+        assertEquals(manifest, registry.get("check")?.manifestJson)
+        assertTrue(registry.setEnabled("check", digest, true))
+        assertTrue(visible())
+    }
+
+    @Test
     fun namedBlocksBindTypedValuesRespectBranchesAndRejectCycles() = runBlocking {
         val child = """{"schema":"amber.recipe.v2","name":"child","description":"read","version":"1",
             "inputs":{"targets":"array","verbose":{"type":"boolean","default":false}},

@@ -18,7 +18,7 @@ import app.amber.ai.util.mediaFileSizeBytes
 import app.amber.ai.util.resolveOpenAIAudioFormatOrNull
 import app.amber.agent.R
 import app.amber.core.settings.Settings
-import app.amber.core.settings.findModelById
+import app.amber.core.settings.enabledModel
 import app.amber.core.settings.findProvider
 import app.amber.core.settings.getCurrentChatModel
 import java.util.Locale
@@ -164,7 +164,7 @@ object ImageAttachmentValidator {
             return ImageAttachmentStatus(ImageAttachmentStatusKind.READY, strings.ready)
         }
 
-        val visionModel = settings.findModelById(settings.ocrModelId)
+        val visionModel = settings.enabledModel(settings.ocrModelId)
             ?: return ImageAttachmentStatus(ImageAttachmentStatusKind.BLOCKED, strings.visionModelMissing)
         if (Modality.IMAGE !in visionModel.inputModalities) {
             return ImageAttachmentStatus(ImageAttachmentStatusKind.BLOCKED, strings.visionModelUnsupported)

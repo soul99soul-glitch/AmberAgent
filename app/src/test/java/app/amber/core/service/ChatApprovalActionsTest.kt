@@ -347,6 +347,55 @@ class ChatApprovalActionsTest : DurableRuntimeTestBase() {
         assertNull(fixture.store.session(conversation.id).getJob())
     }
 
+    @Test
+    fun explicitApprovalCannotBeResumedByTextAutonomyOrLockedVoice() = runBlocking {
+        val fixture = fixture()
+        val keyguard = org.robolectric.Shadows.shadowOf(context.getSystemService(android.app.KeyguardManager::class.java))
+        for (source in listOf("explicit_confirmation", "legacy")) {
+            val pending = tool(source, "app_config").copy(metadata = buildJsonObject {
+                put("run_id", source)
+                putJsonObject("permission_trace") {
+                    put("source", source)
+                    putJsonObject("policy") { put("always_ask", source == "legacy"); put("approval_tier", "l1") }
+                }
+            })
+            val conversation = Conversation.ofId(Uuid.random()).copy(messageNodes = listOf(assistantTools(pending)))
+            fixture.repo.insertConversation(conversation)
+            runTerminalStore.begin(source, conversation.id.toString(), null)
+            runTerminalStore.pause(source, RunTerminalState.WAITING_USER, PauseReason.TOOL_APPROVAL)
+            assertNull(fixture.actions.pendingRunForCurrentApprovalSettings(conversation.id, true))
+            fixture.store.ensureInitialized(conversation.id)
+            assertNull(fixture.actions.approvePendingAutoApprovableTools(conversation.id))
+            for (text in listOf("继续", "可以继续", "继续说，不要批准")) {
+                val decision = fixture.actions.resolveIdleToolBlockerBeforeDispatch(
+                    conversation.id, PendingUserMessage("next", listOf(UIMessagePart.Text(text))),
+                )
+                assertTrue(decision.awaitingIndividualApproval)
+            }
+            keyguard.setKeyguardLocked(true)
+            try {
+                assertFalse(fixture.actions.applyToolApprovalDecision(conversation.id, source, true, "", null).applied)
+            } finally { keyguard.setKeyguardLocked(false) }
+            assertTrue(fixture.actions.applyToolApprovalDecision(conversation.id, source, true, "", null).applied)
+        }
+    }
+
+    @Test
+    fun continuationPrefixDoesNotApproveAnOrdinaryAction() = runBlocking {
+        val fixture = fixture()
+        val conversation = Conversation.ofId(Uuid.random()).copy(
+            messageNodes = listOf(assistantTools(tool("write", "file_write"))),
+        )
+        fixture.repo.insertConversation(conversation)
+        fixture.store.ensureInitialized(conversation.id)
+        val decision = fixture.actions.resolveIdleToolBlockerBeforeDispatch(
+            conversation.id, PendingUserMessage("next", listOf(UIMessagePart.Text("继续解释，先不要写入"))),
+        )
+        assertFalse(decision.shouldResume)
+        assertFalse(fixture.repo.getConversationById(conversation.id)!!.currentMessages.last().getTools().single()
+            .approvalState == ToolApprovalState.Approved)
+    }
+
     private fun tool(callId: String, name: String) = UIMessagePart.Tool(
         toolCallId = callId, toolName = name, input = "{}", approvalState = ToolApprovalState.Pending,
     )

@@ -68,7 +68,7 @@ class MiniAppTools(
                             (e as? MiniAppBridgeException)?.candidates?.let { put("candidates", it) }
                         }
                     }
-                    listOf(UIMessagePart.Text(result.toString()))
+                    listOf(UIMessagePart.Text(app.amber.feature.plugin.redactPluginData(result).toString()))
                 },
             ))
         }

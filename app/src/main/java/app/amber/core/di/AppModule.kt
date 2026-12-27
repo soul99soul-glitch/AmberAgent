@@ -210,7 +210,8 @@ val appModule = module {
         )
     }
 
-    single { app.amber.feature.voice.VoiceMessageService(get(), get(), get(), get(), get()) }
+    single { app.amber.feature.voice.VoiceReadout(get(), get(), get(), get(), get()) }
+    single { app.amber.feature.voice.VoiceMessageService(get(), get(), get(), get(), get(), get()) }
 
     single<CloudTtsSynthesizer> {
         CloudTtsClient(baseClient = get<OkHttpClient>())

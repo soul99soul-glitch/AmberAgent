@@ -90,6 +90,7 @@ internal data class NotesWallEntry(
     val authorBotId: String? = null,
     val authorName: String,
     val authorAvatarEmoji: String? = null,
+    val authorAvatarPath: String? = null,
     val isMainPersona: Boolean = true,
     val title: String,
     val body: String,
@@ -912,6 +913,7 @@ internal fun buildNotesWallProjection(
             authorBotId = liveBot?.id ?: note.authorBotId,
             authorName = authorName,
             authorAvatarEmoji = authorEmoji,
+            authorAvatarPath = liveBot?.avatarPath,
             isMainPersona = note.isMainPersona && liveBot == null,
             title = note.title,
             body = note.body,
@@ -958,6 +960,7 @@ internal fun buildNotesWallProjection(
             authorBotId = bot?.id,
             authorName = bot?.name ?: resolvedMainName,
             authorAvatarEmoji = bot?.avatarEmoji,
+            authorAvatarPath = bot?.avatarPath,
             isMainPersona = bot == null,
             title = card.meta.title,
             body = card.text,
@@ -1248,6 +1251,7 @@ private fun FocusPostcardNote(
                 NoteAuthorAvatar(
                     isMainPersona = entry.isMainPersona,
                     emoji = entry.authorAvatarEmoji,
+                    avatarPath = entry.authorAvatarPath,
                     avatar = avatar,
                     size = 34.dp,
                 )
@@ -1362,6 +1366,7 @@ private fun StickyGridNoteCard(
                 NoteAuthorAvatar(
                     isMainPersona = entry.isMainPersona,
                     emoji = entry.authorAvatarEmoji,
+                    avatarPath = entry.authorAvatarPath,
                     avatar = avatar,
                     size = 22.dp,
                 )
@@ -1462,6 +1467,7 @@ private fun NoteDetailSheetBody(
             NoteAuthorAvatar(
                 isMainPersona = entry.isMainPersona,
                 emoji = entry.authorAvatarEmoji,
+                avatarPath = entry.authorAvatarPath,
                 avatar = avatar,
                 size = 38.dp,
             )
@@ -1616,6 +1622,7 @@ private fun NoteDetailSheetBody(
 private fun NoteAuthorAvatar(
     isMainPersona: Boolean,
     emoji: String?,
+    avatarPath: String?,
     avatar: NotesAvatarSnapshot,
     size: Dp,
 ) {
@@ -1636,11 +1643,7 @@ private fun NoteAuthorAvatar(
                 .background(tokens.accent.copy(alpha = if (tokens.isDark) 0.22f else 0.13f)),
             contentAlignment = Alignment.Center,
         ) {
-            Text(
-                text = emoji?.takeIf { it.isNotBlank() } ?: SpecialistBotStore.DEFAULT_AVATAR_EMOJI,
-                fontSize = (size.value * 0.52f).sp,
-                lineHeight = (size.value * 0.60f).sp,
-            )
+            SpecialistBotAvatar(avatarPath, emoji, size, (size.value * 0.52f).sp)
         }
     }
 }

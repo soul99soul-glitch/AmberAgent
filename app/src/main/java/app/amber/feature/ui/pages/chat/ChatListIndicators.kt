@@ -49,9 +49,7 @@ import androidx.compose.runtime.setValue
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
-import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flowOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -69,6 +67,7 @@ import androidx.compose.ui.graphics.drawscope.translate
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.res.stringArrayResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.PlatformTextStyle
 import androidx.compose.ui.text.TextStyle
@@ -371,7 +370,9 @@ internal fun hasRenderedAssistantMessageHeader(
     regexes: List<AssistantRegex> = emptyList(),
 ): Boolean {
     if (lastMessage == null) return false
-    if (lastMessage.dialogueSourceLabel == null && (!showModelName || !hasResolvedModel)) return false
+    if (lastMessage.syncOrigin == null && lastMessage.dialogueSourceLabel == null &&
+        (!showModelName || !hasResolvedModel)
+    ) return false
     if (lastMessage.isInlineHandoffSourceMarker()) return false
     return lastMessage.role == MessageRole.ASSISTANT &&
         lastMessage.parts.hasVisibleChatMessageContent(
@@ -591,7 +592,8 @@ internal fun rememberPacedInlineStatusState(
     loading: Boolean,
     processingStatusFlow: StateFlow<String?>,
     livingStatusFlow: StateFlow<String?>,
-    activeTaskProgressFlow: Flow<String?>,
+    activeTaskProgressFlow: Flow<InlineProgress?>,
+    assistantProgressFlow: Flow<InlineProgress?>,
     isCloudDialogueActive: Boolean,
     fallbackStatus: String,
     resetKey: Any? = Unit,
@@ -600,6 +602,7 @@ internal fun rememberPacedInlineStatusState(
 ): State<String?> {
     val state = remember(resetKey, minIntervalMs) { mutableStateOf<String?>(null) }
     val latestFallback by rememberUpdatedState(fallbackStatus)
+    val writingLines by rememberUpdatedState(stringArrayResource(R.array.chat_inline_status_writing))
     val latestClock by rememberUpdatedState(clockMs)
     LaunchedEffect(
         resetKey,
@@ -608,58 +611,23 @@ internal fun rememberPacedInlineStatusState(
         processingStatusFlow,
         livingStatusFlow,
         activeTaskProgressFlow,
+        assistantProgressFlow,
         isCloudDialogueActive,
     ) {
-        val holder = InlineStatusPacerHolder()
         val effectiveLivingFlow = if (isCloudDialogueActive) flowOf(null) else livingStatusFlow
         combine(
             processingStatusFlow,
             activeTaskProgressFlow,
             effectiveLivingFlow,
-        ) { processing, activeTask, living ->
-            app.amber.core.service.sanitizeSingleLineStatusText(
-                processing?.trim()?.takeIf { it.isNotEmpty() }
-                    ?: activeTask
-                    ?: living?.trim()?.takeIf { it.isNotEmpty() },
-            )
-        }
-            .distinctUntilChanged()
-            .collectLatest { rawStatus ->
-                val active = loading || rawStatus != null
-                val evaluated = holder.state.reduceInput(
-                    active = active,
-                    rawStatus = rawStatus,
-                    fallbackStatus = latestFallback,
-                    nowMs = latestClock(),
-                    minIntervalMs = minIntervalMs,
-                )
-                holder.state = evaluated
-                if (state.value != evaluated.displayedText) {
-                    state.value = evaluated.displayedText
-                }
-                if (!evaluated.isActive || evaluated.pendingText == null) return@collectLatest
-                while (true) {
-                    val current = holder.state
-                    val delayMs = current.nextUpdateDelayMs(
-                        nowMs = latestClock(),
-                        minIntervalMs = minIntervalMs,
-                    ) ?: break
-                    if (delayMs > 0L) delay(delayMs)
-                    val next = holder.state.reduceTimerElapsed(
-                        nowMs = latestClock(),
-                        minIntervalMs = minIntervalMs,
-                    )
-                    if (next != holder.state) {
-                        holder.state = next
-                        if (state.value != next.displayedText) {
-                            state.value = next.displayedText
-                        }
-                        break
-                    }
-                    if (!next.isActive || next.pendingText == null) break
-                    delay(1L)
-                }
-            }
+            assistantProgressFlow,
+        ) { processing, task, living, assistant ->
+            resolveInlineProgress(loading, processing, task, living, assistant)
+        }.collectPacedInlineProgress(
+            fallback = { latestFallback },
+            writingLines = { writingLines },
+            clockMs = { latestClock() },
+            minIntervalMs = minIntervalMs,
+        ) { state.value = it }
     }
     return state
 }

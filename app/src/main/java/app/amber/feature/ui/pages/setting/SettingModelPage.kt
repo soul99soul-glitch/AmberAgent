@@ -1,5 +1,11 @@
 package app.amber.feature.ui.pages.setting
 
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import app.amber.core.settings.TaskSlot
+import app.amber.core.settings.voiceModel
 import androidx.compose.ui.draw.clip
 import androidx.compose.foundation.layout.size
 
@@ -97,6 +103,7 @@ import app.amber.core.settings.DEFAULT_AUTO_MODEL_ID
 import app.amber.core.settings.DEFAULT_AMBER_SYSTEM_PROMPT
 import app.amber.core.settings.ModelGroupSessionDefault
 import app.amber.core.settings.Settings
+import app.amber.core.settings.enabledModel
 import app.amber.core.settings.findModelById
 import app.amber.core.settings.resolveTaskChatModel
 import app.amber.feature.ui.components.ai.ModelSelector
@@ -150,10 +157,9 @@ fun SettingModelPage(vm: SettingVM = koinViewModel()) {
                 ModelSection(
                     title = { SectionLabel(stringResource(R.string.setting_model_page_chat_section)) },
                 ) {
-                    DefaultChatModelSetting(
-                        settings = settings,
-                        vm = vm,
-                    )
+                    DefaultChatModelSetting(settings, vm)
+                    ModelSectionDivider()
+                    DefaultVoiceModelSetting(settings, vm)
                 }
             }
 
@@ -250,6 +256,73 @@ private fun DefaultChatModelSetting(
             reasoningLevel = draftReasoningLevel,
             onReasoningChange = { draftReasoningLevel = it },
         )
+    }
+}
+
+@Composable
+internal fun DefaultVoiceModelSetting(settings: Settings, vm: SettingVM) {
+    val model = settings.voiceModel()
+    SettingModelRow(
+        title = stringResource(R.string.voice_chat_model),
+        description = "",
+        icon = Lucide.MessageCircle,
+        trailing = { TaskReasoningMenu(settings, vm, TaskSlot.VOICE, model) },
+    ) {
+        fun select(id: Uuid) {
+            vm.updateSettings { it.copy(taskModels = it.taskModels.copy(voiceModelId = id)) }
+        }
+        ModelPickerRow(
+            description = null,
+            compact = true,
+            modelId = model?.id?.takeIf { it == settings.taskModels.voiceModelId },
+            providers = settings.enabledTaskProviders(),
+            allowClear = true,
+            emptyLabel = stringResource(R.string.voice_follow_model),
+            clearContentDescription = stringResource(R.string.setting_model_page_restore_follow_chat_model),
+            onClear = { select(DEFAULT_AUTO_MODEL_ID) },
+            onSelect = { select(it.id) },
+        )
+    }
+}
+
+@Composable
+internal fun TaskReasoningMenu(settings: Settings, vm: SettingVM, slot: TaskSlot, model: Model?) {
+    val levels = slot.options(model)
+    if (levels.isEmpty()) return
+    val selected = slot.choice(settings.taskModels, levels)
+    val follow = stringResource(R.string.task_reasoning_follow)
+    val label = selected?.settingLabel() ?: follow
+    val title = stringResource(R.string.task_reasoning_title)
+    var open by remember(slot, model?.id) { mutableStateOf(false) }
+    val tokens = LocalAmberTokens.current
+    Box {
+        Row(
+            Modifier.heightIn(min = 44.dp).semantics { contentDescription = "$title · $label" }
+                .pressable(onClick = { open = true }),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(3.dp),
+        ) {
+            Icon(Lucide.Brain, null, Modifier.size(14.dp), tint = tokens.accent)
+            Text(label, style = LocalAmberType.current.meta.copy(fontSize = 11.sp), color = tokens.accent, maxLines = 1)
+        }
+        DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
+            (listOf(null) + levels).forEach { level ->
+                DropdownMenuItem(
+                    text = { Text(level?.settingLabel() ?: follow, color = if (level == selected) tokens.accent else tokens.ink) },
+                    onClick = {
+                        open = false
+                        vm.updateSettings { current ->
+                            val saved = current.taskModels
+                            current.copy(taskModels = when (slot) {
+                                TaskSlot.VOICE -> saved.copy(voice = level)
+                                TaskSlot.COMPRESSION -> saved.copy(compression = level)
+                                TaskSlot.VISION -> saved.copy(vision = level)
+                            })
+                        }
+                    },
+                )
+            }
+        }
     }
 }
 
@@ -565,7 +638,8 @@ private fun DefaultOcrModelSetting(
         description = "${stringResource(R.string.setting_model_page_ocr_model_desc)} · ${health.label}",
         icon = Lucide.Eye,
         modelId = settings.ocrModelId,
-        providers = settings.providers,
+        reasoning = { TaskReasoningMenu(settings, vm, TaskSlot.VISION, settings.enabledModel(settings.ocrModelId)) },
+        providers = settings.enabledTaskProviders(),
         preferredInputModality = Modality.IMAGE,
         onSelect = {
             vm.updateSettings { current -> current.copy(ocrModelId = it.id) }
@@ -603,9 +677,10 @@ private fun DefaultCompressModelSetting(
         description = stringResource(R.string.setting_model_page_compress_model_desc),
         icon = Lucide.FileArchive,
         modelId = settings.compressModelId,
-        providers = settings.providers,
+        reasoning = { TaskReasoningMenu(settings, vm, TaskSlot.COMPRESSION, settings.resolveTaskChatModel(settings.compressModelId)) },
+        providers = settings.enabledTaskProviders(),
         allowClear = true,
-        followsChatModel = settings.findModelById(settings.compressModelId) == null,
+        followsChatModel = settings.enabledModel(settings.compressModelId) == null,
         fallbackModel = settings.resolveTaskChatModel(settings.compressModelId),
         onSelect = {
             vm.updateSettings { current -> current.copy(compressModelId = it.id) }
@@ -752,6 +827,10 @@ private fun DefaultDaydreamModelSetting(
     }
 }
 
+private fun Settings.enabledTaskProviders() = providers.filter { it.enabled }.map { provider ->
+    provider.copyProvider(models = provider.models.filter { it.providerOverwrite?.enabled != false })
+}
+
 @Composable
 private fun ModelTaskSetting(
     title: String,
@@ -765,6 +844,7 @@ private fun ModelTaskSetting(
     preferredInputModality: Modality? = null,
     onSelect: (Model) -> Unit,
     onClear: (() -> Unit)? = null,
+    reasoning: (@Composable () -> Unit)? = null,
     onOpenParams: () -> Unit,
 ) {
     val fallbackModelName = fallbackModel?.displayName
@@ -774,6 +854,7 @@ private fun ModelTaskSetting(
         description = description,
         icon = icon,
         trailing = {
+            reasoning?.invoke()
             ModelParameterButton(
                 text = stringResource(R.string.setting_model_page_parameters),
                 onClick = onOpenParams,
@@ -781,6 +862,7 @@ private fun ModelTaskSetting(
         },
     ) {
         ModelPickerRow(
+            compact = reasoning != null,
             description = if (followsChatModel) {
                 stringResource(R.string.setting_model_page_follow_chat_model_desc, fallbackModelName)
             } else {
@@ -866,6 +948,7 @@ private fun SettingModelRow(
 
 @Composable
 private fun ModelPickerRow(
+    compact: Boolean = false,
     description: String?,
     modelId: Uuid?,
     providers: List<ProviderSetting>,
@@ -944,7 +1027,7 @@ private fun ModelPickerRow(
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
-                        selectedProvider?.let { provider ->
+                        selectedProvider?.takeUnless { compact }?.let { provider ->
                             Box(
                                 modifier = Modifier
                                     .size(3.dp)
@@ -958,7 +1041,7 @@ private fun ModelPickerRow(
                                 maxLines = 1,
                             )
                         }
-                        Icon(
+                        if (!compact || !allowClear || selectedModel == null) Icon(
                             imageVector = Lucide.ArrowDown,
                             contentDescription = null,
                             tint = t.ink3,
@@ -967,7 +1050,7 @@ private fun ModelPickerRow(
                         if (allowClear && selectedModel != null) {
                             Box(
                                 modifier = Modifier
-                                    .size(48.dp)
+                                    .size(if (compact) 32.dp else 48.dp)
                                     .pressable(onClick = { onClear?.invoke() ?: onSelect(Model()) }),
                                 contentAlignment = Alignment.Center,
                             ) {

@@ -721,7 +721,7 @@ private fun SpecialistBotsSection(
                                         ),
                                     contentAlignment = Alignment.Center,
                                 ) {
-                                    Text(text = bot.avatarEmoji, fontSize = 16.sp)
+                                    SpecialistBotAvatar(bot.avatarPath, bot.avatarEmoji, 32.dp)
                                 }
                                 if (isRunning) {
                                     Box(

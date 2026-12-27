@@ -53,6 +53,20 @@ class LocalProactiveMainBridgeTest {
     }
 
     @Test
+    fun silentTaskReadoutMatchesOnlyScheduledOrHeartbeatTurns() {
+        val ordinary = UIMessage.user("状态")
+        fun reply(text: String) = UIMessage(role = MessageRole.ASSISTANT, parts = listOf(UIMessagePart.Text(text)))
+        for (key in listOf("cron_task_id", "heartbeat_id")) {
+            val metadata = kotlinx.serialization.json.buildJsonObject { put(key, kotlinx.serialization.json.JsonPrimitive("task")) }
+            val trigger = ordinary.copy(parts = listOf(UIMessagePart.Text("检查", metadata = metadata)))
+            assertTrue(isSilentTaskReadout(trigger, reply("HEARTBEAT_OK")))
+            assertTrue(isSilentTaskReadout(trigger, reply("无变化。")))
+            assertFalse(isSilentTaskReadout(trigger, reply("明天开会")))
+        }
+        assertFalse(isSilentTaskReadout(ordinary, reply("无变化。")))
+    }
+
+    @Test
     fun silentProactiveSentinelsAreDetectedCleanly() {
         assertTrue(isSilentProactiveReply(null))
         assertTrue(isSilentProactiveReply("   "))

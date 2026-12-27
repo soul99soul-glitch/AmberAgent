@@ -501,6 +501,9 @@ class MacGatewayRepository(
     // -----------------------------------------------------------------------
 
     private val approvalMutex = Mutex()
+    private val taskRefreshMutex = Mutex()
+    private val _deviceTasks = MutableStateFlow<Map<String, CrossDeviceTask>>(emptyMap())
+    val deviceTasks = _deviceTasks.asStateFlow()
     private var approvalClockOffsetMs = 0L
     private val _pendingApprovals = MutableStateFlow<List<PendingApprovalItem>>(emptyList())
     val pendingApprovals: StateFlow<List<PendingApprovalItem>> = _pendingApprovals.asStateFlow()
@@ -553,6 +556,7 @@ class MacGatewayRepository(
                     if (client === sourceClient) {
                         _crossDeviceFeatures.update { it.copy(eventStreamSupported = true) }
                         deviceToolLoop?.setEventStreamLive(true)
+                        backgroundScope.launch { refreshDeviceTasks(sourceClient) }
                         reconcileCloudPolling()
                     }
                 },
@@ -745,6 +749,8 @@ class MacGatewayRepository(
     private val wave2ForegroundLock = Any()
     private var wave2ForegroundLoopJob: Job? = null
     private val deviceCallTargetsLock = Any()
+    private val composerCallsKey = stringPreferencesKey("${prefix}composer_mac_calls")
+    @kotlinx.serialization.Serializable
     private data class DeviceCallTarget(val conversationId: String, val label: String, val deviceId: String)
     private val deviceCallTargets = LinkedHashMap<String, DeviceCallTarget>()
     private val deferredComposerMacRepliesLock = Any()
@@ -843,6 +849,7 @@ class MacGatewayRepository(
                     refreshStories(client)
                     requestChatSync(client)
                     requestImmediatePoll(REASON_FOREGROUND)
+                    client?.let { source -> backgroundScope.launch { refreshDeviceTasks(source) } }
                     deviceToolLoop?.onForeground()
                     if (soulSyncCoordinator != null) {
                         backgroundScope.launch {
@@ -975,6 +982,10 @@ class MacGatewayRepository(
                         domain = PeerDirectDomainKey.fromConnection(activeConnection),
                         generation = _connectionGeneration.value,
                     )
+                    prefs[composerCallsKey]?.let { raw ->
+                        val saved = runCatching { MacGatewayJson.decodeFromString<Map<String, DeviceCallTarget>>(raw) }
+                        synchronized(deviceCallTargetsLock) { deviceCallTargets.putAll(saved.getOrDefault(emptyMap())) }
+                    }
                     restorePeerInbox(activeConnection)
                     peerDirectRouter?.setLifecycle(isForeground.value, peerDirectServiceActive)
                     if (isForeground.value) {
@@ -991,6 +1002,7 @@ class MacGatewayRepository(
             reconcileWave2ForegroundWatcher()
             if (activeConnection != null) {
                 if (isForeground.value) {
+                    client?.let { source -> backgroundScope.launch { refreshDeviceTasks(source) } }
                     backgroundScope.launch {
                         deviceContextReporter?.reportIfNeeded()
                         refreshPendingApprovals()
@@ -1085,6 +1097,7 @@ class MacGatewayRepository(
                         it[credentialKey] = credential
                         it.remove(legacyTokenKey)
                         it.remove(dialogueStateKey)
+                        it.remove(composerCallsKey)
                     }
                 } catch (failure: Exception) {
                     runCatching { tokenVault.delete(credential) }
@@ -1117,6 +1130,7 @@ class MacGatewayRepository(
                     directInbox.value = emptyList()
                     _slotRelayItems.value = emptyList()
                     _slotCallReceipts.value = emptyList()
+                    _deviceTasks.value = emptyMap()
                     synchronized(deviceCallTargetsLock) { deviceCallTargets.clear() }
                     synchronized(deferredComposerMacRepliesLock) {
                         deferredComposerMacReplies.clear()
@@ -1424,6 +1438,7 @@ class MacGatewayRepository(
                 { req ->
                     try {
                         val r = c.createDeviceCall(targetDeviceId, req)
+                        cloudSlot.trackDeviceCall(c, targetDeviceId, req, r)
                         cloudSlot._crossDeviceFeatures.update { it.copy(deviceCallsSupported = true) }
                         r
                     } catch (auth: MacGatewayException.Unauthorized) {
@@ -1440,7 +1455,9 @@ class MacGatewayRepository(
             cloudRedeliveryCall = activeClient?.let { c ->
                 { redelivery ->
                     try {
-                        c.redeliverDeviceCall(targetDeviceId, redelivery)
+                        c.redeliverDeviceCall(targetDeviceId, redelivery).also {
+                            cloudSlot.trackDeviceCall(c, targetDeviceId, redelivery.peerRequest, it)
+                        }
                     } catch (auth: MacGatewayException.Unauthorized) {
                         cloudSlot.forget(c, auth)
                         throw auth
@@ -1753,8 +1770,14 @@ class MacGatewayRepository(
         crossDeviceApprovals.value
     }
 
-    private fun requireCurrentApprovalLocked(entry: CrossDeviceApprovalEntry): MacGatewayClient {
+    private fun requireCurrentApprovalLocked(entry: CrossDeviceApprovalEntry, task: CrossDeviceTask?): MacGatewayClient {
         val source = requireClientLocked(entry.connectionGeneration)
+        if (task != null) {
+            val current = _deviceTasks.value[task.id]
+            if (current?.conversationId != task.conversationId || current.approval(_crossDeviceApprovals.value) != entry) {
+                throw MacGatewayException.Conflict("gateway_approval_changed")
+            }
+        }
         if (entry.item !in _pendingApprovals.value || entry.item.isExpiredAt(nowMs() + approvalClockOffsetMs)) {
             throw MacGatewayException.Conflict("gateway_approval_changed")
         }
@@ -1767,6 +1790,7 @@ class MacGatewayRepository(
         answer: String? = null,
         reason: String? = null,
         verifyForeground: (suspend () -> Boolean)? = null,
+        task: CrossDeviceTask? = null,
     ): ApprovalResolveResponse {
         val target = slot(entry.slotRole)
         target.ready.await()
@@ -1782,7 +1806,7 @@ class MacGatewayRepository(
         // all succeed; reject with Forbidden when any condition is missing.
         val needsBiometric = normalized == CrossDeviceWave2Contract.DECISION_APPROVE && entry.item.requiresBiometricApproval
         if (needsBiometric) {
-            pairingMutex.withLock { target.requireCurrentApprovalLocked(entry) }
+            pairingMutex.withLock { target.requireCurrentApprovalLocked(entry, task) }
             if (verifyForeground?.invoke() != true) {
                 throw MacGatewayException.Forbidden(
                     code = "foreground_biometric_required",
@@ -1793,7 +1817,7 @@ class MacGatewayRepository(
         }
         return target.approvalMutex.withLock {
             val (source, deviceId) = pairingMutex.withLock {
-                val paired = target.requireCurrentApprovalLocked(entry)
+                val paired = target.requireCurrentApprovalLocked(entry, task)
                 if (needsBiometric && !target.isForeground.value) {
                     throw MacGatewayException.Forbidden(
                         code = "foreground_biometric_required",
@@ -1823,11 +1847,27 @@ class MacGatewayRepository(
                 }
                 throw missing
             }
-            if (!response.isAwaitingOrSuspended) {
-                pairingMutex.withLock { target.removeApprovalLocked(source, entry.item.id) }
+            if (!response.isAwaitingOrSuspended && (response.resolved || response.normalizedStatus == "expired")) {
+                pairingMutex.withLock {
+                    if (target.client === source) target.recordDecisionLocked(entry.item, response.normalizedStatus)
+                    target.removeApprovalLocked(source, entry.item.id)
+                }
             }
             response
         }
+    }
+
+    private fun recordDecisionLocked(item: PendingApprovalItem, status: String) {
+        val task = _deviceTasks.value.values.singleOrNull { it.owns(item) } ?: return
+        _deviceTasks.value += task.id to task.decided(status)
+    }
+
+    private fun applyApprovalEventLocked(source: MacGatewayClient, event: ApprovalResolvedEventPayload) {
+        val item = _pendingApprovals.value.singleOrNull { it.id == event.id } ?: return
+        if (event.ownerDeviceId != null && item.sourceDeviceId != null && event.ownerDeviceId != item.sourceDeviceId) return
+        if (!event.toolCallId.isNullOrBlank() && item.toolCallId.isNotBlank() && event.toolCallId != item.toolCallId) return
+        recordDecisionLocked(item, event.status)
+        removeApprovalLocked(source, event.id)
     }
 
     private fun removeApprovalLocked(source: MacGatewayClient, id: String) {
@@ -2125,11 +2165,15 @@ class MacGatewayRepository(
                 if (request.autoReturn && !request.roundtripId.isNullOrBlank() &&
                     request.sourceConversationId != null && request.targetDeviceId != null
                 ) {
-                    receipts.expect(
-                        created.roundtripId?.trim()?.takeIf { it.isNotEmpty() } ?: request.roundtripId.trim(),
-                        request.sourceConversationId,
-                        request.targetDeviceId,
-                    )
+                    val id = created.roundtripId?.trim()?.takeIf { it.isNotEmpty() } ?: request.roundtripId.trim()
+                    pairingMutex.withLock {
+                        if (client !== activeClient) return@withLock
+                        receipts.expect(id, request.sourceConversationId, request.targetDeviceId)
+                        applyTaskLocked(CrossDeviceTaskSnapshot(
+                            roundtripId = id, conversationId = request.sourceConversationId,
+                            targetDeviceId = request.targetDeviceId, phase = "queued", revision = -1,
+                        ))
+                    }
                 }
             }
         } catch (auth: MacGatewayException.Unauthorized) {
@@ -2309,6 +2353,14 @@ class MacGatewayRepository(
         }.sortedByDescending { it.item.createdAtMs }
         owner._crossDeviceHandoffs.value = allHandoffs.filterNot { it.item.isReturnResult }
         owner._incomingReturnResultHandoffs.value = allHandoffs.filter { it.item.isReturnResult }
+        for (entry in owner._incomingReturnResultHandoffs.value) {
+            val item = entry.item
+            val task = owner._deviceTasks.value[item.roundtripId] ?: continue
+            if (!task.settled && task.snapshot.roundtripId == item.roundtripId &&
+                task.targetDeviceId == item.sourceDeviceId && task.snapshot.originDeviceId == item.targetDeviceId &&
+                task.conversationId.equals(item.targetConversationId, true)
+            ) owner.finishTaskLocked(task, "completed")
+        }
 
         owner._incomingRelayItems.value = cloudSlots
             .flatMap { slot -> slot.directInbox.value + slot._slotRelayItems.value.filter(slot::isVisibleRelayInboxItem) }
@@ -2414,6 +2466,7 @@ class MacGatewayRepository(
         val activeClient = requireClient(expectedGeneration)
         return try {
             val response = activeClient.createDeviceCall(targetDeviceId, request)
+            trackDeviceCall(activeClient, targetDeviceId, request, response)
             _crossDeviceFeatures.update { it.copy(deviceCallsSupported = true) }
             response
         } catch (auth: MacGatewayException.Unauthorized) {
@@ -2427,6 +2480,112 @@ class MacGatewayRepository(
         }
     }
 
+    // All mutations are serialized with pairing changes. Network reads always happen outside the lock.
+    private fun applyTaskLocked(snapshot: CrossDeviceTaskSnapshot, now: Long = nowMs()) {
+        if (endpointRole != GatewayEndpointRole.CLOUD) return
+        val device = state.value.connection?.deviceId ?: return
+        val id = snapshot.id ?: return
+        val owner = snapshot.callId?.let(::resolveDeviceCallTarget)
+        if (owner != null && (snapshot.conversationId != null && !owner.conversationId.equals(snapshot.conversationId, true) ||
+                snapshot.targetDeviceId != null && owner.deviceId != snapshot.targetDeviceId)) return
+        val task = snapshot.mergeTask(_deviceTasks.value[id], device, now) ?: return
+        _deviceTasks.value += id to task
+    }
+
+    private fun finishTaskLocked(task: CrossDeviceTask, status: String) {
+        val snap = task.snapshot
+        val phase = if (snap.phase == "cancelled") "cancelled" else status
+        applyTaskLocked(snap.copy(
+            phase = phase, status = status, revision = snap.revision + 1, statusLine = null,
+            approvalId = null, finishedAtMs = snap.finishedAtMs ?: (nowMs() + task.clockOffsetMs),
+        ))
+    }
+
+    private fun finishCallLocked(receipt: CrossDeviceCallReceipt) {
+        val task = _deviceTasks.value[receipt.callId] ?: return
+        if (task.settled || task.snapshot.callId == null ||
+            !receipt.targetDeviceId.isNullOrBlank() && receipt.targetDeviceId != task.targetDeviceId) return
+        when (receipt.status) {
+            "completed", "ok" -> finishTaskLocked(task, "completed")
+            "failed", "error" -> finishTaskLocked(task, "failed")
+        }
+    }
+
+    private suspend fun trackDeviceCall(
+        source: MacGatewayClient, target: String?, request: DeviceCallCreateRequest?, response: DeviceCallStatusResponse,
+    ) = pairingMutex.withLock {
+        if (client !== source || response.callId.isBlank()) return@withLock
+        if (request?.conversationId != null && target != null && response.status == "pending") {
+            applyTaskLocked(CrossDeviceTaskSnapshot(
+                callId = response.callId, conversationId = request.conversationId, targetDeviceId = target,
+                phase = "queued", revision = -1,
+            ))
+        }
+        response.progress?.let { applyTaskLocked(it) }
+        finishCallLocked(CrossDeviceCallReceipt(callId = response.callId, status = response.status))
+        incomingCallReceipts.value.firstOrNull { it.callId == response.callId }?.let(::finishCallLocked)
+    }
+
+    internal suspend fun refreshDeviceTasks(source: MacGatewayClient, reset: Boolean = false) {
+        if (endpointRole != GatewayEndpointRole.CLOUD || client !== source) return
+        if (reset) taskRefreshMutex.lock() else if (!taskRefreshMutex.tryLock()) return
+        try {
+            val before = _deviceTasks.value
+            val active = source.activeCrossDeviceTasks()
+            val listed = active.items.mapNotNullTo(mutableSetOf()) { it.id }
+            val now = nowMs()
+            val pending = pairingMutex.withLock {
+                if (client !== source) return
+                // The list is complete for this origin. A call can disappear after terminal retention
+                // while the phone is offline. Never prune a concurrent submission or a newer SSE update.
+                _deviceTasks.value = _deviceTasks.value.filterValues {
+                    when {
+                        it.settled -> (it.snapshot.finishedAtMs ?: 0) >= (active.serverTimeMs ?: now) - 3_600_000
+                        it.snapshot.callId == null -> true // confirmed individually by handoffStatus below
+                        else -> it.id in listed || before[it.id] != it
+                    }
+                }
+                active.items.forEach { applyTaskLocked(it.copy(serverTimeMs = active.serverTimeMs ?: it.serverTimeMs), now) }
+                _deviceTasks.value.values.toList()
+            }
+            if (!reset && pending.any { it.waiting && it.approval(crossDeviceApprovals.value) == null }) {
+                refreshPendingApprovals(_connectionGeneration.value)
+            }
+            for (task in pending) {
+                if (client !== source) return
+                try {
+                    if (task.snapshot.callId == null && !task.settled) {
+                        val snapshot = source.handoffStatus(task.id)
+                        if (snapshot.callId == null && snapshot.roundtripId == task.id) pairingMutex.withLock {
+                            if (client === source) applyTaskLocked(snapshot)
+                        }
+                    } else if (task.settled && resolveDeviceCallTarget(task.id) != null) {
+                        val result = source.getDeviceCall(task.id)
+                        if (result.callId == task.id && result.status != "pending") {
+                            projectComposerMacReceipt(source, CrossDeviceCallReceipt(
+                                callId = task.id, targetDeviceId = task.targetDeviceId, status = result.status,
+                                result = result.result, error = result.error,
+                            ))
+                        }
+                    }
+                } catch (missing: MacGatewayException.NotFound) {
+                    // A retained task can expire between the list and the individual lookup.
+                    if (missing.code == "task_not_found") pairingMutex.withLock {
+                        if (client === source && _deviceTasks.value[task.id] == task) _deviceTasks.value -= task.id
+                    }
+                }
+            }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (auth: MacGatewayException.Unauthorized) {
+            forget(source, auth)
+        } catch (_: Exception) {
+            // Older gateways lack the snapshot routes. Keep SSE and legacy receipt handling alive.
+        } finally {
+            taskRefreshMutex.unlock()
+        }
+    }
+
     /** Poll status of a client-initiated device call (`GET /v2/devices/calls/{callId}`, contract §2.1). */
     suspend fun getDeviceCall(
         callId: String,
@@ -2434,7 +2593,9 @@ class MacGatewayRepository(
     ): DeviceCallStatusResponse {
         val activeClient = requireClient(expectedGeneration)
         return try {
-            activeClient.getDeviceCall(callId)
+            activeClient.getDeviceCall(callId).also {
+                if (it.callId == callId) trackDeviceCall(activeClient, null, null, it)
+            }
         } catch (auth: MacGatewayException.Unauthorized) {
             forget(activeClient, auth)
             throw auth
@@ -2528,7 +2689,11 @@ class MacGatewayRepository(
             replyTo = replyTo, parts = prepared.localParts,
         ) ?: sink.appendLocalUserMessage(conversationId, prepared.effectiveText, null, requestId)
         receipts.expect("device-call:${response.callId}", conversationId, mac.deviceId)
-        rememberDeviceCallTarget(response.callId, conversationId, mac.deviceName.ifBlank { "Mac" }, mac.deviceId)
+        pairingMutex.withLock {
+            if (client !== source) return
+            rememberDeviceCallTarget(response.callId, conversationId, mac.deviceName.ifBlank { "Mac" }, mac.deviceId)
+            saveComposerCallsLocked()
+        }
         val initial = CrossDeviceCallReceipt(
             callId = response.callId, status = response.status, result = response.result, error = response.error,
         )
@@ -2538,6 +2703,17 @@ class MacGatewayRepository(
         } catch (_: MacGatewayException) {
             // Submission is already recorded. The next inbox refresh can retry the result.
             Log.w(TAG, "Could not save the first Mac task receipt")
+        }
+    }
+
+    // Keep only explicit composer ownership across restarts. Tool calls must never get a second
+    // assistant reply just because they carry the same conversationId.
+    private suspend fun saveComposerCallsLocked() {
+        val saved = synchronized(deviceCallTargetsLock) { deviceCallTargets.toMap() }
+        try {
+            dataStore.edit { it[composerCallsKey] = MacGatewayJson.encodeToString(saved) }
+        } catch (_: IOException) {
+            Log.w(TAG, "Could not persist pending Mac task ownership")
         }
     }
 
@@ -2568,6 +2744,7 @@ class MacGatewayRepository(
             // (tracked via sendComposerMacTask) or a legacy mac-task card; never fall back to SSE
             // originConversationId for internal CrossDeviceTools calls.
             if (tracked == null && legacyCard == null) return
+            if (tracked != null && !receipt.targetDeviceId.isNullOrBlank() && tracked.deviceId != receipt.targetDeviceId) return
             val conversationId = tracked?.conversationId ?: legacyCard?.first ?: return
             val result = receipt.result as? JsonObject
             val acceptanceOnly = receipt.status == "accepted" ||
@@ -2637,6 +2814,11 @@ class MacGatewayRepository(
         val inserted = sink.appendRemoteAssistantReply(
             reply.conversationId, reply.deterministicKey, reply.sourceLabel, reply.text, reply.attachmentParts,
         )
+        pairingMutex.withLock {
+            if (client !== reply.source) return
+            val callId = reply.deterministicKey.removePrefix("device-call:")
+            if (synchronized(deviceCallTargetsLock) { deviceCallTargets.remove(callId) } != null) saveComposerCallsLocked()
+        }
         if (!inserted) return
         val id = kotlin.uuid.Uuid.parseOrNull(reply.conversationId) ?: return
         receipts.inserted(DeviceReceipt(id, reply.deterministicKey, reply.sourceLabel, reply.text, reply.failed), reply.target)
@@ -2734,7 +2916,7 @@ class MacGatewayRepository(
                 if (resolved.id.isNotBlank()) {
                     pairingMutex.withLock {
                         if (client !== sourceClient) return
-                        removeApprovalLocked(sourceClient, resolved.id)
+                        applyApprovalEventLocked(sourceClient, resolved)
                     }
                     (root ?: this)._resolvedApprovalEvents.tryEmit(resolved)
                 }
@@ -2815,12 +2997,22 @@ class MacGatewayRepository(
                 }
             }
 
+            CrossDeviceEventType.DEVICE_CALL_PROGRESS -> {
+                val snapshot = runCatching {
+                    MacGatewayJson.decodeFromJsonElement(CrossDeviceTaskSnapshot.serializer(), envelope.payload)
+                }.getOrNull() ?: return
+                pairingMutex.withLock {
+                    if (client === sourceClient) applyTaskLocked(snapshot)
+                }
+            }
+
             CrossDeviceEventType.DEVICE_CALL_COMPLETED -> {
                 val receipt = runCatching {
                     MacGatewayJson.decodeFromJsonElement(CrossDeviceCallReceipt.serializer(), envelope.payload)
                 }.getOrNull() ?: return
                 pairingMutex.withLock {
                     if (client !== sourceClient) return
+                    finishCallLocked(receipt)
                     val key = receipt.callId.trim().ifEmpty { "${receipt.tool}:${receipt.createdAtMs}" }
                     _slotCallReceipts.update { list ->
                         (list.filterNot { it.callId.trim().ifEmpty { "${it.tool}:${it.createdAtMs}" } == key } + receipt)
@@ -2898,6 +3090,7 @@ class MacGatewayRepository(
                     _connectionGeneration.value
                 }
                 // Finish the snapshot before processing newer frames or committing the reset cursor.
+                refreshDeviceTasks(sourceClient, reset = true)
                 checkNotNull(pollCrossDeviceInbox(generation, fullSnapshot = true))
                 if (_state.value.isCloudDialogueActive) {
                     pollExecutionMutex.withLock {
@@ -3045,11 +3238,11 @@ class MacGatewayRepository(
                 if (resolvedId.isNotBlank()) {
                     pairingMutex.withLock {
                         if (client !== sourceClient) return
-                        removeApprovalLocked(sourceClient, resolvedId)
                         val resolvedEvent = parsed?.copy(id = resolvedId) ?: ApprovalResolvedEventPayload(
                             id = resolvedId,
                             status = CrossDeviceWave2Contract.STATUS_ALREADY_RESOLVED,
                         )
+                        applyApprovalEventLocked(sourceClient, resolvedEvent)
                         (root ?: this)._resolvedApprovalEvents.tryEmit(resolvedEvent)
                     }
                 }
@@ -3185,7 +3378,7 @@ class MacGatewayRepository(
         val openLoops = buildList {
             pendingTask?.trim()?.takeIf { it.isNotEmpty() }?.let(::add)
             personalTodoStore?.state?.value?.items
-                ?.filter { conversationId != null && it.conversationId == conversationId && !it.isDoneBucket }
+                ?.filter { conversationId != null && it.conversationId == conversationId && !it.archived && !it.isDoneBucket }
                 ?.sortedByDescending { it.updatedAtMs }
                 ?.map { it.title.trim() }
                 ?.filter { it.isNotEmpty() }
@@ -3362,6 +3555,7 @@ class MacGatewayRepository(
                         _slotRelayItems.value = mergedRelay.values
                             .sortedByDescending { it.createdAtMs }
                             .take(50)
+                        response.callReceipts.forEach(::finishCallLocked)
                         _slotCallReceipts.value = mergedReceipts.values
                             .sortedByDescending { it.createdAtMs }
                             .take(50)
@@ -3450,6 +3644,7 @@ class MacGatewayRepository(
                     if (eventStreamCoordinator?.status?.value?.isConnected != true) {
                         refreshPendingApprovals()
                         refreshLatestHandoffs()
+                        if (_deviceTasks.value.values.any { !it.settled }) client?.let { refreshDeviceTasks(it) }
                     }
                 }
             }
@@ -3863,7 +4058,8 @@ class MacGatewayRepository(
             )
         } catch (forbidden: MacGatewayException.Forbidden) {
             // A foreground challenge leaves the remote approval available.
-            if (!forbidden.requiresLocalApproval && !forbidden.riskLevel.equals("L3", ignoreCase = true)) throw forbidden
+            if (forbidden.code in setOf("foreground_required", "biometric_required", "native_app_required", "approval_actor_mismatch") ||
+                !forbidden.requiresLocalApproval && !forbidden.riskLevel.equals("L3", ignoreCase = true)) throw forbidden
             updateStateFor(client) { current ->
                 current.copy(
                     status = current.status?.copy(
@@ -4214,6 +4410,7 @@ class MacGatewayRepository(
         prefs.remove(credentialKey)
         prefs.remove(dialogueEnabledKey)
         prefs.remove(dialogueStateKey)
+        prefs.remove(composerCallsKey)
     }
 
     private suspend fun forget(expectedClient: MacGatewayClient?, reason: MacGatewayException? = null): Unit =
@@ -4253,6 +4450,7 @@ class MacGatewayRepository(
                     directInbox.value = emptyList()
                     _slotRelayItems.value = emptyList()
                     _slotCallReceipts.value = emptyList()
+                    _deviceTasks.value = emptyMap()
                     synchronized(deviceCallTargetsLock) { deviceCallTargets.clear() }
                     synchronized(deferredComposerMacRepliesLock) {
                         deferredComposerMacReplies.clear()

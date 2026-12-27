@@ -118,6 +118,24 @@ class ArtifactRepositoryTest {
     // ---- 创建 → 重启 → 打开 ----
 
     @Test
+    fun renamePreservesContentAndLocator() = runBlocking {
+        val (db, repository) = inMemoryRepository()
+        try {
+            val message = chatMessage("text")
+            insertChatSource(db, "rename", message)
+            val item = repository.saveChatMessage(message = message, conversationId = "rename",
+                workspaceId = ArtifactRepository.DEFAULT_WORKSPACE_ID, includeReasoning = false)
+            assertTrue(repository.rename(item.artifactId, "new"))
+            val after = repository.get(item.artifactId)!!
+            assertEquals("new", after.title)
+            assertEquals(item.contentLocator, after.contentLocator)
+            assertEquals(item.contentDigest, after.contentDigest)
+        } finally {
+            db.close()
+        }
+    }
+
+    @Test
     fun createRestartOpenArtifact() = runBlocking {
         val dbName = "artifact-restart-${System.nanoTime()}.db"
         val message = chatMessage("第一条保存的消息正文")

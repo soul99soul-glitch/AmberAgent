@@ -2,6 +2,7 @@ package app.amber.core.memory.store
 
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
 import androidx.room.withTransaction
@@ -25,6 +26,28 @@ import app.amber.core.sync.core.SyncRestoreWriteGate
 import app.amber.core.utils.JsonInstant
 import app.amber.feature.runtime.ContentDigest
 import java.util.UUID
+
+data class MemoryToolChange(
+    val id: Int,
+    val revision: Long?,
+    val archived: Boolean? = null,
+    val pinned: Boolean? = null,
+    val scope: MemoryScope? = null,
+    val content: String? = null,
+    val confidence: Float? = null,
+    val expiresAt: Long? = null,
+    val clearExpiry: Boolean = false,
+    val kind: MemoryKind? = null,
+    val localOnly: Boolean? = null,
+    val dryRun: Boolean = false,
+)
+
+data class MemoryToolResult(
+    val status: String,
+    val memory: AssistantMemory? = null,
+    val sync: String = "failed",
+    val oldDigest: String? = null,
+)
 
 open class MemoryRepository(
     private val memoryDAO: MemoryDAO,
@@ -569,7 +592,11 @@ open class MemoryRepository(
         updateMemoryCasInternal(memory)
     }
 
-    private suspend fun updateMemoryCasInternal(memory: AssistantMemory): MemoryCasUpdateResult {
+    private suspend fun updateMemoryCasInternal(
+        memory: AssistantMemory,
+        toolChange: MemoryToolChange? = null,
+        runId: String? = null,
+    ): MemoryCasUpdateResult {
         val old = memoryDAO.getMemoryById(memory.id) ?: error("Memory record #${memory.id} not found")
         val updatedAt = System.currentTimeMillis()
         val nextAssistantId = if (isGlobalLibraryBucket(old.assistantId)) {
@@ -582,19 +609,19 @@ open class MemoryRepository(
             assistantId = nextAssistantId,
             content = memory.content,
             scope = memory.scope.wireName,
-            kind = old.kind,
+            kind = toolChange?.kind?.wireName ?: old.kind,
             sourceConversationId = old.sourceConversationId,
             sourceMessageIdsJson = old.sourceMessageIdsJson,
             supersedesIdsJson = old.supersedesIdsJson,
-            expiresAt = old.expiresAt,
-            confidence = old.confidence,
+            expiresAt = if (toolChange?.clearExpiry == true) null else toolChange?.expiresAt ?: old.expiresAt,
+            confidence = toolChange?.confidence ?: old.confidence,
             pinned = memory.pinned,
             archived = old.archived,
             createdAt = old.createdAt,
             updatedAt = updatedAt,
             lastUsedAt = old.lastUsedAt,
-            sourceRunId = old.sourceRunId,
-            sourceTrigger = old.sourceTrigger,
+            sourceRunId = runId ?: old.sourceRunId,
+            sourceTrigger = if (toolChange?.content != null) TRIGGER_TOOL else old.sourceTrigger,
             topicTitle = old.topicTitle,
             memberIdsJson = old.memberIdsJson,
             useCount = old.useCount,
@@ -626,11 +653,11 @@ open class MemoryRepository(
         } else updated
         if (isSyncEligibleForUpload(edited)) {
             val uid = edited.uid ?: UUID.randomUUID().toString()
-            if (!edited.dirty || edited.uid == null) {
-                memoryDAO.updateSyncMetadata(edited.id, uid, edited.syncedRev, dirty = true)
+            if (!edited.dirty || edited.uid == null || edited.syncedRev < 0L) {
+                memoryDAO.updateSyncMetadata(edited.id, uid, edited.acceptedRev, dirty = true)
             }
             localMutationListener?.invoke()
-            return edited.copy(uid = uid, dirty = true)
+            return edited.copy(uid = uid, syncedRev = edited.acceptedRev, dirty = true)
         }
 
         // A first upload can already have arrived even if its acknowledgment was lost.
@@ -640,13 +667,13 @@ open class MemoryRepository(
             memoryDAO.updateSyncMetadata(edited.id, null, 0L, dirty = false)
         }
         if (old.uid != null && (isGlobalLibraryBucket(old.assistantId) || isBotBucket(old.assistantId)) &&
-            (isSyncEligibleForUpload(old) || old.syncedRev > 0L)
+            (isSyncEligibleForUpload(old) || old.acceptedRev > 0L)
         ) {
             memoryDAO.insertMemory(
                 MemoryEntity(
                     assistantId = old.assistantId,
                     uid = old.uid,
-                    syncedRev = old.syncedRev,
+                    syncedRev = old.acceptedRev,
                     deleted = true,
                     dirty = true,
                 )
@@ -669,8 +696,114 @@ open class MemoryRepository(
 
     // UI edits have no tool bucket. Tool writes must respect the same bot boundary as memory_list.
     private fun MemoryEntity.requireToolAccess(toolBucket: String?) {
-        require(toolBucket == null || isGlobalLibraryBucket(assistantId) || assistantId == toolBucket) {
+        require(toolBucket == null || writableBy(toolBucket)) {
             "Memory is unavailable in this conversation"
+        }
+    }
+
+    private fun MemoryEntity.writableBy(bucket: String) =
+        if (bucket == GLOBAL_MEMORY_ID) isGlobalLibraryBucket(assistantId) else assistantId == bucket
+
+    internal suspend fun archivedForTool(bucket: String): List<AssistantMemory> =
+        memoryDAO.getArchivedMemoriesFlow().first()
+            .filter { isGlobalLibraryBucket(it.assistantId) || it.assistantId == bucket }
+            .map { it.toAssistantMemory() }
+
+    // Resolve optional revisions and check ownership inside the same writer as the SQL CAS.
+    internal suspend fun changeForTool(
+        change: MemoryToolChange,
+        bucket: String,
+        syncEnabled: Boolean,
+        runId: String? = null,
+    ): MemoryToolResult = withMemoryWriter {
+        val old = memoryDAO.getMemoryById(change.id)?.takeIf { it.writableBy(bucket) }
+            ?: return@withMemoryWriter MemoryToolResult("not_found")
+        val before = old.toAssistantMemory()
+        if (change.revision != null && change.revision != old.revision) {
+            return@withMemoryWriter MemoryToolResult("conflict", before, "conflict")
+        }
+        if ((change.content != null || change.kind != null) && before.kind == MemoryKind.TOPIC) {
+            return@withMemoryWriter MemoryToolResult("unsupported")
+        }
+        val next = before.copy(
+            archived = change.archived ?: old.archived,
+            kind = change.kind ?: before.kind,
+            // Editing a non-uploadable record must not silently opt it into sync.
+            localOnly = change.localOnly ?: !isSyncEligibleForUpload(old),
+            pinned = change.pinned ?: old.pinned,
+            content = change.content ?: old.content,
+            confidence = change.confidence ?: old.confidence,
+            expiresAt = if (change.clearExpiry) null else change.expiresAt ?: old.expiresAt,
+            scope = change.scope ?: before.scope,
+        )
+        val status = when {
+            next == before -> "unchanged"
+            change.dryRun -> "would_change"
+            else -> {
+                when (change.archived) {
+                    true -> archiveInternal(old.copy(localOnly = next.localOnly), old.revision, null, null)
+                    false -> restoreInternal(old.copy(localOnly = next.localOnly), old.revision)
+                    null -> updateMemoryCasInternal(next, change, runId.takeIf { change.content != null })
+                }
+                addDreamEvent(if (change.archived == true) MemoryEventType.MEMORY_ARCHIVED else MemoryEventType.MEMORY_UPDATED,
+                    old.id, if (change.archived == false) "Restored by memory tool." else "Changed by memory tool.")
+                "updated"
+            }
+        }
+        val row = if (status == "updated") checkNotNull(memoryDAO.getMemoryById(old.id)) else old
+        toolResult(row, status, syncEnabled, old.content)
+    }
+
+    private fun toolResult(row: MemoryEntity, status: String, syncEnabled: Boolean, previous: String): MemoryToolResult {
+        val sync = when {
+            !isSyncEligibleForUpload(row) -> "local_only"
+            !syncEnabled -> "disabled"
+            row.dirty || row.syncedRev == 0L -> "pending"
+            row.syncedRev < 0L -> "failed"
+            else -> "synced"
+        }
+        return MemoryToolResult(status, row.toAssistantMemory(), sync, ContentDigest.sha256(previous))
+    }
+
+    internal suspend fun historyForTool(id: Int, bucket: String): List<MemoryEvent>? {
+        if (memoryDAO.getMemoryById(id)?.writableBy(bucket) != true) return null
+        return getRecentEvents(500).filter { it.memoryId == id }.take(50)
+    }
+
+    // Read and validate the entire set before any write. Room rolls the whole merge back on a failed CAS.
+    internal suspend fun mergeForTool(
+        targets: List<Pair<Int, Long?>>, content: String, dryRun: Boolean,
+        bucket: String, syncEnabled: Boolean, runId: String?,
+    ): List<MemoryToolResult> = withMemoryWriter {
+        require(targets.size in 2..50 && targets.distinctBy { it.first }.size == targets.size && content.isNotBlank())
+        val rows = targets.map { (id, _) -> memoryDAO.getMemoryById(id)?.takeIf { it.writableBy(bucket) } }
+        val issues = rows.mapIndexed { index, row ->
+            val revision = targets[index].second
+            when {
+                row == null -> MemoryToolResult("not_found")
+                revision != null && revision != row.revision -> MemoryToolResult("conflict", row.toAssistantMemory(), "conflict")
+                row.archived || row.kind == MemoryKind.TOPIC.wireName -> MemoryToolResult("unsupported")
+                else -> null
+            }
+        }
+        if (issues.any { it != null }) return@withMemoryWriter issues.mapIndexed { i, issue ->
+            issue ?: toolResult(checkNotNull(rows[i]), "skipped", syncEnabled, rows[i]!!.content)
+        }
+        val records = rows.filterNotNull()
+        val primary = records.first()
+        val privateMerge = records.any { it.localOnly || isSensitiveMemoryContent(it.content) ||
+            it.scope == MemoryScope.SHORT_TERM.wireName && primary.scope != it.scope }
+        records.mapIndexed { index, row ->
+            if (dryRun) return@mapIndexed toolResult(row, "would_change", syncEnabled, row.content)
+            if (index == 0) {
+                val change = MemoryToolChange(row.id, row.revision, content = content, localOnly = privateMerge)
+                updateMemoryCasInternal(row.toAssistantMemory().copy(content = content, localOnly = privateMerge), change, runId)
+                addDreamEvent(MemoryEventType.MEMORY_UPDATED, row.id, "Merged records: " + records.drop(1).joinToString { it.id.toString() })
+            } else {
+                archiveInternal(row, row.revision, null, null)
+                addDreamEvent(MemoryEventType.MEMORY_ARCHIVED, row.id, "Merged into #${primary.id}.")
+            }
+            toolResult(checkNotNull(memoryDAO.getMemoryById(row.id)), "updated", syncEnabled, row.content)
         }
     }
 
@@ -734,6 +867,11 @@ open class MemoryRepository(
     suspend fun restoreMemory(id: Int, expectedRevision: Long): MemoryRecord = withMemoryWriter {
         val old = memoryDAO.getMemoryById(id)
             ?: throw MemoryStaleException(id, expectedRevision, actualRevision = 0)
+        restoreInternal(old, expectedRevision).toRecord()
+    }
+
+    private suspend fun restoreInternal(old: MemoryEntity, expectedRevision: Long): MemoryEntity {
+        val id = old.id
         val now = System.currentTimeMillis()
         val affected = memoryDAO.updateRecordCas(
             id = old.id,
@@ -764,7 +902,7 @@ open class MemoryRepository(
             throw MemoryStaleException(id, expectedRevision, current?.revision ?: 0)
         }
         val restored = memoryDAO.getMemoryById(id) ?: error("Memory record #$id not found after restore")
-        finishLocalEdit(old, restored).toRecord()
+        return finishLocalEdit(old, restored)
     }
 
     /**
@@ -1071,7 +1209,7 @@ open class MemoryRepository(
         val current = memoryDAO.getMemoryByIdIncludingDeleted(entity.id) ?: return@withMemoryWriter null
         if (!current.dirty) return@withMemoryWriter null
         if (!current.uid.isNullOrBlank() || current.deleted || !isSyncEligibleForUpload(current)) {
-            return@withMemoryWriter current
+            return@withMemoryWriter current.copy(syncedRev = current.acceptedRev)
         }
         val uid = UUID.randomUUID().toString()
         memoryDAO.updateSyncMetadata(current.id, uid, current.syncedRev, dirty = true)
@@ -1087,7 +1225,7 @@ open class MemoryRepository(
         val current = memoryDAO.getMemoryByIdIncludingDeleted(pushed.id) ?: return@withMemoryWriter
         if (current.uid != pushed.uid) return@withMemoryWriter
         // amberd confirms an already absent UID with unchanged/rev=0.
-        val confirmedRev = maxOf(current.syncedRev, newRev)
+        val confirmedRev = maxOf(current.acceptedRev, newRev)
         if (current.deleted && current.dirty && pushed.deleted && current.revision == pushed.revision) {
             // Once confirmed, updatedAt measures local retention, including offline deletes.
             memoryDAO.confirmTombstone(current.id, confirmedRev, confirmedAtMs)
@@ -1126,7 +1264,7 @@ open class MemoryRepository(
             // remains a distinct pending write under its original UID.
         } else {
             memoryDAO.updateSyncMetadata(
-                current.id, canonicalUid, maxOf(current.syncedRev, newRev),
+                current.id, canonicalUid, maxOf(current.acceptedRev, newRev),
                 dirty = current.revision != pushed.revision && current.dirty,
             )
         }
@@ -1171,7 +1309,8 @@ open class MemoryRepository(
             return@withMemoryWriter
         }
         if (target != null) {
-            if (!isSyncEligibleForUpload(target) || rev < target.syncedRev || (target.deleted && !deleted)) return@withMemoryWriter
+            if (!isSyncEligibleForUpload(target) || rev < target.acceptedRev || (target.deleted && !deleted)) return@withMemoryWriter
+            if (target.syncedRev < 0L && rev == target.acceptedRev && !pushAccepted) return@withMemoryWriter
             if (target.dirty && (expectedPush == null || target.revision != expectedPush.revision)) {
                 if (pushAccepted && expectedPush != null) {
                     memoryDAO.updateSyncMetadata(target.id, uid, rev, dirty = true)
@@ -1203,14 +1342,16 @@ open class MemoryRepository(
         if (target == null) memoryDAO.insertMemory(synced) else memoryDAO.updateMemory(synced)
     }
 
-    /** Clears `dirty` without incrementing `revision` or firing local mutation listeners. */
-    suspend fun clearDirtyWithoutSync(snapshot: MemoryEntity) = withMemoryWriter {
+    // A rejected revision is stored inverted so even base revision zero survives a retry.
+    private val MemoryEntity.acceptedRev: Long get() = if (syncedRev < 0L) syncedRev.inv() else syncedRev
+
+    suspend fun clearDirtyWithoutSync(snapshot: MemoryEntity, rejected: Boolean = false) = withMemoryWriter {
         val current = memoryDAO.getMemoryByIdIncludingDeleted(snapshot.id) ?: return@withMemoryWriter
         if (!current.dirty || current.uid != snapshot.uid || current.revision != snapshot.revision) return@withMemoryWriter
         memoryDAO.updateSyncMetadata(
             id = current.id,
             uid = current.uid,
-            syncedRev = current.syncedRev,
+            syncedRev = if (rejected) current.acceptedRev.inv() else current.acceptedRev,
             dirty = false,
         )
     }

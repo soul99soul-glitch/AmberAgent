@@ -1,5 +1,6 @@
 package app.amber.core.ai
 
+import app.amber.core.settings.TaskSlot
 import app.amber.ai.provider.CustomBody
 import app.amber.ai.provider.CustomHeader
 import app.amber.ai.provider.Model
@@ -45,9 +46,12 @@ fun Settings.toGenerationSettings(
     model: Model,
     specialistBotPrompt: String? = null,
     isolateAgentPersona: Boolean = false,
+    voiceConversation: Boolean = false,
 ) = GenerationSettings(
     provider = model.findProvider(providers),
-    defaults = resolveSessionDefaults(model),
+    defaults = resolveSessionDefaults(model).let {
+        if (voiceConversation) it.copy(reasoningLevel = TaskSlot.VOICE.resolve(this, model)) else it
+    },
     temperature = temperature,
     topP = topP,
     customHeaders = customHeaders,
@@ -63,7 +67,7 @@ fun Settings.toGenerationSettings(
     generationRetry = agentRuntime.generationRetry,
     transformers = toTransformerSettings(),
     memory = toMemoryRecallSettings(),
-    context = toContextGenerationSettings(model),
+    context = toContextGenerationSettings(),
 )
 
 fun Settings.toMemoryRecallSettings() = MemoryRecallSettings(
@@ -81,5 +85,6 @@ fun Settings.toContextGenerationSettings(model: Model? = null): ContextGeneratio
         compressionModel = compressionModel,
         compressionProvider = compressionModel?.findProvider(providers),
         compressPrompt = compressPrompt,
+        reasoningLevel = TaskSlot.COMPRESSION.resolve(this, compressionModel),
     )
 }

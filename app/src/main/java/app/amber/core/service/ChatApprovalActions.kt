@@ -211,6 +211,7 @@ class ChatApprovalActions(
             pendingTools.any { tool ->
                 tool.toolName == ASK_USER_TOOL_NAME ||
                     tool.toolName == TOOL_THEME_PACK_IMPORT ||
+                    TurnTaintPolicy.requiresExplicitConfirmation(tool) ||
                     (smartRiskReviewEnabled && TurnTaintPolicy.requiresIndividualApproval(tool)) ||
                     (smartRiskReviewEnabled && hasSmartRiskHold(tool.metadata)) ||
                     (tool.metadata?.get("run_id") as? JsonPrimitive)?.contentOrNull != waitingRun.runId
@@ -451,7 +452,9 @@ class ChatApprovalActions(
             copy = PendingUserMessageDisplayCopy.from(context),
         )
         val explicitApproval = message.isToolApprovalContinuation()
-        if (explicitApproval && blockingTools.any {
+        // A longer continuation can leave an individual prompt pending, but can never grant it.
+        val continuation = explicitApproval || userAnswer.startsWith("继续") || userAnswer.startsWith("可以继续")
+        if (continuation && blockingTools.any {
                 it.isPending && (it.toolName == TOOL_THEME_PACK_IMPORT || it.requiresIndividualScreenApproval() ||
                     it.toolName.startsWith("script__") || it.toolName == "block_call" ||
                     (it.pendingRecipeApprovalStep() != null && AgentLiveStatusNotifier.requiresInAppApprovalOnly(it)) ||
@@ -535,7 +538,7 @@ class ChatApprovalActions(
         val trace = tool.pendingRecipeApprovalStep()?.get("permission_trace") as? JsonObject
         val nestedName = (trace?.get("tool_name") as? JsonPrimitive)?.contentOrNull
         if (!sensitive(tool.toolName) && nestedName?.let(::sensitive) != true &&
-            !(tool.toolName.startsWith("recipe_") && AgentLiveStatusNotifier.requiresInAppApprovalOnly(tool))
+            !AgentLiveStatusNotifier.requiresInAppApprovalOnly(tool)
         ) return true
         val keyguard = context.getSystemService(android.app.KeyguardManager::class.java) ?: return false
         return !keyguard.isDeviceLocked && !keyguard.isKeyguardLocked
@@ -543,15 +546,10 @@ class ChatApprovalActions(
 
     private fun PendingUserMessage.isToolApprovalContinuation(): Boolean {
         if (parts.any { it !is UIMessagePart.Text }) return false
-        val raw = previewText(
-            maxChars = 80,
-            copy = PendingUserMessageDisplayCopy.from(context),
-        ).trim().lowercase(Locale.ROOT)
-        if (raw.isBlank()) return false
+        val raw = parts.joinToString(" ") { (it as UIMessagePart.Text).text }.trim().lowercase(Locale.ROOT)
+        if (raw.isBlank() || raw.length > 80) return false
         val compact = raw.replace(Regex("""[\s\p{Punct}，。！？、；：「」『』（）【】《》]+"""), "")
-        return compact in TOOL_APPROVAL_CONTINUATION_WORDS ||
-            compact.startsWith("继续") ||
-            compact.startsWith("可以继续")
+        return compact in TOOL_APPROVAL_CONTINUATION_WORDS
     }
 
     private fun cancelToolForNewUserMessage(tool: UIMessagePart.Tool): UIMessagePart.Tool {

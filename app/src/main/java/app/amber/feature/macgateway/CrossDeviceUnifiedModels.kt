@@ -96,6 +96,7 @@ data class DeviceCallStatusResponse(
     val status: String = CrossDeviceUnifiedContract.CALL_STATUS_FAILED,
     val result: JsonElement? = null,
     val error: DeviceCallError? = null,
+    @kotlinx.serialization.Transient val progress: CrossDeviceTaskSnapshot? = null,
 )
 
 // ---------------------------------------------------------------------------
@@ -249,6 +250,7 @@ object CrossDeviceEventType {
     const val HANDOFF_DELETED = "handoff.deleted"
     const val RELAY_CREATED = "relay.created"
     const val RELAY_DELETED = "relay.deleted"
+    const val DEVICE_CALL_PROGRESS = "device_call.progress"
     const val DEVICE_CALL_QUEUED = "device_call.queued"
     const val DEVICE_CALL_COMPLETED = "device_call.completed"
     const val LAN_TICKET_ISSUED = "lan_ticket.issued"

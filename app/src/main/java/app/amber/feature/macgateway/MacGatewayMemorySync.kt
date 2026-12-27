@@ -415,7 +415,7 @@ class MemoryCloudSyncCoordinator(
 
             STATUS_REJECTED -> {
                 Log.w(TAG, "Memory #${pushed.id} rejected by cloud on $trigger (reason=${result.reason})")
-                repository.clearDirtyWithoutSync(pushed)
+                repository.clearDirtyWithoutSync(pushed, rejected = true)
             }
 
             else -> return false

@@ -135,6 +135,13 @@ class ConversationRepository(
         } else null
     }
 
+    // Management only needs the conversation row, never a message preview or transcript.
+    internal suspend fun getConversationMetadata(uuid: Uuid): Conversation? =
+        conversationDAO.getConversationById(uuid.toString())?.let { conversationEntityToConversation(it, emptyList()) }
+
+    internal suspend fun recentConversationMetadata(limit: Int): List<Conversation> =
+        conversationDAO.getRecentConversations(limit).map { conversationEntityToConversation(it, emptyList()) }
+
     suspend fun getConversationSummaryById(uuid: Uuid): Conversation? {
         return conversationDAO.getConversationSummaryById(uuid.toString())
             ?.let(::conversationSummaryToConversation)
@@ -600,6 +607,10 @@ class ConversationRepository(
                 }
             }
             .flowOn(Dispatchers.Default)
+    }
+
+    internal suspend fun setPinStatus(conversationId: Uuid, pinned: Boolean) {
+        conversationDAO.updatePinStatus(conversationId.toString(), pinned)
     }
 
     suspend fun togglePinStatus(conversationId: Uuid) {

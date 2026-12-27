@@ -34,6 +34,36 @@ import org.junit.Test
  *  - a valid revision is passed through to the CAS callbacks.
  */
 class MemoryToolsTest {
+    @Test
+    fun batchesRequireOneToFiftyExplicitUniqueIdsAndValidRevisions() {
+        fun parse(text: String) = memoryTargets(kotlinx.serialization.json.Json.parseToJsonElement(text).jsonObject)
+        fun batch(size: Int) = """{"items":[${(1..size).joinToString { """{"id":$it}""" }}]}"""
+        assertEquals(50, parse(batch(50)).size)
+        listOf("{}", batch(0), batch(51), """{"id":1,"items":[{"id":2}]}""",
+            """{"items":[{"id":1},{"id":1}]}""", """{"id":2,"revision":"bad"}""",
+            """{"items":[{"id":1},{}]}""").forEach { assertTrue(runCatching { parse(it) }.isFailure) }
+    }
+
+
+    @Test
+    fun memoryListsMaskLongAndUnterminatedKeysBeforeSummarizing() {
+        for (end in listOf("", "-----END OPENSSH PRIVATE KEY-----")) {
+            val key = "-----BEGIN OPENSSH PRIVATE KEY-----" + "privateMaterial".repeat(120) + end
+            val row = AssistantMemory(id = 1, content = "public " + key)
+            val tools = tools(Recorder(), onArchived = { listOf(row.copy(archived = true)) }) { listOf(row) }
+            for ((name, input) in listOf(
+                "memory_list" to """{"type":"core"}""",
+                "memory_tool" to """{"action":"list","scope":"core"}""",
+                "memory_tool" to """{"action":"search","query":"public"}""",
+                "memory_tool" to """{"action":"list","state":"archived"}""",
+                "memory_tool" to """{"action":"search","state":"archived","query":"public"}""",
+            )) {
+                val result = execute(tool(tools, name), input)
+                assertFalse(name, result.contains("privateMaterial"))
+                assertTrue(name, result.contains("public [redacted]"))
+            }
+        }
+    }
 
     private val json = Json { ignoreUnknownKeys = true }
 
@@ -62,10 +92,12 @@ class MemoryToolsTest {
 
     private fun tools(
         recorder: Recorder,
+        onArchived: suspend () -> List<AssistantMemory> = { emptyList() },
         onList: suspend (String) -> List<AssistantMemory> = { emptyList() },
     ): List<Tool> = buildMemoryTools(
         json = json,
         onList = onList,
+        onArchived = onArchived,
         onCreation = {
             AssistantMemory(id = 1, content = it.content, scope = it.scope, kind = it.kind)
         },

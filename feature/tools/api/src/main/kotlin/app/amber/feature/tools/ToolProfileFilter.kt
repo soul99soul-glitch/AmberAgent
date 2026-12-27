@@ -3,6 +3,7 @@ package app.amber.feature.tools
 import app.amber.ai.core.Tool
 import app.amber.core.model.MainAgentToolProfile
 
+const val MEDIA_PLAYBACK = "media_playback"
 const val SEND_VOICE_MESSAGE = "send_voice_message"
 const val VOICE_CALL_TOOL_NAME = "voice_call"
 const val SET_VOICE_COMPANION = "set_voice_companion_mode"
@@ -84,9 +85,9 @@ object ToolProfileFilter {
         "jev_status",
         "agent_soul_get",
         "agent_soul_update",
-        SEND_VOICE_MESSAGE, VOICE_CALL_TOOL_NAME, SET_VOICE_COMPANION, GET_VOICE_COMPANION,
+        SEND_VOICE_MESSAGE, MEDIA_PLAYBACK, VOICE_CALL_TOOL_NAME, SET_VOICE_COMPANION, GET_VOICE_COMPANION,
         "react_to_message", "quote_reply",
-        "bot_create",
+        "bot_create", "bot_set_avatar",
         "bot_list",
         "bot_send_message",
         "todo_add",

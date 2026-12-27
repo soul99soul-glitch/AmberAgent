@@ -224,6 +224,47 @@ data class PermissionDecisionStrings(
 private fun Context.capabilityLabel(id: String): String =
     Capability.byId(id)?.let { PermissionDisplayLocalizer.capabilityLabel(this, it) } ?: id
 
+// Aliases retain the capability of their dedicated operation, including an explicit DISABLED policy.
+private fun UIMessagePart.Tool.requiredCapabilities(definition: Tool): Set<Capability> = buildSet {
+    definition.capability()?.let { add(it) }
+    if (toolName !in setOf("app_config", "data_manage", "bot_create", "bot_set_avatar")) return@buildSet
+    val args = inputAsJson() as? JsonObject ?: return@buildSet
+    fun field(key: String) = (args[key] as? JsonPrimitive)?.contentOrNull
+    val action = field("action")
+    when (toolName) {
+        "bot_create", "bot_set_avatar" -> if ("avatar_path" in args) add(Capability.FILESYSTEM_READ)
+        "data_manage" -> when (field("domain")) {
+            "recipe" -> if (action != "read") add(Capability.RECIPE_IMPORT)
+            "todo", "note", "inbox" -> add(Capability.PERSONAL_DATA)
+            "conversation" -> {
+                add(Capability.PERSONAL_DATA)
+                if (action == "export") add(Capability.FILESYSTEM_WRITE)
+            }
+            "artifact" -> when (action) {
+                "delete" -> add(Capability.WORKSPACE_DELETE)
+                "rename" -> add(Capability.FILESYSTEM_WRITE)
+                "export" -> {
+                    add(Capability.FILESYSTEM_READ)
+                    add(Capability.FILESYSTEM_WRITE)
+                }
+                else -> add(Capability.FILESYSTEM_READ)
+            }
+            "miniapp" -> if (action == "export") add(Capability.FILESYSTEM_WRITE)
+        }
+        "app_config" -> if (action in setOf("set", "upsert", "delete")) {
+            when (field("domain")) {
+                "providers", "models" -> add(Capability.PROVIDER_CONFIG)
+                "extensions" -> when (field("key")) {
+                    "pluginEnabled" -> add(Capability.RECIPE_IMPORT)
+                    "mcpEnabled" -> add(Capability.MCP_IMPORT)
+                }
+                "sync" -> if (field("key") == "clipboard") add(Capability.CLIPBOARD_ACCESS)
+                "memory" -> add(Capability.PERSONAL_DATA)
+            }
+        }
+    }
+}
+
 class PermissionDecisionResolver(
     private val appContext: Context? = null,
 ) {
@@ -275,8 +316,8 @@ class PermissionDecisionResolver(
             )
         }
         var policy = toolDef.invocationPolicy(tool.input)
-        val capability = if (capabilityPermissions != null) toolDef.capability() else null
-        if (tool.approvalState == ToolApprovalState.Approved && capability != null) {
+        val capabilities = if (capabilityPermissions == null) emptySet() else tool.requiredCapabilities(toolDef)
+        if (tool.approvalState == ToolApprovalState.Approved) for (capability in capabilities) {
             val selected = capabilityPermissions?.policyFor(capability, permissionContext)
             if (selected?.policy == CapabilityPolicy.DISABLED) {
                 capabilityPolicyScope = selected.scope
@@ -317,7 +358,7 @@ class PermissionDecisionResolver(
         val scopedScreenGrant = accessibilityDelegationGranted && invocationContext == ToolInvocationContext.Normal &&
             (tool.toolName == "screen_run_goal" || tool.toolName == "screen_open_app")
         var capabilityDecision: PermissionDecision? = null
-        if (capabilityPermissions != null && capability != null) {
+        if (capabilityPermissions != null) for (capability in capabilities) {
             val adjustment = adjustForCapability(
                 capability = capability,
                 policy = policy,
@@ -327,7 +368,9 @@ class PermissionDecisionResolver(
                 unattendedMode = autoApproveHighRiskTools,
                 strings = localized,
             )
-            capabilityPolicyScope = adjustment.scope
+            if (adjustment.hardDecision != null || capabilityDecision == null) {
+                capabilityPolicyScope = adjustment.scope ?: capabilityPolicyScope
+            }
             if (adjustment.hardDecision != null) {
                 capabilityDecision = decision(
                     adjustment.hardDecision,
@@ -337,10 +380,14 @@ class PermissionDecisionResolver(
                 )
             }
             policy = adjustment.adjusted
+            if (adjustment.hardDecision == PermissionDecisionAction.DENY) break
         }
         // A capability denial wins. A capability ASK must retain the stricter per-call
         // confirmation below so generic continuation cannot approve a tainted action.
         if (capabilityDecision?.action == PermissionDecisionAction.DENY) return capabilityDecision
+        if (policy.alwaysAsk && tool.toolName in setOf("app_config", "data_manage", "provider_config_apply", "memory_tool")) {
+            return decision(PermissionDecisionAction.ASK, localized.alwaysAsk, "explicit_confirmation", policy)
+        }
         val unattendedTurn = autoApproveHighRiskTools && invocationContext == ToolInvocationContext.Normal &&
             !smartRiskReviewEnabled
         if (turnTainted && !unattendedTurn && TurnTaintPolicy.isTaintGatedSink(toolDef, tool, policy)) {

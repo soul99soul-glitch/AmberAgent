@@ -1,5 +1,7 @@
 package app.amber.core.service
 
+import app.amber.core.automation.mainChatScreenProjection
+import app.amber.feature.voice.voiceClip
 import android.content.Context
 import android.util.Log
 import app.amber.agent.AppScope
@@ -86,6 +88,7 @@ class ChatRunHooksFactory(
     private var localAsyncTaskCoordinator: LocalAsyncTaskCoordinator? = null,
     private val specialistBotStore: app.amber.feature.bot.SpecialistBotStore? = null,
     private val cloudGateway: app.amber.feature.macgateway.MacGatewayRepository? = null,
+    private val voiceReadout: app.amber.feature.voice.VoiceReadout? = null,
 ) {
     internal fun bindLocalAsyncTaskCoordinator(coordinator: LocalAsyncTaskCoordinator) {
         localAsyncTaskCoordinator = coordinator
@@ -115,6 +118,7 @@ class ChatRunHooksFactory(
         val streamedMessageIds = ConcurrentHashMap.newKeySet<Uuid>()
         val clearedTools = ConcurrentHashMap<String, UIMessagePart.Tool>()
         var runReply: UIMessage? = null
+        var previousAssistantIds = emptySet<Uuid>()
         val managedTask = localAsyncTaskCoordinator?.findTaskForRun(runIdHint, anchorNodeId)
         val pairing = cloudGateway?.state?.value
         val connection = pairing?.connection
@@ -220,6 +224,7 @@ class ChatRunHooksFactory(
                 reportedTerminal = terminal
             },
             prepareStreamedChunk = { messages, preExistingAssistantIds, retractedMessageIds ->
+                previousAssistantIds = preExistingAssistantIds
                 if (managedTask == null) {
                     conversationStore.sessionOrNull(conversationId)
                         ?.immediateAck
@@ -473,6 +478,22 @@ class ChatRunHooksFactory(
                             val node = finalConversation.getMessageNodeByMessageId(reply.id)
                             if (node != null && node.currentMessage.id == reply.id) {
                                 conversationStore.onChatMessagePersisted?.invoke(conversationId, node)
+                                val trigger = finalConversation.messageNodes.lastOrNull { it.id == anchorNodeId }?.currentMessage
+                                if (managedTask?.isVoiceTask != true && managedTask?.botCompletion == null && !transferred &&
+                                    !app.amber.feature.cron.isSilentTaskReadout(trigger, reply)
+                                ) {
+                                    val fresh = finalConversation.currentMessages.filter {
+                                        it.role == MessageRole.ASSISTANT && it.id in streamedMessageIds && it.id !in previousAssistantIds
+                                    }
+                                    val spoken = fresh.lastOrNull { message ->
+                                        message.parts.any { it is UIMessagePart.Audio && it.voiceClip() != null }
+                                    } ?: node.currentMessage.takeIf { reply.id !in previousAssistantIds }
+                                    if (fresh.none { msg -> msg.getTools().any { it.toolName == app.amber.feature.tools.MEDIA_PLAYBACK } }) {
+                                        spoken?.mainChatScreenProjection(showPending = false)?.let {
+                                            voiceReadout?.announce(it.id.toString(), it.parts)
+                                        }
+                                    }
+                                }
                             }
                         }
                         if (completed && reply != null && specialistBotStore?.findByConversationId(conversationId.toString()) != null) {

@@ -127,4 +127,111 @@ class MemoryRunToolFactoryTest : DurableRuntimeTestBase() {
         }
         assertTrue(tools(repository(), settings).isEmpty())
     }
+
+    @Test
+    fun batchArchiveAndRestoreKeepIdentityAndDoNotResurrectTombstones() = runBlocking {
+        val repo = repository()
+        val tools = tools(repo)
+        val row = repo.addMemory(MemoryScope.CORE, MemoryKind.NOTE, "Archive me", expiresAt = 1, pinned = true)
+        val other = repo.addMemory(MemoryScope.LONG_TERM, MemoryKind.NOTE, "Other")
+        val id = row.id
+        suspend fun call(input: String) = tools.execute("memory_tool", input)
+        suspend fun result(input: String) = call(input).getValue("results").jsonArray.first().jsonObject
+        val preview = result("""{"action":"archive","dry_run":true,"id":$id}""")
+        assertEquals("would_change", preview["status"]?.jsonPrimitive?.content)
+        assertEquals(1L, repo.memoryRevision(id))
+        val batch = call("""{"action":"archive","items":[{"id":$id,"revision":1},{"id":${other.id},"revision":9}]}""")
+            .getValue("results").jsonArray
+        assertEquals("updated", batch[0].jsonObject["status"]?.jsonPrimitive?.content)
+        assertEquals("disabled", batch[0].jsonObject["sync"]?.jsonPrimitive?.content)
+        assertEquals("conflict", batch[1].jsonObject["status"]?.jsonPrimitive?.content)
+        assertEquals(1L, repo.memoryRevision(other.id))
+        assertEquals("unchanged", result("""{"action":"archive","id":$id}""")["status"]?.jsonPrimitive?.content)
+        assertEquals(2L, repo.memoryRevision(id))
+        assertEquals(0, call("""{"action":"search","query":"Archive"}""").getValue("count").jsonPrimitive.int)
+        assertEquals(1, call("""{"action":"search","query":"archive","state":"archived"}""").getValue("count").jsonPrimitive.int)
+        assertEquals(2, call("""{"action":"list","state":"all"}""").getValue("count").jsonPrimitive.int)
+        val archived = database.memoryDao().getMemoryById(id)!!
+        assertTrue(archived.archived && !archived.deleted && archived.pinned)
+        assertTrue(row.uid != null && row.uid == archived.uid)
+        result("""{"action":"unarchive","id":$id,"revision":2}""")
+        val restored = database.memoryDao().getMemoryById(id)!!
+        assertEquals(archived.uid, restored.uid)
+        assertTrue(!restored.archived && restored.pinned && restored.expiresAt == null)
+        result("""{"action":"unarchive","id":$id}""")
+        assertEquals(3L, repo.memoryRevision(id))
+        call("""{"action":"edit","id":$id,"revision":3,"scope":"long_term","confidence":0.6,"pinned":false,"expiresAt":9999999999999}""")
+        val edited = repo.getMemoryById(id)!!
+        assertEquals(MemoryScope.LONG_TERM, edited.scope)
+        assertEquals(0.6f, edited.confidence)
+        assertTrue(!edited.pinned && edited.expiresAt == 9999999999999L)
+        result("""{"action":"pin","id":$id}""")
+        assertTrue(repo.getMemoryById(id)!!.pinned)
+        repo.deleteMemory(id)
+        assertEquals("not_found", result("""{"action":"unarchive","id":$id}""")["status"]?.jsonPrimitive?.content)
+        assertTrue(database.memoryDao().getMemoryByIdIncludingDeleted(id)!!.deleted)
+    }
+
+    @Test
+    fun specialistCannotModifySharedMemoryOrAnotherBot() = runBlocking {
+        val bots = SpecialistBotStore()
+        val owner = bots.create("编辑", "负责编辑")
+        val other = bots.create("校对", "负责校对")
+        val repo = MemoryRepository(database.memoryDao(), database.memoryCandidateDao(), database.memoryEventDao(),
+            database, specialistBots = bots)
+        val session = MemoryRunToolFactory(context, Json, repo).createTools(Settings(), conversationId = owner.conversationId)
+        for (source in listOf(null, other.conversationId)) {
+            val row = repo.addMemory(MemoryScope.CORE, MemoryKind.NOTE, "protected", sourceConversationId = source)
+            val result = session.execute("memory_tool", """{"action":"archive","id":${row.id}}""")
+            assertEquals("not_found", result.getValue("results").jsonArray.first().jsonObject["status"]?.jsonPrimitive?.content)
+            assertTrue(runCatching { repo.deleteMemoryCas(row.id, 1L, "bot:${owner.id}") }.isFailure)
+            assertEquals(1L, repo.memoryRevision(row.id))
+        }
+    }
+
+    @Test
+    fun mergeIsAtomicKeepsIdentityAndArchivesSources() = runBlocking {
+        val repo = repository()
+        val target = repo.addMemory(MemoryScope.LONG_TERM, MemoryKind.NOTE, "alpha", pinned = true)
+        val source = repo.addMemory(MemoryScope.LONG_TERM, MemoryKind.NOTE, "beta")
+        val tools = tools(repo)
+        suspend fun call(text: String) = tools.execute("memory_tool", text)
+        suspend fun merge(revision: Long, preview: Boolean = false) = call(
+            """{"action":"merge","dry_run":$preview,"content":"alpha beta","items":[{"id":${target.id},"revision":1},{"id":${source.id},"revision":$revision}]}"""
+        ).getValue("results").jsonArray
+        assertEquals("conflict", merge(9)[1].jsonObject["status"]?.jsonPrimitive?.content)
+        assertEquals("would_change", merge(1, true)[0].jsonObject["status"]?.jsonPrimitive?.content)
+        assertEquals("alpha", repo.getMemoryById(target.id)?.content)
+        assertEquals(1L, repo.memoryRevision(source.id))
+        assertEquals(2, merge(1).size)
+        val live = database.memoryDao().getMemoryById(target.id)!!
+        val archived = database.memoryDao().getMemoryById(source.id)!!
+        assertEquals(target.uid, live.uid)
+        assertEquals("alpha beta", live.content)
+        assertTrue(live.pinned && !live.archived)
+        assertTrue(archived.archived && !archived.deleted && archived.uid == source.uid)
+        assertEquals("beta", archived.content)
+        assertEquals(1, call("""{"action":"history","id":${source.id}}""").getValue("events").jsonArray.size)
+        val edit = call("""{"action":"edit","id":${target.id},"revision":2,"kind":"project","local_only":true}""")
+        assertEquals("local_only", edit["sync"]?.jsonPrimitive?.content)
+        assertTrue(repo.getMemoryById(target.id)!!.localOnly)
+        assertEquals(MemoryKind.PROJECT, repo.getMemoryById(target.id)?.kind)
+        val unsupported = call("""{"action":"edit","id":${target.id},"revision":3,"tags":["x"],"content":"bad"}""")
+        assertEquals("unsupported", unsupported["status"]?.jsonPrimitive?.content)
+        assertEquals(3L, repo.memoryRevision(target.id))
+    }
+
+    @Test
+    fun mergeDoesNotPublishPrivateSourceOrAllowCrossBotChanges() = runBlocking {
+        val repo = repository()
+        val a = repo.addMemory(MemoryScope.CORE, MemoryKind.NOTE, "primary")
+        val b = repo.addMemory(MemoryScope.CORE, MemoryKind.NOTE, "private", localOnly = true)
+        val owner = MemoryRepository.GLOBAL_MEMORY_ID
+        val targets = listOf(a.id to 1L, b.id to 1L)
+        assertTrue(repo.mergeForTool(targets, "combined", false, "bot:other", true, null).all { it.status == "not_found" })
+        assertEquals("local_only", repo.mergeForTool(targets, "combined", false, owner, true, null).first().sync)
+        assertTrue(repo.getMemoryById(a.id)!!.localOnly)
+        assertTrue(repo.getMemoryById(b.id)!!.archived)
+        assertTrue(repo.getDirtyMemories().none { !it.deleted })
+    }
 }

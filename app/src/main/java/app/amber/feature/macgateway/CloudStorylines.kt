@@ -85,6 +85,8 @@ internal fun isPublicCloudText(text: String): Boolean = text.isNotBlank() && !is
     !text.contains(";base64,", ignoreCase = true) && ContextFactRedaction.redact(text) == text &&
     safePluginText(text) == text && CrossDeviceContinuityBuilder.redactCredentials(text) == text
 
+internal val STORYLINE_MODES = listOf("observe", "probe", "active", "explicit")
+
 @Serializable
 internal data class StorylineRequest(
     val subjectKey: String, val facet: String, val questionSummary: String, val searchQuery: String,
@@ -92,19 +94,31 @@ internal data class StorylineRequest(
     val localConversationId: String, val localAnchorMessageId: String, val nextMilestoneAtMs: Long? = null,
 ) {
     companion object {
-        fun explicit(subject: String, angle: String, fact: String, device: String, conversation: Uuid, anchor: UIMessage): StorylineRequest {
+        fun explicit(
+            subject: String, angle: String, fact: String, device: String, conversation: Uuid,
+            anchor: UIMessage, mode: String = "explicit", nextMilestoneAtMs: Long? = null,
+        ): StorylineRequest {
             val title = subject.trim()
             val facet = angle.trim()
             val query = "$title $facet"
             val original = anchor.toText().trim()
-            val facts = listOf(fact.trim()).filter(String::isNotBlank)
+            val progress = fact.trim()
             require(anchor.role == MessageRole.USER && anchor.syncOrigin == null && anchor.originGatewayId == null &&
-                anchor.annotations.isEmpty() && original.isNotEmpty() && device.length in 1..128)
-            require(title.length in 1..80 && facet.length in 1..80 && query.length <= 120 &&
-                (facts + query).all { it.length <= 120 && it.none(Char::isISOControl) &&
-                    !it.contains(original, ignoreCase = true) && isPublicCloudText(it) })
-            return StorylineRequest(title, facet, query, query, facts, "explicit", device,
-                conversation.toString(), anchor.id.toString())
+                anchor.annotations.isEmpty() && original.isNotEmpty() && device.isNotBlank() && device.length <= 128)
+            require(mode in STORYLINE_MODES && (nextMilestoneAtMs == null || nextMilestoneAtMs > 0))
+            require(title.length in 1..80 && facet.length in 1..80 && progress.length <= 150)
+            val quote = original.filterNot(Char::isWhitespace)
+            val fields = listOf(title, facet, query, progress).filter(String::isNotEmpty)
+            require(fields.all { it.none(Char::isISOControl) && isPublicCloudText(it) })
+            require(!(query + progress).filterNot(Char::isWhitespace).contains(quote, ignoreCase = true))
+
+            // Cloud accepts up to five facts, each capped at 120 UTF-16 units.
+            val facts = if (progress.length <= 120) listOf(progress).filter(String::isNotEmpty) else {
+                val split = if (progress[119].isHighSurrogate()) 119 else 120
+                listOf(progress.take(split), progress.drop(split))
+            }
+            return StorylineRequest(title, facet, if (query.length <= 120) query else title, query, facts, mode, device,
+                conversation.toString(), anchor.id.toString(), nextMilestoneAtMs)
         }
     }
 }
@@ -125,11 +139,11 @@ internal class CloudStorylines(private val active: () -> MacGatewayClient?) {
         snapshot.value = null
     }
 
-    suspend fun refresh(client: MacGatewayClient) {
-        if (active() !== client) return
+    suspend fun refresh(client: MacGatewayClient): StorylineFeed? {
+        if (active() !== client) return null
         val ticket = revision.incrementAndGet()
-        lock.withLock {
-            if (active() !== client || ticket != revision.get()) return
+        return lock.withLock {
+            if (active() !== client || ticket != revision.get()) return null
             val next = try {
                 client.storylines()
             } catch (cancelled: CancellationException) {
@@ -137,10 +151,12 @@ internal class CloudStorylines(private val active: () -> MacGatewayClient?) {
             } catch (_: MacGatewayException.NotFound) {
                 null
             } catch (_: Exception) {
-                return
+                return null
             }
             synchronized(this) {
-                if (active() === client && ticket == revision.get()) snapshot.value = next
+                if (active() !== client || ticket != revision.get()) return null
+                snapshot.value = next
+                next
             }
         }
     }

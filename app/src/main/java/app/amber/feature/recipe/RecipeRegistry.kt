@@ -30,6 +30,7 @@ data class RecipeRecord(
     val manifestJson: String,
     val digest: String,
     val previous: RecipePreviousRecord? = null,
+    val enabled: Boolean = true,
 )
 
 /** The version replaced by the current one; restored by one explicit rollback. */
@@ -77,6 +78,21 @@ class RecipeRegistry(
 
     suspend fun get(name: String): RecipeRecord? = installed().firstOrNull { it.name == name }
 
+    suspend fun setEnabled(name: String, digest: String, enabled: Boolean): Boolean {
+        require(RECIPE_NAME_REGEX.matches(name))
+        var applied = false
+        dataStore.edit { prefs ->
+            val records = decode(prefs[PreferencesKeys.RECIPE_REGISTRY]).toMutableList()
+            val index = records.indexOfFirst { it.name == name && it.digest == digest }
+            if (index < 0) return@edit
+            records[index] = records[index].copy(enabled = enabled)
+            prefs[PreferencesKeys.RECIPE_REGISTRY] = encode(records)
+            applied = true
+        }
+        installed()
+        return applied
+    }
+
     /**
      * CAS apply: the approval binds base (installed) + candidate (new manifest)
      * digests; apply re-reads the installed version inside the same edit and
@@ -101,6 +117,7 @@ class RecipeRegistry(
                 name = name,
                 manifestJson = manifestJson,
                 digest = candidateDigest,
+                enabled = current?.enabled ?: true,
                 previous = current?.let { existing ->
                     RecipePreviousRecord(
                         manifestJson = existing.manifestJson,
@@ -151,6 +168,7 @@ class RecipeRegistry(
                 name = name,
                 manifestJson = previous.manifestJson,
                 digest = previous.digest,
+                enabled = current.enabled,
                 previous = null,
             )
             prefs[PreferencesKeys.RECIPE_REGISTRY] = encode(records)

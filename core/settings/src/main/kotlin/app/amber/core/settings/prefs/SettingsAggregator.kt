@@ -129,6 +129,7 @@ class SettingsAggregator(
 
             p[PreferencesKeys.ENABLE_WEB_SEARCH] = settings.enableWebSearch
             p[PreferencesKeys.FAVORITE_MODELS] = JsonInstant.encodeToString(settings.favoriteModels)
+            p[PreferencesKeys.TASK_MODELS] = JsonInstant.encodeToString(settings.taskModels)
             p[PreferencesKeys.SELECT_MODEL] = settings.chatModelId.toString()
             p[PreferencesKeys.TITLE_MODEL] = settings.titleModelId.toString()
             p[PreferencesKeys.SUGGESTION_MODEL] = settings.suggestionModelId.toString()
@@ -325,6 +326,7 @@ internal fun composeRawSettings(
 
     enableWebSearch = chat.enableWebSearch && !search.retiredServiceRequiresReconfiguration,
     favoriteModels = chat.favoriteModels,
+    taskModels = chat.taskModels,
     chatModelId = chat.chatModelId,
     titleModelId = chat.titleModelId,
     suggestionModelId = chat.suggestionModelId,
@@ -520,6 +522,7 @@ internal fun applyCrossDomainConsistency(settings: Settings): Settings {
         enabledMcpServerIds = migratedSettings.enabledMcpServerIds.filter { it in validMcpServerIds }.toSet(),
         enabledModeInjectionIds = migratedSettings.enabledModeInjectionIds.filter { it in validModeInjectionIds }.toSet(),
         enabledLorebookIds = migratedSettings.enabledLorebookIds.filter { it in validLorebookIds }.toSet(),
+        taskModels = migratedSettings.taskModels.copy(voiceModelId = migratedSettings.taskModels.voiceModelId.orAutoModelId()),
         chatModelId = migratedSettings.chatModelId.orAutoModelId(),
         titleModelId = migratedSettings.titleModelId.orAutoModelId(),
         suggestionModelId = migratedSettings.suggestionModelId.orAutoModelId(),

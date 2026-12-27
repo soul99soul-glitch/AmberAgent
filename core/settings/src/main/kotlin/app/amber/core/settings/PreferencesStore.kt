@@ -69,6 +69,7 @@ data class Settings(
     val displaySetting: DisplaySetting = DisplaySetting(),
     val enableWebSearch: Boolean = true,
     val favoriteModels: List<Uuid> = emptyList(),
+    val taskModels: TaskModels = TaskModels(),
     val chatModelId: Uuid = Uuid.random(),
     val titleModelId: Uuid = Uuid.random(),
     val imageGenerationModelId: Uuid = Uuid.random(),
@@ -624,9 +625,14 @@ fun Settings.getCurrentImageGenerationModel(): Model? {
         .firstOrNull { it.type == ModelType.IMAGE }
 }
 
-fun Settings.resolveTaskChatModel(modelId: Uuid): Model? {
-    return findModelById(modelId) ?: getCurrentChatModel()
-}
+fun Settings.enabledModel(id: Uuid): Model? = providers.asSequence()
+    .filter { it.enabled }
+    .flatMap { it.models.asSequence() }
+    .firstOrNull { it.id == id && it.providerOverwrite?.enabled != false }
+
+fun Settings.resolveTaskChatModel(modelId: Uuid): Model? =
+    enabledModel(modelId)?.takeIf { it.type == ModelType.CHAT }
+        ?: enabledModel(chatModelId)?.takeIf { it.type == ModelType.CHAT }
 
 /** Quick messages are global for the single Amber product. */
 fun Settings.getAmberQuickMessages() = quickMessages
@@ -693,7 +699,8 @@ val AMBER_AGENT_LOCAL_TOOLS = listOf(
     LocalToolOption.ICloudDrive,
 )
 
-val AMBER_AGENT_REQUIRED_SKILLS = setOf("skill-creator", "amber-ui-design", "会议准备", "监控文档")
+const val AMBER_MANUAL = "amber-manual"
+val AMBER_AGENT_REQUIRED_SKILLS = setOf(AMBER_MANUAL, "skill-creator", "amber-ui-design", "会议准备", "监控文档")
 
 val AMBER_AGENT_TOOL_PROFILE = MainAgentToolProfile.FULL
 

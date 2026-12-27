@@ -257,7 +257,7 @@ object ModelRegistry {
         contextWindow(1_048_576)
     }
 
-    private val GEMINI_4 = defineModel {
+    val GEMINI_4 = defineModel {
         tokens("gemini", "4")
         notTokens("image")
         notTokens("gemini", "2")

@@ -798,7 +798,14 @@
   <string name="setting_model_page_suggestion_model">聊天建议模型</string>
   <string name="setting_model_page_suggestion_model_desc">用于生成聊天建议；推荐快速模型</string>
   <string name="setting_model_page_suggestion_prompt_vars">变量: 对话内容: {content}, 语言: {locale}</string>
-  <string name="setting_model_page_title">模型与提示词</string>
+  <string name="voice_chat_model">语音对话模型</string>
+  <string name="voice_follow_model">跟随聊天模型</string>
+  <string name="task_reasoning_follow">跟随聊天</string>
+  <string name="task_reasoning_title">思考等级</string>
+  <string name="voice_readout_group">播报</string>
+  <string name="voice_auto_readout">自动播报</string>
+  <string name="voice_speaker_privacy">外放隐私模式</string>
+  <string name="setting_model_page_title">默认模型</string>
   <string name="setting_model_page_chat_section">聊天</string>
   <string name="setting_model_page_auxiliary_section">辅助任务</string>
   <string name="setting_model_page_advanced_section">高级</string>
@@ -833,7 +840,7 @@
   <string name="setting_page_config_api_desc">你还没有配置API和模型，请先配置</string>
   <string name="setting_page_config_api_title">请配置API和模型</string>
   <string name="setting_page_data_settings">数据设置</string>
-  <string name="setting_page_default_model">模型与提示词</string>
+  <string name="setting_page_default_model">默认模型</string>
   <string name="setting_page_display_setting">显示与字体</string>
   <string name="setting_page_appearance">外观</string>
   <string name="setting_page_extensions">扩展管理</string>

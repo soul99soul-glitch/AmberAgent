@@ -1,5 +1,6 @@
 package app.amber.feature.tools
 
+import app.amber.core.ai.tools.manageSchedule
 import android.app.Application
 import android.content.Context
 import androidx.work.Configuration
@@ -108,6 +109,21 @@ class AgentCronToolsTest {
     private fun parsePayload(parts: List<UIMessagePart>): JsonObject {
         val text = (parts.single() as UIMessagePart.Text).text
         return json.parseToJsonElement(text).jsonObject
+    }
+
+    @Test
+    fun scheduleDelegatesToExistingManager() = runBlocking {
+        val task = manager.createTask("Title", "Prompt", "30 8 * * *", "UTC", false)
+        createdIds += task.id
+        val delegates = tools.getTools()
+        delegates.manageSchedule("enable", task.id, buildJsonObject {})
+        assertTrue(manager.listTasks().single { it.id == task.id }.enabled)
+        delegates.manageSchedule("disable", task.id, buildJsonObject {})
+        assertFalse(manager.listTasks().single { it.id == task.id }.enabled)
+        delegates.manageSchedule("update", task.id, buildJsonObject { put("title", "Changed") })
+        assertEquals("Changed", manager.listTasks().single { it.id == task.id }.title)
+        delegates.manageSchedule("delete", task.id, buildJsonObject {})
+        assertTrue(manager.listTasks().none { it.id == task.id })
     }
 
     @Test

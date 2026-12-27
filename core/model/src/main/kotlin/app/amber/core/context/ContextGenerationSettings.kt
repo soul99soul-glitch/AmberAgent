@@ -1,5 +1,6 @@
 package app.amber.core.context
 
+import app.amber.ai.core.ReasoningLevel
 import app.amber.ai.provider.Model
 import app.amber.ai.provider.ProviderSetting
 
@@ -9,4 +10,5 @@ data class ContextGenerationSettings(
     val compressionModel: Model?,
     val compressionProvider: ProviderSetting?,
     val compressPrompt: String,
+    val reasoningLevel: ReasoningLevel = ReasoningLevel.OFF,
 )

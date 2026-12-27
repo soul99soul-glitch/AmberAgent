@@ -110,6 +110,7 @@ class RunToolCatalogFactory(
     private val agentSoulStore: app.amber.feature.prompts.AgentSoulStore? = null,
     private val pluginToolFactory: app.amber.feature.plugin.PluginToolFactory? = null,
     private val observabilityStore: app.amber.feature.plugin.PluginObservabilityStore? = null,
+    private val controlTools: (String, List<Tool>) -> List<Tool> = { _, _ -> emptyList() },
     private val voiceCallManager: () -> VoiceCallSessionManager,
 ) {
     fun createDebugRunTools(settings: Settings): List<Tool> =
@@ -133,6 +134,9 @@ class RunToolCatalogFactory(
         isSpecialistVoice: Boolean = false,
         miniApps: app.amber.feature.miniapp.MiniAppTools? = null,
         excluded: Set<String> = emptySet(),
+        storylineTool: Tool? = null,
+        memoryConversationId: String = conversationId.toString(),
+        enableControls: Boolean = false,
     ): List<Tool> = createRunTools(
         settings,
         conversationId,
@@ -145,6 +149,9 @@ class RunToolCatalogFactory(
         ) == true,
         conversationProvider = conversationProvider,
         conversationQueueTools = conversationQueueTools,
+        storylineTool = storylineTool,
+        memoryConversationId = memoryConversationId,
+        enableControls = enableControls,
         isVoiceTask = isVoiceTask,
         isSpecialistVoice = isSpecialistVoice,
         recipeContext = buildRecipeRunContext(
@@ -228,6 +235,9 @@ class RunToolCatalogFactory(
         casAuditEnabled: Boolean = false,
         conversationProvider: (() -> Conversation)? = null,
         conversationQueueTools: List<Tool> = emptyList(),
+        storylineTool: Tool? = null,
+        memoryConversationId: String? = conversationId?.toString(),
+        enableControls: Boolean = false,
         isVoiceTask: Boolean = false,
         isSpecialistVoice: Boolean = false,
         recipeContext: app.amber.feature.recipe.RecipeRunContext? = null,
@@ -274,7 +284,10 @@ class RunToolCatalogFactory(
             .tools
             .any { it.name == WEBVIEW_SEARCH_OPEN_TOOL_NAME }
         val rawTools = buildList {
-            if (!isVoiceTask && conversationId != null) voiceMessages?.let { add(it.tool(conversationId)) }
+            if (!isVoiceTask && conversationId != null) voiceMessages?.let { service ->
+                add(service.tool(conversationId))
+                if (conversationProvider != null) add(service.playbackTool { conversationProvider().currentMessages })
+            }
             if (miniApps != null) addAll(miniApps.tools())
             if (settings.enableWebSearch) {
                 addAll(
@@ -333,7 +346,7 @@ class RunToolCatalogFactory(
                     },
                 )
             )
-            addAll(memoryToolFactory.createTools(settings, runId, casAuditEnabled, conversationId?.toString()))
+            addAll(memoryToolFactory.createTools(settings, runId, casAuditEnabled, memoryConversationId))
             addAll(
                 createSoulTools(
                     workspaceManager = workspaceManager,
@@ -539,10 +552,17 @@ class RunToolCatalogFactory(
         val profiledGenUiTools = ToolProfileFilter
             .filter(genUiForegroundTools, AMBER_AGENT_TOOL_PROFILE)
             .tools
-        val foregroundOnlyTools = profiledProviderConfigTools +
+        val controls = if (enableControls && conversationId != null) {
+            val delegates = (profiledProviderConfigTools + pluginManagementTools + recipeTools + finalRawTools)
+                .filterNot { it.name in excludedToolNames }
+            ToolProfileFilter.filter(controlTools(conversationId.toString(), delegates), AMBER_AGENT_TOOL_PROFILE)
+                .tools.filterNot { it.name in excludedToolNames }
+        } else emptyList()
+        val foregroundOnlyTools = profiledProviderConfigTools + controls +
             profiledThemePackTools +
             profiledMcpManagementTools +
-            profiledGenUiTools
+            profiledGenUiTools +
+            listOfNotNull(storylineTool?.takeUnless { it.name in excludedToolNames })
         fun catalogTools(recipes: List<Tool>, plugins: List<Tool>) =
             finalRawTools + recipes + pluginManagementTools + plugins + foregroundOnlyTools
         val foregroundRegistry = ToolRegistry.from(catalogTools(recipeTools, dynamicPluginTools))
@@ -583,12 +603,12 @@ class RunToolCatalogFactory(
 
 }
 
-private val parentExcludedTools = SSH_PROFILE_WRITE_TOOL_NAMES +
+private val parentExcludedTools = SSH_PROFILE_WRITE_TOOL_NAMES + setOf("app_config", "data_manage") +
     AGENT_SOUL_UPDATE_TOOL_NAME +
     PERSONAL_TODO_TOOL_NAMES +
     LEAVE_NOTE_TOOL_NAME
 
-private val subAgentExcludedTools = parentExcludedTools + app.amber.feature.tools.SEND_VOICE_MESSAGE + BOT_COLLABORATION_TOOL_NAMES +
+private val subAgentExcludedTools = parentExcludedTools + app.amber.feature.tools.SEND_VOICE_MESSAGE + app.amber.feature.tools.MEDIA_PLAYBACK + BOT_COLLABORATION_TOOL_NAMES +
     REACT_TO_MESSAGE_TOOL_NAME + QUOTE_REPLY_TOOL_NAME
 
 internal fun List<Tool>.forParentWithSubAgents(): List<Tool> = filterNot { it.name in parentExcludedTools }

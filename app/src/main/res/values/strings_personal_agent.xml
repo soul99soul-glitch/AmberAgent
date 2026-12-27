@@ -97,6 +97,8 @@
     <string name="specialist_bot_running_badge">Running</string>
     <string name="specialist_bot_edit_title">Bot Role &amp; Settings</string>
     <string name="specialist_bot_create_title">New Specialist Bot</string>
+    <string name="specialist_bot_custom_avatar">Custom avatar</string>
+    <string name="specialist_bot_restore_avatar">Restore default</string>
     <string name="specialist_bot_emoji_label">Avatar Emoji</string>
     <string name="specialist_bot_emoji_short">Emoji</string>
     <string name="specialist_bot_name_label">Name</string>

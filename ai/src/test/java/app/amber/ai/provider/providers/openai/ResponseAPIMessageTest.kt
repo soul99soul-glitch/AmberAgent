@@ -391,6 +391,28 @@ class ResponseAPIMessageTest {
     }
 
     @Test
+    fun directXhighDefaultsRespectHostAndExplicitCatalog() {
+        val params = createReasoningParams(ReasoningLevel.XHIGH)
+        fun effort(id: String, host: String = "api.openai.com", levels: List<ReasoningLevel> = emptyList()): String? {
+            val model = params.model.copy(modelId = id, supportedReasoningLevels = levels)
+            return invokeBuildRequestBody(providerSetting = ProviderSetting.OpenAI(baseUrl = "https://$host/v1"),
+                params = params.copy(model = model))["reasoning"]?.jsonObject?.get("effort")?.jsonPrimitive?.content
+        }
+        for (id in listOf("gpt-5.2", "gpt-5.4", "gpt-5.3-codex")) assertEquals("xhigh", effort(id))
+        assertEquals("high", effort("gpt-5.4", "example.com"))
+        assertEquals("high", effort("gpt-5.4", levels = listOf(ReasoningLevel.HIGH)))
+        assertEquals("high", effort("gpt-5"))
+    }
+
+    @Test
+    fun `advertised extra high effort reaches the responses request`() {
+        val params = createReasoningParams(ReasoningLevel.XHIGH)
+        val model = params.model.copy(supportedReasoningLevels = listOf(ReasoningLevel.HIGH, ReasoningLevel.XHIGH))
+        val body = invokeBuildRequestBody(providerSetting = ProviderSetting.OpenAI(), params = params.copy(model = model))
+        assertEquals("xhigh", body["reasoning"]?.jsonObject?.get("effort")?.jsonPrimitive?.content)
+    }
+
+    @Test
     fun `volc response api should keep reasoning effort when non auto`() {
         val providerSetting = ProviderSetting.OpenAI(
             baseUrl = "https://ark.cn-beijing.volces.com/api/v3"

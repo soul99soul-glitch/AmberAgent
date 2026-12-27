@@ -1,5 +1,6 @@
 package app.amber.core.context
 
+import app.amber.ai.core.ReasoningLevel
 import android.content.Context
 import android.util.Log
 import kotlinx.coroutines.CancellationException
@@ -401,6 +402,7 @@ class ConversationContextEngine(
                     providerHandler = providerHandler,
                     provider = provider,
                     compressionModel = compressionModel,
+                    reasoningLevel = settings.reasoningLevel,
                     sessionId = "$conversationKey:compaction",
                     visibleConversationKey = conversationKey.takeIf { archivePlan == null },
                     prompt = prompt,
@@ -431,6 +433,7 @@ class ConversationContextEngine(
                         providerHandler = providerHandler,
                         provider = provider,
                         compressionModel = compressionModel,
+                        reasoningLevel = settings.reasoningLevel,
                         sessionId = "$conversationKey:compaction",
                         visibleConversationKey = conversationKey.takeIf { archivePlan == null },
                         prompt = retryPrompt,
@@ -685,6 +688,7 @@ class ConversationContextEngine(
         providerHandler: TextModelGateway<T>,
         provider: T,
         compressionModel: Model,
+        reasoningLevel: ReasoningLevel,
         sessionId: String,
         visibleConversationKey: String?,
         prompt: String,
@@ -696,6 +700,7 @@ class ConversationContextEngine(
             messages = listOf(UIMessage.user(prompt)),
             params = TextGenerationParams(
                 model = compressionModel,
+                reasoningLevel = reasoningLevel,
                 // Both the initial summary and schema-repair retry belong to
                 // the same conversation-owned compaction session.
                 sessionId = sessionId,

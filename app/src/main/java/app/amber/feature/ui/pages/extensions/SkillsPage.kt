@@ -64,6 +64,7 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import app.amber.agent.R
+import app.amber.core.settings.AMBER_MANUAL
 import com.composables.icons.lucide.Lucide
 import com.composables.icons.lucide.Plus
 import com.composables.icons.lucide.TriangleAlert
@@ -560,7 +561,7 @@ private fun SkillCard(
                 }
             }
         }
-        Box {
+        if (skill.name != AMBER_MANUAL) Box {
             Box(
                 modifier = Modifier
                     .size(40.dp)

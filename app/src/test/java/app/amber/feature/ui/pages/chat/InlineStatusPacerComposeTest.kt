@@ -8,6 +8,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithText
+import kotlinx.coroutines.flow.MutableStateFlow
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Rule
@@ -30,6 +31,49 @@ class InlineStatusPacerComposeTest {
         compose.waitForIdle()
         compose.mainClock.advanceTimeByFrame()
         compose.waitForIdle()
+    }
+
+    @Test
+    fun segmentedTailSurvivesPersonaClearAndLeavesAfterTurn() {
+        compose.mainClock.autoAdvance = false
+        val engine = MutableStateFlow<String?>(null)
+        val living = MutableStateFlow<String?>("在想呢")
+        val task = MutableStateFlow<InlineProgress?>(null)
+        val assistant = MutableStateFlow<InlineProgress?>(null)
+        var loading by mutableStateOf(true)
+        compose.setContent {
+            val status = rememberPacedInlineStatusState(
+                loading = loading,
+                processingStatusFlow = engine,
+                livingStatusFlow = living,
+                activeTaskProgressFlow = task,
+                assistantProgressFlow = assistant,
+                isCloudDialogueActive = false,
+                fallbackStatus = "准备回复",
+                clockMs = { compose.mainClock.currentTime },
+            )
+            TimelineTailWorkingIndicator(
+                processingStatus = null,
+                visible = loading,
+                processingStatusProvider = { status.value },
+            )
+        }
+        compose.mainClock.advanceTimeBy(500)
+        compose.onNodeWithText("在想呢").assertIsDisplayed()
+        applyStateAndCompose {
+            living.value = null
+            assistant.value = InlineProgress(writing = true)
+        }
+        compose.mainClock.advanceTimeBy(3_500)
+        compose.onNodeWithText("还在写呢").assertIsDisplayed()
+        compose.onNodeWithText("在想呢").assertDoesNotExist()
+        applyStateAndCompose { assistant.value = InlineProgress("正在帮你查资料") }
+        compose.mainClock.advanceTimeBy(500)
+        compose.onNodeWithText("正在帮你查资料").assertIsDisplayed()
+        applyStateAndCompose { loading = false }
+        compose.mainClock.advanceTimeBy(500)
+        compose.onNodeWithText("正在帮你查资料").assertDoesNotExist()
+        compose.onNodeWithText("还在写呢").assertDoesNotExist()
     }
 
     @Test

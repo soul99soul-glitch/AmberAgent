@@ -1,5 +1,6 @@
 package app.amber.feature.ui.components.ai
 
+import app.amber.feature.chat.impl.forChatBot
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.LocalIndication
@@ -112,7 +113,9 @@ internal fun MediaFileInputRow(
     onRetryAttachment: (ChatInputAttachmentImport) -> Unit = {},
 ) {
     val filesManager: FilesManager = koinInject()
-    val settings = LocalSettings.current
+    val defaults = LocalSettings.current
+    val bot = app.amber.feature.ui.pages.chat.LocalPersonalAgentStage.current?.activeSpecialistBot
+    val settings = remember(defaults, bot) { defaults.forChatBot(bot) }
     val toaster = LocalToaster.current
     val context = LocalContext.current
     val attachmentStrings = remember(context) { ImageAttachmentStrings.from(context) }

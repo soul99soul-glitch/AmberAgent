@@ -6,6 +6,7 @@ import android.net.Uri
 import android.provider.MediaStore
 import androidx.compose.runtime.Immutable
 import app.amber.feature.macgateway.CrossDeviceApprovalEntry
+import app.amber.feature.macgateway.CrossDeviceTask
 import app.amber.feature.macgateway.CrossDeviceContinuityContract
 import app.amber.feature.macgateway.CrossDeviceHandoffEntry
 import app.amber.feature.macgateway.CrossDeviceWave2Contract
@@ -17,6 +18,7 @@ import kotlinx.coroutines.withContext
 import kotlin.uuid.Uuid
 
 enum class TopRightSlotPriority {
+    L1_DEVICE_TASK,
     L1_APPROVAL,
     L1_EMERGENCY_STOP,
     L1_RETRY,
@@ -157,6 +159,7 @@ sealed class TopRightDynamicSlot {
         val returnDew: ReturnDewPayload? = null,
         val whisper: WhisperCandidate? = null,
         val offscreenArtifact: ShelfItem? = null,
+        val deviceTask: CrossDeviceTask? = null,
         val approvalEntry: CrossDeviceApprovalEntry? = null,
         override val dismissKey: String? = null,
         override val dismissible: Boolean = true,
@@ -164,9 +167,10 @@ sealed class TopRightDynamicSlot {
 }
 
 /**
- * Pure boolean inputs for the zero-LLM 7-state priority machine.
+ * Inputs for the single dynamic slot.
  */
 data class TopRightSlotInputs(
+    val deviceTask: CrossDeviceTask? = null,
     val hasPendingCrossDeviceApproval: Boolean = false,
     val primaryCrossDeviceApproval: CrossDeviceApprovalEntry? = null,
     val hasPendingLocalApproval: Boolean = false,
@@ -191,7 +195,7 @@ data class TopRightSlotInputs(
 )
 
 /**
- * Deterministic 7-state pure-boolean resolver (zero LLM, at most 1 active slot).
+ * A live cross-device task owns the slot except during virtual screen takeover.
  *
  * Priority:
  * 1. L1 Approval (accent + slow breathing ring)
@@ -216,6 +220,17 @@ object ChatTopRightDynamicSlotResolver {
     )
 
     fun resolve(inputs: TopRightSlotInputs): TopRightDynamicSlot {
+        val task = inputs.deviceTask
+        if (task != null && !task.settled && !inputs.hasActiveVirtualScreenOrControl) {
+            return TopRightDynamicSlot.Active(
+                priority = TopRightSlotPriority.L1_DEVICE_TASK,
+                tone = if (task.waiting) TopRightSlotTone.WARNING_ORANGE else TopRightSlotTone.ACCENT,
+                contentDescription = task.line,
+                deviceTask = task,
+                dismissKey = task.signalId,
+                dismissible = false,
+            )
+        }
         // 1. L1 Approval (theme accent + restrained slow breathing ring)
         if (inputs.hasPendingCrossDeviceApproval || inputs.hasPendingLocalApproval) {
             return TopRightDynamicSlot.Active(

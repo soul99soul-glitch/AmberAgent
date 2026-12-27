@@ -210,24 +210,25 @@ internal class GeminiGenerateContentAdapter(
         codeAssistTransport: Boolean,
     ): JsonObject = buildJsonObject {
         put("includeThoughts", true)
-        val gemini3 = ModelRegistry.GEMINI_3_SERIES.match(params.model.modelId)
+        val usesLevels = ModelRegistry.GEMINI_3_SERIES.match(params.model.modelId) ||
+            ModelRegistry.GEMINI_4.match(params.model.modelId)
         // Pro has no minimal level; original 3 Pro also rejects medium.
         val gemini3Pro = ModelRegistry.GEMINI_3_PRO.match(params.model.modelId)
-        val gemini31Pro = ModelRegistry.GEMINI_3_1_PRO_PREVIEW.match(params.model.modelId)
+        val gemini31Pro = ModelRegistry.GEMINI_3_1_PRO.match(params.model.modelId)
         val gemini25Pro = params.model.modelId.contains(
             Regex("2\\.5.*pro", RegexOption.IGNORE_CASE),
         )
         when (params.reasoningLevel) {
             ReasoningLevel.AUTO -> Unit
             ReasoningLevel.OFF -> when {
-                gemini3 && !codeAssistTransport -> put("thinkingLevel", if (gemini3Pro) "low" else "minimal")
-                !gemini3 && !gemini25Pro -> {
+                usesLevels && !codeAssistTransport -> put("thinkingLevel", if (gemini3Pro || gemini31Pro) "low" else "minimal")
+                !usesLevels && !gemini25Pro -> {
                     put("thinkingBudget", 0)
                     put("includeThoughts", false)
                 }
             }
 
-            else -> if (gemini3) {
+            else -> if (usesLevels) {
                 put(
                     "thinkingLevel",
                     when (params.reasoningLevel) {

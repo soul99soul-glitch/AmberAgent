@@ -524,7 +524,7 @@ internal class MacGatewayCrossDeviceToolGateway(
                     request = DeviceCallCreateRequest(
                         tool = "mac_run_task",
                         arguments = buildJsonObject { put("task", task) },
-                        waitSeconds = CrossDeviceUnifiedContract.MAX_DEVICE_CALL_WAIT_SECONDS,
+                        waitSeconds = 0,
                         conversationId = conversationId,
                     ),
                 )

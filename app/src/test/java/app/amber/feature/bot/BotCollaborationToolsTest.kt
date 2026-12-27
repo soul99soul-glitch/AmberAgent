@@ -2,6 +2,13 @@ package app.amber.feature.bot
 
 import android.app.Application
 import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import app.amber.feature.prompts.AgentPersonaAvatarStore
+import app.amber.feature.prompts.MaxAnimatedImportBytes
+import app.amber.feature.tools.SafeMediaSourceResolver
+import java.io.File
+import org.robolectric.annotation.GraphicsMode
 import app.amber.agent.PersonalAgentMainSessionStore
 import app.amber.ai.core.MessageRole
 import app.amber.ai.core.Tool
@@ -83,13 +90,19 @@ class BotCollaborationToolsTest {
         mainConvId = Uuid.parse(mainSessionStore.localMainConversationId())
         soulStore = AgentSoulStore(storageFile = null)
         soulStore.update(displayName = "赵匡胤", tagline = "主化身", soulMarkdown = "豪爽务实")
-        botStore = SpecialistBotStore(storageFile = null)
+        botStore = SpecialistBotStore(context, asyncPersist = false)
+        val media = SafeMediaSourceResolver(context, null)
+        val avatars = AgentPersonaAvatarStore(context)
         dispatcher = FakeBotDispatcher()
         coordinator = BotCollaborationCoordinator(
             specialistBotStore = botStore,
             mainSessionStore = mainSessionStore,
             agentSoulStore = soulStore,
             dispatcher = dispatcher,
+            importAvatar = { path, conversationId ->
+                val bytes = media.resolve(path, conversationId).readBytesCapped(MaxAnimatedImportBytes)
+                avatars.importSlotBytes(bytes).bytes
+            },
         )
     }
 
@@ -115,15 +128,15 @@ class BotCollaborationToolsTest {
         json.parseToJsonElement((parts.single() as UIMessagePart.Text).text).jsonObject
 
     @Test
-    fun `three bot tools are resident minimal approval-free normal risk and have natural activity phrases`() {
+    fun `bot tools are resident minimal approval-free normal risk and have natural activity phrases`() {
         val botTools = coordinator.createToolsForConversation(mainConvId)
         assertEquals(BOT_COLLABORATION_TOOL_NAMES, botTools.map { it.name }.toSet())
 
-        // 1. Minimal profile keeps all 3 tools.
+        // 1. Minimal profile keeps all bot tools tools.
         val filtered = ToolProfileFilter.filter(botTools, MainAgentToolProfile.MINIMAL)
         assertEquals(BOT_COLLABORATION_TOOL_NAMES, filtered.tools.map { it.name }.toSet())
 
-        // 2. Registry marks all 3 Normal risk, mutates=false, needsApproval=false, autoApprovable=true.
+        // 2. Registry marks all bot tools Normal risk, mutates=false, needsApproval=false, autoApprovable=true.
         val registry = ToolRegistry.from(botTools)
         BOT_COLLABORATION_TOOL_NAMES.forEach { name ->
             val meta = registry.metadataFor(name)!!
@@ -133,7 +146,7 @@ class BotCollaborationToolsTest {
             assertEquals(ToolRisk.Normal, meta.risk)
         }
 
-        // 3. ToolExposureState keeps all 3 resident in lazy mode (>40 tools).
+        // 3. ToolExposureState keeps all bot tools resident in lazy mode (>40 tools).
         val hiddenTools = (0 until 45).map { idx ->
             Tool(name = "hidden_$idx", description = "hidden $idx", execute = { listOf(UIMessagePart.Text("ok")) })
         }
@@ -144,6 +157,7 @@ class BotCollaborationToolsTest {
         assertTrue(BOT_COLLABORATION_TOOL_NAMES.all { it in exposedNames })
 
         // 4. Natural Chinese phrases.
+        assertEquals("正在更新助手头像", describeToolActivityNaturally(BOT_SET_AVATAR_TOOL_NAME))
         assertEquals("正在创建专职助手", describeToolActivityNaturally(BOT_CREATE_TOOL_NAME))
         assertEquals("正在查看专职助手", describeToolActivityNaturally(BOT_LIST_TOOL_NAME))
         assertEquals("正在联系专职助手", describeToolActivityNaturally(BOT_SEND_MESSAGE_TOOL_NAME))
@@ -154,6 +168,49 @@ class BotCollaborationToolsTest {
                 buildJsonObject { put("target", "main") },
             ),
         )
+    }
+
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun `main session can import replace and clear local images without exposing private paths`() = runBlocking {
+        val context = RuntimeEnvironment.getApplication()
+        val source = File(context.filesDir, "images/source.jpg")
+        source.parentFile!!.mkdirs()
+        val bitmap = Bitmap.createBitmap(768, 512, Bitmap.Config.ARGB_8888)
+        source.outputStream().use { assertTrue(bitmap.compress(Bitmap.CompressFormat.JPEG, 90, it)) }
+        bitmap.recycle()
+        val tools = coordinator.createToolsForConversation(mainConvId).associateBy { it.name }
+        val result = parsePayload(tools.getValue(BOT_CREATE_TOOL_NAME).execute(buildJsonObject {
+            put("name", "日程助手")
+            put("instructions", "安排日程")
+            put("avatar_path", source.path)
+        }))
+        assertTrue(result.toString(), result["ok"]!!.jsonPrimitive.boolean)
+        val bot = botStore.list().single()
+        val first = File(bot.avatarPath!!)
+        assertFalse(result.toString().contains(first.path))
+        assertEquals("png", first.extension)
+        assertEquals(384, BitmapFactory.decodeFile(first.path).width)
+        val tool = tools.getValue(BOT_SET_AVATAR_TOOL_NAME)
+        val gif = File(source.parentFile, "test.gif").apply {
+            writeBytes(java.util.Base64.getDecoder().decode("R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw=="))
+        }
+        val change = buildJsonObject { put("bot_id", bot.id); put("avatar_path", gif.path) }
+        val rejected = coordinator.createToolsForConversation(Uuid.parse(bot.conversationId))
+            .single { it.name == BOT_SET_AVATAR_TOOL_NAME }
+        assertEquals("main_session_only", parsePayload(rejected.execute(change))["error"]!!.jsonPrimitive.content)
+        val invalid = buildJsonObject { put("bot_id", bot.id); put("avatar_path", first.path) }
+        assertEquals("invalid_avatar", parsePayload(tool.execute(invalid))["error"]!!.jsonPrimitive.content)
+        assertEquals(bot, botStore.list().single())
+        assertTrue(parsePayload(tool.execute(change))["ok"]!!.jsonPrimitive.boolean)
+        val second = File(botStore.list().single().avatarPath!!)
+        assertFalse(first.exists())
+        assertTrue(gif.readBytes().contentEquals(second.readBytes()))
+        val clear = buildJsonObject { put("bot_id", bot.id); put("clear", true) }
+        assertTrue(parsePayload(tool.execute(clear))["ok"]!!.jsonPrimitive.boolean)
+        assertFalse(second.exists())
+        assertTrue(source.isFile && gif.isFile)
+        assertEquals(null, SpecialistBotStore(context).list().single().avatarPath)
     }
 
     @Test
@@ -230,6 +287,15 @@ class BotCollaborationToolsTest {
         assertEquals(Uuid.parse(bot.conversationId), dispatcher.dispatches.single().targetConversationId)
         val sent = dispatcher.dispatches.single().content.single() as UIMessagePart.Text
         assertFalse(sent.text.contains("自动转告"))
+    }
+
+    @Test
+    fun botListMasksCredentialsInPreview() = runBlocking {
+        val bot = botStore.create(name = "助理", instructions = "管日程")
+        botStore.recordIncomingReply(bot.conversationId, "token=hidden", messageId = "preview")
+        val tool = coordinator.createToolsForConversation(mainConvId).single { it.name == BOT_LIST_TOOL_NAME }
+        val item = parsePayload(tool.execute(buildJsonObject {}))["specialist_bots"]!!.jsonArray.single().jsonObject
+        assertEquals("token=[redacted]", item["last_preview"]!!.jsonPrimitive.content)
     }
 
     @Test

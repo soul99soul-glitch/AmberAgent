@@ -40,6 +40,9 @@ interface ArtifactDAO {
     @Query("SELECT * FROM artifact WHERE source_kind = :sourceKind AND source_id = :sourceId ORDER BY updated_at_ms DESC")
     suspend fun listBySourceKindAndSourceId(sourceKind: String, sourceId: String): List<ArtifactEntity>
 
+    @Query("UPDATE artifact SET title = :title, updated_at_ms = :now WHERE artifact_id = :id")
+    suspend fun rename(id: String, title: String, now: Long): Int
+
     @Query("DELETE FROM artifact WHERE artifact_id = :artifactId")
     suspend fun deleteById(artifactId: String): Int
 

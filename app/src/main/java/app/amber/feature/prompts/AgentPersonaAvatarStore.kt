@@ -40,7 +40,7 @@ import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 
 private const val AvatarMaxPixels = 384
-private const val MaxAnimatedImportBytes = 16 * 1024 * 1024 // 16 MB safety guard
+internal const val MaxAnimatedImportBytes = 16 * 1024 * 1024 // 16 MB safety guard
 private const val MaxAnimatedSourcePixels = 4_194_304L // Legacy Movie decoding uses the source canvas.
 
 @Serializable
@@ -145,7 +145,11 @@ internal class AgentPersonaAvatarStore(
      */
     suspend fun importSlotMedia(uri: Uri): ImportedSlotAvatar = withContext(ioDispatcher) {
         require(uri.scheme == ContentResolver.SCHEME_CONTENT)
-        val rawBytes = readBoundedContentBytes(uri, MaxAnimatedImportBytes)
+        importSlotBytes(readBoundedContentBytes(uri, MaxAnimatedImportBytes))
+    }
+
+    internal suspend fun importSlotBytes(rawBytes: ByteArray): ImportedSlotAvatar = withContext(ioDispatcher) {
+        require(rawBytes.size in 1..MaxAnimatedImportBytes)
         val detected = detectAvatarMediaFormat(rawBytes)
         if (detected != null && detected.isAnimated) {
             validateAnimatedFrame(rawBytes, detected.mimeType)
@@ -156,7 +160,7 @@ internal class AgentPersonaAvatarStore(
                 isAnimated = true,
             )
         }
-        val staticPng = decodeStaticPortraitPng(uri)
+        val staticPng = decodeStaticPortraitPng(rawBytes)
         ImportedSlotAvatar(
             bytes = staticPng,
             mimeType = "image/png",
@@ -416,9 +420,9 @@ internal class AgentPersonaAvatarStore(
         }
     }
 
-    private suspend fun decodeStaticPortraitPng(uri: Uri): ByteArray {
+    private suspend fun decodeStaticPortraitPng(source: Any): ByteArray {
         val request = ImageRequest.Builder(context)
-            .data(uri)
+            .data(source)
             .size(AvatarMaxPixels)
             .scale(Scale.FIT)
             .precision(Precision.EXACT)

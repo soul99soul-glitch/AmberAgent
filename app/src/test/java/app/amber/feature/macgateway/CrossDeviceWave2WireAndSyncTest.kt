@@ -461,6 +461,20 @@ class CrossDeviceWave2WireAndSyncTest {
             assertEquals(3, pushedRemote.priority)
             assertEquals(1_501L, pushedRemote.updatedAtMs)
 
+            remoteById["remote-ios-1"] = pushedRemote.copy(status = "archived", updatedAtMs = 2_500L)
+            assertTrue(coordinator.syncTodos().synced)
+            val archived = todoStore.findById("remote-ios-1")!!
+            assertTrue(archived.archived && !archived.isDoneBucket)
+            clock.set(3_000L)
+            todoStore.update(archived.id, note = "still archived")
+            assertTrue(coordinator.syncTodos().synced)
+            assertEquals("archived", remoteById[archived.id]!!.status)
+            assertNull(remoteById[archived.id]!!.deletedAtMs)
+            clock.set(3_500L)
+            todoStore.update(archived.id, archived = false)
+            assertTrue(coordinator.syncTodos().synced)
+            assertEquals("open", remoteById[archived.id]!!.status)
+
             // 3. Delete localItem locally -> soft-delete tombstone pushes deletedAtMs to server
             clock.set(4_000L)
             todoStore.delete(localItem.id)

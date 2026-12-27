@@ -248,6 +248,7 @@ internal fun buildTaskInboxProjection(
 
     // 1. Personal todos, proactive suggestions, and recorded recap items.
     todoState.items.forEach { item ->
+        if (item.archived) return@forEach
         if (isPlaceholderTaskTitle(item.title)) return@forEach
         val validConvId = item.conversationId.validConversationIdOrNull()
         val resolvedSource = resolveReadableConversationSource(

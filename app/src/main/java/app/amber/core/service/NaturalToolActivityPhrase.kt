@@ -102,7 +102,7 @@ internal fun extractExplicitNaturalToolIntent(
     toolName: String,
     arguments: JsonElement?,
 ): String? {
-    if (toolName.startsWith("miniapp_")) return null
+    if (toolName.startsWith("miniapp_") || toolName == app.amber.feature.tools.CLOUD_STORYLINE_MANAGE) return null
     val displayTitle = arguments.stringField("display_title")
         ?.let(SensitiveScreenTextClassifier::redactIfSensitive)
         ?.compactNaturalPreview(24)
@@ -144,6 +144,12 @@ internal fun describeToolActivityNaturally(
 
     val normalized = toolName.trim().lowercase()
     return when (normalized) {
+        app.amber.feature.tools.CLOUD_STORYLINE_MANAGE -> when (arguments.stringField("action")) {
+            "watch" -> "在交给云端持续盯着"
+            "stop" -> "在帮你停掉这条跟进"
+            "mute" -> "在帮你静音这条跟进"
+            else -> "在看云端跟进列表"
+        }
         "ask_user" -> "等你回复一下…"
         "generate_image" -> "正在画图中"
         // Virtual screen / device viewing & interaction
@@ -267,7 +273,7 @@ internal fun describeToolActivityNaturally(
         // Memory
         "memory_tool" -> when (arguments.stringField("action")?.lowercase()) {
             "create", "edit" -> "正在记下来"
-            "delete" -> "正在整理记忆"
+            "archive", "unarchive", "pin", "unpin", "delete" -> "正在整理记忆"
             else -> "正在翻翻记忆"
         }
         // Proactive tasks (scheduled cron tasks & automatic check-in)
@@ -291,6 +297,16 @@ internal fun describeToolActivityNaturally(
             "end" -> "正在结束语音通话"
             else -> "正在查看通话状态"
         }
+        "app_config" -> when (arguments.stringField("action")) {
+            "list_domains", "get" -> "正在查看设置"
+            else -> "正在调整设置"
+        }
+        "data_manage" -> when (arguments.stringField("domain")) {
+            "note" -> "正在整理便签"
+            "bot" -> "正在查看专职助手"
+            "device" -> "正在核对设备信息"
+            else -> "正在整理待办"
+        }
         "todo_add" -> "正在记入待办"
         "todo_complete" -> "正在更新待办状态"
         "todo_list" -> "正在查看待办清单"
@@ -301,6 +317,7 @@ internal fun describeToolActivityNaturally(
         "miniapp_update" -> "正在调整小应用"
         "miniapp_bind" -> "正在调整助手权限"
         "bot_create" -> "正在创建专职助手"
+        "bot_set_avatar" -> "正在更新助手头像"
         "bot_list" -> "正在查看专职助手"
         "bot_send_message" -> {
             val target = arguments.stringField("target")?.trim()

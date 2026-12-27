@@ -15,7 +15,7 @@ import app.amber.ai.provider.ModelType
 import app.amber.ai.provider.ProviderSetting
 import app.amber.ai.ui.UIMessagePart
 import app.amber.core.settings.Settings
-import app.amber.core.settings.findModelById
+import app.amber.core.settings.enabledModel
 import app.amber.core.settings.prefs.SettingsAggregator
 import kotlin.uuid.Uuid
 
@@ -26,6 +26,7 @@ internal data class ProviderModelSlot(
 )
 
 internal fun providerModelSlotDefinitions(): List<ProviderModelSlot> = listOf(
+    ProviderModelSlot("voice", ModelType.CHAT) { it.taskModels.voiceModelId },
     ProviderModelSlot("chat", ModelType.CHAT) { it.chatModelId },
     ProviderModelSlot("title", ModelType.CHAT) { it.titleModelId },
     ProviderModelSlot("ocr", ModelType.CHAT) { it.ocrModelId },
@@ -36,11 +37,11 @@ internal fun providerModelSlotDefinitions(): List<ProviderModelSlot> = listOf(
 
 internal fun settingsSetModelSlotTool(settingsStore: SettingsAggregator): Tool = Tool(
     name = TOOL_SETTINGS_SET_MODEL_SLOT,
-    description = "Set one default model slot: chat, title, ocr, compress, suggestion, or image_generation. Pass model_id (a configured model's uuid) or model_ref (exact model_id/display name, or a unique substring match across ENABLED providers only). Multiple matches return candidates and nothing is written. A slot/type mismatch (e.g. an IMAGE-only model in chat) is rejected. Requires approval.",
+    description = "Set one default model slot: chat, voice, title, ocr, compress, suggestion, or image_generation. Pass model_id (a configured model's uuid) or model_ref (exact model_id/display name, or a unique substring match across ENABLED providers only). Multiple matches return candidates and nothing is written. A slot/type mismatch (e.g. an IMAGE-only model in chat) is rejected. Requires approval.",
     parameters = {
         InputSchema.Obj(
             properties = buildJsonObject {
-                put("slot", providerStringProp("Required. One of: chat, title, ocr, compress, suggestion, image_generation."))
+                put("slot", providerStringProp("Required. One of: chat, voice, title, ocr, compress, suggestion, image_generation."))
                 put("model_id", providerStringProp("Optional. Exact uuid of a configured model."))
                 put("model_ref", providerStringProp("Optional. Exact model_id or display name; falls back to a unique substring match across enabled providers. Use when you do not know the uuid."))
             },
@@ -103,8 +104,8 @@ private fun resolveSlotModel(
     if (modelIdRaw != null) {
         val id = runCatching { Uuid.parse(modelIdRaw) }.getOrNull()
         if (id == null) return SlotResolution(error = providerConfigFailure("model_id is not a valid uuid", written = false))
-        model = settings.findModelById(id)
-            ?: return SlotResolution(error = providerConfigFailure("model_id does not resolve to any configured model", written = false))
+        model = settings.enabledModel(id)
+            ?: return SlotResolution(error = providerConfigFailure("model_id does not resolve to an enabled model", written = false))
         provider = settings.providers.firstOrNull { p -> p.models.any { it.id == id } } ?: return SlotResolution(
             error = providerConfigFailure("model_id does not belong to any provider", written = false)
         )
@@ -112,13 +113,13 @@ private fun resolveSlotModel(
         val ref = modelRef!!.trim()
         // 只搜 enabled provider（iOS 契约：仅 enabled provider 参与 model_ref 解析）
         settings.providers.filter { it.enabled }.forEach { p ->
-            p.models.forEach { m ->
+            p.models.filter { it.providerOverwrite?.enabled != false }.forEach { m ->
                 if (m.modelId == ref || m.displayName == ref) candidates += p to m
             }
         }
         if (candidates.size != 1) {
             settings.providers.filter { it.enabled }.forEach { p ->
-                p.models.forEach { m ->
+                p.models.filter { it.providerOverwrite?.enabled != false }.forEach { m ->
                     if (m.modelId.contains(ref, ignoreCase = true) || m.displayName.contains(ref, ignoreCase = true)) {
                         candidates += p to m
                     }
@@ -165,9 +166,10 @@ private fun resolveSlotModel(
     return SlotResolution(model = model, provider = provider)
 }
 
-private fun Settings.withSlot(slotKey: String, modelId: Uuid): Settings = when (slotKey) {
+internal fun Settings.withSlot(slotKey: String, modelId: Uuid): Settings = when (slotKey) {
     "chat" -> copy(chatModelId = modelId)
     "title" -> copy(titleModelId = modelId)
+    "voice" -> copy(taskModels = taskModels.copy(voiceModelId = modelId))
     "ocr" -> copy(ocrModelId = modelId)
     "compress" -> copy(compressModelId = modelId)
     "suggestion" -> copy(suggestionModelId = modelId)

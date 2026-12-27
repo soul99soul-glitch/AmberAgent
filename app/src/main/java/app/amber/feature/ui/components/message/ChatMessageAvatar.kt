@@ -1,5 +1,6 @@
 package app.amber.feature.ui.components.message
 
+import app.amber.feature.ui.pages.personalagent.SpecialistBotAvatar
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Row
@@ -104,20 +105,24 @@ fun ChatMessageAssistantAvatar(
     val soulState by agentSoulStore.state.collectAsStateWithLifecycle()
     var showSoulSheet by remember { mutableStateOf(false) }
     val hostSource = message.dialogueSourceLabel
-    val activeBotName = app.amber.feature.ui.pages.chat.LocalPersonalAgentStage.current?.activeBotDisplayName
+    val bot = app.amber.feature.ui.pages.chat.LocalPersonalAgentStage.current?.activeSpecialistBot
     if (message.role == MessageRole.ASSISTANT && (message.syncOrigin != null || hostSource != null || (model != null && showName))) {
         val displayLabel = resolveAgentPersonaDisplayName(
-            soulState.isDefault, soulState.displayName, hostSource, activeBotName, message.syncOrigin?.originDeviceName,
+            soulState.isDefault, soulState.displayName, hostSource, bot?.name, message.syncOrigin?.originDeviceName,
         )
-        Text(
-            text = displayLabel,
-            modifier = if (activeBotName.isNullOrBlank()) modifier.clickable { showSoulSheet = true } else modifier,
-            style = app.amber.feature.ui.pages.chat.resolveAgentPersonaHeaderTextStyle(
-                LocalAmberType.current.meta,
-            ),
-            color = app.amber.feature.ui.pages.chat.LocalChatTheme.current.accent,
-            maxLines = 1,
-        )
+        Row(
+            modifier = if (bot == null) modifier.clickable { showSoulSheet = true } else modifier,
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            if (bot != null) SpecialistBotAvatar(bot.avatarPath, bot.avatarEmoji, 20.dp)
+            Text(
+                text = displayLabel,
+                style = app.amber.feature.ui.pages.chat.resolveAgentPersonaHeaderTextStyle(LocalAmberType.current.meta),
+                color = app.amber.feature.ui.pages.chat.LocalChatTheme.current.accent,
+                maxLines = 1,
+            )
+        }
     }
     if (showSoulSheet) {
         AgentSoulSheet(onDismiss = { showSoulSheet = false })

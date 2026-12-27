@@ -14,6 +14,41 @@ class VoiceCompanionTest {
     private fun set(args: String, now: Long = 0) =
         pacing.execute(SET_VOICE_COMPANION, Json.parseToJsonElement(args).jsonObject, now)
 
+    @Test fun checkInAndItsAudioTailDoNotMoveTheOriginalDeadline() {
+        assertNull(pacing.pulse(900_000, false)) // Not connected yet.
+        pacing.connected(900_000)
+        assertNull(pacing.pulse(1_049_999, false))
+        assertEquals(VoiceCompanion.Pulse.CHECK_IN, pacing.pulse(1_050_000, false))
+        pacing.assistantFinished(1_057_000)
+        pacing.connected(1_060_000) // Transport reconnected in the same call.
+        assertNull(pacing.pulse(1_200_000, false))
+        assertNull(pacing.pulse(1_439_999, false))
+        assertEquals(VoiceCompanion.Pulse.GOODBYE, pacing.pulse(1_440_000, false))
+        assertNull(pacing.pulse(1_441_000, false))
+    }
+
+    @Test fun ordinaryBusyTimeAccumulatesAndGoodbyeTakesPrecedence() {
+        pacing.connected(0)
+        assertNull(pacing.pulse(150_000, true))
+        assertNull(pacing.pulse(540_000, true))
+        assertEquals(VoiceCompanion.Pulse.GOODBYE, pacing.pulse(545_000, false))
+    }
+
+    @Test fun userInteractionReplyPlaybackAndCompanionChangesRestartSilence() {
+        pacing.connected(0)
+        assertEquals(VoiceCompanion.Pulse.CHECK_IN, pacing.pulse(150_000, false))
+        pacing.interact(530_000)
+        pacing.assistantFinished(550_000)
+        assertNull(pacing.pulse(699_999, false))
+        assertEquals(VoiceCompanion.Pulse.CHECK_IN, pacing.pulse(700_000, false))
+        set("""{"enabled":true}""", 710_000)
+        assertEquals(VoiceCompanion.Pulse.CHAT, pacing.pulse(1_250_000, false))
+        set("""{"enabled":false}""", 1_260_000)
+        assertNull(pacing.pulse(1_409_999, false))
+        assertEquals(VoiceCompanion.Pulse.CHECK_IN, pacing.pulse(1_410_000, false))
+        assertEquals(VoiceCompanion.Pulse.GOODBYE, pacing.pulse(1_800_000, false))
+    }
+
     @Test fun quietClockDefersForInteractionAndBusyPeriods() {
         assertNull(pacing.pulse(60_000, false))
         set("""{"enabled":true,"contextHint":"散步"}""")

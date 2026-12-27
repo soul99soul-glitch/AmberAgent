@@ -16,6 +16,8 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.add
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonArray
@@ -28,11 +30,13 @@ import kotlinx.serialization.json.put
 import kotlin.uuid.Uuid
 
 const val BOT_CREATE_TOOL_NAME = "bot_create"
+const val BOT_SET_AVATAR_TOOL_NAME = "bot_set_avatar"
 const val BOT_LIST_TOOL_NAME = "bot_list"
 const val BOT_SEND_MESSAGE_TOOL_NAME = "bot_send_message"
 
 val BOT_COLLABORATION_TOOL_NAMES: Set<String> = setOf(
     BOT_CREATE_TOOL_NAME,
+    BOT_SET_AVATAR_TOOL_NAME,
     BOT_LIST_TOOL_NAME,
     BOT_SEND_MESSAGE_TOOL_NAME,
 )
@@ -127,14 +131,14 @@ fun extractRelayHopFromMessages(messages: List<UIMessage>): Int {
 }
 
 /**
- * Coordinates the 3 resident approval-free bot collaboration tools (`bot_create`, `bot_list`,
- * `bot_send_message`) with strict main-only creation, self-send prevention, and `max_hops = 2`.
+ * Coordinates main-only profile changes, bot discovery and bounded cross-bot messaging.
  */
 class BotCollaborationCoordinator(
     private val specialistBotStore: SpecialistBotStore,
     private val mainSessionStore: PersonalAgentMainSessionStore,
     private val agentSoulStore: AgentSoulStore,
     private val dispatcher: BotMessageDispatcher,
+    private val importAvatar: suspend (path: String, conversationId: String) -> ByteArray,
     private val clock: () -> Long = { System.currentTimeMillis() },
 ) {
     fun createToolsForConversation(
@@ -143,6 +147,7 @@ class BotCollaborationCoordinator(
         creation: MiniAppCreationRequest? = null,
     ): List<Tool> = listOf(
         createBotCreateTool(conversationId = conversationId, currentHop = currentHop, creation = creation),
+        createBotSetAvatarTool(conversationId),
         createBotListTool(),
         createBotSendMessageTool(conversationId = conversationId, currentHop = currentHop, creation = creation),
     )
@@ -276,6 +281,7 @@ class BotCollaborationCoordinator(
                         put("type", "string")
                         put("description", "Complete role instructions / system prompt written specifically for this bot: responsibilities, workflow, boundaries, and speaking tone.")
                     })
+                    put("avatar_path", avatarPathSchema)
                     put("avatar_emoji", buildJsonObject {
                         put("type", "string")
                         put("description", "Optional single emoji avatar for the bot (e.g. 💰, 📅, 📚). Defaults to 🤖.")
@@ -334,13 +340,19 @@ class BotCollaborationCoordinator(
                 return@Tool listOf(UIMessagePart.Text(payload.toString()))
             }
 
+            val avatar = obj?.get("avatar_path")?.let {
+                readAvatar(it as? JsonPrimitive, conversationId) ?: return@Tool avatarError("invalid_avatar")
+            }
             val created = try {
-                specialistBotStore.create(
-                    name = name,
-                    instructions = instructions,
-                    avatarEmoji = avatarEmoji.ifEmpty { SpecialistBotStore.DEFAULT_AVATAR_EMOJI },
-                    tagline = tagline,
-                )
+                withContext(Dispatchers.IO) {
+                    specialistBotStore.create(
+                        name = name,
+                        instructions = instructions,
+                        avatarEmoji = avatarEmoji.ifEmpty { SpecialistBotStore.DEFAULT_AVATAR_EMOJI },
+                        tagline = tagline,
+                        avatarBytes = avatar,
+                    )
+                }
             } catch (error: java.io.IOException) {
                 val payload = buildJsonObject {
                     put("ok", false)
@@ -386,6 +398,7 @@ class BotCollaborationCoordinator(
                     put("id", created.id)
                     put("name", created.name)
                     put("avatar_emoji", created.avatarEmoji)
+                    put("has_custom_avatar", created.avatarPath != null)
                     put("tagline", created.tagline)
                     put("conversation_id", created.conversationId)
                     put("created_at_ms", created.createdAtMs)
@@ -394,6 +407,70 @@ class BotCollaborationCoordinator(
                 initialDispatch?.error?.let { put("initial_message_error", it) }
             }
             listOf(UIMessagePart.Text(payload.toString()))
+        },
+    )
+
+    private val avatarPathSchema = buildJsonObject {
+        put("type", "string")
+        put("description", "Local image path in /workspace or accessible chat media. A private copy is saved.")
+    }
+
+    private suspend fun readAvatar(path: JsonPrimitive?, conversationId: Uuid): ByteArray? {
+        if (path == null || !path.isString || path.content.isBlank()) return null
+        return try {
+            importAvatar(path.content.trim(), conversationId.toString())
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            null // Never echo private file paths or provider errors into the conversation.
+        }
+    }
+
+    private fun avatarError(code: String) = listOf(UIMessagePart.Text(buildJsonObject {
+        put("ok", false)
+        put("error", code)
+    }.toString()))
+
+    private fun createBotSetAvatarTool(conversationId: Uuid) = Tool(
+        name = BOT_SET_AVATAR_TOOL_NAME,
+        description = "Set or replace a specialist bot portrait with avatar_path, or restore its emoji with clear=true. Main session only.",
+        parameters = {
+            InputSchema.Obj(
+                properties = buildJsonObject {
+                    put("bot_id", buildJsonObject { put("type", "string") })
+                    put("avatar_path", avatarPathSchema)
+                    put("clear", buildJsonObject { put("type", "boolean") })
+                },
+                required = listOf("bot_id"),
+            )
+        },
+        needsApproval = false,
+        allowsAutoApproval = true,
+        execute = { input ->
+            if (conversationId.toString() != mainSessionStore.localMainConversationId()) {
+                return@Tool avatarError("main_session_only")
+            }
+            val obj = input.jsonObject
+            val id = (obj["bot_id"] as? JsonPrimitive)?.contentOrNull
+            val bot = specialistBotStore.findById(id) ?: return@Tool avatarError("bot_not_found")
+            val clear = (obj["clear"] as? JsonPrimitive)?.booleanOrNull == true
+            if (clear == ("avatar_path" in obj)) return@Tool avatarError("invalid_arguments")
+            val bytes = if (clear) null else {
+                readAvatar(obj["avatar_path"] as? JsonPrimitive, conversationId)
+                    ?: return@Tool avatarError("invalid_avatar")
+            }
+            val updated = try {
+                withContext(Dispatchers.IO) {
+                    specialistBotStore.update(bot.id, avatarBytes = bytes, clearAvatar = clear)
+                }
+            } catch (_: java.io.IOException) {
+                return@Tool avatarError("storage_error")
+            } ?: return@Tool avatarError("bot_not_found")
+            listOf(UIMessagePart.Text(buildJsonObject {
+                put("ok", true)
+                put("bot_id", updated.id)
+                put("has_custom_avatar", updated.avatarPath != null)
+            }.toString()))
         },
     )
 
@@ -436,6 +513,7 @@ class BotCollaborationCoordinator(
                             put("name", bot.name)
                             put("tagline", bot.tagline)
                             put("avatar_emoji", bot.avatarEmoji)
+                            put("has_custom_avatar", bot.avatarPath != null)
                             put("is_main", false)
                             put("is_running", running)
                             put("unread_count", bot.unreadCount)
@@ -446,7 +524,7 @@ class BotCollaborationCoordinator(
                 })
                 put("total_specialist_bots", bots.size)
             }
-            listOf(UIMessagePart.Text(payload.toString()))
+            listOf(UIMessagePart.Text(app.amber.feature.plugin.redactPluginData(payload).toString()))
         },
     )
 
@@ -510,7 +588,7 @@ class BotCollaborationCoordinator(
 
             val mainConvIdStr = mainSessionStore.localMainConversationId()
             val mainName = mainPersonaDisplayName()
-            val targetBot = specialistBotStore.findByIdOrName(targetRaw)
+            val targetBot = specialistBotStore.findByIdOrName(targetRaw)?.takeUnless { it.archived }
             val targetIsMain = targetBot == null && (SpecialistBotStore.isReservedMainName(targetRaw) ||
                 targetRaw.equals(mainName, ignoreCase = true))
             if (!targetIsMain && targetBot == null) {

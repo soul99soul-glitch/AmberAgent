@@ -91,4 +91,6 @@
     <string name="personal_agent_tasks_swipe_unpin">取消置頂</string>
     <string name="personal_agent_tasks_swipe_delete">刪除</string>
     <string name="personal_agent_tasks_history_section">排程與執行任務</string>
+    <string name="specialist_bot_custom_avatar">自訂頭像</string>
+    <string name="specialist_bot_restore_avatar">恢復預設</string>
 </resources>

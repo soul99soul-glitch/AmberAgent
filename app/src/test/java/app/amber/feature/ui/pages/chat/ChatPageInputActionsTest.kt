@@ -12,6 +12,7 @@ import app.amber.core.ai.vision.ImageAttachmentValidator
 import app.amber.core.service.PendingUserMessageMode
 import app.amber.core.settings.Settings
 import app.amber.feature.bot.SpecialistBot
+import app.amber.feature.chat.impl.forChatBot
 import app.amber.feature.macgateway.GatewayEndpointRole
 import app.amber.feature.ui.components.ai.ChatInputSubmissionOwner
 import app.amber.feature.ui.hooks.ChatInputState
@@ -36,10 +37,24 @@ class ChatPageInputActionsTest {
     fun specialistStageSendsLocallyWithEitherRemoteHostSelectedForMain() {
         val bot = SpecialistBot(id = "specialist", name = "Specialist", conversationId = Uuid.random().toString())
         for (selectedRole in GatewayEndpointRole.entries) {
-            assertEquals(null, stageDialogueRole(selectedRole, bot))
-            assertEquals(selectedRole, stageDialogueRole(selectedRole, null))
+            assertEquals(null, stageDialogueRole(selectedRole, bot, bot.conversationId, "main"))
+            assertEquals(selectedRole, stageDialogueRole(selectedRole, null, "main", "main"))
+            assertEquals(null, stageDialogueRole(selectedRole, null, bot.conversationId, "main"))
         }
-        assertEquals(null, stageDialogueRole(null, null))
+        assertEquals(null, stageDialogueRole(null, null, "main", "main"))
+    }
+
+    @Test
+    fun archivedBotUsesItsEnabledVisionModelWithoutChangingGlobalChat() {
+        val text = Model(modelId = "text", inputModalities = listOf(Modality.TEXT))
+        val vision = Model(modelId = "vision", inputModalities = listOf(Modality.TEXT, Modality.IMAGE))
+        val provider = ProviderSetting.Google(models = listOf(text, vision), enabled = true)
+        val defaults = Settings(providers = listOf(provider), chatModelId = text.id)
+        val bot = SpecialistBot(id = "bot", name = "助手", conversationId = "local", archived = true,
+            modelId = vision.id.toString())
+        assertEquals(vision.id, defaults.forChatBot(bot).chatModelId)
+        assertEquals(text.id, defaults.chatModelId)
+        assertEquals(text.id, defaults.copy(providers = listOf(provider.copy(enabled = false))).forChatBot(bot).chatModelId)
     }
 
     @Test

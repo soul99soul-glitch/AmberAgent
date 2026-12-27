@@ -253,6 +253,52 @@ class ProviderConfigToolsTest {
         return JsonInstant.parseToJsonElement(text).jsonObject
     }
 
+    @Test
+    fun appConfigReadsPersistedValuesAndNeverProjectsProviderSecrets() = runBlocking {
+        val key = "test-only-credential-p0"
+        seed(app.amber.core.settings.Settings.dummy().copy(init = false,
+            providers = listOf(openAiProvider.copy(apiKey = key))))
+        val voice = app.amber.feature.voice.VoiceSettingsStore(context, secretStore)
+        val control = AppConfigTool(context, settingsStore, voice, app.amber.feature.bot.SpecialistBotStore(), tools()).tool()
+        suspend fun set(domain: String, key: String, value: String) =
+            runTool(control, """{"action":"set","domain":"$domain","key":"$key","value":$value}""")
+        val display = set("settings", "sendOnEnter", "true")
+        assertEquals("ok", display.field("status"))
+        assertTrue(settingsStore.settingsFlow.value.displaySetting.sendOnEnter)
+        assertEquals("true", display["after"]!!.jsonObject["sendOnEnter"].toString())
+        val modelId = openAiProvider.models.first().id
+        assertEquals("ok", set("models", "voice", kotlinx.serialization.json.JsonPrimitive("$modelId").toString()).field("status"))
+        assertEquals(modelId, settingsStore.settingsFlow.value.taskModels.voiceModelId)
+        assertEquals("ok", set("models", "voiceReasoning", kotlinx.serialization.json.JsonPrimitive("low").toString()).field("status"))
+        assertEquals("LOW", settingsStore.settingsFlow.value.taskModels.voice?.name)
+        assertEquals("ok", set("voice_tts", "autoReadout", "false").field("status"))
+        assertEquals("ok", set("voice_tts", "speakerPrivacy", "true").field("status"))
+        val reloaded = app.amber.feature.voice.VoiceSettingsStore(context, secretStore).current
+        assertTrue(!reloaded.autoReadout && reloaded.speakerPrivacy)
+        assertEquals("unsupported", set("voice_tts", "silenceTimeout", "42").field("status"))
+        assertEquals("invalid_arguments", set("settings", "fontSizeRatio", "10").field("status"))
+        assertEquals("ok", set("settings", "enableAutoScroll", "false").field("status"))
+        assertFalse(settingsStore.settingsFlow.value.displaySetting.enableAutoScroll)
+        assertEquals("ok", set("memory", "maxItems", "23").field("status"))
+        assertEquals(23, settingsStore.settingsFlow.value.agentRuntime.memoryRecall.maxItems)
+        assertEquals("invalid_arguments", set("memory", "maxItems", "99").field("status"))
+        assertEquals("ok", set("memory", "dreamMaxDailyRuns", "2").field("status"))
+        assertEquals("ok", set("execution", "generationRetryMaxRetries", "3").field("status"))
+        assertEquals(3, settingsStore.settingsFlow.value.agentRuntime.generationRetry.maxRetries)
+        assertEquals("ok", set("extensions", "subAgentMaxConcurrentRuns", "3").field("status"))
+        assertEquals("ok", set("voice_tts", "callInterruptMode", """"push_to_talk"""").field("status"))
+        assertEquals("ok", set("voice_tts", "showLiveTranscriptInCall", "false").field("status"))
+        assertEquals("ok", set("voice_tts", "customVocabulary", """"张三\n李四"""").field("status"))
+        assertEquals(listOf("张三", "李四"), voice.current.customVocabulary)
+        assertFalse(voice.current.showLiveTranscriptInCall)
+        assertEquals("PUSH_TO_TALK", voice.current.callInterruptMode.name)
+        val provider = runTool(control, """{"action":"get","domain":"providers","id":"${openAiProvider.id}"}""")
+        assertFalse(provider.toString().contains(key))
+        assertEquals("true", provider["value"]!!.jsonObject["configured"].toString())
+        assertEquals("unsupported", set("providers", "api_key", kotlinx.serialization.json.JsonPrimitive("ignored").toString()).field("status"))
+        assertEquals("requires_user_action", set("permissions", "microphone", "true").field("status"))
+    }
+
     private fun apiKeyDescriptor(providerId: Uuid) = SecretDescriptor("provider", providerId.toString(), "apiKey")
 
     // ------------------------------------------------------------------
@@ -966,6 +1012,22 @@ class ProviderConfigToolsTest {
         assertEquals("failed", result["status"]?.jsonPrimitive?.contentOrNull)
         assertTrue(result["error"]!!.jsonPrimitive.contentOrNull.orEmpty().contains("CHAT model"))
         assertTrue(settingsStore.settingsFlow.value.chatModelId != imageModel.id)
+    }
+
+    @Test
+    fun `set_model_slot rejects disabled uuid and override references`() = runBlocking {
+        val disabled = openAiProvider.copy(enabled = false)
+        val model = openAiProvider.models.first()
+        for (source in listOf(disabled, openAiProvider.copy(models = listOf(model.copy(providerOverwrite = disabled))))) {
+            seed(app.amber.core.settings.Settings.dummy().copy(init = false, providers = listOf(source)))
+            val before = settingsStore.settingsFlow.value
+            for (args in listOf("""{"slot":"compress","model_id":"${model.id}"}""", """{"slot":"ocr","model_ref":"gpt-4o"}""")) {
+                val result = runTool(tool(TOOL_SETTINGS_SET_MODEL_SLOT), args)
+                assertEquals("failed", result["status"]?.jsonPrimitive?.contentOrNull)
+            }
+            assertEquals(before.compressModelId, settingsStore.settingsFlow.value.compressModelId)
+            assertEquals(before.ocrModelId, settingsStore.settingsFlow.value.ocrModelId)
+        }
     }
 
     @Test

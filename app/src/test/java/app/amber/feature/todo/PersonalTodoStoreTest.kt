@@ -18,6 +18,18 @@ import org.junit.Test
 class PersonalTodoStoreTest {
 
     @Test
+    fun archivedEchoRetainsCompletedKindAndTimeUntilReopened() {
+        val store = PersonalTodoStore()
+        val done = store.add("done", kind = PersonalTodoKind.DONE)
+        store.update(done.id, archived = true)
+        val row = store.findById(done.id)!!
+        store.applyRemoteUpsertFromSync(done.id, row.title, "", false, row.updatedAtMs, archived = true)
+        assertEquals(row, store.findById(done.id))
+        store.applyRemoteUpsertFromSync(done.id, row.title, "", false, row.updatedAtMs + 1)
+        assertFalse(store.findById(done.id)!!.isDoneBucket)
+    }
+
+    @Test
     fun atomicPersistenceRestoresTodosSuggestionsRecapAndExternalOverridesAcrossRestart() {
         val dir = Files.createTempDirectory("personal-todo-store-test").toFile()
         try {

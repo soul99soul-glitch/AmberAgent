@@ -43,6 +43,66 @@ class SpecialistBotStoreTest {
         }
     }
 
+    private val gif = java.util.Base64.getDecoder().decode("R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==")
+
+    @Test
+    fun `legacy JSON with unknown fields defaults to emoji and never deletes external files`() {
+        val unrelated = File(tempDir, "avatar-original.gif").apply { writeBytes(gif) }
+        storageFile.writeText("""
+            {"version":1,"future":true,"bots":[
+                {"id":"old","name":"Old","avatarEmoji":"📚","conversationId":"a","newKey":123},
+                {"id":"bad","name":"Bad","conversationId":"b","avatarPath":"${unrelated.absolutePath}"}
+            ]}
+        """.trimIndent())
+        val store = SpecialistBotStore(storageFile)
+        assertEquals("📚", store.findById("old")!!.avatarEmoji)
+        assertNull(store.findById("old")!!.avatarPath)
+        assertNull(store.findById("bad")!!.avatarPath)
+        store.delete("bad")
+        assertTrue(unrelated.isFile)
+    }
+
+    @Test
+    fun `avatar survives reload and queued updates then replace clear and delete clean the private files`() = kotlinx.coroutines.runBlocking {
+        val store = SpecialistBotStore(storageFile, asyncPersist = true)
+        val bot = store.create("Writer", "Write", avatarEmoji = "📚", avatarBytes = gif)
+        val original = File(bot.avatarPath!!)
+        assertTrue(original.readBytes().contentEquals(gif))
+        assertEquals(bot, SpecialistBotStore(storageFile).findById(bot.id))
+        store.update(bot.id, tagline = "draft")
+        assertEquals(original.path, store.findById(bot.id)!!.avatarPath)
+        val replacement = File(store.update(bot.id, avatarBytes = gif)!!.avatarPath!!)
+        assertFalse(original.exists())
+        assertTrue(replacement.isFile)
+        store.recordIncomingReply(bot.conversationId, "reply")
+        val cleared = store.update(bot.id, clearAvatar = true)!!
+        store.awaitFlushed()
+        assertFalse(replacement.exists())
+        assertNull(cleared.avatarPath)
+        assertEquals("📚", cleared.avatarEmoji)
+        assertEquals(cleared, SpecialistBotStore(storageFile).findById(bot.id))
+        val last = File(store.update(bot.id, avatarBytes = gif)!!.avatarPath!!)
+        store.delete(bot.id)
+        assertFalse(last.exists())
+        assertTrue(last.parentFile!!.listFiles()!!.isEmpty())
+        assertTrue(SpecialistBotStore(storageFile).list().isEmpty())
+    }
+
+    @Test
+    fun `a failed avatar commit preserves the old image and removes the staged file`() {
+        val store = SpecialistBotStore(storageFile)
+        val bot = store.create("Writer", "Write", avatarBytes = gif)
+        val original = File(bot.avatarPath!!)
+        withBlockedReplacement {
+            assertThrows(IOException::class.java) { store.update(bot.id, avatarBytes = gif) }
+            assertThrows(IOException::class.java) { store.update(bot.id, clearAvatar = true) }
+            assertThrows(IOException::class.java) { store.delete(bot.id) }
+        }
+        assertEquals(listOf(original), original.parentFile!!.listFiles()!!.toList())
+        assertEquals(bot, SpecialistBotStore(storageFile).findById(bot.id))
+        assertEquals(bot, store.findById(bot.id))
+    }
+
     @Test
     fun `persists create update delete atomically across reloads`() {
         val store = SpecialistBotStore(storageFile = storageFile, clock = { nowMs })

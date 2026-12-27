@@ -1,6 +1,9 @@
 package app.amber.feature.ui.pages.personalagent
 
-import androidx.compose.foundation.BorderStroke
+import android.content.ActivityNotFoundException
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -34,11 +37,11 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -46,7 +49,13 @@ import androidx.compose.ui.unit.sp
 import app.amber.agent.R
 import app.amber.feature.bot.SpecialistBot
 import app.amber.feature.bot.SpecialistBotStore
+import app.amber.feature.prompts.AgentPersonaAvatarStore
 import app.amber.feature.ui.theme.LocalAmberTokens
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import org.koin.compose.koinInject
 import java.io.IOException
 
 private val BOT_EMOJI_PRESETS = listOf(
@@ -75,8 +84,35 @@ fun SpecialistBotEditorSheet(
     var errorText by remember(bot?.id) { mutableStateOf<String?>(null) }
     var confirmDelete by remember(bot?.id) { mutableStateOf(false) }
 
+    val scope = rememberCoroutineScope()
+    val importer = koinInject<AgentPersonaAvatarStore>()
+    val importError = stringResource(R.string.agent_persona_avatar_import_error)
+    var draft by remember(bot?.id) { mutableStateOf<ByteArray?>(null) }
+    var clearAvatar by remember(bot?.id) { mutableStateOf(false) }
+    var busy by remember { mutableStateOf(false) }
+    val avatarPath = bot?.avatarPath?.takeUnless { clearAvatar }
+    val hasAvatar = draft != null || avatarPath != null
+    val picker = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
+        if (uri != null) {
+            busy = true
+            scope.launch {
+                try {
+                    draft = importer.importSlotMedia(uri).bytes
+                    clearAvatar = false
+                    errorText = null
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    errorText = importError
+                } finally {
+                    busy = false
+                }
+            }
+        }
+    }
+
     ModalBottomSheet(
-        onDismissRequest = onDismiss,
+        onDismissRequest = { if (!busy) onDismiss() },
         sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
         containerColor = tokens.bg,
         contentColor = tokens.ink,
@@ -100,7 +136,34 @@ fun SpecialistBotEditorSheet(
                 fontWeight = FontWeight.SemiBold,
             )
 
-            // Emoji avatar picker + custom emoji input
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                SpecialistBotAvatar(avatarPath, emoji, 52.dp, draft = draft)
+                TextButton(
+                    enabled = !busy,
+                    onClick = {
+                        try {
+                            picker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+                        } catch (_: ActivityNotFoundException) {
+                            errorText = importError
+                        }
+                    },
+                ) {
+                    Text(stringResource(if (hasAvatar) R.string.avatar_change_avatar else R.string.specialist_bot_custom_avatar))
+                }
+                if (hasAvatar) {
+                    TextButton(
+                        enabled = !busy,
+                        onClick = {
+                            draft = null
+                            clearAvatar = true
+                            errorText = null
+                        },
+                    ) {
+                        Text(stringResource(R.string.specialist_bot_restore_avatar))
+                    }
+                }
+            }
+
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(
                     text = stringResource(R.string.specialist_bot_emoji_label),
@@ -203,6 +266,7 @@ fun SpecialistBotEditorSheet(
             ) {
                 if (isEditing) {
                     TextButton(
+                        enabled = !busy,
                         onClick = { confirmDelete = true },
                         modifier = Modifier.heightIn(min = 44.dp),
                     ) {
@@ -214,40 +278,47 @@ fun SpecialistBotEditorSheet(
                 }
                 Spacer(Modifier.weight(1f))
                 TextButton(
+                    enabled = !busy,
                     onClick = onDismiss,
                     modifier = Modifier.heightIn(min = 44.dp),
                 ) {
                     Text(stringResource(R.string.cancel))
                 }
                 Button(
+                    enabled = !busy,
                     onClick = {
-                        val saved = try {
-                            if (bot == null) {
-                                specialistBotStore.create(
-                                    name = name,
-                                    instructions = instructions,
-                                    avatarEmoji = emoji,
-                                    tagline = tagline,
-                                )
-                            } else {
-                                specialistBotStore.update(
-                                    id = bot.id,
-                                    name = name,
-                                    avatarEmoji = emoji,
-                                    tagline = tagline,
-                                    instructions = instructions,
-                                )
+                        busy = true
+                        scope.launch {
+                            try {
+                                val saved = withContext(Dispatchers.IO) {
+                                    if (bot == null) {
+                                        specialistBotStore.create(
+                                            name = name,
+                                            instructions = instructions,
+                                            avatarEmoji = emoji,
+                                            tagline = tagline,
+                                            avatarBytes = draft,
+                                        )
+                                    } else {
+                                        specialistBotStore.update(
+                                            id = bot.id,
+                                            name = name,
+                                            avatarEmoji = emoji,
+                                            tagline = tagline,
+                                            instructions = instructions,
+                                            avatarBytes = draft,
+                                            clearAvatar = clearAvatar,
+                                        )
+                                    }
+                                }
+                                if (saved != null) onSaved(saved) else errorText = changeFailed
+                            } catch (e: IllegalArgumentException) {
+                                errorText = e.message ?: changeFailed
+                            } catch (_: IOException) {
+                                errorText = changeFailed
+                            } finally {
+                                busy = false
                             }
-                        } catch (e: IllegalArgumentException) {
-                            errorText = e.message ?: changeFailed
-                            return@Button
-                        } catch (_: IOException) {
-                            null
-                        }
-                        if (saved != null) {
-                            onSaved(saved)
-                        } else {
-                            errorText = changeFailed
                         }
                     },
                     modifier = Modifier.heightIn(min = 44.dp),
@@ -271,15 +342,16 @@ fun SpecialistBotEditorSheet(
                 TextButton(
                     onClick = {
                         confirmDelete = false
-                        val removed = try {
-                            specialistBotStore.delete(bot.id)
-                        } catch (_: IOException) {
-                            null
-                        }
-                        if (removed != null) {
-                            onDeleted(removed)
-                        } else {
-                            errorText = changeFailed
+                        busy = true
+                        scope.launch {
+                            try {
+                                val removed = withContext(Dispatchers.IO) { specialistBotStore.delete(bot.id) }
+                                if (removed != null) onDeleted(removed) else errorText = changeFailed
+                            } catch (_: IOException) {
+                                errorText = changeFailed
+                            } finally {
+                                busy = false
+                            }
                         }
                     },
                 ) {

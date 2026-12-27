@@ -14,4 +14,9 @@
     <string name="setting_display_agent_bubble_desc">以圓角氣泡卡片呈現 Agent 回覆</string>
     <string name="setting_display_thinking_disabled_in_segmented_desc">分段呈現模式下思考過程預設收起，切換回串流呈現後可開啟。</string>
     <string name="chat_inline_status_preparing_reply">正在整理回覆</string>
+    <string-array name="chat_inline_status_writing">
+        <item>還在寫呢</item>
+        <item>在想怎麼說更清楚</item>
+        <item>再理一理細節</item>
+    </string-array>
 </resources>

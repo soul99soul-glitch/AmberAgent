@@ -15,6 +15,7 @@ class MemoryRunToolFactory(
     private val json: Json,
     private val memoryRepository: MemoryRepository,
     private val capabilityPermissionStore: CapabilityPermissionStore? = null,
+    private val syncEnabled: () -> Boolean = { false },
 ) {
     fun createTools(
         settings: Settings,
@@ -53,6 +54,12 @@ class MemoryRunToolFactory(
                     !it.archived && it.expiresAt.let { exp -> exp == null || exp > now }
                 }
             },
+            onArchived = { memoryRepository.archivedForTool(toolBucket) },
+            onHistory = { memoryRepository.historyForTool(it, toolBucket) },
+            onMerge = { targets, content, dryRun ->
+                memoryRepository.mergeForTool(targets, content, dryRun, toolBucket, syncEnabled(), runId)
+            },
+            onChange = { memoryRepository.changeForTool(it, toolBucket, syncEnabled(), runId) },
             onCreation = { request ->
                 val finalContent = if (request.source.isNullOrBlank()) {
                     request.content
@@ -69,6 +76,7 @@ class MemoryRunToolFactory(
                     sourceMessageIds = request.sourceMessageIds,
                     expiresAt = request.expiresAt,
                     confidence = request.confidence,
+                    localOnly = request.localOnly,
                     sourceRunId = request.sourceRunId,
                     sourceTrigger = request.sourceTrigger,
                 ).let {
@@ -80,6 +88,7 @@ class MemoryRunToolFactory(
                         expiresAt = it.expiresAt,
                         confidence = it.confidence,
                         pinned = it.pinned,
+                        localOnly = it.localOnly,
                         archived = it.archived,
                         revision = it.revision,
                         sourceRunId = it.sourceRunId,

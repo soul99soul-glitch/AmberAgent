@@ -517,7 +517,14 @@
   <string name="setting_model_page_suggestion_model">Chat Suggestion Model</string>
   <string name="setting_model_page_suggestion_model_desc">Generate chat suggestions; a fast model is recommended</string>
   <string name="setting_model_page_suggestion_prompt_vars">Variables: Conversation content: {content}, Language: {locale}</string>
-  <string name="setting_model_page_title">Models &amp; Prompts</string>
+  <string name="voice_chat_model">Voice chat model</string>
+  <string name="voice_follow_model">Use chat model</string>
+  <string name="task_reasoning_follow">Follow chat</string>
+  <string name="task_reasoning_title">Reasoning</string>
+  <string name="voice_readout_group">Readout</string>
+  <string name="voice_auto_readout">Automatic readout</string>
+  <string name="voice_speaker_privacy">Speaker privacy mode</string>
+  <string name="setting_model_page_title">Default Models</string>
   <string name="setting_model_page_chat_section">Chat</string>
   <string name="setting_model_page_auxiliary_section">Assistant tasks</string>
   <string name="setting_model_page_advanced_section">Advanced</string>
@@ -554,7 +561,7 @@
   <string name="setting_page_config_api_desc">You haven\'t configured API and model yet, please configure first</string>
   <string name="setting_page_config_api_title">Please configure API and model</string>
   <string name="setting_page_data_settings">Data Settings</string>
-  <string name="setting_page_default_model">Models &amp; Prompts</string>
+  <string name="setting_page_default_model">Default Models</string>
   <string name="setting_page_display_setting">Display &amp; Fonts</string>
   <string name="setting_page_appearance">Appearance</string>
   <string name="setting_page_extensions">Extensions</string>

@@ -11,10 +11,12 @@ import kotlinx.serialization.json.put
 
 /** One monotonic clock per logical call, including transport reconnects. */
 internal class VoiceCompanion {
-    enum class Pulse { CHAT, EXTEND, GOODBYE }
+    enum class Pulse { CHECK_IN, CHAT, EXTEND, GOODBYE }
 
     private var until = 0L
-    private var quietSince = 0L
+    private var quietSince: Long? = null
+    private var checkedIn = false
+    private var saidGoodbye = false
     private var offered = false
     var topic: String? = null
         private set
@@ -23,7 +25,20 @@ internal class VoiceCompanion {
     fun remaining(now: Long) = ((until - now).coerceAtLeast(0) + 999L).div(1000L)
         .coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
 
-    fun interact(now: Long) { quietSince = now }
+    fun connected(now: Long) {
+        if (quietSince == null) quietSince = now
+    }
+
+    fun interact(now: Long) {
+        quietSince = now
+        checkedIn = false
+        saidGoodbye = false
+    }
+
+    // The check-in and its audio tail must not keep an abandoned call alive.
+    fun assistantFinished(now: Long) {
+        if (!checkedIn && !saidGoodbye) quietSince = now
+    }
 
     fun execute(name: String, args: JsonObject?, now: Long): JsonObject {
         if (name == SET_VOICE_COMPANION) {
@@ -51,18 +66,27 @@ internal class VoiceCompanion {
     }
 
     fun pulse(now: Long, busy: Boolean): Pulse? {
-        if (!active) return null
+        val since = quietSince ?: return null
+        if (saidGoodbye) return null
         if (busy) {
-            interact(now)
+            if (active) quietSince = now
             return null
         }
-        if (now >= until) {
+        val silence = now - since
+        val expired = if (active) now >= until else silence >= 540_000L
+        if (expired) {
             until = 0L
             topic = null
+            saidGoodbye = true
             return Pulse.GOODBYE
         }
-        if (now - quietSince < 10_000L) return null
-        interact(now)
+        if (!active) {
+            if (checkedIn || silence < 150_000L) return null
+            checkedIn = true
+            return Pulse.CHECK_IN
+        }
+        if (silence < 10_000L) return null
+        quietSince = now
         if (!offered && until - now <= 120_000L) {
             offered = true
             return Pulse.EXTEND

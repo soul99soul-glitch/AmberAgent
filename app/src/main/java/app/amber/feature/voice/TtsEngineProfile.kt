@@ -506,6 +506,8 @@ data class OpenAICompatibleProviderSummary(
 
 @Serializable
 data class AndroidVoiceSettings(
+    val autoReadout: Boolean = true,
+    val speakerPrivacy: Boolean = false,
     val activeTtsProfileId: String = TtsEngineProfile.SYSTEM_PROFILE_ID,
     val systemSpeechSpeed: Double = 1.0,
     val profiles: List<TtsEngineProfile> = emptyList(),

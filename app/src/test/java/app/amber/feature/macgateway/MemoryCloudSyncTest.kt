@@ -156,6 +156,106 @@ class MemoryCloudSyncTest {
     }
 
     @Test
+    fun editsCannotPromotePrivateDataUnlessLocalOnlyIsExplicitlyCleared() = runBlocking {
+        val db = openInMemoryDb()
+        val repo = newRepository(db)
+        try {
+            for ((scope, content) in listOf(MemoryScope.SHORT_TERM to "fleeting", MemoryScope.LONG_TERM to "密码是私密的")) {
+                val row = repo.addMemory(scope, MemoryKind.NOTE, content)
+                val patch = app.amber.core.memory.store.MemoryToolChange(row.id, null,
+                    content = "ordinary $scope", scope = MemoryScope.LONG_TERM)
+                val result = repo.changeForTool(patch, MemoryRepository.GLOBAL_MEMORY_ID, true)
+                assertEquals("local_only", result.sync)
+                val local = db.memoryDao().getMemoryById(row.id)!!
+                assertTrue(local.localOnly)
+                assertNull(local.uid)
+                assertFalse(local.dirty)
+                assertEquals("pending", repo.changeForTool(patch.copy(localOnly = false), MemoryRepository.GLOBAL_MEMORY_ID, true).sync)
+            }
+        } finally { db.close() }
+    }
+
+    @Test
+    fun archivedShortTermRecordStaysPrivateAndRepeatedArchiveIsIdempotent() = runBlocking {
+        val db = openInMemoryDb()
+        val repo = newRepository(db)
+        try {
+            val row = repo.addMemory(MemoryScope.SHORT_TERM, MemoryKind.NOTE, "short")
+            suspend fun change(archive: Boolean) = repo.changeForTool(
+                app.amber.core.memory.store.MemoryToolChange(row.id, null, archived = archive),
+                MemoryRepository.GLOBAL_MEMORY_ID, true)
+            val archived = change(true).memory!!
+            assertTrue(archived.localOnly)
+            assertEquals(archived.revision, change(true).memory!!.revision)
+            assertTrue(change(false).memory!!.localOnly)
+        } finally { db.close() }
+    }
+
+    @Test
+    fun rejectedEditIsFailedAndRetryUsesLastAcceptedRevision() = runBlocking {
+        val db = openInMemoryDb()
+        val repo = newRepository(db)
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val server = FakeMemorySyncServer(batchHandler = { batch ->
+            val results = batch.ops.map { MemoryBatchResultItemDto(it.opId, it.uid, "rejected", 0) }
+            200 to MemorySyncWireJson.encodeToString(MemoryBatchResponseDto(results, 8))
+        })
+        try {
+            val state = enabledState("gw")
+            val target = MemorySyncTarget("gw", "android", server.client(), "Android")
+            val sync = MemoryCloudSyncCoordinator(repo, state, scope, { target }, debounceMs = 60_000L)
+            val row = repo.addMemory(MemoryScope.LONG_TERM, MemoryKind.NOTE, "first")
+            repo.markPushResultApplied(db.memoryDao().getMemoryById(row.id)!!, 8L)
+            suspend fun edit(content: String) = repo.changeForTool(
+                app.amber.core.memory.store.MemoryToolChange(row.id, null, content = content),
+                MemoryRepository.GLOBAL_MEMORY_ID, true)
+            assertEquals("pending", edit("second").sync)
+            assertTrue(sync.syncMemory())
+            assertEquals("failed", edit("second").sync)
+            assertFalse(db.memoryDao().getMemoryById(row.id)!!.dirty)
+            assertEquals("pending", edit("third").sync)
+            assertTrue(sync.syncMemory())
+            assertEquals(listOf(8L, 8L), server.batches.map { it.request.ops.single().baseRev })
+        } finally { scope.cancel(); server.close(); db.close() }
+    }
+
+    @Test
+    fun toolArchiveAndRestoreUseUpsertsOnlyWhenEnabled() = runBlocking {
+        val db = openInMemoryDb()
+        val repo = newRepository(db)
+        val state = InMemoryMemorySyncStateStore()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val server = FakeMemorySyncServer(batchHandler = { batch ->
+            val results = batch.ops.map { MemoryBatchResultItemDto(it.opId, it.uid, "applied", it.baseRev + 1) }
+            200 to MemorySyncWireJson.encodeToString(MemoryBatchResponseDto(results, 2))
+        })
+        try {
+            val target = MemorySyncTarget("gw", "android", server.client(), "Android")
+            val sync = MemoryCloudSyncCoordinator(repo, state, scope, { target }, debounceMs = 60_000L)
+            val row = repo.addMemory(MemoryScope.LONG_TERM, MemoryKind.NOTE, "portable fact")
+            suspend fun change(archive: Boolean) = repo.changeForTool(
+                app.amber.core.memory.store.MemoryToolChange(row.id, null, archived = archive),
+                MemoryRepository.GLOBAL_MEMORY_ID, state.isEnabledFor("gw"),
+            )
+            assertEquals("disabled", change(true).sync)
+            assertFalse(sync.syncMemory())
+            assertTrue(server.batches.isEmpty() && server.changesQueries.isEmpty())
+            state.setEnabledFor("gw", true)
+            assertTrue(sync.syncMemory())
+            assertEquals("synced", change(true).sync)
+            assertEquals("pending", change(false).sync)
+            assertTrue(sync.syncMemory())
+            val ops = server.batches.map { it.request.ops.single() }
+            assertEquals(listOf(true, false), ops.map { it.record?.archived })
+            assertTrue(ops.all { it.op == "upsert" && it.uid == row.uid && it.record?.deleted == false })
+        } finally {
+            scope.cancel()
+            server.close()
+            db.close()
+        }
+    }
+
+    @Test
     fun fullSnapshotPreservesPeerAndBotScopeAcrossReplayAndTombstones() = runBlocking {
         val db = openInMemoryDb()
         val bots = SpecialistBotStore()

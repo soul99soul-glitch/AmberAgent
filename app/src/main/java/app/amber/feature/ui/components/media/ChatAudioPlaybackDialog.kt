@@ -42,6 +42,16 @@ private class LocalAudioTags(val title: String?, val artist: String?, val cover:
 internal object ChatMediaPlayback {
     @Volatile private var owner: (() -> Unit)? = null
 
+    private var paused = false
+    val busy get() = owner != null && !paused
+
+    fun pause(stop: () -> Unit) {
+        if (owner === stop) paused = true
+    }
+
+    fun allowsReadout(autoSpeech: () -> Unit, preferVoice: Boolean): Boolean =
+        !busy || (preferVoice && owner === autoSpeech)
+
     fun stopActive() {
         val current = owner ?: return
         val stop = Runnable {
@@ -61,6 +71,7 @@ internal object ChatMediaPlayback {
         }
         if (owner !== stop) owner?.invoke()
         owner = stop
+        paused = false
         // A call can activate on a worker while the previous owner is being released.
         if (VoiceCallRuntimeRegistry.hasActiveCall) {
             stopActive()

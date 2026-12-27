@@ -240,6 +240,19 @@ fun SettingTtsPage() {
             ),
             verticalArrangement = Arrangement.spacedBy(20.dp),
         ) {
+            item(key = "automatic_readout") {
+                VoiceSettingGroup(title = stringResource(R.string.voice_readout_group)) {
+                    VoiceSwitchRow(stringResource(R.string.voice_auto_readout), voiceSettings.autoReadout) { enabled ->
+                        voiceSettingsStore.update { it.copy(autoReadout = enabled) }
+                    }
+                    if (voiceSettings.autoReadout) {
+                        VoiceRowDivider()
+                        VoiceSwitchRow(stringResource(R.string.voice_speaker_privacy), voiceSettings.speakerPrivacy) { privacy ->
+                            voiceSettingsStore.update { it.copy(speakerPrivacy = privacy) }
+                        }
+                    }
+                }
+            }
             // Section 1: 语音通话
             item(key = "voice_call") {
                 val isRealtime = voiceSettings.callEngineMode.isRealtime

@@ -1,8 +1,7 @@
 package app.amber.feature.ui.components.message
 
 import android.content.Context
-import android.media.MediaPlayer
-import android.net.Uri
+import app.amber.feature.voice.VoiceClipPlayback
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
@@ -37,7 +36,6 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import app.amber.ai.ui.UIMessagePart
 import app.amber.feature.ui.theme.LocalAmberTokens
 import app.amber.feature.voice.VoiceCallRuntimeRegistry
-import app.amber.feature.ui.components.media.ChatMediaPlayback
 import app.amber.feature.voice.VoiceClip
 import com.composables.icons.lucide.Captions
 import com.composables.icons.lucide.Lucide
@@ -53,83 +51,38 @@ internal fun VoiceMessageBar(part: UIMessagePart.Audio, clip: VoiceClip) = key(p
     var expanded by rememberSaveable { mutableStateOf(false) }
     var menuOpen by remember { mutableStateOf(false) }
     val action = if (expanded) "收起文字" else "转文字"
-    var player by remember { mutableStateOf<MediaPlayer?>(null) }
-    var ready by remember { mutableStateOf(false) }
-    var playing by remember { mutableStateOf(false) }
+    val active = VoiceClipPlayback.current?.takeIf { it.url == part.url }
+    var manual by remember { mutableStateOf<VoiceClipPlayback?>(null) }
+    val playing = active?.playing == true
     var progress by remember { mutableFloatStateOf(0f) }
     var failed by remember { mutableStateOf(false) }
-    val stop = remember {
-        object : () -> Unit {
-            override fun invoke() {
-                ChatMediaPlayback.release(this)
-                val old = player
-                player = null
-                old?.release()
-                ready = false
-                playing = false
-                progress = 0f
-            }
-        }
-    }
     DisposableEffect(lifecycle) {
-        val observer = LifecycleEventObserver { _, event -> if (event == Lifecycle.Event.ON_STOP) stop() }
+        val observer = LifecycleEventObserver { _, event -> if (event == Lifecycle.Event.ON_STOP) manual?.stop() }
         lifecycle.addObserver(observer)
         onDispose {
             lifecycle.removeObserver(observer)
-            stop()
+            manual?.stop()
         }
     }
-    LaunchedEffect(player, playing, ready) {
-        while (player != null && (playing || !ready)) {
-            val current = player ?: break
-            if (VoiceCallRuntimeRegistry.hasActiveCall) {
-                stop()
-                break
-            }
-            if (playing) progress = current.currentPosition.toFloat() / current.duration.coerceAtLeast(1)
+    LaunchedEffect(active, playing) {
+        if (active == null) progress = 0f
+        if (playing) heard = true
+        while (active?.playing == true) {
+            progress = active.progress
             delay(100)
         }
     }
-    fun fail() {
-        stop()
-        failed = true
-        expanded = true
-    }
-    fun start(current: MediaPlayer) {
-        if (current !== player) return
-        if (VoiceCallRuntimeRegistry.hasActiveCall) return stop()
-        runCatching {
-            current.start()
-            playing = true
-            if (!heard) prefs.edit().putBoolean(part.url, true).apply()
-            heard = true
-        }.onFailure { fail() }
-    }
     fun toggle() {
         if (VoiceCallRuntimeRegistry.hasActiveCall) {
-            stop()
             expanded = true
             return
         }
-        val current = player
-        if (current != null) {
-            if (playing) {
-                current.pause()
-                playing = false
-            } else if (ready) start(current) else stop()
-            return
-        }
-        if (!ChatMediaPlayback.claim(stop)) return
+        if (active != null) return active.toggle()
         failed = false
-        runCatching {
-            val next = MediaPlayer()
-            player = next
-            next.setOnPreparedListener { if (player === it) { ready = true; start(it) } }
-            next.setOnCompletionListener { if (player === it) stop() }
-            next.setOnErrorListener { p, _, _ -> if (player === p) fail(); true }
-            next.setDataSource(context, Uri.parse(part.url))
-            next.prepareAsync()
-        }.onFailure { fail() }
+        manual = VoiceClipPlayback(context.applicationContext, part.url) {
+            failed = it
+            if (it) expanded = true
+        }.also { it.play() }
     }
     val bars = remember(clip) {
         clip.waveform.ifEmpty {

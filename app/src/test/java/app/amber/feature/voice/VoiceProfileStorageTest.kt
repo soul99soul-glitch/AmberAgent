@@ -1,5 +1,18 @@
 package app.amber.feature.voice
 
+import android.os.Looper
+import app.amber.agent.data.files.CasTestFixtures
+import app.amber.ai.core.MessageRole
+import app.amber.ai.ui.UIMessage
+import app.amber.ai.ui.UIMessagePart
+import app.amber.core.files.FilesManager
+import app.amber.core.infra.AppScope
+import app.amber.feature.tools.ToolExposureState
+import app.amber.review.ReflectionFixture
+import kotlinx.coroutines.cancel
+import kotlinx.serialization.json.Json
+import org.robolectric.Shadows.shadowOf
+import org.robolectric.shadows.ShadowMediaPlayer
 import android.app.Application
 import android.speech.tts.TextToSpeech
 import app.amber.core.settings.secret.SecretCipher
@@ -51,6 +64,86 @@ class VoiceProfileStorageTest {
         override fun decrypt(stored: String) = stored.removePrefix("enc:")
     }
     private fun store() = VoiceSettingsStore(RuntimeEnvironment.getApplication(), SecretStore(backend, cipher))
+
+    @Test
+    fun privacyStopsReplacementWhilePreparingAndAfterPause() {
+        val context = RuntimeEnvironment.getApplication()
+        val scope = AppScope()
+        val voice = store()
+        val readout = VoiceReadout(context, scope, voice, CasTestFixtures.settingsAggregator(context, context.cacheDir),
+            AmberTtsPlayer(context, CloudTtsClient(okhttp3.OkHttpClient())))
+        val created = mutableListOf<ShadowMediaPlayer>()
+        ShadowMediaPlayer.setCreateListener { _, shadow -> created.add(shadow) }
+        ShadowMediaPlayer.setMediaInfoProvider { ShadowMediaPlayer.MediaInfo(2_000, -1) }
+        fun play(name: String) {
+            readout.announce(name, listOf(UIMessagePart.Audio("file:///$name.wav", metadata = VoiceClip(name, 2).metadata())))
+            shadowOf(Looper.getMainLooper()).idle()
+        }
+        try {
+            for (pause in listOf(false, true)) {
+                voice.update { it.copy(autoReadout = true, speakerPrivacy = false) }
+                shadowOf(Looper.getMainLooper()).idle()
+                play("first")
+                if (pause) {
+                    created.last().invokePreparedListener()
+                    VoiceClipPlayback.current!!.toggle()
+                }
+                play("replacement")
+                assertEquals("file:///replacement.wav", VoiceClipPlayback.current?.url)
+                created.last().invokePreparedListener()
+                voice.update { it.copy(speakerPrivacy = true) }
+                shadowOf(Looper.getMainLooper()).idle()
+                assertNull(VoiceClipPlayback.current)
+                assertEquals(ShadowMediaPlayer.State.END, created.last().state)
+            }
+        } finally {
+            VoiceClipPlayback.current?.stop()
+            scope.cancel()
+            ShadowMediaPlayer.resetStaticState()
+        }
+    }
+
+    @Test
+    fun automaticClipStopsWhenDisabledAndExplicitReplayUsesTheExistingAudio() = runBlocking {
+        val context = RuntimeEnvironment.getApplication()
+        val scope = AppScope()
+        val voice = store()
+        val settings = CasTestFixtures.settingsAggregator(context, context.cacheDir)
+        val cloud = CloudTtsClient(okhttp3.OkHttpClient())
+        val readout = VoiceReadout(context, scope, voice, settings, AmberTtsPlayer(context, cloud))
+        val service = VoiceMessageService(context, ReflectionFixture.allocate<FilesManager>(), voice, settings, cloud, readout)
+        val audio = UIMessagePart.Audio("file:///reply.wav", metadata = VoiceClip("回答", 2).metadata())
+        val created = mutableListOf<ShadowMediaPlayer>()
+        ShadowMediaPlayer.setCreateListener { _, shadow -> created.add(shadow) }
+        ShadowMediaPlayer.setMediaInfoProvider { ShadowMediaPlayer.MediaInfo(2_000, -1) }
+        try {
+            readout.announce("reply", listOf(audio, UIMessagePart.Text("不要重复朗读")))
+            shadowOf(Looper.getMainLooper()).idle()
+            created.single().invokePreparedListener()
+            assertTrue(VoiceClipPlayback.current?.playing == true)
+            voice.update { it.copy(autoReadout = false) }
+            shadowOf(Looper.getMainLooper()).idle()
+            assertNull(VoiceClipPlayback.current)
+            assertEquals(ShadowMediaPlayer.State.END, created.single().state)
+            readout.announce("second", listOf(audio))
+            shadowOf(Looper.getMainLooper()).idle()
+            assertEquals(1, created.size)
+            val tool = service.playbackTool { listOf(UIMessage(role = MessageRole.ASSISTANT, parts = listOf(audio))) }
+            assertTrue(ToolExposureState.isResidentTool(tool.name, null))
+            val result = tool.execute(Json.parseToJsonElement("""{"action":"play","media_type":"voice"}"""))
+            assertEquals("语音加载中。", (result.single() as UIMessagePart.Text).text)
+            assertEquals(audio.url, VoiceClipPlayback.current?.url)
+            assertEquals(2, created.size)
+            voice.update { it.copy(autoReadout = true, speakerPrivacy = true) }
+            voice.update { it.copy(autoReadout = false) }
+            assertTrue(store().current.speakerPrivacy)
+            assertFalse(store().current.autoReadout)
+        } finally {
+            VoiceClipPlayback.current?.stop()
+            scope.cancel()
+            ShadowMediaPlayer.resetStaticState()
+        }
+    }
 
     @Test
     fun speechMustFinishSuccessfullyForTheMatchingUtterance() = runBlocking {

@@ -2,6 +2,7 @@ package app.amber.feature.ui.components.message
 
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.tween
+import app.amber.feature.ui.pages.personalagent.SpecialistBotAvatar
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -78,7 +79,6 @@ import kotlin.uuid.Uuid
  */
 @Immutable
 data class ChatMessageInteractionCallbacks(
-    val onFollowPublicTopic: ((UIMessage) -> Unit)? = null,
     val canReply: (UIMessage) -> Boolean = { false },
     val canReact: (UIMessage) -> Boolean = { false },
     val onReplyToMessage: ((UIMessage, Uuid) -> Unit)? = null,
@@ -395,8 +395,8 @@ private fun AgentReactionMiniAvatar(
     size: Dp,
     modifier: Modifier = Modifier,
 ) {
-    val botEmoji = LocalPersonalAgentStage.current?.activeSpecialistBot?.avatarEmoji
-    val avatarBytes = if (botEmoji == null) {
+    val bot = LocalPersonalAgentStage.current?.activeSpecialistBot
+    val avatarBytes = if (bot == null) {
         val avatarStore = remember { GlobalContext.getOrNull()?.getOrNull<AgentPersonaAvatarStore>() }
         avatarStore?.avatar?.collectAsStateWithLifecycle()?.value
     } else null
@@ -409,7 +409,9 @@ private fun AgentReactionMiniAvatar(
             .border(0.5.dp, chatTheme.surfaceEdge.copy(alpha = 0.7f), CircleShape),
         contentAlignment = Alignment.Center,
     ) {
-        if (avatarBytes != null) {
+        if (bot != null) {
+            SpecialistBotAvatar(bot.avatarPath, bot.avatarEmoji, size, 9.sp)
+        } else if (avatarBytes != null) {
             AsyncImage(
                 model = avatarBytes,
                 contentDescription = null,
@@ -418,7 +420,7 @@ private fun AgentReactionMiniAvatar(
             )
         } else {
             Text(
-                text = botEmoji ?: "A",
+                text = "A",
                 fontSize = 9.sp,
                 fontWeight = FontWeight.SemiBold,
                 color = chatTheme.accent,

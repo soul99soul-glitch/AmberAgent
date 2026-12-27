@@ -1,5 +1,6 @@
 package app.amber.feature.ui.pages.setting
 
+import app.amber.feature.macgateway.CrossDeviceApprovalEntry
 import android.app.KeyguardManager
 import android.content.ClipboardManager
 import android.content.Context
@@ -182,6 +183,7 @@ private fun GatewayEndpointSettings(
     val crossDeviceState by cloud.state.collectAsStateWithLifecycle()
     val features by cloud.crossDeviceFeatures.collectAsStateWithLifecycle()
     val recentActivities by repository.recentCrossDeviceActivities.collectAsStateWithLifecycle()
+    val approvals by repository.crossDeviceApprovals.collectAsStateWithLifecycle()
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var pending by remember { mutableStateOf<MacGatewayPairingPayload?>(null) }
@@ -490,6 +492,12 @@ private fun GatewayEndpointSettings(
                             }
                         },
                     )
+                }
+
+                if (approvals.any { it.slotRole == role }) {
+                    item("pending_approvals") {
+                        CrossDeviceApprovalsSettingsSection(repository, role, state)
+                    }
                 }
 
                 // 2. Online Devices List (expandable per device: capabilities + 看屏幕/发文件/接力到这台)
@@ -1068,12 +1076,12 @@ private fun relativeTime(secondsSince1970: Double): String {
     return DateUtils.getRelativeTimeSpanString(then, now, DateUtils.MINUTE_IN_MILLIS).toString()
 }
 
-internal suspend fun FragmentActivity.verifyGatewayApproval(riskLevel: String?, toolName: String): Boolean {
+internal suspend fun FragmentActivity.verifyGatewayApproval(entry: CrossDeviceApprovalEntry): Boolean {
     val keyguard = getSystemService(KeyguardManager::class.java)
     fun isUnlockedForeground() = lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) &&
         keyguard != null && !keyguard.isDeviceLocked && !keyguard.isKeyguardLocked
     if (!isUnlockedForeground()) return false
-    val subtitle = getString(R.string.mac_gateway_approval_biometric_hint)
+    val hint = getString(R.string.mac_gateway_approval_biometric_hint)
     return suspendCancellableCoroutine { continuation ->
         val prompt = BiometricPrompt(this, ContextCompat.getMainExecutor(this), object : BiometricPrompt.AuthenticationCallback() {
             override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
@@ -1087,7 +1095,8 @@ internal suspend fun FragmentActivity.verifyGatewayApproval(riskLevel: String?, 
         continuation.invokeOnCancellation { prompt.cancelAuthentication() }
         prompt.authenticate(BiometricPrompt.PromptInfo.Builder()
             .setTitle(getString(R.string.mac_gateway_approval_approve))
-            .setSubtitle(subtitle)
+            .setSubtitle(entry.riskAndTool)
+            .setDescription("${entry.sourceSummary}\n$hint")
             .setNegativeButtonText(getString(R.string.cancel))
             .build())
     }
@@ -1178,13 +1187,24 @@ private fun String?.isApprovalDeniedCode(): Boolean {
     return norm in DENIED_APPROVAL_CODES
 }
 
+private fun MacGatewayException.Forbidden.verificationMessage(): String? = when (code) {
+    "local_approval_required", "awaiting_local_approval" -> "需在原设备上批准，也可在这里拒绝。"
+    "foreground_biometric_required" -> FOREGROUND_BIOMETRIC_WAITING_FEEDBACK
+    "foreground_required" -> "请回到应用前台，再试一次。"
+    "biometric_required" -> "请通过生物识别验证后重试。"
+    "native_app_required" -> "请在已配对的原生应用中批准。"
+    "approval_actor_mismatch" -> "审批设备与当前配对不一致，请检查配对。"
+    else -> null
+}
+
 internal fun Throwable.toApprovalFeedback(context: Context? = null): CrossDeviceApprovalFeedback = when (this) {
-    is MacGatewayException.Forbidden -> when {
-        code == "foreground_biometric_required" -> CrossDeviceApprovalFeedback(
-            message = FOREGROUND_BIOMETRIC_WAITING_FEEDBACK,
+    is MacGatewayException.Forbidden -> verificationMessage()?.let {
+        CrossDeviceApprovalFeedback(
+            message = it,
             isError = false,
             cardStatus = CrossDeviceUnifiedContract.CARD_STATUS_PENDING,
         )
+    } ?: when {
         code.isApprovalDeniedCode() -> CrossDeviceApprovalFeedback(
             message = APPROVAL_DENIED_FEEDBACK,
             isError = false,
@@ -1261,8 +1281,7 @@ internal fun Throwable.describe(context: Context): String = when (this) {
         code.isApprovalDeniedCode() -> APPROVAL_DENIED_FEEDBACK
         else -> "状态已变化，请刷新后重试"
     }
-    is MacGatewayException.Forbidden -> when {
-        code == "foreground_biometric_required" -> FOREGROUND_BIOMETRIC_WAITING_FEEDBACK
+    is MacGatewayException.Forbidden -> verificationMessage() ?: when {
         code.isApprovalDeniedCode() -> APPROVAL_DENIED_FEEDBACK
         code.isRemoteL3SuspendedCode() || requiresLocalApproval ->
             REMOTE_L3_SUSPENDED_FEEDBACK

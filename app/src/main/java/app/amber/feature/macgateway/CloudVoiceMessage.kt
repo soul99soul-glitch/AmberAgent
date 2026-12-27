@@ -20,6 +20,9 @@ internal fun CloudDialogueEvent.voicePayload() = voiceMessage?.takeIf {
         it.version == "voice-msg-v1" && it.transcript.isNotBlank()
 }
 
+internal fun CloudDialogueEvent.shouldReadTaskVoice(live: Boolean, inCall: Boolean): Boolean =
+    live && !inCall && kind == "task_result" && voicePayload() != null
+
 internal suspend fun CloudDialogueEvent.projectVoice(
     parts: List<UIMessagePart>,
     render: suspend (String, UIMessagePart.Audio?) -> UIMessagePart.Audio?,

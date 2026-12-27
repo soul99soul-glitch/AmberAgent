@@ -2,6 +2,7 @@ package app.amber.feature.todo
 
 import app.amber.ai.core.InputSchema
 import app.amber.ai.core.Tool
+import app.amber.feature.plugin.safePluginText
 import app.amber.ai.ui.UIMessagePart
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.booleanOrNull
@@ -264,7 +265,7 @@ private fun createTodoListTool(
         val kindFilterRaw = obj?.get("kind")?.jsonPrimitive?.contentOrNull?.trim()?.lowercase()
         val kindFilter = kindFilterRaw?.takeIf { it.isNotEmpty() && it != "all" }?.let(PersonalTodoKind::parse)
 
-        val all = todoStore.list()
+        val all = todoStore.list().filterNot { it.archived }
         val filtered = all
             .filter { item ->
                 when (kindFilter) {
@@ -295,14 +296,14 @@ private fun createTodoListTool(
 
 private fun PersonalTodoItem.toToolJson(): JsonObject = buildJsonObject {
     put("id", id)
-    put("title", title)
-    if (note.isNotEmpty()) put("note", note)
+    put("title", safePluginText(title))
+    if (note.isNotEmpty()) put("note", safePluginText(note))
     put("kind", if (isDoneBucket) PersonalTodoKind.DONE.wireValue else kind.wireValue)
     put("completed", isDoneBucket)
     put("pinned", pinned)
-    if (resultSummary.isNotEmpty()) put("result_summary", resultSummary)
+    if (resultSummary.isNotEmpty()) put("result_summary", safePluginText(resultSummary))
     put("created_at_ms", createdAtMs)
     put("updated_at_ms", updatedAtMs)
     completedAtMs?.let { put("completed_at_ms", it) }
-    sourceLabel?.let { put("source_label", it) }
+    sourceLabel?.let { put("source_label", safePluginText(it)) }
 }

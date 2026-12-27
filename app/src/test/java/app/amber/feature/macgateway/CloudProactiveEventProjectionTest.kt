@@ -2,6 +2,11 @@ package app.amber.feature.macgateway
 
 import app.amber.agent.data.db.entity.ProactiveCardEntity
 import app.amber.ai.ui.UIMessage
+import app.amber.ai.ui.UIMessagePart
+import app.amber.feature.tools.ToolExposureState
+import app.amber.feature.tools.ToolRegistry
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonPrimitive
 import app.amber.feature.chat.impl.chatTurnGuidance
 import kotlin.uuid.Uuid
 import kotlinx.serialization.json.jsonObject
@@ -65,9 +70,100 @@ class CloudProactiveEventProjectionTest {
     }
 
     @Test
+    fun storylineToolBindsTurnChecksPairingAndRefreshesAfterChanges() = runBlocking {
+        val conversation = Uuid.random()
+        val anchor = UIMessage.user("请帮我留意下一次公开发射时间")
+        val calls = CopyOnWriteArrayList<String>()
+        val line = """{"id":"loop:1","subjectKey":"航天","canManage":true}"""
+        var active = true
+        val server = startServer { method, path, body ->
+            calls += "$method $path $body"
+            200 to when {
+                method == "GET" -> if (active) """{"storylines":[$line]}""" else """{"storylines":[]}"""
+                method == "DELETE" -> { active = false; """{"id":"loop:1","deleted":true}""" }
+                path.endsWith("/mute") -> { active = false; """{"id":"loop:1","muted":true}""" }
+                else -> { active = true; """{"storyline":$line}""" }
+            }
+        }
+        try {
+            val client = MacGatewayClient(listOf("127.0.0.1"), server.address.port, "fp", "token", scheme = "http")
+            val connection = MacGatewayConnection("gw", "cloud", listOf("127.0.0.1"), server.address.port, "fp", "device")
+            var paired: MacGatewayClient? = client
+            val store = CloudStorylines { paired }
+            fun bind(source: MacGatewayConnection?) = cloudStorylineTool(
+                source, conversation, listOf(UIMessage.user("旧消息"), anchor), store,
+            ) { paired }
+            assertNull(bind(null))
+            assertNull(bind(connection.copy(role = GatewayEndpointRole.MAC)))
+            val tool = checkNotNull(bind(connection))
+            assertTrue(ToolExposureState.isResidentTool(tool.name, null))
+            val policy = ToolRegistry.from(listOf(tool)).evaluateInvocation(tool.name)!!
+            assertFalse(policy.needsApproval)
+            assertTrue(policy.mutates)
+            assertEquals("在交给云端持续盯着", app.amber.core.service.describeToolActivityNaturally(
+                tool.name, """{"action":"watch","display_title":"cloud_storyline_manage"}""",
+            ))
+            suspend fun call(json: String): String =
+                (tool.execute(Json.parseToJsonElement(json)).single() as UIMessagePart.Text).text
+
+            for (subject in listOf(anchor.toText(), "password=secret123", "长".repeat(81))) {
+                assertTrue(call("""{"action":"watch","subject":"$subject","angle":"日期"}""").contains("error"))
+            }
+            assertTrue(call("""{"action":"watch","subject":"航天","angle":"日期","next_milestone_ms":0}""").contains("error"))
+            assertTrue(call("""{"action":"watch","subject":"航天","angle":"日期","mode":"other"}""").contains("error"))
+            assertTrue(calls.isEmpty())
+            val fact = "已".repeat(150)
+            val response = call("""{"action":"watch","subject":"航天","angle":"日期","known_fact":"$fact","mode":"probe","next_milestone_ms":12345,"localDeviceId":"fake"}""")
+            assertTrue(response.contains("loop:1"))
+            val body = Json.parseToJsonElement(calls.first().substringAfter("POST /v2/proactive/storylines ")).jsonObject
+            assertEquals("device", body["localDeviceId"]!!.jsonPrimitive.content)
+            assertEquals(conversation.toString(), body["localConversationId"]!!.jsonPrimitive.content)
+            assertEquals(anchor.id.toString(), body["localAnchorMessageId"]!!.jsonPrimitive.content)
+            assertEquals("probe", body["mode"]!!.jsonPrimitive.content)
+            assertEquals("12345", body["nextMilestoneAtMs"].toString())
+            assertEquals(fact, body["knownFacts"]!!.jsonArray.joinToString("") { it.jsonPrimitive.content })
+            assertEquals(1, store.feed.value!!.storylines.size)
+            val nullOptions = call("""{"action":"watch","subject":"航天","angle":"日期","known_fact":null,"mode":null,"next_milestone_ms":null}""")
+            assertTrue(nullOptions, nullOptions.contains("loop:1"))
+            val posted = calls.last { it.startsWith("POST /v2/proactive/storylines ") }
+            val defaults = Json.decodeFromString<StorylineRequest>(posted.substringAfter("POST /v2/proactive/storylines "))
+            assertEquals("explicit", defaults.mode)
+            assertTrue(defaults.knownFacts.isEmpty())
+            assertNull(defaults.nextMilestoneAtMs)
+            assertFalse(call("""{"action":"list"}""").contains("localDeviceId"))
+            assertTrue(call("""{"action":"stop","storyline_id":"other"}""").contains("error"))
+            for (action in listOf("mute", "stop")) {
+                assertTrue(call("""{"action":"list"}""").contains("loop:1"))
+                assertTrue(call("""{"action":"$action","storyline_id":"loop:1"}""").contains("true"))
+                assertTrue(store.feed.value!!.storylines.isEmpty())
+                assertTrue(calls.last().startsWith("GET "))
+                if (action == "mute") call("""{"action":"watch","subject":"航天","angle":"日期"}""")
+            }
+            assertTrue(calls.any { it.startsWith("POST /v2/proactive/storylines/loop:1/mute ") })
+            assertTrue(calls.any { it.startsWith("DELETE /v2/proactive/storylines/loop:1 ") })
+            paired = null
+            val count = calls.size
+            assertTrue(call("""{"action":"list"}""").contains("error"))
+            assertEquals(count, calls.size)
+            assertEquals("explicit", StorylineRequest.explicit("航天", "日期", "", "device", conversation, UIMessage.user("请关注航天")).mode)
+        } finally {
+            server.stop(0)
+        }
+    }
+
+    @Test
+    fun shortPrivateQuoteCannotBecomeACloudQueryOrFact() {
+        for (quote in listOf("私事", "只在本地保存的用户原话")) {
+            val anchor = UIMessage.user(quote)
+            assertTrue(runCatching { StorylineRequest.explicit(quote, "日期", "", "d", Uuid.random(), anchor) }.isFailure)
+            assertTrue(runCatching { StorylineRequest.explicit("航天", "日期", quote, "d", Uuid.random(), anchor) }.isFailure)
+        }
+    }
+
+    @Test
     fun storylineWireScopeAndPublicContext() = runBlocking {
         val conversation = Uuid.random()
-        val user = UIMessage.user("只在本地保存的用户原话")
+        val user = UIMessage.user("只在本地保存的用户聊天原话")
         val request = StorylineRequest.explicit("航天", "发射日期", "已立项", "device", conversation, user)
         assertTrue(runCatching { StorylineRequest.explicit(user.toText(), "日期", "", "device", conversation, user) }.isFailure)
         assertTrue(runCatching { StorylineRequest.explicit("航天", "日期", "password=secret123", "device", conversation, user) }.isFailure)

@@ -1,5 +1,6 @@
 package app.amber.core.settings.prefs
 
+import app.amber.core.settings.TaskModels
 import androidx.datastore.core.DataStore
 import androidx.datastore.core.IOException
 import androidx.datastore.preferences.core.MutablePreferences
@@ -36,6 +37,7 @@ import kotlin.uuid.Uuid
 data class ChatPrefsData(
     val enableWebSearch: Boolean = true,
     val favoriteModels: List<Uuid> = emptyList(),
+    val taskModels: TaskModels = TaskModels(),
     val chatModelId: Uuid = DEFAULT_AUTO_MODEL_ID,
     val titleModelId: Uuid = DEFAULT_AUTO_MODEL_ID,
     val suggestionModelId: Uuid = DEFAULT_AUTO_MODEL_ID,
@@ -98,6 +100,7 @@ class ChatPrefs(
         favoriteModels = p[PreferencesKeys.FAVORITE_MODELS]?.let {
             it.decodeJsonOrNull<List<Uuid>>()
         } ?: emptyList(),
+        taskModels = p[PreferencesKeys.TASK_MODELS]?.decodeJsonOrNull<TaskModels>() ?: TaskModels(),
         chatModelId = p[PreferencesKeys.SELECT_MODEL]?.let { it.parseUuidOrNull() }
             ?: DEFAULT_AUTO_MODEL_ID,
         titleModelId = p[PreferencesKeys.TITLE_MODEL]?.let { it.parseUuidOrNull() }
@@ -152,6 +155,7 @@ class ChatPrefs(
         ) ?: data.customHeaders
         p[PreferencesKeys.ENABLE_WEB_SEARCH] = data.enableWebSearch
         p[PreferencesKeys.FAVORITE_MODELS] = JsonInstant.encodeToString(data.favoriteModels)
+        p[PreferencesKeys.TASK_MODELS] = JsonInstant.encodeToString(data.taskModels)
         p[PreferencesKeys.SELECT_MODEL] = data.chatModelId.toString()
         p[PreferencesKeys.TITLE_MODEL] = data.titleModelId.toString()
         p[PreferencesKeys.SUGGESTION_MODEL] = data.suggestionModelId.toString()

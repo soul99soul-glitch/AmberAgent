@@ -61,7 +61,8 @@ class AgentCronWorker(
 
     private suspend fun executeTask(taskId: String, manualRun: Boolean, manager: AgentCronManager): Result {
         val specialistBotStore = get<SpecialistBotStore>()
-        val botsAtStart = specialistBotStore.list().associateBy { it.id }
+        // An archived bot still owns its scheduled tasks. Only deletion loses the binding.
+        val botsAtStart = specialistBotStore.bots.value.associateBy { it.id }
         val task = manager.prepareTriggeredRun(taskId, id, manualRun, botsAtStart::containsKey) ?: return Result.success()
         if (!manager.markRunStarted(taskId, id)) return Result.success()
         try {

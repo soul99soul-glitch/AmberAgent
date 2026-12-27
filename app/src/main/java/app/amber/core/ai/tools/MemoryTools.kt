@@ -1,6 +1,13 @@
 package app.amber.core.ai.tools
 
+import app.amber.core.memory.store.MemoryToolChange
+import app.amber.core.memory.store.MemoryToolResult
+import kotlinx.coroutines.CancellationException
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.add
 import kotlinx.serialization.json.buildJsonArray
@@ -38,6 +45,7 @@ data class MemoryToolWriteRequest(
     val sourceMessageIds: List<String> = emptyList(),
     val expiresAt: Long? = null,
     val confidence: Float = 1f,
+    val localOnly: Boolean = false,
     /** P2-06: run that triggered this write (pollution provenance). */
     val sourceRunId: String? = null,
     /** P2-06: write path trigger label ("tool"). */
@@ -77,6 +85,10 @@ fun buildMemoryTools(
     onAudit: suspend (ApprovalHistoryEntry) -> Unit = {},
     runIdProvider: () -> String? = { null },
     locale: Locale = Locale.getDefault(),
+    onArchived: suspend () -> List<AssistantMemory> = { emptyList() },
+    onHistory: (suspend (Int) -> List<app.amber.core.memory.model.MemoryEvent>?)? = null,
+    onMerge: (suspend (List<Pair<Int, Long?>>, String, Boolean) -> List<MemoryToolResult>)? = null,
+    onChange: (suspend (MemoryToolChange) -> MemoryToolResult)? = null,
 ): List<Tool> = listOf(
     Tool(
         name = "memory_list",
@@ -133,7 +145,7 @@ fun buildMemoryTools(
                     }
                 })
             }
-            listOf(UIMessagePart.Text(payload.toString()))
+            listOf(UIMessagePart.Text(app.amber.feature.plugin.redactPluginData(payload).toString()))
         }
     ),
     Tool(
@@ -262,7 +274,10 @@ fun buildMemoryTools(
         name = "memory_tool",
         description = """
             The memory tool stores layered information across AmberAgent conversations.
-            Use `action` to control the operation: `create` (add), `edit` (update), `delete` (remove).
+            Use list/search (query, state active/archived/all, scope, limit, offset), create, edit, archive/unarchive, pin/unpin or delete.
+            Archive preserves the original record. For archive/unarchive/pin/unpin use id or 1-50 items [{id,revision?}], optionally dry_run.
+            Edit may patch scope, kind, content, pinned, local_only, confidence and expiresAt (epoch ms or null to clear).
+            merge: items with 2-50 distinct IDs and optional revisions. First is primary, remaining records are archived atomically. Supply merged content. Use history(id) for recent event metadata.
             Use `scope` for create:
             - `core`: durable identity, behavior rules, or explicit facts the user wants injected everywhere.
             - `short_term`: concise summaries of the active project or recent conversations.
@@ -270,7 +285,7 @@ fun buildMemoryTools(
             Use `kind` for create: `user`, `feedback`, `project`, `reference`, `routine`, or `note`.
             - No relevant record: `create` + `content`
             - Existing relevant record: `edit` + `id` + `content` + `revision` (from memory_list)
-            - Outdated/irrelevant record: `delete` + `id` + `revision` (from memory_list)
+            - Outdated/irrelevant record: `archive` + `id` + `revision` (from memory_list)
             Always pass the `revision` returned by memory_list on edit/delete: the write is rejected with a conflict if the record changed in the meantime (re-run memory_list to get the fresh revision).
             Memories will automatically appear in later conversations when the corresponding memory module is enabled.
             Do not store sensitive information (e.g., ethnicity, religion, sexual orientation, political views, sex life, criminal records).
@@ -293,12 +308,28 @@ fun buildMemoryTools(
                         put(
                             "enum",
                             buildJsonArray {
+                                for (op in listOf("list", "search", "merge", "history", "read", "status", "archive", "unarchive", "pin", "unpin")) add(op)
                                 add("create")
                                 add("edit")
                                 add("delete")
                             }
                         )
-                        put("description", "Operation to perform: create, edit, or delete")
+                        put("description", "Memory operation")
+                    })
+                    for (field in listOf("query", "state")) put(field, buildJsonObject { put("type", "string") })
+                    for (field in listOf("limit", "offset")) put(field, buildJsonObject { put("type", "integer") })
+                    for (field in listOf("pinned", "dry_run", "local_only")) put(field, buildJsonObject { put("type", "boolean") })
+                    put("items", buildJsonObject {
+                        put("type", "array")
+                        put("minItems", 1)
+                        put("maxItems", 50)
+                        put("items", buildJsonObject {
+                            put("type", "object")
+                            put("properties", buildJsonObject {
+                                for (field in listOf("id", "revision")) put(field, buildJsonObject { put("type", "integer") })
+                            })
+                            put("required", buildJsonArray { add("id") })
+                        })
                     })
                     put("id", buildJsonObject {
                         put("type", "integer")
@@ -316,6 +347,7 @@ fun buildMemoryTools(
                                 add("core")
                                 add("short_term")
                                 add("long_term")
+                                add("all")
                             }
                         )
                         put("description", "The memory scope for create. Defaults to long_term.")
@@ -335,7 +367,7 @@ fun buildMemoryTools(
                     })
                     put("content", buildJsonObject {
                         put("type", "string")
-                        put("description", "The content of the memory record (required for create/edit)")
+                        put("description", "The content of the memory record (required for create)")
                     })
                     put("sourceConversationId", buildJsonObject {
                         put("type", "string")
@@ -349,7 +381,7 @@ fun buildMemoryTools(
                         })
                     })
                     put("expiresAt", buildJsonObject {
-                        put("type", "integer")
+                        put("type", buildJsonArray { add("integer"); add("null") })
                         put("description", "Optional expiration time in epoch milliseconds.")
                     })
                     put("confidence", buildJsonObject {
@@ -363,7 +395,100 @@ fun buildMemoryTools(
         execute = {
             val params = it.jsonObject
             val action = params["action"]?.jsonPrimitive?.contentOrNull ?: error("action is required")
+            val dryRun = params["dry_run"]?.let { requireNotNull(it.jsonPrimitive.booleanOrNull) } ?: false
+            require(!dryRun || action !in setOf("create", "delete"))
+            require("items" !in params || action in setOf("merge", "archive", "unarchive", "pin", "unpin"))
+            val localOnly = params["local_only"]?.let { requireNotNull(it.jsonPrimitive.booleanOrNull) }
+            if ("tags" in params || (localOnly != null && action !in setOf("create", "edit"))) {
+                return@Tool listOf(UIMessagePart.Text(statusResult("unsupported").toString()))
+            }
             val payload: JsonElement = when (action) {
+                "history" -> {
+                    val id = requireNotNull(params["id"]?.jsonPrimitive?.intOrNull)
+                    val events = onHistory?.invoke(id)
+                    if (events == null) statusResult("not_found") else buildJsonObject {
+                        put("id", id)
+                        put("events", buildJsonArray {
+                            events.forEach { event -> add(buildJsonObject {
+                                put("type", event.type.wireName)
+                                put("createdAt", event.createdAt)
+                            }) }
+                        })
+                    }
+                }
+                "merge" -> {
+                    val targets = memoryTargets(params)
+                    val content = requireNotNull(params["content"]?.jsonPrimitive?.contentOrNull)
+                    require(targets.size >= 2 && content.isNotBlank())
+                    val results = requireNotNull(onMerge)(targets, content, dryRun)
+                    results.forEachIndexed { index, result ->
+                        if (result.status == "updated") auditCasWrite(onAudit, runIdProvider, "memory_merge",
+                            targets[index].first, result.oldDigest, ContentDigest.sha256(requireNotNull(result.memory).content))
+                    }
+                    buildJsonObject {
+                        put("results", buildJsonArray {
+                            results.forEachIndexed { index, result -> add(result.receipt(targets[index].first)) }
+                        })
+                    }
+                }
+                "read", "status" -> {
+                    val id = requireNotNull(params["id"]?.jsonPrimitive?.intOrNull)
+                    val row = listOf("core", "short_term", "long_term").firstNotNullOfOrNull { scope ->
+                        onList(scope).find { it.id == id }
+                    } ?: onArchived().find { it.id == id }
+                    if (row == null) statusResult("not_found") else buildJsonObject {
+                        row.toJson(row.scope.wireName).forEach { (key, value) -> if (key != "content" && key != "content_truncated") put(key, value) }
+                        if (action == "read") put("content", row.content)
+                    }
+                }
+                "list", "search" -> {
+                    val scope = params["scope"]?.jsonPrimitive?.content ?: "all"
+                    val scopes = listOf("core", "short_term", "long_term")
+                    require(scope == "all" || scope in scopes)
+                    val state = params["state"]?.jsonPrimitive?.content ?: "active"
+                    require(state in setOf("active", "archived", "all"))
+                    val query = params["query"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+                    require(action != "search" || query.isNotEmpty())
+                    val limit = params["limit"]?.jsonPrimitive?.intOrNull?.coerceIn(1, MAX_MEMORY_LIST_LIMIT) ?: DEFAULT_MEMORY_LIST_LIMIT
+                    val offset = params["offset"]?.jsonPrimitive?.intOrNull ?: 0
+                    val entries = buildList {
+                        if (state != "archived") for (key in scopes) if (scope == "all" || scope == key) addAll(onList(key))
+                        if (state != "active") addAll(onArchived().filter { scope == "all" || it.scope.wireName == scope })
+                    }.filter { it.content.contains(query, ignoreCase = true) }.distinctBy { it.id }
+                    val page = entries.drop(offset).take(limit)
+                    buildJsonObject {
+                        put("total_count", entries.size)
+                        put("count", page.size)
+                        put("truncated", offset + page.size < entries.size)
+                        put("memories", buildJsonArray { page.forEach { add(it.toJson(it.scope.wireName)) } })
+                    }
+                }
+                "archive", "unarchive", "pin", "unpin" -> {
+                    val apply = requireNotNull(onChange)
+                    val targets = memoryTargets(params)
+                    val results = targets.map { (id, revision) ->
+                        val change = MemoryToolChange(
+                            id, revision,
+                            archived = (action == "archive").takeIf { action == "archive" || action == "unarchive" },
+                            pinned = (action == "pin").takeIf { action == "pin" || action == "unpin" },
+                            dryRun = dryRun,
+                        )
+                        val result = try {
+                            apply(change)
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (_: MemoryStaleException) {
+                            MemoryToolResult("conflict", sync = "conflict")
+                        } catch (_: Exception) {
+                            MemoryToolResult("failed")
+                        }
+                        if (result.status == "updated") {
+                            auditCasWrite(onAudit, runIdProvider, "memory_$action", id, result.oldDigest, result.oldDigest)
+                        }
+                        result.receipt(id)
+                    }
+                    buildJsonObject { put("results", kotlinx.serialization.json.JsonArray(results)) }
+                }
                 "create" -> {
                     val content = params["content"]?.jsonPrimitive?.contentOrNull ?: error("content is required")
                     val scope = params["scope"]?.jsonPrimitive?.contentOrNull ?: "long_term"
@@ -390,6 +515,7 @@ fun buildMemoryTools(
                             sourceMessageIds = sourceMessageIds,
                             expiresAt = expiresAt,
                             confidence = confidence,
+                            localOnly = localOnly ?: false,
                             sourceRunId = runIdProvider(),
                             sourceTrigger = MemoryRepository.TRIGGER_TOOL,
                         )
@@ -400,11 +526,39 @@ fun buildMemoryTools(
 
                 "edit" -> {
                     val id = params["id"]?.jsonPrimitive?.intOrNull ?: error("id is required")
-                    val content = params["content"]?.jsonPrimitive?.contentOrNull ?: error("content is required")
+                    val content = params["content"]?.jsonPrimitive?.contentOrNull
                     val revision = params["revision"]?.jsonPrimitive?.contentOrNull?.toLongOrNull()
                     if (revision == null) {
                         missingRevisionPayload(id)
+                    } else if (onChange != null) {
+                        val scope = params["scope"]?.jsonPrimitive?.content?.let {
+                            require(it in setOf("core", "short_term", "long_term"))
+                            MemoryScope.fromWireName(it)
+                        }
+                        val confidence = params["confidence"]?.let { requireNotNull(it.jsonPrimitive.floatOrNull).also { v -> require(v in 0f..1f) } }
+                        val kind = params["kind"]?.let { field ->
+                            requireNotNull(MemoryKind.entries.find { it != MemoryKind.TOPIC && it.wireName == field.jsonPrimitive.content })
+                        }
+                        val pinned = params["pinned"]?.let { requireNotNull(it.jsonPrimitive.booleanOrNull) }
+                        val expiry = params["expiresAt"]?.takeUnless { it == JsonNull }?.let { requireNotNull(it.jsonPrimitive.longOrNull) }
+                        require(content == null || content.isNotBlank())
+                        require(content != null || scope != null || kind != null || localOnly != null || confidence != null || pinned != null || "expiresAt" in params)
+                        val result = onChange(MemoryToolChange(id, revision, scope = scope, pinned = pinned, content = content, kind = kind, localOnly = localOnly,
+                            confidence = confidence, expiresAt = expiry, clearExpiry = params["expiresAt"] == JsonNull, dryRun = dryRun))
+                        if (result.status == "updated") auditCasWrite(onAudit, runIdProvider, "memory_edit", id,
+                            result.oldDigest, ContentDigest.sha256(requireNotNull(result.memory).content))
+                        buildJsonObject {
+                            if (result.status == "conflict") {
+                                put("memory_id", id)
+                                put("expected_revision", revision)
+                                put("actual_revision", result.memory?.revision)
+                            } else {
+                                result.memory?.let { json.encodeToJsonElement(AssistantMemory.serializer(), it).jsonObject.forEach { (k, v) -> put(k, v) } }
+                            }
+                            result.receipt(id).forEach { (k, v) -> put(k, v) }
+                        }
                     } else {
+                        require(!dryRun && content != null)
                         try {
                             val result = onUpdateCas(id, content, revision)
                             auditCasWrite(onAudit, runIdProvider, "memory_edit", id, result.oldDigest, result.newDigest)
@@ -435,9 +589,9 @@ fun buildMemoryTools(
                     }
                 }
 
-                else -> error("unknown action: $action, must be one of [create, edit, delete]")
+                else -> statusResult("unsupported")
             }
-            listOf(UIMessagePart.Text(payload.toString()))
+            listOf(UIMessagePart.Text(app.amber.feature.plugin.redactPluginData(payload).toString()))
         }
     )
 )
@@ -513,21 +667,45 @@ private fun missingRevisionPayload(id: Int) = buildJsonObject {
 }
 
 private fun AssistantMemory.toJson(scope: String) = buildJsonObject {
-    val summary = content.take(MEMORY_LIST_SUMMARY_MAX_CHARS)
+    val safe = app.amber.feature.plugin.safePluginText(content)
+    val summary = safe.take(MEMORY_LIST_SUMMARY_MAX_CHARS)
     put("id", id)
     put("type", this@toJson.scope.wireName.ifBlank { scope })
     put("scope", this@toJson.scope.wireName)
     put("kind", kind.wireName)
     put("content", summary)
     originDeviceName?.let { put("originDeviceName", it) }
-    put("content_truncated", content.length > summary.length)
+    put("content_truncated", safe.length > summary.length)
     expiresAt?.let { put("expiresAt", it) }
     put("confidence", confidence)
     put("pinned", pinned)
+    put("local_only", localOnly)
     put("archived", archived)
     put("revision", revision)
     topicTitle?.let { put("topic_title", it) }
     if (memberIds.isNotEmpty()) put("member_ids", buildJsonArray { memberIds.forEach { add(it) } })
     sourceRunId?.let { put("source_run_id", it) }
     sourceTrigger?.let { put("source_trigger", it) }
+}
+
+internal fun memoryTargets(params: JsonObject): List<Pair<Int, Long?>> {
+    require(("id" in params) xor ("items" in params))
+    require("items" !in params || "revision" !in params)
+    val items = params["items"]?.jsonArray ?: listOf(params)
+    require(items.size in 1..50)
+    return items.map {
+        val obj = it.jsonObject
+        val id = requireNotNull(obj["id"]?.jsonPrimitive?.intOrNull)
+        val revision = obj["revision"]?.let { rev -> requireNotNull(rev.jsonPrimitive.longOrNull) }
+        require(id > 0 && (revision == null || revision >= 0))
+        id to revision
+    }.also { require(it.distinctBy { target -> target.first }.size == it.size) }
+}
+
+private fun MemoryToolResult.receipt(id: Int) = buildJsonObject {
+    put("id", id)
+    put("status", status)
+    put("archived", memory?.archived)
+    put("revision", memory?.revision)
+    put("sync", sync)
 }

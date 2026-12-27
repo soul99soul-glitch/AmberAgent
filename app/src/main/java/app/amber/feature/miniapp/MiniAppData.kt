@@ -92,15 +92,17 @@ internal class MiniAppData(
     private fun record(key: String, value: JsonElement?, page: Boolean, offset: Int) = buildJsonObject {
         put("found", value != null)
         put("key", key)
-        val text = value?.toString()
-        put("etag", text?.let(hash) ?: "absent")
-        if (text != null) {
+        // CAS is always bound to stored data. Only the owning page reads it verbatim.
+        put("etag", value?.toString()?.let(hash) ?: "absent")
+        if (value != null) {
+            val visible = if (page) value else app.amber.feature.plugin.redactPluginField(key, value)
+            val text = visible.toString()
             if (!page && (text.length > SEGMENT || offset != 0)) {
                 put("segmented", true)
                 val (chunk, nextOffset) = segment(text, offset)
                 put("chunk", chunk)
                 put("nextOffset", nextOffset)
-            } else put("value", value)
+            } else put("value", visible)
         }
     }
 

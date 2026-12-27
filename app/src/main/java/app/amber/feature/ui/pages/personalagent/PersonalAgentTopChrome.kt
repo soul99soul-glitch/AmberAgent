@@ -334,7 +334,7 @@ fun PersonalAgentTopChrome(
                         ) {
                             if (activeSpecialistBot != null) {
                                 SpecialistBotTopMedallion(
-                                    emoji = activeSpecialistBot.avatarEmoji,
+                                    bot = activeSpecialistBot,
                                     diameter = 40.dp,
                                     generating = generating,
                                     interactionSource = medallionInteraction,
@@ -406,7 +406,7 @@ fun PersonalAgentTopChrome(
                     ) {
                         if (activeSpecialistBot != null) {
                             SpecialistBotTopMedallion(
-                                emoji = activeSpecialistBot.avatarEmoji,
+                                bot = activeSpecialistBot,
                                 diameter = 70.dp,
                                 generating = generating,
                                 interactionSource = medallionInteraction,
@@ -600,7 +600,12 @@ private fun TopRightDynamicGlassButton(
         TopRightSlotTone.WARNING_ORANGE -> DynamicSlotWarmOrange
         TopRightSlotTone.MONOCHROME -> tokens.ink
     }
+    slot.deviceTask?.let { task ->
+        app.amber.feature.ui.pages.chat.DeviceTaskTimerButton(task, tint, interactive, onClick, onLongClick)
+        return
+    }
     val icon: ImageVector = when (slot.priority) {
+        TopRightSlotPriority.L1_DEVICE_TASK -> return
         TopRightSlotPriority.L1_APPROVAL -> Lucide.ShieldCheck
         TopRightSlotPriority.L1_EMERGENCY_STOP -> Lucide.Square
         TopRightSlotPriority.L1_RETRY -> Lucide.RotateCcw
@@ -724,7 +729,7 @@ private fun TopRightDynamicGlassButton(
 
 @Composable
 private fun SpecialistBotTopMedallion(
-    emoji: String,
+    bot: SpecialistBot,
     diameter: Dp,
     generating: Boolean,
     interactionSource: InteractionSource? = null,
@@ -771,11 +776,7 @@ private fun SpecialistBotTopMedallion(
             ),
         contentAlignment = Alignment.Center,
     ) {
-        Text(
-            text = emoji.ifBlank { app.amber.feature.bot.SpecialistBotStore.DEFAULT_AVATAR_EMOJI },
-            fontSize = if (diameter <= 44.dp) 18.sp else 30.sp,
-            maxLines = 1,
-        )
+        SpecialistBotAvatar(bot.avatarPath, bot.avatarEmoji, diameter, if (diameter <= 44.dp) 18.sp else 30.sp)
         if (interactionSource != null) {
             Box(
                 modifier = Modifier

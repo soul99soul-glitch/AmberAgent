@@ -56,6 +56,14 @@ class VoiceMessageTest {
         assertEquals(result.first().toText(), older[1].toText())
     }
 
+    @Test fun taskVoiceOnlyReadsLiveOutsideCalls() {
+        val task = event.copy(kind = "task_result")
+        assertTrue(task.shouldReadTaskVoice(live = true, inCall = false))
+        assertFalse(task.shouldReadTaskVoice(live = false, inCall = false))
+        assertFalse(task.shouldReadTaskVoice(live = true, inCall = true))
+        assertFalse(task.copy(voiceMessage = null).shouldReadTaskVoice(live = true, inCall = false))
+    }
+
     @Test fun cloudVoiceOrText() = runTest {
         val parts = event.projectVoice(emptyList()) { text, source ->
             assertNull(source)

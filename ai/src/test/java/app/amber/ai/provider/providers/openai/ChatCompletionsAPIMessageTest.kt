@@ -94,6 +94,19 @@ class ChatCompletionsAPIMessageTest {
     }
 
     @Test
+    fun extraEffortRequiresCatalogSupportInChat() {
+        for (level in listOf(ReasoningLevel.XHIGH, ReasoningLevel.MAX)) {
+            for (advertised in listOf(false, true)) {
+                val model = Model(modelId = "gpt-5.4", abilities = listOf(ModelAbility.REASONING),
+                    supportedReasoningLevels = if (advertised) listOf(level) else emptyList())
+                val body = invokeBuildChatCompletionRequest(listOf(UIMessage.user("hello")),
+                    TextGenerationParams(model = model, reasoningLevel = level), ProviderSetting.OpenAI())
+                assertEquals(if (advertised) level.effort else "high", body["reasoning_effort"]?.jsonPrimitive?.content)
+            }
+        }
+    }
+
+    @Test
     fun `empty reasoning_content should round trip without visible placeholder text`() {
         val parsed = invokeParseMessage(
             buildJsonObject {

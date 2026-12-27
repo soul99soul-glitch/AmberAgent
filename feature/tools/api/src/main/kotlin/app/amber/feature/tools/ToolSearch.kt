@@ -386,6 +386,9 @@ class ToolSearchIndex(
                 "miniapp_data_write" -> addAll(listOf("记账", "改账", "更新小应用数据"))
                 "miniapp_update" -> addAll(listOf("修改小应用", "更新界面"))
                 "miniapp_bind" -> addAll(listOf("绑定小应用", "授权助手"))
+                "bot_set_avatar" -> addAll(listOf("助手头像", "更换头像", "恢复默认头像"))
+                "app_config" -> addAll(listOf("设置", "模型", "思考等级", "朗读", "隐私", "巡检", "同步"))
+                "data_manage" -> addAll(listOf("待办", "动态", "便签", "专职助手", "设备改名", "归档", "恢复"))
                 "bot_create" -> addAll(listOf("创建助手", "新建助手", "创建bot", "新建bot"))
                 "bot_list" -> addAll(listOf("助手列表", "查看助手", "bot列表"))
                 "bot_send_message" -> addAll(listOf("给助手发消息", "转告助手", "派活", "bot发消息"))
@@ -622,10 +625,10 @@ class ToolExposureState private constructor(
             "jev_status",
             "agent_soul_get",
             "agent_soul_update",
-            SEND_VOICE_MESSAGE, VOICE_CALL_TOOL_NAME, SET_VOICE_COMPANION, GET_VOICE_COMPANION,
-            "react_to_message", "quote_reply",
+            SEND_VOICE_MESSAGE, MEDIA_PLAYBACK, VOICE_CALL_TOOL_NAME, SET_VOICE_COMPANION, GET_VOICE_COMPANION,
+            "react_to_message", "quote_reply", CLOUD_STORYLINE_MANAGE,
             "miniapp_list",
-            "bot_create",
+            "bot_create", "bot_set_avatar",
             "bot_list",
             "bot_send_message",
             "todo_add",

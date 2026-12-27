@@ -1,5 +1,8 @@
 package app.amber.feature.chat.impl
 
+import app.amber.core.settings.voiceModel
+import app.amber.core.settings.enabledModel
+import app.amber.feature.macgateway.cloudStorylineTool
 import app.amber.core.automation.mainChatScreenProjection
 import android.content.Context
 import android.util.Log
@@ -106,9 +109,8 @@ class ChatSessionResolverImpl(
         val voiceBot = if (managedTask?.isVoiceTask == true) {
             specialistBotStore?.findByConversationId(conversationId.toString())
         } else null
-        val settings = settingsStore.settingsFlow.value.forVoiceBot(voiceBot)
-        val model = settings.getCurrentChatModel()
-            ?: throw IllegalStateException("No chat model configured")
+        val defaults = settingsStore.settingsFlow.value.forVoiceBot(voiceBot)
+        val voiceConversation = managedTask?.spokenCallId != null
         val perfEnabled = BuildConfig.DEBUG && runCatching { Log.isLoggable("AmberChatPerf", Log.DEBUG) }.getOrDefault(false)
         // Same source as the legacy loop: the full (window-merged) conversation
         // so long histories are not truncated to the loaded window.
@@ -141,7 +143,7 @@ class ChatSessionResolverImpl(
             anchorNodeId = anchorNodeId,
         )
 
-        val memories = if (settings.agentRuntime.enableCoreMemory) {
+        val memories = if (defaults.agentRuntime.enableCoreMemory) {
             // resolve 已是挂起函数：直接挂起读取，不再 runBlocking 阻塞 runner 线程
             runCatching { memoryRepository.getGlobalMemories() }.getOrElse {
                 if (it is CancellationException) throw it
@@ -174,6 +176,9 @@ class ChatSessionResolverImpl(
         }
 
         val specialistBot = voiceBot ?: specialistBotStore?.resolveTurnBot(conversationId, messages)
+        val settings = if (voiceConversation) defaults else defaults.forChatBot(specialistBot)
+        val model = (if (voiceConversation) settings.voiceModel() else settings.getCurrentChatModel())
+            ?: throw IllegalStateException("No chat model configured")
         val voiceDelivery = managedTask?.voiceDelivery?.takeIf { it.isCurrent() }
         val specialistPrompt = listOfNotNull(
             specialistBot?.let {
@@ -275,6 +280,15 @@ class ChatSessionResolverImpl(
         val quotes = app.amber.core.ai.tools.TurnQuotes(conversationId, messages) {
             conversationStore.getConversationFlow(conversationId).value
         }
+        val primary = conversationId.toString() == mainSessionStore.localMainConversationId()
+        val ordinaryChat = (primary || specialistBot != null) && !isCrossDeviceRoundtrip &&
+            managedTask?.isVoiceTask != true && managedTask?.isVirtualScreenHandoff != true &&
+            managedTask?.botCompletion == null && currentRelayHop == 0 && miniTurn == null &&
+            messages.lastOrNull { it.role == MessageRole.USER }?.parts.orEmpty().none {
+                it.metadata?.containsKey("cron_task_id") == true || it.metadata?.containsKey(CRON_SPECIALIST_BOT_ID_METADATA_KEY) == true
+            } &&
+            input.transientInternalUserPrompt == null && input.messageRangeStart == null &&
+            !app.amber.feature.voice.VoiceCallRuntimeRegistry.hasActiveCall
         val tools = if (disableTools) {
             emptyList()
         } else {
@@ -282,6 +296,17 @@ class ChatSessionResolverImpl(
             toolCatalogFactory.createKernelRunTools(
                 miniApps = miniCaller?.let { MiniAppTools(miniAppRepository, it) },
                 excluded = excluded,
+                memoryConversationId = specialistBot?.conversationId ?: conversationId.toString(),
+                enableControls = primary && specialistBot == null && !isCrossDeviceRoundtrip && currentRelayHop == 0 &&
+                    input.transientInternalUserPrompt == null && managedTask?.isVirtualScreenHandoff != true,
+                storylineTool = if (ordinaryChat && primary && specialistBot == null) {
+                    cloudGateway?.let { gateway ->
+                        val pairing = gateway.state.value
+                        cloudStorylineTool(pairing.connection, conversationId, messages, gateway.storylines) { connection ->
+                            gateway.clientForPairing(connection.gatewayId, connection.deviceId, pairing.generation)
+                        }
+                    }
+                } else null,
                 isVoiceTask = managedTask?.isVoiceTask == true,
                 isSpecialistVoice = voiceBot != null,
                 settings = settings,
@@ -313,15 +338,6 @@ class ChatSessionResolverImpl(
             Log.d("AmberChatPerf", "resolve.tools count=${tools.size} elapsedMs=${(System.nanoTime() - toolsStartedAt) / 1_000_000.0}")
         }
 
-        val primary = conversationId.toString() == mainSessionStore.localMainConversationId()
-        val ordinaryChat = (primary || specialistBot != null) && !isCrossDeviceRoundtrip &&
-            managedTask?.isVoiceTask != true && managedTask?.isVirtualScreenHandoff != true &&
-            managedTask?.botCompletion == null && currentRelayHop == 0 && miniTurn == null &&
-            messages.lastOrNull { it.role == MessageRole.USER }?.parts.orEmpty().none {
-                it.metadata?.containsKey("cron_task_id") == true || it.metadata?.containsKey(CRON_SPECIALIST_BOT_ID_METADATA_KEY) == true
-            } &&
-            input.transientInternalUserPrompt == null && input.messageRangeStart == null &&
-            !app.amber.feature.voice.VoiceCallRuntimeRegistry.hasActiveCall
         val guidance = if (ordinaryChat) {
             val state = cloudGateway?.state?.value
             val connection = state?.connection
@@ -335,6 +351,7 @@ class ChatSessionResolverImpl(
         } else null
 
         return ChatSession(
+            voiceConversation = voiceConversation,
             mayContinueInCloud = mayContinueInCloud(primary, ordinaryChat, hasConcurrentTasks, input.regenerateOf != null, tools),
             localVoiceRound = voiceCommand?.takeIf { cmd -> tools.any { it.name == cmd.tool } }?.let { it::round },
             settings = settings,
@@ -391,6 +408,12 @@ internal fun mayContinueInCloud(
     tools: List<app.amber.ai.core.Tool>,
 ): Boolean = primary && ordinaryChat && !hasConcurrentTasks && !regenerating &&
     tools.any { it.name == app.amber.feature.tools.TOOL_DELEGATE_TO }
+
+internal fun Settings.forChatBot(bot: SpecialistBot?): Settings {
+    val preferred = bot?.modelId?.let { runCatching { Uuid.parse(it) }.getOrNull() }
+        ?.let { enabledModel(it) }?.takeIf { it.type == app.amber.ai.provider.ModelType.CHAT } ?: return this
+    return copy(chatModelId = preferred.id)
+}
 
 internal fun Settings.forVoiceBot(bot: SpecialistBot?): Settings {
     if (bot == null) return this

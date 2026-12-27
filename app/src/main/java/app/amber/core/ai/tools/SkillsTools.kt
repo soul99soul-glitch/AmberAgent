@@ -13,6 +13,7 @@ import app.amber.ai.ui.UIMessagePart
 import app.amber.feature.workspace.WorkspaceManager
 import app.amber.core.ai.HTML_DOCUMENT_OUTPUT_GUIDANCE
 import app.amber.core.ai.generative.GuizangHtmlDeckValidator
+import app.amber.core.settings.AMBER_MANUAL
 import app.amber.core.settings.prefs.SettingsAggregator
 import app.amber.core.files.SkillManager
 import app.amber.core.files.SkillFrontmatterParser
@@ -174,6 +175,8 @@ private fun wrapSkillForMobileRuntime(skillName: String, filePath: String?, body
 
 internal fun buildSkillMobileRuntimePrompt(skillName: String, filePath: String?, body: String): String {
     val pathLabel = filePath?.takeIf { it.isNotBlank() } ?: "SKILL.md"
+    // The manual is reference material. Generic authoring advice discourages chapter reads.
+    if (skillName == AMBER_MANUAL) return "Skill: $skillName  ($pathLabel)\n$body"
     return buildString {
         appendLine("[AmberAgent Mobile Runtime — applies to the skill content below]")
         appendLine("You are running inside AmberAgent on an Android phone/tablet — NOT desktop Claude Code, NOT Codex, NOT a CLI environment.")
@@ -435,6 +438,7 @@ private fun skillEnableTool(settingsStore: SettingsAggregator, enable: Boolean) 
     needsApproval = true,
     execute = { input ->
         val name = input.jsonObject["name"]?.jsonPrimitive?.contentOrNull ?: error("name is required")
+        require(enable || name != AMBER_MANUAL) { "The built-in Amber manual is always enabled." }
         updateEnabledSkill(settingsStore, name, enable)
         val payload = buildJsonObject {
             put("success", true)

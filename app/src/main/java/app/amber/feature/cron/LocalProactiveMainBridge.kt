@@ -167,6 +167,13 @@ internal suspend fun readProactiveRunReplyText(
     }
 }
 
+internal fun isSilentTaskReadout(trigger: UIMessage?, reply: UIMessage): Boolean {
+    if (trigger?.parts?.any { part ->
+            part.metadata?.let { "cron_task_id" in it || "heartbeat_id" in it } == true
+        } != true) return false
+    return isSilentProactiveReply(reply.parts.filterIsInstance<UIMessagePart.Text>().joinToString("\n") { it.text })
+}
+
 internal fun isSilentProactiveReply(text: String?): Boolean {
     val trimmed = text?.trim().orEmpty()
     if (trimmed.isEmpty()) return true

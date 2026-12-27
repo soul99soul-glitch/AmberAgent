@@ -44,7 +44,6 @@ import app.amber.core.settings.defaultReasoningLevelForModel
 import app.amber.core.settings.findModelById
 import app.amber.core.settings.Settings
 import app.amber.core.settings.prefs.SettingsAggregator
-import app.amber.core.settings.getCurrentChatModel
 import app.amber.core.context.ActiveCompactBoundary
 import app.amber.core.context.CompactLifecycleState
 import app.amber.core.context.ConversationCompact
@@ -316,11 +315,6 @@ class ChatVM(
     val enableWebSearch = settings.map {
         it.enableWebSearch
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(UI_STATE_STOP_TIMEOUT_MS), settings.value.enableWebSearch)
-
-    // 当前模型
-    val currentChatModel = settings.map { settings ->
-        settings.getCurrentChatModel()
-    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(UI_STATE_STOP_TIMEOUT_MS), settings.value.getCurrentChatModel())
 
     // 错误状态
     // P8-07: 错误按会话过滤——只暴露属于当前 conversationId 的生成错误；

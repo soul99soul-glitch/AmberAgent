@@ -190,6 +190,42 @@ class AgentNotesStore(
         item
     }
 
+    fun update(id: String, title: String? = null, body: String? = null, pinned: Boolean? = null, restore: Boolean = false): AgentNoteItem? =
+        synchronized(lock) {
+            val current = _state.value
+            val old = current.notes.firstOrNull { it.id == id } ?: return@synchronized null
+            require(pinned == null || !old.archived)
+            val next = old.copy(
+                title = title?.let { sanitizeSingleLine(it, MAX_TITLE_LENGTH) } ?: old.title,
+                body = body?.let { sanitizeMultiLine(it, MAX_BODY_LENGTH) } ?: old.body,
+                pinned = pinned ?: old.pinned,
+                archived = old.archived && !restore,
+                read = old.read || (restore && old.archived),
+            )
+            require(next.title.isNotBlank() && next.body.isNotBlank())
+            if (next != old) commitLocked(current.copy(notes = current.notes.map { if (it.id == id) next else it }))
+            next
+        }
+
+    fun clearLocal(): Int = synchronized(lock) {
+        val current = _state.value
+        commitLocked(current.copy(notes = emptyList()))
+        current.notes.size
+    }
+
+    fun restoreCloudCard(id: String) = synchronized(lock) {
+        val current = _state.value
+        if (id in current.archivedCloudSignalIds) commitLocked(current.copy(
+            archivedCloudSignalIds = current.archivedCloudSignalIds - id,
+            readCloudSignalIds = capSet(current.readCloudSignalIds + id),
+        ))
+    }
+
+    fun setCloudPinned(id: String, pinned: Boolean) = synchronized(lock) {
+        require(id !in _state.value.archivedCloudSignalIds)
+        if ((id in _state.value.pinnedCloudSignalIds) != pinned) toggleCloudCardPinned(id)
+    }
+
     fun markRead(id: String): Boolean = synchronized(lock) {
         val current = _state.value
         val index = current.notes.indexOfFirst { it.id == id }

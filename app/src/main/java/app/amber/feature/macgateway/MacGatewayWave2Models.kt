@@ -121,6 +121,11 @@ data class PendingApprovalItem(
     val options: List<String>? = null,
     val createdAtMs: Long = 0L,
     val expiresAtMs: Long? = null,
+    val callId: String? = null,
+    val roundtripId: String? = null,
+    val originDeviceId: String? = null,
+    val originConversationId: String? = null,
+    val runId: String? = null,
 ) {
     val isAskUser: Boolean
         get() = kind.equals(CrossDeviceWave2Contract.APPROVAL_KIND_ASK_USER, ignoreCase = true)
@@ -218,6 +223,13 @@ data class CrossDeviceApprovalEntry(
     val connectionGeneration: Long,
 ) {
     val key: String get() = "${slotRole.name}:$connectionGeneration:${item.id}"
+
+    val sourceSummary: String get() = listOf(
+        item.sourcePlatform?.trim().orEmpty().ifBlank { slotRole.name },
+        item.sourceDeviceId?.trim().orEmpty().ifBlank { gatewayName },
+    ).joinToString(" · ")
+
+    val riskAndTool: String get() = "${item.riskLevel.ifBlank { "L3" }} · ${item.toolName.ifBlank { "未知操作" }}"
 }
 
 // ---------------------------------------------------------------------------

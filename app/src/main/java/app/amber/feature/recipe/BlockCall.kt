@@ -92,7 +92,7 @@ internal class BlockCatalog(
     init { require((context == null) == (remoteLeaf != null)) }
 
     private val excluded = context?.excludedToolNames.orEmpty()
-    val recipes = records.filterNot { it.name.startsWith("script:") }.mapNotNull { record ->
+    val recipes = records.filterNot { !it.enabled || it.name.startsWith("script:") }.mapNotNull { record ->
         runCatching {
             val manifest = RecipeManifestParser.parse(record.manifestJson)
             require(record.name == manifest.name)

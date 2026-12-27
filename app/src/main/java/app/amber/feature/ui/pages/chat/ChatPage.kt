@@ -40,6 +40,8 @@ import app.amber.feature.ui.components.workspace.WorkspaceFilePreview
 import app.amber.feature.ui.components.workspace.SaveMessageToWorkspaceDialog
 import app.amber.agent.data.workspace.ArtifactRepository
 import app.amber.core.settings.Capability
+import app.amber.core.settings.getCurrentChatModel
+import app.amber.feature.chat.impl.forChatBot
 import app.amber.core.settings.CapabilityFlags
 import app.amber.feature.workspace.WorkspaceManager
 import app.amber.feature.tools.SafeMediaSourceResolver
@@ -86,6 +88,7 @@ data class PersonalAgentTopBarState(
 
 @Immutable
 data class PersonalAgentStage(
+    val mainConversationId: String,
     val topChrome: @Composable (PersonalAgentTopBarState) -> Unit,
     val bottomChrome: @Composable () -> Unit,
     val workspaceSheet: @Composable (
@@ -119,11 +122,15 @@ data class PersonalAgentStage(
     val showVirtualScreenTab: Boolean = false,
     val virtualScreenStageBody: (@Composable () -> Unit)? = null,
 ) {
-    val activeBotDisplayName: String? get() = activeSpecialistBot?.let { "${it.avatarEmoji} ${it.name}" }
+    val activeBotDisplayName: String? get() = activeSpecialistBot?.let { if (it.avatarPath == null) "${it.avatarEmoji} ${it.name}" else it.name }
 }
 
-internal fun stageDialogueRole(selectedRole: GatewayEndpointRole?, bot: SpecialistBot?): GatewayEndpointRole? =
-    if (bot == null) selectedRole else null
+internal fun stageDialogueRole(
+    selectedRole: GatewayEndpointRole?,
+    bot: SpecialistBot?,
+    conversationId: String,
+    mainId: String,
+): GatewayEndpointRole? = selectedRole.takeIf { bot == null && conversationId == mainId }
 
 internal val LocalPersonalAgentStage = compositionLocalOf<PersonalAgentStage?> { null }
 
@@ -191,7 +198,9 @@ fun ChatPage(
     val isCompacting by vm.isCompacting.collectAsStateWithLifecycle()
     val streamingSummary by vm.streamingSummary.collectAsStateWithLifecycle()
     val loadingJob by vm.conversationJob.collectAsStateWithLifecycle()
-    val currentChatModel by vm.currentChatModel.collectAsStateWithLifecycle()
+    val currentChatModel = remember(setting, stage.activeSpecialistBot) {
+        setting.forChatBot(stage.activeSpecialistBot).getCurrentChatModel()
+    }
     val configurationIssue = rememberChatConfigurationIssue(currentChatModel, setting.providers)
     val latestConfigurationIssue by rememberUpdatedState(configurationIssue)
     val context = LocalContext.current

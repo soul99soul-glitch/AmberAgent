@@ -148,6 +148,19 @@ class AgentCronSpecialistBotRoutingTest {
     }
 
     @Test
+    fun archivedTargetKeepsItsTaskTranscriptAndDeliveryConversation() = runBlocking {
+        val bot = botStore.create(name = "日程", instructions = "管日程")
+        val task = manager.createTask("Report", "Summarize", "0 9 * * *", "UTC", true, bot.id)
+        createdTaskIds += task.id
+        botStore.update(bot.id, archived = true)
+        val target = botStore.bots.value.single { it.id == task.targetBotId }
+        val saved = manager.updateTask(task.id, title = "Edited", targetBotId = target.id)
+        assertEquals(task.conversationId, saved.conversationId)
+        val route = resolveCronRoutingTarget(saved.targetBotId, botStore::findById, mainSessionStore)
+        assertEquals(bot.conversationId, route?.conversationId)
+    }
+
+    @Test
     fun `reassigning or losing a bot starts a fresh task transcript`(): Unit = runBlocking {
         val first = botStore.create(name = "First", instructions = "First role")
         val second = botStore.create(name = "Second", instructions = "Second role")

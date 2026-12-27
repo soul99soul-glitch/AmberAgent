@@ -360,6 +360,11 @@ class ArtifactRepository(
         }
     }
 
+    suspend fun rename(artifactId: String, title: String): Boolean = withArtifactWrite {
+        require(title.isNotBlank())
+        dao.rename(artifactId, title.trim(), System.currentTimeMillis()) == 1
+    }
+
     /** Number of cross-feature references — shown in the delete confirmation. */
     suspend fun referenceCount(artifactId: String): Int = dao.countReferences(artifactId)
 

@@ -14,6 +14,11 @@
     <string name="setting_display_agent_bubble_desc">Present Agent replies in rounded bubble cards</string>
     <string name="setting_display_thinking_disabled_in_segmented_desc">Thinking stays collapsed in segmented mode. Switch back to live streaming to auto-expand.</string>
     <string name="chat_inline_status_preparing_reply">Preparing reply</string>
+    <string-array name="chat_inline_status_writing">
+        <item>Writing it out</item>
+        <item>Putting my thoughts together</item>
+        <item>Working through the details</item>
+    </string-array>
     <string name="setting_appearance_chat_section">Chat appearance</string>
     <string name="setting_appearance_agent_bubble_width_title">Agent bubble width</string>
     <string name="setting_appearance_agent_bubble_width_desc">Standard leaves right margin like chat bubbles; Full width fills the conversation width for dense replies</string>

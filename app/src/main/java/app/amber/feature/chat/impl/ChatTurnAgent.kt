@@ -80,7 +80,7 @@ class ChatTurnAgent(
 
             kernel.run(
                 GenerationRunSession(
-                    settings = session.settings.toGenerationSettings(session.model, session.specialistBotPrompt),
+                    settings = session.settings.toGenerationSettings(session.model, session.specialistBotPrompt, voiceConversation = session.voiceConversation),
                     model = session.model,
                     messages = session.messages,
                     localVoiceRound = session.localVoiceRound,
@@ -613,4 +613,5 @@ data class ChatSession(
     val attachQuote: ((List<UIMessage>, Set<Uuid>) -> List<UIMessage>)? = null,
     val localVoiceRound: ((List<UIMessage>) -> UIMessage?)? = null,
     val mayContinueInCloud: Boolean = false,
+    val voiceConversation: Boolean = false,
 )

@@ -149,7 +149,7 @@ object OcrTransformer : InputMessageTransformer, KoinComponent {
             ?: throw VisualRecognitionException(strings.providerMissing)
         val prompt = promptOverride?.trim()?.takeIf { it.isNotBlank() }
             ?: resolveVisionRecognitionPrompt(settings.prompt)
-        val cacheKey = "${part.url}|${model.id}|${prompt.hashCode()}"
+        val cacheKey = "${part.url}|${model.id}|${settings.reasoningLevel}|${prompt.hashCode()}"
 
         if (useCache) {
             cache.get(cacheKey)?.let { cachedResult ->
@@ -171,6 +171,7 @@ object OcrTransformer : InputMessageTransformer, KoinComponent {
                 ),
                 params = TextGenerationParams(
                     model = model,
+                    reasoningLevel = settings.reasoningLevel,
                 ),
             )
         }.getOrElse {

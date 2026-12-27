@@ -72,6 +72,7 @@ data class PersonalTodoItem(
     val completedAtMs: Long? = null,
     val conversationId: String? = null,
     val sourceLabel: String? = null,
+    val archived: Boolean = false,
 ) {
     val isDoneBucket: Boolean
         get() = completed || kind == PersonalTodoKind.DONE
@@ -237,7 +238,7 @@ class PersonalTodoStore(
         completed: Boolean = true,
         resultSummary: String? = null,
     ): PersonalTodoItem? = synchronized(lock) {
-        val items = _state.value.items
+        val items = _state.value.items.filterNot { it.archived }
         val cleanId = id?.trim()?.takeIf { it.isNotEmpty() }
         val cleanTitle = title?.trim()?.takeIf { it.isNotEmpty() }
         val target = cleanId?.let { targetId -> items.firstOrNull { it.id == targetId } }
@@ -252,12 +253,26 @@ class PersonalTodoStore(
     }
 
     fun togglePinned(id: String): PersonalTodoItem? = synchronized(lock) {
+        val existing = findById(id) ?: return@synchronized null
+        update(id, pinned = !existing.pinned)
+    }
+
+    fun update(
+        id: String,
+        title: String? = null,
+        note: String? = null,
+        pinned: Boolean? = null,
+        archived: Boolean? = null,
+    ): PersonalTodoItem? = synchronized(lock) {
         val current = _state.value
         val index = current.items.indexOfFirst { it.id == id }
         if (index < 0) return@synchronized null
         val existing = current.items[index]
         val updated = existing.copy(
-            pinned = !existing.pinned,
+            title = title?.let { sanitizeSingleLine(it, MAX_TITLE_LENGTH).also { text -> require(text.isNotEmpty()) } } ?: existing.title,
+            note = note?.let { sanitizeMultiLine(it, MAX_NOTE_LENGTH) } ?: existing.note,
+            pinned = pinned ?: existing.pinned,
+            archived = archived ?: existing.archived,
             updatedAtMs = existing.nextSyncTimestamp(clock()),
         )
         val nextItems = current.items.toMutableList().apply { set(index, updated) }
@@ -361,7 +376,7 @@ class PersonalTodoStore(
     fun clearCompleted(completedExternalIdsToDismiss: Set<String> = emptySet()): Int {
         val (count, removedPersonal) = synchronized(lock) {
             val current = _state.value
-            val (completedItems, remainingItems) = current.items.partition { it.isDoneBucket }
+            val (completedItems, remainingItems) = current.items.partition { !it.archived && it.isDoneBucket }
             val removedPersonalCount = completedItems.size
             val toDismiss = (current.completedExternalIds + completedExternalIdsToDismiss)
                 .map { it.trim() }
@@ -406,6 +421,7 @@ class PersonalTodoStore(
         updatedAtMs: Long,
         sourceLabel: String? = null,
         remoteVersions: Map<String, Long> = emptyMap(),
+        archived: Boolean = false,
     ): Boolean = synchronized(lock) {
         val cleanId = id.trim()
         val cleanTitle = sanitizeSingleLine(title, MAX_TITLE_LENGTH)
@@ -420,17 +436,20 @@ class PersonalTodoStore(
         if (index >= 0) {
             val existing = current.items[index]
             if (maxOf(existing.updatedAtMs, existing.createdAtMs) > updatedAtMs) return@synchronized false
+            // The wire has only one status. An archived echo carries no completion information.
+            val done = if (archived) existing.completed else completed
             val resolvedKind = when {
-                !completed && existing.kind == PersonalTodoKind.DONE -> PersonalTodoKind.TODO
+                !done && existing.kind == PersonalTodoKind.DONE -> PersonalTodoKind.TODO
                 else -> existing.kind
             }
             val updated = existing.copy(
                 title = cleanTitle,
                 note = cleanNote,
                 kind = resolvedKind,
-                completed = completed,
+                completed = done,
+                archived = archived,
                 updatedAtMs = updatedAtMs,
-                completedAtMs = if (completed) (existing.completedAtMs ?: updatedAtMs) else null,
+                completedAtMs = if (done) (existing.completedAtMs ?: updatedAtMs) else null,
                 sourceLabel = existing.sourceLabel ?: cleanSource,
             )
             if (updated == existing) return@synchronized false
@@ -444,6 +463,7 @@ class PersonalTodoStore(
                 note = cleanNote,
                 kind = PersonalTodoKind.TODO,
                 completed = completed,
+                archived = archived,
                 createdAtMs = updatedAtMs,
                 updatedAtMs = updatedAtMs,
                 completedAtMs = updatedAtMs.takeIf { completed },

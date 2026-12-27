@@ -130,7 +130,13 @@ class VoiceCallControlsTest {
         call.controls.onCascadedTurnCompleted()
         advanceTimeBy(1_000)
         assertEquals(0, call.ends)
+        advanceTimeBy(12_000)
+        assertEquals(0, call.ends)
         call.controls.onCascadedPlaybackDrained(turn)
+        advanceTimeBy(799)
+        assertEquals(0, call.ends)
+        advanceTimeBy(1)
+        runCurrent()
         assertEquals(1, call.ends)
 
         call.start()
@@ -146,7 +152,9 @@ class VoiceCallControlsTest {
         call.start()
         call.controls.beginCascadedTurn()
         call.action("end")
-        advanceTimeBy(9_000)
+        advanceTimeBy(59_999)
+        assertEquals(2, call.ends)
+        advanceTimeBy(1)
         runCurrent()
         assertEquals(3, call.ends)
     }
@@ -173,6 +181,7 @@ class VoiceCallControlsTest {
             }
             val manager = ReflectionFixture.allocate<VoiceCallSessionManager>()
             ReflectionFixture.set(manager, "_uiState", state)
+            ReflectionFixture.set(manager, "pacing", VoiceCompanion())
             ReflectionFixture.set(manager, "controls", call.controls)
             ReflectionFixture.set(manager, "cascadedPlaybackTurn", call.controls.beginCascadedTurn())
             ReflectionFixture.set(manager, "cascadedAssistantBuffer", StringBuilder("这里是回复"))
@@ -199,6 +208,7 @@ class VoiceCallControlsTest {
         ReflectionFixture.set(manager, "_uiState", state)
         ReflectionFixture.set(manager, "patience", VoiceBargeInPatience())
         ReflectionFixture.set(manager, "pacing", VoiceCompanion())
+        ReflectionFixture.set(manager, "controls", Fixture(this).controls)
         ReflectionFixture.set(manager, "systemEndpoint", SystemSpeechEndpoint(this) { error("unexpected new turn") })
         val partial = VoiceCallSessionManager::class.java.getDeclaredMethod(
             "handleCascadedPartialTranscript", String::class.java, Boolean::class.javaObjectType,
@@ -243,6 +253,189 @@ class VoiceCallControlsTest {
             isAccessible = true
         }.invoke(manager)
         assertEquals(hearing, state.value)
+    }
+
+    @Test
+    fun delayedFarewellAndLateSentenceRespectDrainBuffer() = runTest {
+        val call = Fixture(this)
+        call.start()
+        val turn = call.controls.beginCascadedTurn()
+        call.action("end")
+        advanceTimeBy(15_000)
+        assertEquals(0, call.ends)
+        call.controls.onCascadedText()
+        call.controls.onCascadedPlaybackDrained(turn)
+        advanceTimeBy(500)
+        call.controls.onSentenceStarted()
+        advanceTimeBy(301)
+        assertEquals(1, call.ends)
+    }
+
+    @Test
+    fun sessionPollWaitsForIdleAndSendsOnlyOneCheckInAndOneFarewell() = runTest {
+        val call = Fixture(this)
+        call.mode = VoiceCallEngineMode.CODEX_REALTIME
+        call.start()
+        val state = MutableStateFlow(call.ui)
+        val prompts = mutableListOf<String>()
+        val transport = object : VoiceCallTransport {
+            override val transportName = "test"
+            override val handlesFullDuplexAudio = true
+            override fun attach(callbacks: VoiceCallTransportCallbacks) = Unit
+            override suspend fun submitUserUtterance(text: String) = Unit
+            override fun stop(cancelMainBrainTurn: Boolean) = Unit
+            override fun cancelCurrentTurn() = Unit
+            override suspend fun injectContext(text: String, channel: CodexRealtimeContextAppendChannel?) {
+                assertEquals(CodexRealtimeContextAppendChannel.SPEAKABLE, channel)
+                prompts += text
+            }
+        }
+        val manager = ReflectionFixture.allocate<VoiceCallSessionManager>()
+        ReflectionFixture.set(manager, "_uiState", state)
+        ReflectionFixture.set(manager, "scope", this)
+        ReflectionFixture.set(manager, "pacing", VoiceCompanion().apply { connected(0) })
+        ReflectionFixture.set(manager, "controls", call.controls)
+        ReflectionFixture.set(manager, "activeConversationId", call.id)
+        ReflectionFixture.set(manager, "activeTransport", transport)
+        ReflectionFixture.set(manager, "realtimeOutputPending", MutableStateFlow(false))
+        val poll = VoiceCallSessionManager::class.java.getDeclaredMethod("pollProactiveVoice", Long::class.javaPrimitiveType)
+            .apply { isAccessible = true }
+        fun tick(now: Long) {
+            poll.invoke(manager, now)
+            runCurrent()
+        }
+        tick(150_000)
+        tick(300_000)
+        assertEquals(1, prompts.size)
+        assertTrue(prompts.single().contains("问候"))
+        for (phase in listOf(VoiceCallPhase.SPEAKING, VoiceCallPhase.THINKING, VoiceCallPhase.ACTING)) {
+            state.value = call.ui.copy(phase = phase)
+            tick(540_000)
+        }
+        state.value = call.ui.copy(readingState = VoiceReadingState.READING)
+        tick(541_000)
+        state.value = call.ui
+        ReflectionFixture.set(manager, "currentPendingTool", UIMessagePart.Tool("pending", "web_search", "{}"))
+        tick(542_000)
+        assertEquals(1, prompts.size)
+        ReflectionFixture.set(manager, "currentPendingTool", null)
+        tick(543_000)
+        tick(544_000)
+        assertEquals(2, prompts.size)
+        assertTrue(prompts.last().contains("挂啦"))
+        assertTrue(call.controls.ending)
+        call.controls.onRealtimeOutputStarted()
+        call.controls.onRealtimeOutputFinished()
+        advanceTimeBy(1_000)
+        runCurrent()
+        assertEquals(1, call.ends)
+    }
+
+    @Test
+    fun companionExpiryWaitsForCascadedPlaybackAndTail() = runTest {
+        val call = Fixture(this)
+        call.start()
+        val pacing = VoiceCompanion()
+        pacing.execute(app.amber.feature.tools.SET_VOICE_COMPANION,
+            Json.parseToJsonElement("""{"enabled":true,"durationMinutes":1}""").jsonObject, 0)
+        assertNull(pacing.pulse(60_000, true))
+        assertEquals(VoiceCompanion.Pulse.GOODBYE, pacing.pulse(61_000, false))
+        call.controls.beginAutomaticGoodbye()
+        advanceTimeBy(30_000)
+        call.controls.onSentenceStarted()
+        advanceTimeBy(20_000)
+        assertEquals(0, call.ends)
+        call.controls.onFarewellDrained()
+        advanceTimeBy(799)
+        assertEquals(0, call.ends)
+        advanceTimeBy(1)
+        runCurrent()
+        assertEquals(1, call.ends)
+    }
+
+    @Test
+    fun automaticGoodbyeRequiresRealtimeCompletionAndDrainedAudio() = runTest {
+        for (mode in listOf(VoiceCallEngineMode.GEMINI_LIVE, VoiceCallEngineMode.CODEX_REALTIME)) {
+            val call = Fixture(this)
+            call.mode = mode
+            call.start()
+            val pacing = VoiceCompanion()
+            pacing.connected(0)
+            assertEquals(VoiceCompanion.Pulse.GOODBYE, pacing.pulse(540_000, false))
+            call.controls.beginAutomaticGoodbye()
+            call.controls.onRealtimeOutputFinished() // Stale IDLE.
+            advanceTimeBy(6_000)
+            call.controls.onRealtimeOutputStarted()
+            call.controls.onRealtimeAudioLevel(0.2f)
+            call.controls.onRealtimeAudioLevel(0f)
+            advanceTimeBy(2_000) // Mid-sentence pause.
+            assertEquals(0, call.ends)
+            if (mode == VoiceCallEngineMode.GEMINI_LIVE) {
+                call.controls.onRealtimeOutputFinished(queued = true)
+                call.controls.onRealtimeAudioLevel(0f, VoicePlaybackFrames(50, 100))
+                advanceTimeBy(2_000)
+                call.controls.onRealtimeAudioLevel(0f, VoicePlaybackFrames(100, 100))
+            } else {
+                call.controls.onRealtimeOutputFinished()
+                advanceTimeBy(800)
+                call.controls.onRealtimeAudioLevel(0.02f)
+                advanceTimeBy(1_200)
+                call.controls.onRealtimeAudioLevel(0f)
+            }
+            advanceTimeBy(999)
+            assertEquals(0, call.ends)
+            advanceTimeBy(1)
+            runCurrent()
+            assertEquals(1, call.ends)
+        }
+    }
+
+    @Test
+    fun blankUserTranscriptDoesNotRestartAutomaticGoodbyeAfterOutputFinished() = runTest {
+        val call = Fixture(this)
+        call.mode = VoiceCallEngineMode.GEMINI_LIVE
+        call.start()
+        call.controls.beginAutomaticGoodbye()
+        call.controls.onRealtimeOutputStarted()
+        call.controls.onRealtimeOutputFinished(queued = true)
+        call.controls.onRealtimeUserTranscriptStarted(" \t")
+        call.controls.onRealtimeAudioLevel(0f, VoicePlaybackFrames(100, 100))
+        advanceTimeBy(999)
+        assertEquals(0, call.ends)
+        advanceTimeBy(1)
+        runCurrent()
+        assertEquals(1, call.ends)
+    }
+
+    @Test
+    fun stalledFarewellHasASafetyTimeoutAndNewInteractionCancelsIt() = runTest {
+        val call = Fixture(this)
+        call.start()
+        call.controls.beginAutomaticGoodbye()
+        call.controls.cancelAutomaticGoodbye()
+        advanceTimeBy(50_000)
+        assertEquals(0, call.ends)
+        call.controls.beginAutomaticGoodbye()
+        advanceTimeBy(44_999)
+        assertEquals(0, call.ends)
+        advanceTimeBy(1)
+        runCurrent()
+        assertEquals(1, call.ends)
+    }
+
+    @Test
+    fun previousRealtimeFinishDoesNotShortenFarewell() = runTest {
+        val call = Fixture(this)
+        call.mode = VoiceCallEngineMode.CODEX_REALTIME
+        call.start()
+        call.controls.onRealtimeOutputFinished()
+        call.action("end")
+        advanceTimeBy(1_500)
+        assertEquals(0, call.ends)
+        call.controls.onRealtimeOutputStarted()
+        call.controls.onRealtimeOutputFinished()
+        advanceTimeBy(1_001)
+        assertEquals(1, call.ends)
     }
 
     @Test
@@ -342,7 +535,7 @@ class VoiceCallControlsTest {
                 conversationId = conversationId,
                 phase = VoiceCallPhase.LISTENING,
                 callEngineMode = mode,
-                isRealtimeFullDuplex = mode == VoiceCallEngineMode.CODEX_REALTIME,
+                isRealtimeFullDuplex = mode.isRealtime,
             )
         }
 

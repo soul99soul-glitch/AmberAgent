@@ -1308,7 +1308,7 @@ class CloudDialogueCoordinator(
                 if (event.seq > cursor) cursor = event.seq
                 return
             }
-            val outcome = applyEventLocked(event, gen, attachments[key].orEmpty())
+            val outcome = applyEventLocked(event, gen, attachments[key].orEmpty(), live = true)
             if (outcome == ApplyEventOutcome.Applied ||
                 outcome == ApplyEventOutcome.AppliedProactive ||
                 outcome == ApplyEventOutcome.SkippedMalformedProactive
@@ -1430,7 +1430,7 @@ class CloudDialogueCoordinator(
                         if (event.seq > lastAppliedSeq) lastAppliedSeq = event.seq
                         continue
                     }
-                    when (val outcome = applyEventLocked(event, pollGen, attachments[key].orEmpty())) {
+                    when (val outcome = applyEventLocked(event, pollGen, attachments[key].orEmpty(), live = globalFeedCaughtUp)) {
                         ApplyEventOutcome.Applied -> {
                             seenEventIds.add(key)
                             if (event.seq > lastAppliedSeq) lastAppliedSeq = event.seq
@@ -1748,11 +1748,16 @@ class CloudDialogueCoordinator(
         event: CloudDialogueEvent,
         pollGen: PollGeneration,
         attachments: List<UIMessagePart>,
+        live: Boolean = false,
     ): ApplyEventOutcome {
         // Intercept proactive_message before any causal submission, conversation resolution,
         // topic mapping, timeline sink, receipt consumption, waiting state, or soul handling.
         if (event.kind == PROACTIVE_MESSAGE_KIND) {
-            return handleProactiveEventLocked(event, pollGen, attachments)
+            val outcome = handleProactiveEventLocked(event, pollGen, attachments)
+            if (live && outcome == ApplyEventOutcome.AppliedProactive && event.voicePayload() != null) {
+                voiceMessages?.readout?.announce(event.id, attachments)
+            }
+            return outcome
         }
         // Intercept message_reaction before any causal submission, task update, or memory handling:
         // reaction events never create chat bubbles, never trigger generation, and never enter memory.
@@ -1905,6 +1910,9 @@ class CloudDialogueCoordinator(
                         eventId = event.id,
                         topicId = event.topicId,
                     )
+                    if (live && !event.id.startsWith("ack:") && submission?.voiceCallId == null) {
+                        voiceMessages?.readout?.announce(event.id, replyAttachments + UIMessagePart.Text(event.voiceText(attachments)))
+                    }
                 }
             }
 
@@ -2048,6 +2056,9 @@ class CloudDialogueCoordinator(
                         sourcePaths = mergedPaths,
                         outcomeUnknown = event.outcomeUnknown,
                     )
+                    if (event.shouldReadTaskVoice(live, inCall = submission?.voiceCallId != null)) {
+                        voiceMessages?.readout?.announce(event.id, taskAttachments + UIMessagePart.Text(event.voiceText(attachments)))
+                    }
                 }
             }
 

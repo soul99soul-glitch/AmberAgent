@@ -2352,6 +2352,8 @@ class LocalAsyncTaskCoordinator(
     }
 }
 
+internal const val LOCAL_REPLY_PROGRESS = "正在整理回复"
+
 /**
  * Derives a concise single-line execution status for an active local assistant turn.
  *
@@ -2379,7 +2381,7 @@ internal fun deriveLocalTaskSingleLineProgress(assistantMessage: UIMessage): Str
         .filterIsInstance<UIMessagePart.Text>()
         .any { it.text.isNotBlank() }
     if (hasAssistantText) {
-        return "正在整理回复"
+        return LOCAL_REPLY_PROGRESS
     }
     return null
 }

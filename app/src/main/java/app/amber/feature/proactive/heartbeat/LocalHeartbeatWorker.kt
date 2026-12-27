@@ -166,7 +166,10 @@ class LocalHeartbeatWorker(
             }
             val terminal = try {
                 withTimeout(HEARTBEAT_GENERATION_TIMEOUT_MS) {
-                    get<ChatService>().startTaskMessage(conversationId, listOf(UIMessagePart.Text(prompt))).awaitTerminal()
+                    val trigger = UIMessagePart.Text(prompt, metadata = kotlinx.serialization.json.buildJsonObject {
+                        put("heartbeat_id", kotlinx.serialization.json.JsonPrimitive(id.toString()))
+                    })
+                    get<ChatService>().startTaskMessage(conversationId, listOf(trigger)).awaitTerminal()
                 }
             } catch (timeout: TimeoutCancellationException) {
                 currentCoroutineContext().ensureActive()

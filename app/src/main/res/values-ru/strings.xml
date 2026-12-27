@@ -471,7 +471,7 @@
   <string name="setting_model_page_suggestion_model">Модель предложений чата</string>
   <string name="setting_model_page_suggestion_model_desc">Модель, используемая для генерации предложений в диалоге, рекомендуется использовать быстрые и недорогие модели</string>
   <string name="setting_model_page_suggestion_prompt_vars">Переменные: Содержание разговора: {content}, Язык: {locale}</string>
-  <string name="setting_model_page_title">Настройки модели</string>
+  <string name="setting_model_page_title">Модели по умолчанию</string>
   <string name="setting_model_page_chat_section">Чат</string>
   <string name="setting_model_page_auxiliary_section">Задачи помощника</string>
   <string name="setting_model_page_advanced_section">Расширенные</string>
@@ -508,7 +508,7 @@
   <string name="setting_page_config_api_desc">Вы ещё не настроили API и модель, пожалуйста, сначала выполните настройку</string>
   <string name="setting_page_config_api_title">Настройте API и модель</string>
   <string name="setting_page_data_settings">Настройки данных</string>
-  <string name="setting_page_default_model">Модель и промпт по умолчанию</string>
+  <string name="setting_page_default_model">Модели по умолчанию</string>
   <string name="setting_page_display_setting">Настройки отображения</string>
   <string name="setting_page_appearance">Appearance</string>
   <string name="setting_page_extensions">Расширения</string>

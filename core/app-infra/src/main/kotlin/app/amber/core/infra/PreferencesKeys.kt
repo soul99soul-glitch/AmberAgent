@@ -32,6 +32,7 @@ object PreferencesKeys {
     val SUGGESTION_PROMPT = stringPreferencesKey("suggestion_prompt")
     val OCR_MODEL = stringPreferencesKey("ocr_model")
     val OCR_PROMPT = stringPreferencesKey("ocr_prompt")
+    val TASK_MODELS = stringPreferencesKey("task_models")
     val COMPRESS_MODEL = stringPreferencesKey("compress_model")
     val COMPRESS_PROMPT = stringPreferencesKey("compress_prompt")
     val MODEL_GROUP_SESSION_DEFAULTS = stringPreferencesKey("model_group_session_defaults")

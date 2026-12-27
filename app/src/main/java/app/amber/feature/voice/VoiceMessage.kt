@@ -1,5 +1,8 @@
 package app.amber.feature.voice
 
+import app.amber.ai.core.MessageRole
+import app.amber.ai.ui.UIMessage
+import app.amber.feature.tools.MEDIA_PLAYBACK
 import android.content.Context
 import android.media.MediaMetadataRetriever
 import android.net.Uri
@@ -73,18 +76,54 @@ internal suspend fun <T> voiceOrNull(block: suspend () -> T): T? = try {
     null
 }
 
+internal fun latestVoice(messages: List<UIMessage>): UIMessagePart.Audio? = messages.asReversed()
+    .asSequence().filter { it.role == MessageRole.ASSISTANT }
+    .flatMap { it.parts.asReversed().asSequence() }
+    .filterIsInstance<UIMessagePart.Audio>()
+    .firstOrNull { it.voiceClip() != null }
+
 class VoiceMessageService(
     private val context: Context,
     private val files: FilesManager,
     private val voice: VoiceSettingsStore,
     private val settings: SettingsAggregator,
     private val cloud: CloudTtsSynthesizer,
+    internal val readout: VoiceReadout,
 ) {
     private val cacheLock = Mutex()
 
+    internal fun playbackTool(messages: () -> List<UIMessage>) = Tool(
+        name = MEDIA_PLAYBACK,
+        description = "应用户要求重播当前对话最近一条助手语音。使用 play 和 voice，无需 URL，不要重新发送。加载中不代表已播放。",
+        parameters = { InputSchema.Obj(buildJsonObject {
+            putJsonObject("action") { put("type", "string"); putJsonArray("enum") { add("play") } }
+            putJsonObject("media_type") { put("type", "string"); putJsonArray("enum") { add("voice") } }
+        }, required = listOf("action", "media_type")) },
+        execute = { input ->
+            val args = input as? JsonObject
+            val result = when {
+                args?.get("action") != JsonPrimitive("play") || args["media_type"] != JsonPrimitive("voice") ->
+                    "仅支持 play 和 voice。"
+                else -> {
+                    val part = latestVoice(messages())
+                    when {
+                        part == null -> "当前对话没有可重播的语音。"
+                        Uri.parse(part.url).scheme != "file" -> "语音文件不在本机。"
+                        else -> withContext(Dispatchers.Main.immediate) {
+                            if (VoiceCallRuntimeRegistry.hasActiveCall) "通话中无法重播。"
+                            else if (VoiceClipPlayback(context, part.url) {}.play()) "语音加载中。"
+                            else "语音暂时无法播放。"
+                        }
+                    }
+                }
+            }
+            listOf(UIMessagePart.Text(result))
+        },
+    )
+
     fun tool(conversation: Uuid) = Tool(
         name = SEND_VOICE_MESSAGE,
-        description = "想亲口说几句、哄一哄、叫人、提醒或表达温度时可主动发一条语音，最长60秒。口语化，自然停顿，不念 Markdown、列表或代码。查资料和长文用文字。可先补一句短文字，单独发送成功即结束本轮，不重复原文。",
+        description = "想亲口说几句、哄一哄、叫人、提醒或表达温度时可主动发一条语音，最长60秒。口语化，自然停顿，不念 Markdown、列表或代码。查资料和长文用文字。可先补一句短文字，成功后按设置自动播报，单独发送成功即结束本轮，不重复原文。重播请用 media_playback。",
         parameters = { InputSchema.Obj(buildJsonObject {
             putJsonObject("text") { put("type", "string") }
         }, required = listOf("text")) },

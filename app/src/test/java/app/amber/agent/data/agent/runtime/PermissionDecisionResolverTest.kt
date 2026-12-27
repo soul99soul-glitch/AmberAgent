@@ -13,7 +13,93 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class PermissionDecisionResolverTest {
+    @Test
+    fun compositeToolsRespectEachDisabledFileCapabilityEvenAfterApproval() {
+        val read = app.amber.feature.tools.Capability.FILESYSTEM_READ
+        val write = app.amber.feature.tools.Capability.FILESYSTEM_WRITE
+        for ((name, input, denied) in listOf(
+            Triple("data_manage", """{"domain":"artifact","action":"export"}""", read),
+            Triple("data_manage", """{"domain":"artifact","action":"export"}""", write),
+            Triple("data_manage", """{"domain":"conversation","action":"export"}""", write),
+            Triple("data_manage", """{"domain":"miniapp","action":"export"}""", write),
+            Triple("bot_create", """{"avatar_path":"a.png"}""", read),
+            Triple("bot_set_avatar", """{"avatar_path":"a.png"}""", read),
+        )) {
+            val state = CapabilityPermissionState(policies = mapOf(denied to app.amber.feature.tools.CapabilityPolicy.DISABLED))
+            val call = toolCall(name, input)
+            for (request in listOf(call, call.copy(approvalState = ToolApprovalState.Approved))) {
+                assertEquals(name + input, PermissionDecisionAction.DENY,
+                    resolver.resolve(approvalTool(name), request, true, true, capabilityPermissions = state).action)
+            }
+        }
+    }
+
+    @Test
+    fun jevAndMiniAppDeletionRequireExplicitConfirmation() {
+        for ((name, input) in listOf(
+            "app_config" to """{"action":"set","domain":"extensions","key":"jevEnabled","value":false}""",
+            "app_config" to """{"action":"set","domain":"extensions","key":"jevEnabled","value":true}""",
+            "data_manage" to """{"domain":"miniapp","action":"delete"}""",
+        )) {
+            val result = resolver.resolve(approvalTool(name), toolCall(name, input), true, true)
+            assertEquals(PermissionDecisionAction.ASK, result.action)
+            assertEquals("explicit_confirmation", result.trace.source)
+        }
+    }
+
+    @Test
+    fun registryPreservesReversibleMemoryApprovalOnly() {
+        val tool = app.amber.feature.tools.ToolRegistry.from(listOf(approvalTool("memory_tool"))).tools().single()
+        for (action in listOf("archive", "pin", "edit")) {
+            assertEquals(PermissionDecisionAction.ALLOW,
+                resolver.resolve(tool, toolCall(tool.name, """{"action":"$action"}"""), true, false).action)
+        }
+        assertEquals(PermissionDecisionAction.ASK,
+            resolver.resolve(tool, toolCall(tool.name, """{"action":"edit","local_only":false}"""), true, true).action)
+    }
+
     private val resolver = PermissionDecisionResolver()
+
+    @Test
+    fun selfControlHonorsDisabledCapabilitiesBeforeUnattendedMode() {
+        val disabled = CapabilityPermissionState(policies = app.amber.feature.tools.Capability.entries.associateWith {
+            app.amber.feature.tools.CapabilityPolicy.DISABLED
+        })
+        val inputs = listOf(
+            "app_config" to """{"domain":"extensions","action":"set","key":"pluginEnabled","value":true}""",
+            "app_config" to """{"domain":"providers","action":"set","key":"enabled","value":true}""",
+            "data_manage" to """{"domain":"recipe","action":"update","id":"example"}""",
+            "data_manage" to """{"domain":"todo","action":"clear_completed"}""",
+        )
+        for ((name, args) in inputs) {
+            val decision = resolver.resolve(approvalTool(name), toolCall(name, args), true, true,
+                capabilityPermissions = disabled)
+            assertEquals(PermissionDecisionAction.DENY, decision.action)
+        }
+    }
+
+    @Test
+    fun selfControlRequiresFreshConfirmationEvenWhenUnattended() {
+        fun decision(name: String, input: String) = resolver.resolve(
+            approvalTool(name, allowsAutoApproval = true), toolCall(name, input),
+            autoApproveTools = true, autoApproveHighRiskTools = true, autoApprovedToolNames = setOf(name),
+        ).action
+        for (input in listOf(
+            """{"action":"set","domain":"permissions","key":"smartRiskReview","value":false}""",
+            """{"action":"set","domain":"permissions","key":"autoApproveHighRisk","value":true}""",
+            """{"action":"upsert","domain":"sync","key":"memory","value":true}""",
+            """{"action":"set","domain":"cloud","key":"dialogue","value":true}""",
+        )) assertEquals(PermissionDecisionAction.ASK, decision("app_config", input))
+        assertEquals(PermissionDecisionAction.ASK, decision("data_manage", """{"domain":"note","action":"clear","source":"local"}"""))
+        for (action in listOf("unpair", "revoke", "clear_completed", "rollback", "bind")) {
+            assertEquals(PermissionDecisionAction.ASK, decision("data_manage", """{"action":"$action"}"""))
+        }
+        assertEquals(PermissionDecisionAction.ASK, decision("memory_tool", """{"action":"edit","local_only":false}"""))
+        assertEquals(PermissionDecisionAction.ASK, decision("app_config", """{"action":"set","domain":"sync","key":"clipboard","value":true}"""))
+        assertEquals(PermissionDecisionAction.ASK, decision("provider_config_apply", """{"api_key":""}"""))
+        assertEquals(PermissionDecisionAction.ALLOW, decision("app_config", """{"domain":"sync","action":"set","key":"memory","value":false}"""))
+        assertEquals(PermissionDecisionAction.ALLOW, decision("memory_tool", """{"action":"archive","id":1}"""))
+    }
 
     @Test
     fun highRiskAutoApprovalWorksWithoutTheRegularAutoApprovalSwitch() {

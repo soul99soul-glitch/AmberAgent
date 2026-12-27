@@ -14,6 +14,11 @@
     <string name="setting_display_agent_bubble_desc">以圆角气泡卡片呈现 Agent 回复</string>
     <string name="setting_display_thinking_disabled_in_segmented_desc">分段呈现模式下思考过程默认收起，切换回流式呈现后可开启。</string>
     <string name="chat_inline_status_preparing_reply">正在整理回复</string>
+    <string-array name="chat_inline_status_writing">
+        <item>还在写呢</item>
+        <item>在想怎么说更清楚</item>
+        <item>再理一理细节</item>
+    </string-array>
     <string name="setting_appearance_chat_section">聊天外观</string>
     <string name="setting_appearance_agent_bubble_width_title">Agent 气泡宽度</string>
     <string name="setting_appearance_agent_bubble_width_desc">标准：类似聊天气泡右侧留白；全宽：铺满对话区提升长回复信息密度</string>

@@ -455,6 +455,9 @@ class ChatService(
 
     suspend fun togglePinnedStatus(conversationId: Uuid) = conversationStore.togglePinnedStatus(conversationId)
 
+    internal suspend fun setPinnedStatus(conversationId: Uuid, pinned: Boolean) =
+        conversationStore.setPinnedStatus(conversationId, pinned)
+
     private fun Conversation.mergeGeneratedMessagesIntoWindow(
         generatedMessages: List<UIMessage>,
         sourceStartIndex: Int? = null,

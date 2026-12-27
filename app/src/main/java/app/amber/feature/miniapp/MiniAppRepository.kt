@@ -1,6 +1,7 @@
 package app.amber.feature.miniapp
 
 import android.content.Context
+import app.amber.feature.plugin.safePluginText
 import androidx.room.withTransaction
 import kotlinx.coroutines.flow.Flow
 import kotlinx.serialization.decodeFromString
@@ -164,13 +165,15 @@ class MiniAppRepository(
         }
     }
 
-    suspend fun delete(id: String) = withDurableWrite {
+    suspend fun delete(id: String, caller: MiniAppCaller? = null) = withDurableWrite {
         database.withTransaction {
+            if (caller != null) authorized(id, caller, edit = true)
             dao.deleteById(id)
             grantDao.deleteForApp(id)
             versionDao.deleteForApp(id)
             auditLogDao.deleteForApp(id)
             sharedDataDao.deleteForApp(id)
+            sharedDataDao.deleteForApp("__bot_access__:$id")
         }
     }
 
@@ -221,9 +224,16 @@ class MiniAppRepository(
         }
     }
 
-    suspend fun restoreVersion(appId: String, versionNumber: Int): MiniAppEntity? = withDurableWrite {
+    suspend fun restoreVersion(
+        appId: String,
+        versionNumber: Int,
+        expectedBaseVersion: Int? = null,
+        caller: MiniAppCaller? = null,
+    ): MiniAppEntity? = withDurableWrite {
         database.withTransaction {
-            val app = dao.getById(appId) ?: return@withTransaction null
+            val app = if (caller == null) dao.getById(appId) ?: return@withTransaction null
+                else authorized(appId, caller, edit = true)
+            if (expectedBaseVersion != null && app.version != expectedBaseVersion) failMini("conflict")
             val version = versionDao.get(appId, versionNumber) ?: return@withTransaction null
             saveNewVersionInternal(app, version.htmlContent, "Restored from v$versionNumber")
         }
@@ -252,6 +262,16 @@ class MiniAppRepository(
 
     suspend fun setPinned(id: String, pinned: Boolean) =
         withDurableWrite { dao.setPinned(id, pinned, System.currentTimeMillis()) }
+
+    internal suspend fun renameForTool(id: String, title: String, caller: MiniAppCaller) = withDurableWrite {
+        database.withTransaction {
+            val current = authorized(id, caller, edit = true)
+            val clean = title.trim()
+            require(clean.length in 1..40)
+            rejectDuplicate(dao.listAll().filterNot { it.id == id }, clean, caller)
+            dao.rename(id, clean, current.description, System.currentTimeMillis())
+        }
+    }
 
     suspend fun rename(id: String, title: String, description: String) = withDurableWrite {
         dao.rename(
@@ -338,7 +358,7 @@ class MiniAppRepository(
                         put("appId", id)
                         put("version", app.version)
                         put("htmlHash", app.htmlHash ?: sha256(app.htmlContent))
-                        val (html, nextOffset) = segment(app.htmlContent, args.offset())
+                        val (html, nextOffset) = segment(safePluginText(app.htmlContent), args.offset())
                         put("nextOffset", nextOffset)
                         put("output", buildJsonObject {
                             put("title", app.title)

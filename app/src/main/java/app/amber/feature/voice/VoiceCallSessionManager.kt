@@ -668,7 +668,9 @@ class VoiceCallSessionManager(
     init {
         scope.launch {
             audioLevels.collect { levels ->
-                if (levels.inputLevel >= 0.18f || levels.outputLevel >= 0.015f) pacing.interact(SystemClock.elapsedRealtime())
+                if (pacing.active && (levels.inputLevel >= 0.18f || levels.outputLevel >= 0.015f)) {
+                    pacing.interact(SystemClock.elapsedRealtime())
+                }
                 _uiState.update { it.copy(inputLevel = levels.inputLevel, outputLevel = levels.outputLevel) }
             }
         }
@@ -816,6 +818,7 @@ class VoiceCallSessionManager(
         val result = pacing.execute(name, args, now)
         if (name == SET_VOICE_COMPANION && result["ok"] == kotlinx.serialization.json.JsonPrimitive(true)) {
             pulseJob?.cancel()
+            controls.cancelAutomaticGoodbye()
             syncCompanion(now)
         }
         return result
@@ -830,6 +833,12 @@ class VoiceCallSessionManager(
         ) }
     }
 
+    private fun userInteracted() {
+        pacing.interact(SystemClock.elapsedRealtime())
+        pulseJob?.cancel()
+        controls.cancelAutomaticGoodbye()
+    }
+
     private fun maySpeak(): Boolean {
         val state = _uiState.value
         return state.readyForReceipt(realtimeOutputPending.value) && !controls.ending &&
@@ -839,56 +848,60 @@ class VoiceCallSessionManager(
             state.inputLevel < 0.18f && state.outputLevel < 0.015f &&
             activeRealtimeSession?.isDelegationInFlight != true &&
             (activeTransport as? RealtimeDelegationTransport)?.isAssistantOutputActive != true &&
+            (activeTransport as? GeminiLiveVoiceTransport)?.playbackFrames?.let { it.played < it.received } != true &&
             (activeTransport as? CascadedVoiceCallTransport)?.turnInFlight != true &&
             (state.isRealtimeFullDuplex || cascadedRouteController?.hasAudioFocus == true)
     }
 
-    private fun pollCompanion() {
-        if (!pacing.active) return
-        val now = SystemClock.elapsedRealtime()
+    private fun pollProactiveVoice(now: Long = SystemClock.elapsedRealtime()) {
+        val companion = pacing.active
         val id = activeConversationId ?: return
         val pulse = pacing.pulse(now, busy = pulseJob?.isActive == true || !maySpeak())
-        syncCompanion(now)
+        if (companion) syncCompanion(now)
         if (pulse == null) return
         val state = _uiState.value
+        val goodbye = pulse == VoiceCompanion.Pulse.GOODBYE
+        val checkIn = pulse == VoiceCompanion.Pulse.CHECK_IN
         val prompt = when (pulse) {
+            VoiceCompanion.Pulse.CHECK_IN -> "安静了一会儿，可以保持安静。如果合适，轻声问候一句，不需要对方回答。"
             VoiceCompanion.Pulse.EXTEND -> "快到约好的时间了，还想让我再陪你一会儿吗？"
-            VoiceCompanion.Pulse.GOODBYE -> "说好的时间到了，照顾好自己，我们下次再聊。"
+            VoiceCompanion.Pulse.GOODBYE -> if (companion) "说好的时间到了，照顾好自己，我们下次再聊。"
+                else "我先挂啦，想聊的时候再叫我。"
             VoiceCompanion.Pulse.CHAT -> "$COMPANION_STYLE 顺着刚才的话题自然接着聊，不重复，也不用提醒时间。话题参考：${pacing.topic.orEmpty()}"
         }
         val generation = callGeneration
         pulseJob = scope.launch {
             try {
                 if (state.isRealtimeFullDuplex) {
-                    val instruction = if (pulse == VoiceCompanion.Pulse.CHAT) prompt else "请自然地说：$prompt"
-                    if (!deliverSpokenRelay(instruction, "")) return@launch
-                    if (pulse == VoiceCompanion.Pulse.GOODBYE) {
-                        controls.onRealtimeOutputStarted()
-                        controls.execute(id, controls.generation, "end", false)
-                    }
+                    val instruction = if (checkIn || pulse == VoiceCompanion.Pulse.CHAT) prompt else "请自然地说：$prompt"
+                    if (goodbye) controls.beginAutomaticGoodbye()
+                    val sent = deliverSpokenRelay(instruction, "")
+                    if (goodbye && !sent && generation == callGeneration) controls.onFarewellDrained()
                 } else {
-                    val text = if (pulse == VoiceCompanion.Pulse.CHAT) {
+                    val text = if (checkIn || pulse == VoiceCompanion.Pulse.CHAT) {
                         val history = state.transcriptHistory.takeLast(8).joinToString("\n") {
                             (if (it.role == MessageRole.USER) "对方" else "你") + "：" + it.text.take(500)
                         }
                         val persona = specialistBotStore.voicePersona(id, agentSoulStore.state.value).soul
-                        val input = "你是${state.agentName}。${persona.soulMarkdown}\n$prompt\n最近对话只供参考：\n$history\n只输出要说的话。"
-                        withTimeoutOrNull(30_000L) { digestLlmClient?.complete(id, input, 1024) }
-                            ?.trim()?.takeIf(String::isNotEmpty) ?: return@launch
+                        val optional = if (checkIn) "若不必打扰，请只输出 SILENT。" else ""
+                        val input = "$optional 你是${state.agentName}。${persona.soulMarkdown}\n$prompt\n最近对话只供参考：\n$history\n只输出要说的话。"
+                        withTimeoutOrNull(30_000L) { digestLlmClient?.companion(id, input) }
+                            ?.trim()?.takeIf { it.isNotEmpty() && it != "SILENT" } ?: return@launch
                     } else prompt
                     if (!isActive || generation != callGeneration || !maySpeak() ||
                         (pulse == VoiceCompanion.Pulse.CHAT && pacing.remaining(SystemClock.elapsedRealtime()) == 0)
                     ) return@launch
+                    if (goodbye) controls.beginAutomaticGoodbye()
                     recordCascadedTranscript(MessageRole.ASSISTANT, text)
                     appendMessageToTimelineSync(id, MessageRole.ASSISTANT, text, annotations =
                         listOf(UIMessageAnnotation.VoiceCallTranscript(checkNotNull(state.callId))))
-                    val played = deliverSpokenRelay("", text)
-                    if (pulse == VoiceCompanion.Pulse.GOODBYE && played && callGeneration == generation) endCall()
+                    deliverSpokenRelay("", text)
+                    if (goodbye && callGeneration == generation) controls.onFarewellDrained()
                 }
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Exception) {
-                if (generation == callGeneration) showTransientFallbackNotice("这次陪聊没接上，请稍后再试")
+                if (generation == callGeneration && companion) showTransientFallbackNotice("这次陪聊没接上，请稍后再试")
             }
         }
     }
@@ -1245,10 +1258,12 @@ class VoiceCallSessionManager(
                 path = attachment.localFilePath ?: attachment.fileUriString,
             )
             if (!source.isText) return false
+            userInteracted()
             appendCallTextUserMessageToTimeline(conversationId, trimmed, attachment)
             loadReading(source)
             return true
         }
+        userInteracted()
         val inline = VoiceReading.inlineLongTextSource(trimmed)
         if (inline != null || handleReadingCommand(conversationId, trimmed)) {
             appendCallTextUserMessageToTimeline(conversationId, trimmed, null)
@@ -1503,6 +1518,7 @@ class VoiceCallSessionManager(
         if (visualShareGeneration(conversationId) != generation) return false
         val cleanUri = imageUriString.trim()
         if (cleanUri.isEmpty()) return false
+        userInteracted()
 
         visualAnalysisJob?.cancel()
         _uiState.update { it.copy(activeStatusLine = "正在查看图片…") }
@@ -1626,6 +1642,8 @@ class VoiceCallSessionManager(
                     if (activeTransport === transport) handleCascadedAssistantCompleted()
                 },
                 onAssistantTurnFailed = { message ->
+                    if (activeTransport !== transport) return@VoiceCallTransportCallbacks
+                    cascadedPlaybackTurn?.let(controls::onCascadedPlaybackDrained)
                     if (_uiState.value.phase == VoiceCallPhase.HEARING) {
                         showTransientFallbackNotice(message)
                         return@VoiceCallTransportCallbacks
@@ -2041,9 +2059,12 @@ class VoiceCallSessionManager(
             )
         }
 
+        // WebRTC receive statistics are cumulative, not a local PCM queue.
+        fun queuedFrames() = if (transport is GeminiLiveVoiceTransport) transport.playbackFrames else null
         var progress: RealtimeSentenceProgress? = null
         val appendTranscript: (MessageRole, String, String, String?) -> Uuid? = { role, text, callId, beforeDelegation ->
             val assistant = role == MessageRole.ASSISTANT
+            if (assistant) pacing.assistantFinished(SystemClock.elapsedRealtime())
             val tail = if (assistant && _uiState.value.liveAgentCaption.isNotBlank()) {
                 progress?.update(text, transport.playbackFrames, complete = true)
             } else null
@@ -2115,7 +2136,7 @@ class VoiceCallSessionManager(
                 onRealtimeOutputFinished = {
                     if (activeTransport === transport && callGeneration == generation) {
                         realtimeOutputPending.value = false
-                        controls.onRealtimeOutputFinished()
+                        controls.onRealtimeOutputFinished(queuedFrames()?.let { it.played < it.received } == true)
                         suppressRealtimeDelegationForUserTurn = false
                         if (interruptedReadingOutput != null) {
                             releaseInterruptedReading()
@@ -2153,12 +2174,13 @@ class VoiceCallSessionManager(
                 },
                 onUserTranscriptDelta = { delta ->
                     if (activeTransport !== transport || callGeneration != generation) return@VoiceCallTransportCallbacks
+                    if (delta.isNotBlank()) userInteracted()
                     if (realtimeSession.isUserBufferEmpty) {
                         if (reading.state == VoiceReadingState.READING) {
                             pauseReading()
                         }
                         suppressRealtimeDelegationForUserTurn = false
-                        controls.onRealtimeOutputStarted()
+                        controls.onRealtimeUserTranscriptStarted(delta)
                         capturePendingSpeechTarget()
                     }
                     clearFallbackNotice()
@@ -2186,6 +2208,7 @@ class VoiceCallSessionManager(
                     pauseReading()
                     releaseInterruptedReading()
                     val finalized = realtimeSession.onUserTurnCompleted(transcript, appendTranscript, updateTranscript)
+                    if (finalized.isNotBlank()) userInteracted()
                     val handledReading = handleReadingCommand(conversationId, finalized)
                     suppressRealtimeDelegationForUserTurn = handledReading || tryHandleVoicePendingInteraction(conversationId, finalized)
                 },
@@ -2213,8 +2236,11 @@ class VoiceCallSessionManager(
                 onAudioLevelsChanged = { inputLevel, outputLevel ->
                     if (activeTransport !== transport || callGeneration != generation) return@VoiceCallTransportCallbacks
                     if (awaitingRealtimeReadingEnd && outputLevel > 0.04f) realtimeReadingStarted = true
-                    controls.onRealtimeAudioLevel(outputLevel)
+                    controls.onRealtimeAudioLevel(outputLevel, queuedFrames())
                     val current = _uiState.value
+                    if (current.outputLevel >= 0.015f && outputLevel < 0.015f) {
+                        pacing.assistantFinished(SystemClock.elapsedRealtime())
+                    }
                     val effectiveInput = if (current.isMuted) 0f else inputLevel
                     _audioLevels.update { levels ->
                         if (levels.inputLevel == effectiveInput && levels.outputLevel == outputLevel) {
@@ -2460,10 +2486,7 @@ class VoiceCallSessionManager(
     private fun handleCascadedPartialTranscript(partial: String, systemFinal: Boolean? = null) {
         val state = _uiState.value
         if (!state.phase.isActive || state.isMuted || cascadedApprovalPromptPlaying || partial.isBlank()) return
-        if (pacing.active) {
-            pacing.interact(SystemClock.elapsedRealtime())
-            pulseJob?.cancel()
-        }
+        userInteracted()
         capturePendingSpeechTarget()
         if (state.interruptMode == VoiceCallInterruptMode.PUSH_TO_TALK) pushToTalkFinalTranscript = null
         // A delayed final can arrive after playback has already returned to LISTENING.
@@ -2518,6 +2541,7 @@ class VoiceCallSessionManager(
             return
         }
 
+        userInteracted()
         systemEndpoint.cancel()
         if (state.interruptMode != VoiceCallInterruptMode.PUSH_TO_TALK || isInternalPttCommit) {
             val conversationId = activeConversationId ?: return
@@ -2604,7 +2628,8 @@ class VoiceCallSessionManager(
             )
         }
 
-        cascadedPlaybackTurn = controls.beginCascadedTurn()
+        val turn = controls.beginCascadedTurn()
+        cascadedPlaybackTurn = turn
 
         scope.launch {
             try {
@@ -2613,7 +2638,9 @@ class VoiceCallSessionManager(
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Throwable) {
-                if (activeTransport !== transport || _uiState.value.phase == VoiceCallPhase.HEARING) return@launch
+                if (activeTransport !== transport || turn != cascadedPlaybackTurn) return@launch
+                controls.onCascadedPlaybackDrained(turn)
+                if (_uiState.value.phase == VoiceCallPhase.HEARING) return@launch
                 resetPatience()
                 ttsPlayer.stop()
                 _uiState.update {
@@ -2651,7 +2678,10 @@ class VoiceCallSessionManager(
             hasTimelineReply = transport.hasVisibleTimelineReply,
         ).spokenText
         val turn = cascadedPlaybackTurn
-        if (spoken.isNotEmpty()) recordCascadedTranscript(MessageRole.ASSISTANT, spoken)
+        if (spoken.isNotEmpty()) {
+            pacing.assistantFinished(SystemClock.elapsedRealtime())
+            recordCascadedTranscript(MessageRole.ASSISTANT, spoken)
+        }
         if (spoken.isNotEmpty() && cascadedRouteController?.hasAudioFocus == true) {
             controls.onCascadedText()
             speakCascadedNotice(spoken) {
@@ -2670,13 +2700,14 @@ class VoiceCallSessionManager(
 
     private fun startDurationTimer(baseDurationSeconds: Int = 0) {
         timerJob?.cancel()
+        pacing.connected(SystemClock.elapsedRealtime())
         val base = baseDurationSeconds.coerceAtLeast(0)
         val startedAt = System.currentTimeMillis()
         timerJob = scope.launch {
             while (isActive && _uiState.value.phase.isActive) {
                 val elapsed = base + ((System.currentTimeMillis() - startedAt) / 1000L).toInt().coerceAtLeast(0)
                 _uiState.update { it.copy(durationSeconds = elapsed) }
-                pollCompanion()
+                pollProactiveVoice()
                 delay(1_000L)
             }
         }
@@ -3131,6 +3162,7 @@ class VoiceCallSessionManager(
             },
             onSentenceStarted = if (reading.state == VoiceReadingState.READING) null else { sentence ->
                 if (cascadedNoticeGeneration == notice) {
+                    controls.onSentenceStarted()
                     _uiState.update {
                         if (it.phase == VoiceCallPhase.SPEAKING && it.liveAgentCaption == clean) {
                             it.copy(playingSentence = sentence)
@@ -3140,6 +3172,7 @@ class VoiceCallSessionManager(
             },
             onFinished = { played ->
                 if (cascadedNoticeGeneration != notice) return@speak onFinished(false)
+                if (played) pacing.assistantFinished(SystemClock.elapsedRealtime())
                 cascadedApprovalPromptPlaying = false
                 speechRecognizer?.setAgentSpeaking(speaking = false, allowAutoBargeIn = false)
                 if (_uiState.value.phase == VoiceCallPhase.SPEAKING) {

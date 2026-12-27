@@ -59,7 +59,7 @@ internal data class PluginWake(
 
 private const val SECRET_FIELD = """api[_-]?key|token|secret|password|authorization|cookie|private[_-]?key|credential"""
 private val secretName = Regex(SECRET_FIELD, RegexOption.IGNORE_CASE)
-private val credential = Regex("""(?i)\bBearer\s+[\w.+=/-]+|\b(?:sk-|pk-|rk-|gh[pousr]_|github_pat_|AIza|xox[baprs]-)[\w-]+|-----BEGIN [^-]*PRIVATE KEY-----[\s\S]*?-----END [^-]*PRIVATE KEY-----""")
+private val credential = Regex("""(?i)\bBearer\s+[\w.+=/-]+|\b(?:sk-|pk-|rk-|gh[pousr]_|github_pat_|AIza|xox[baprs]-)[\w-]+|-----BEGIN [^-]*PRIVATE KEY-----[\s\S]*?(?:-----END [^-]*PRIVATE KEY-----|\z)""")
 private val assignment = Regex("""(?i)(\b[\w-]*(?:$SECRET_FIELD)[\w-]*["']?\s*[:=]\s*)(["'`])[^"'\r\n`]*\2""")
 
 private val inlineValue = Regex("""(?i)(\b(?:$SECRET_FIELD)\s*[:=]\s*)(?!["'`])[^\s&"',;}]+""")
@@ -71,9 +71,12 @@ internal fun safePluginText(text: String): String {
     return inlineValue.replace(stripped) { it.groupValues[1] + "[redacted]" }
 }
 
+internal fun redactPluginField(key: String, value: JsonElement): JsonElement =
+    if (secretName.containsMatchIn(key)) JsonPrimitive("[redacted]") else redactPluginData(value)
+
 internal fun redactPluginData(value: JsonElement): JsonElement = when (value) {
     is JsonObject -> JsonObject(value.mapValues { (key, item) ->
-        if (secretName.containsMatchIn(key)) JsonPrimitive("[redacted]") else redactPluginData(item)
+        redactPluginField(key, item)
     })
     is JsonArray -> JsonArray(value.map(::redactPluginData))
     is JsonPrimitive -> if (value.isString) JsonPrimitive(safePluginText(value.content)) else value

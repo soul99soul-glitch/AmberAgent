@@ -92,7 +92,7 @@ internal object ResponseRequestEncoder {
                     if (capabilities.supportsReasoningSummary) {
                         put("summary", "auto")
                     }
-                    openAIResponsesReasoningEffort(level)?.let { effort ->
+                    openAIReasoningEffort(level, params.model, directResponses = host == "api.openai.com")?.let { effort ->
                         put("effort", effort)
                     }
                 })
@@ -409,14 +409,21 @@ private fun isModelAllowTemperature(model: Model): Boolean {
         !modelId.contains("codex")
 }
 
-private fun openAIResponsesReasoningEffort(level: ReasoningLevel): String? = when (level) {
+private val directXhighModels = Regex("""gpt-5[.](?:[24](?:-mini|-nano)?|[23]-codex|1-codex-max)(?:-[0-9]{4}-[0-9]{2}-[0-9]{2})?""")
+
+internal fun openAIReasoningEffort(level: ReasoningLevel, model: Model, directResponses: Boolean = false): String? = when (level) {
     ReasoningLevel.AUTO -> null
     ReasoningLevel.OFF -> "low"
     ReasoningLevel.LOW -> "low"
     ReasoningLevel.MEDIUM -> "medium"
-    ReasoningLevel.HIGH,
-    ReasoningLevel.XHIGH,
-    ReasoningLevel.MAX -> "high"
+    ReasoningLevel.HIGH -> "high"
+    ReasoningLevel.XHIGH, ReasoningLevel.MAX ->
+        when {
+            level in model.supportedReasoningLevels -> level.effort
+            directResponses && level == ReasoningLevel.XHIGH && model.supportedReasoningLevels.isEmpty() &&
+                directXhighModels.matches(model.modelId) -> level.effort
+            else -> "high"
+        }
 }
 
 private fun List<UIMessagePart>.isOnlyTextPart(): Boolean {

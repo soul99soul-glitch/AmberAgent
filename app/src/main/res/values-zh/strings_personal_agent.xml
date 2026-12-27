@@ -97,6 +97,8 @@
     <string name="specialist_bot_running_badge">运行中</string>
     <string name="specialist_bot_edit_title">职责与设置</string>
     <string name="specialist_bot_create_title">新建专职 Bot</string>
+    <string name="specialist_bot_custom_avatar">自定义头像</string>
+    <string name="specialist_bot_restore_avatar">恢复默认</string>
     <string name="specialist_bot_emoji_label">头像表情</string>
     <string name="specialist_bot_emoji_short">表情</string>
     <string name="specialist_bot_name_label">名称</string>

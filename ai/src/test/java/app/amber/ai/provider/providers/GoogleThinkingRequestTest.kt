@@ -57,6 +57,20 @@ class GoogleThinkingRequestTest {
         assertAcceptedRequest("gemini-2.5-flash", ReasoningLevel.XHIGH, true, expectedBudget = 16_000)
     }
 
+    @Test fun stableProAndGeminiFourEncodeLevels() {
+        val adapter = GeminiGenerateContentAdapter()
+        for ((id, level, expected) in listOf(
+            Triple("gemini-3.1-pro", ReasoningLevel.OFF, "low"),
+            Triple("gemini-3.1-pro", ReasoningLevel.MEDIUM, "medium"),
+            Triple("gemini-4-neon", ReasoningLevel.HIGH, "high"),
+        )) {
+            val body = adapter.encodeRequest(listOf(UIMessage.user("hello")), params(id, level), codeAssistTransport = false)
+            val thinking = body.getValue("generationConfig").jsonObject.getValue("thinkingConfig").jsonObject
+            assertEquals(expected, thinking["thinkingLevel"]?.jsonPrimitive?.content)
+            assertFalse(thinking.containsKey("thinkingBudget"))
+        }
+    }
+
     @Test fun automaticAndCodeAssistOffKeepDynamicThinkingConfiguration() {
         val adapter = GeminiGenerateContentAdapter()
         for ((level, codeAssist) in listOf(ReasoningLevel.AUTO to false, ReasoningLevel.OFF to true)) {

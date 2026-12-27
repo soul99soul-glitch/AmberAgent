@@ -139,6 +139,7 @@ internal fun Settings.recoverSettingsFrom(backup: Settings): Settings {
         ),
         titlePrompt = backup.titlePrompt,
         suggestionPrompt = backup.suggestionPrompt,
+        taskModels = backup.taskModels.copy(voiceModelId = backup.taskModels.voiceModelId.takeIfValidModel(validModelIds, taskModels.voiceModelId)),
         ocrModelId = backup.ocrModelId.takeIfValidModel(validModelIds, ocrModelId),
         ocrPrompt = backup.ocrPrompt,
         compressModelId = backup.compressModelId.takeIfValidModel(validModelIds, compressModelId),

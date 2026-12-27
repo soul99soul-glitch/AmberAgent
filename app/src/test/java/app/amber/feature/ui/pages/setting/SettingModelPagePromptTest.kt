@@ -1,5 +1,11 @@
 package app.amber.feature.ui.pages.setting
 
+import app.amber.ai.core.ReasoningLevel
+import app.amber.ai.provider.Model
+import app.amber.ai.provider.ModelAbility
+import app.amber.ai.provider.ProviderSetting
+import app.amber.core.settings.TaskModels
+import androidx.compose.ui.test.onNodeWithContentDescription
 import android.app.Application
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.CompositionLocalProvider
@@ -54,6 +60,38 @@ class SettingModelPagePromptTest {
     @After
     fun tearDown() {
         testRoot.deleteRecursively()
+    }
+
+    @Test
+    fun voiceRowFollowsChatAndPersistsHighReasoningWithoutChangingChat() {
+        val vm = SettingVM(settingsStore)
+        val context = RuntimeEnvironment.getApplication()
+        val model = Model(modelId = "fast", abilities = listOf(ModelAbility.REASONING),
+            supportedReasoningLevels = listOf(ReasoningLevel.LOW, ReasoningLevel.XHIGH))
+        val follow = context.getString(R.string.task_reasoning_follow)
+        val title = context.getString(R.string.task_reasoning_title)
+        val high = context.getString(R.string.reasoning_xhigh)
+        compose.setContent {
+            val settings by settingsStore.settingsFlow.collectAsState()
+            CompositionLocalProvider(LocalAmberTokens provides buildAmberTokens(AmberBase.LIGHT, Color(0xFFB8623A))) {
+                MaterialTheme { DefaultVoiceModelSetting(settings, vm) }
+            }
+        }
+        compose.waitUntil(5_000) { !settingsStore.settingsFlow.value.init }
+        runBlocking {
+            settingsStore.update { it.copy(providers = listOf(ProviderSetting.OpenAI(models = listOf(model))),
+                chatModelId = model.id, taskModels = TaskModels(compression = null)) }
+        }
+        compose.waitUntil(5_000) { settingsStore.settingsFlow.value.chatModelId == model.id }
+        val original = settingsStore.settingsFlow.value.reasoningLevel
+        compose.onNodeWithText(context.getString(R.string.voice_chat_model)).assertExists()
+        compose.onNodeWithText(context.getString(R.string.voice_follow_model)).assertExists()
+        compose.onNodeWithContentDescription("$title · $follow").performClick()
+        compose.onNodeWithText(high).performClick()
+        compose.waitUntil(5_000) { settingsStore.settingsFlow.value.taskModels.voice == ReasoningLevel.XHIGH }
+        compose.onNodeWithContentDescription("$title · $high").assertExists()
+        assertEquals(original, settingsStore.settingsFlow.value.reasoningLevel)
+        assertEquals(null, settingsStore.settingsFlow.value.taskModels.compression)
     }
 
     @Test

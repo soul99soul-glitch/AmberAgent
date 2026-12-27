@@ -125,6 +125,7 @@ val chatModule = module {
     }
     single {
         ChatRunHooksFactory(
+            voiceReadout = get(),
             cloudGateway = get(),
             context = get(),
             appScope = get(),
@@ -157,6 +158,7 @@ val chatModule = module {
 
     single {
         MemoryRunToolFactory(
+            syncEnabled = { get<app.amber.feature.macgateway.MacGatewayRepository>().state.value.cloudFullMemorySyncEnabled },
             context = get(),
             json = get(),
             memoryRepository = get(),
@@ -199,6 +201,19 @@ val chatModule = module {
             agentSoulStore = get(),
             pluginToolFactory = get(),
             observabilityStore = get(),
+            controlTools = { mainId, delegates ->
+                val settings = get<app.amber.core.settings.prefs.SettingsAggregator>()
+                val bots = get<app.amber.feature.bot.SpecialistBotStore>()
+                val gateway = get<app.amber.feature.macgateway.MacGatewayRepository>()
+                listOf(
+                    app.amber.core.ai.tools.AppConfigTool(get(), settings, get(), bots,
+                        delegates.filter { it.name in app.amber.core.ai.tools.PROVIDER_CONFIG_TOOL_NAMES }, get(), gateway,
+                        delegates.filter { it.name in setOf("plugins_list", "plugin_enable", "plugin_disable") }).tool(),
+                    app.amber.core.ai.tools.DataManageTool(get(), get(), bots, { settings.settingsFlow.value }, mainId,
+                        gateway, get(), delegates, app.amber.core.ai.tools.ManagedRecords(get(), { get<ChatService>() },
+                            get(), get(), get(), get())).tool(),
+                )
+            },
             voiceCallManager = { get<app.amber.feature.voice.VoiceCallSessionManager>() },
         )
     }
@@ -300,11 +315,18 @@ val chatModule = module {
     }
 
     single {
+        val media = app.amber.feature.tools.SafeMediaSourceResolver(get<Context>(), get())
+        val avatars = get<app.amber.feature.prompts.AgentPersonaAvatarStore>()
         app.amber.feature.bot.BotCollaborationCoordinator(
             specialistBotStore = get(),
             mainSessionStore = get(),
             agentSoulStore = get(),
             dispatcher = get(),
+            importAvatar = { path, conversationId ->
+                val bytes = media.resolve(path, conversationId)
+                    .readBytesCapped(app.amber.feature.prompts.MaxAnimatedImportBytes)
+                avatars.importSlotBytes(bytes).bytes
+            },
         )
     }
 

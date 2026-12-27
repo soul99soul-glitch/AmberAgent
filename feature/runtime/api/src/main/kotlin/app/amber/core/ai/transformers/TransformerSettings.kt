@@ -1,12 +1,14 @@
 package app.amber.core.ai.transformers
 
+import app.amber.core.settings.TaskSlot
+import app.amber.ai.core.ReasoningLevel
 import app.amber.ai.provider.Model
 import app.amber.ai.provider.ProviderSetting
 import app.amber.core.model.AssistantRegex
 import app.amber.core.model.Lorebook
 import app.amber.core.model.PromptInjection
 import app.amber.core.settings.Settings
-import app.amber.core.settings.findModelById
+import app.amber.core.settings.enabledModel
 import app.amber.core.settings.findProvider
 import kotlin.uuid.Uuid
 
@@ -30,11 +32,12 @@ data class OcrSettings(
     val model: Model?,
     val provider: ProviderSetting?,
     val prompt: String,
+    val reasoningLevel: ReasoningLevel = ReasoningLevel.OFF,
 )
 
 fun Settings.toOcrSettings(): OcrSettings {
-    val model = findModelById(ocrModelId)
-    return OcrSettings(model, model?.findProvider(providers), ocrPrompt)
+    val model = enabledModel(ocrModelId)
+    return OcrSettings(model, model?.findProvider(providers), ocrPrompt, TaskSlot.VISION.resolve(this, model))
 }
 
 fun Settings.toTransformerSettings() = TransformerSettings(

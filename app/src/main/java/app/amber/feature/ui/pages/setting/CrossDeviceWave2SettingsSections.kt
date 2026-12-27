@@ -30,7 +30,6 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.fragment.app.FragmentActivity
 import app.amber.feature.macgateway.ConversationHandoffItem
-import app.amber.feature.macgateway.CrossDeviceApprovalEntry
 import app.amber.feature.macgateway.CrossDeviceHandoffEntry
 import app.amber.feature.macgateway.CrossDeviceWave2Contract
 import app.amber.feature.macgateway.GatewayEndpointRole
@@ -54,79 +53,49 @@ internal fun CrossDeviceApprovalsSettingsSection(
     role: GatewayEndpointRole,
     state: MacGatewayRepository.State,
 ) {
-    val connection = state.connection ?: return
-    val approvals by repository.pendingApprovals.collectAsStateWithLifecycle()
-    val supported by repository.approvalsSupported.collectAsStateWithLifecycle()
+    val inbox by repository.crossDeviceApprovals.collectAsStateWithLifecycle()
+    val approvals = inbox.filter { it.slotRole == role && it.connectionGeneration == state.generation }
     val context = LocalContext.current
     val activity = LocalActivity.current as? FragmentActivity
     val scope = rememberCoroutineScope()
-    val workspace = workspaceColors()
     var busy by remember { mutableStateOf(false) }
-    var feedback by remember(connection.gatewayId, state.generation) { mutableStateOf<Pair<String, Boolean>?>(null) }
+    var feedback by remember(state.generation) { mutableStateOf<Pair<String, Boolean>?>(null) }
 
-    LaunchedEffect(connection.gatewayId, state.generation, state.reachable) {
-        if (state.reachable == false) return@LaunchedEffect
-        repository.refreshPendingApprovals(state.generation)
-    }
-
-    if (!supported && approvals.isEmpty()) return
-
+    if (approvals.isEmpty()) return
     ExperimentSectionCard(title = "待处理审批") {
-        ExperimentNote("其他设备或云端有需要你确认的操作和提问时，可以直接在这里一键处理。")
         feedback?.let { (message, isError) ->
             ExperimentNote(text = message, error = isError)
         }
-        ExperimentActionRow {
-            ExperimentActionButton("刷新待处理", enabled = !busy) {
-                busy = true
-                feedback = null
-                scope.launch {
-                    try {
-                        repository.refreshPendingApprovals(state.generation)
-                    } finally {
-                        busy = false
-                    }
-                }
-            }
-        }
-        if (approvals.isEmpty()) {
-            Text(
-                text = "当前没有等待确认的操作或提问。",
-                style = MaterialTheme.typography.bodySmall,
-                color = workspace.muted,
-            )
-        } else {
-            ExperimentDivider(startPadding = 0.dp)
-            approvals.take(6).forEach { item ->
-                PendingApprovalSettingCard(
-                    item = item,
-                    busy = busy,
-                    onResolve = { decision, answer ->
-                        busy = true
-                        feedback = null
-                        scope.launch {
-                            try {
-                                val response = repository.resolveCrossDeviceApproval(
-                                    entry = CrossDeviceApprovalEntry(role, connection.name, item, state.generation),
-                                    decision = decision,
-                                    answer = answer,
-                                    reason = if (decision == CrossDeviceWave2Contract.DECISION_DENY) "用户在手机上拒绝" else null,
-                                    verifyForeground = activity?.let { host -> { host.verifyGatewayApproval(item.riskLevel, item.toolName) } },
-                                )
-                                val fb = response.toApprovalFeedback()
-                                feedback = fb.message to fb.isError
-                            } catch (cancelled: CancellationException) {
-                                throw cancelled
-                            } catch (error: Exception) {
-                                val fb = error.toApprovalFeedback(context)
-                                feedback = fb.message to fb.isError
-                            } finally {
-                                busy = false
-                            }
+        approvals.forEach { entry ->
+            val item = entry.item
+            PendingApprovalSettingCard(
+                item = item,
+                busy = busy,
+                onResolve = { decision, answer ->
+                    busy = true
+                    feedback = null
+                    scope.launch {
+                        try {
+                            val response = repository.resolveCrossDeviceApproval(
+                                entry = entry,
+                                decision = decision,
+                                answer = answer,
+                                reason = if (decision == CrossDeviceWave2Contract.DECISION_DENY) "用户在手机上拒绝" else null,
+                                verifyForeground = activity?.let { host -> { host.verifyGatewayApproval(entry) } },
+                            )
+                            val fb = response.toApprovalFeedback()
+                            feedback = fb.message to fb.isError
+                        } catch (cancelled: CancellationException) {
+                            throw cancelled
+                        } catch (error: Exception) {
+                            val fb = error.toApprovalFeedback(context)
+                            feedback = fb.message to fb.isError
+                        } finally {
+                            busy = false
                         }
-                    },
-                )
-            }
+                    }
+                },
+            )
         }
     }
 }

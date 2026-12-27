@@ -471,7 +471,7 @@
   <string name="setting_model_page_suggestion_model">チャット提案モデル</string>
   <string name="setting_model_page_suggestion_model_desc">会話の提案を生成するためのモデル、高速で安価なモデルを推奨</string>
   <string name="setting_model_page_suggestion_prompt_vars">変数: 会話内容: {content}, 言語: {locale}</string>
-  <string name="setting_model_page_title">モデル設定</string>
+  <string name="setting_model_page_title">デフォルトモデル</string>
   <string name="setting_model_page_chat_section">チャット</string>
   <string name="setting_model_page_auxiliary_section">アシスタントタスク</string>
   <string name="setting_model_page_advanced_section">詳細</string>
@@ -508,7 +508,7 @@
   <string name="setting_page_config_api_desc">APIとモデルを設定してください</string>
   <string name="setting_page_config_api_title">APIとモデルを設定してください</string>
   <string name="setting_page_data_settings">データ設定</string>
-  <string name="setting_page_default_model">デフォルトモデルとプロンプト</string>
+  <string name="setting_page_default_model">デフォルトモデル</string>
   <string name="setting_page_display_setting">表示設定</string>
   <string name="setting_page_appearance">Appearance</string>
   <string name="setting_page_extensions">拡張機能</string>

@@ -46,7 +46,6 @@ import app.amber.ai.ui.UIMessage
 import app.amber.ai.ui.UIMessagePart
 import com.composables.icons.lucide.CornerUpLeft
 import com.composables.icons.lucide.Lucide
-import com.composables.icons.lucide.Bookmark
 import com.composables.icons.lucide.Copy
 import com.composables.icons.lucide.Archive
 import com.composables.icons.lucide.Trash2
@@ -183,14 +182,6 @@ fun ChatMessageActionsSheet(
                             workspace = workspace,
                             onClick = { dismissThen(onToggleReadAloud) },
                         )
-                        MessageActionDivider(workspace)
-                    }
-                    val follow = LocalChatMessageInteraction.current.onFollowPublicTopic
-                    if (follow != null && hasTextContent && message.role == app.amber.ai.core.MessageRole.USER &&
-                        message.syncOrigin == null && message.originGatewayId == null && message.annotations.isEmpty()
-                    ) {
-                        MessageActionRow(icon = Lucide.Bookmark, text = "跟进公开消息", workspace = workspace,
-                            onClick = { dismissThen { follow(message) } })
                         MessageActionDivider(workspace)
                     }
                     if (onReplyToMessage != null) {

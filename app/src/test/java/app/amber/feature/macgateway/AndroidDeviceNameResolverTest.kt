@@ -329,6 +329,31 @@ class AndroidDeviceNameResolverTest {
             val optimistic = repo.renameDevice("dev-oppo-1", "我的主力机")
             assertEquals("我的主力机", optimistic.single().deviceName)
             assertEquals("我的主力机", repo.deviceToolLoopState.value.pairedDevices.single().deviceName)
+
+            val manager = app.amber.core.ai.tools.DataManageTool(
+                app.amber.feature.todo.PersonalTodoStore(), app.amber.feature.notes.AgentNotesStore(),
+                app.amber.feature.bot.SpecialistBotStore(), { app.amber.core.settings.Settings() }, "main", repo,
+            )
+            val receipt = manager.run(buildJsonObject {
+                put("domain", "device")
+                put("action", "rename")
+                put("id", "dev-oppo-1")
+                put("name", "备用机")
+            })
+            assertEquals("ok", receipt["status"]?.jsonPrimitive?.content)
+            assertEquals("备用机", currentOppoName.get())
+            repo.updateDeviceToolConsent { it.copy(enabled = true, clipboard = true, blocks = true) }
+            suspend fun revoke(id: String) = manager.run(buildJsonObject {
+                put("domain", "device")
+                put("action", "revoke")
+                put("id", id)
+            })
+            assertEquals("unsupported", revoke("dev-oppo-1")["status"]?.jsonPrimitive?.content)
+            assertTrue(repo.deviceToolConsent.value.enabled)
+            assertEquals("revoked", revoke("dev-self")["status"]?.jsonPrimitive?.content)
+            assertFalse(repo.deviceToolConsent.value.enabled)
+            assertFalse(repo.deviceToolConsent.value.clipboard)
+            assertFalse(repo.deviceToolConsent.value.blocks)
         } finally {
             ioScope.cancel()
             server.stop(0)

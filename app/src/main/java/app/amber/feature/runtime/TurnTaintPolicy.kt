@@ -175,10 +175,17 @@ object TurnTaintPolicy {
         return UNTRUSTED_INGESTION_KEYWORDS.any(normalized::contains)
     }
 
+    fun requiresExplicitConfirmation(tool: UIMessagePart.Tool): Boolean =
+        listOfNotNull(tool.metadata, tool.pendingRecipeApprovalStep()).any { metadata ->
+            val trace = metadata["permission_trace"] as? JsonObject
+            trace?.get("source") == JsonPrimitive("explicit_confirmation") ||
+                (trace?.get("policy") as? JsonObject)?.get("always_ask") == JsonPrimitive(true)
+        }
+
     fun requiresIndividualApproval(tool: UIMessagePart.Tool): Boolean {
         val trace = (tool.pendingRecipeApprovalStep()?.get("permission_trace")
             ?: tool.metadata?.get("permission_trace")) as? JsonObject
-        return trace?.get("source") == JsonPrimitive(SOURCE_TAINT_OUTBOUND_GATE)
+        return requiresExplicitConfirmation(tool) || trace?.get("source") == JsonPrimitive(SOURCE_TAINT_OUTBOUND_GATE)
     }
 
     /** On resume use the same run's first tool, even if a steer added another user message. */
