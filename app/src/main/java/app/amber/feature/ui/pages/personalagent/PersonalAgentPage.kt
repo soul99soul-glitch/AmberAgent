@@ -25,6 +25,7 @@ import androidx.core.net.toUri
 import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import app.amber.agent.PersonalAgentMainSessionStore
+import app.amber.agent.R
 import app.amber.agent.Screen
 import app.amber.ai.ui.UIMessagePart
 import app.amber.core.automation.display.VirtualDisplayRunRegistry
@@ -46,6 +47,7 @@ import app.amber.feature.macgateway.MacGatewayRepository
 import app.amber.feature.macgateway.ProactiveDeepLinkInbox
 import app.amber.feature.macgateway.ProactiveFeedbackAction
 import app.amber.feature.macgateway.ProactiveForegroundStageTracker
+import app.amber.feature.modelcouncil.CouncilRoomOpResult
 import app.amber.feature.ui.adaptive.ChatStageController
 import app.amber.feature.ui.adaptive.ChatStageState
 import app.amber.feature.ui.adaptive.FoldableViewportTracker
@@ -60,6 +62,7 @@ import app.amber.feature.ui.pages.chat.shouldDockVirtualDisplayInWideStage
 import app.amber.feature.ui.components.ai.SubAgentDockState
 import app.amber.feature.ui.context.LocalNavController
 import app.amber.feature.ui.context.LocalSettings
+import app.amber.feature.ui.context.LocalToaster
 import app.amber.feature.ui.hooks.readStringPreference
 import app.amber.feature.ui.hooks.writeStringPreference
 import app.amber.feature.ui.pages.chat.ChatPage
@@ -70,7 +73,12 @@ import app.amber.feature.ui.pages.phoneuse.MiniWindowVoiceCallExtraBottomSafePad
 import app.amber.feature.ui.pages.phoneuse.VirtualDisplayMiniWindowOverlay
 import app.amber.feature.ui.pages.proactive.LocalProactiveCardDetailOpener
 import app.amber.feature.ui.pages.proactive.ProactiveDetailSheet
+import app.amber.feature.ui.pages.sessionhome.HomeCouncilRoomCreator
+import app.amber.feature.ui.theme.ThemePackageApplyResult
+import app.amber.feature.ui.theme.ThemePackageManager
 import app.amber.feature.voice.VoiceCallSessionManager
+import com.dokar.sonner.ToastType
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.combine
@@ -569,7 +577,7 @@ fun PersonalAgentPage(
     val latestBotSlots = rememberUpdatedState(botSlots)
     val latestActiveBotSlotIndex = rememberUpdatedState(activeBotSlotIndex)
     val latestResolvedUuid = rememberUpdatedState(resolvedUuid)
-    val latestRemoteConnection = rememberUpdatedState(remoteConnection)
+    val latestDialogueRole = rememberUpdatedState(readyDialogueRole)
     val latestActiveConnection = rememberUpdatedState(activeConnection)
     val latestSpecialistBots = rememberUpdatedState(specialistBots)
     val latestEffectiveBottomTab = rememberUpdatedState(effectiveBottomTab)
@@ -657,6 +665,7 @@ fun PersonalAgentPage(
         }
     }
 
+    val toaster = LocalToaster.current
     val workspaceSheet: @Composable (
         visible: Boolean,
         useSideDrawer: Boolean,
@@ -666,7 +675,7 @@ fun PersonalAgentPage(
         onToggleShelf: () -> Unit,
         onOpenAgentSoul: () -> Unit,
         onHandoffConversation: (() -> Unit)?,
-    ) -> Unit = remember(mainUuid, mainId, navController, proactiveBadgeCountState) {
+    ) -> Unit = remember(mainUuid, mainId, navController, proactiveBadgeCountState, activeTaskCountState, toaster, context) {
         { visible, useSideDrawer, hasMessages, soulDisplayName, onDismiss, onToggleShelf, onOpenAgentSoul, onHandoffConversation ->
             if (visible || useSideDrawer) {
                 val activeConversationIds by koinInject<ChatService>().activeConversationIds.collectAsStateWithLifecycle()
@@ -676,9 +685,10 @@ fun PersonalAgentPage(
                     currentConversationId = latestResolvedUuid.value,
                     mainConversationId = mainUuid,
                     soulDisplayName = soulDisplayName,
-                    pairedGatewayName = latestRemoteConnection.value?.name
-                        ?: latestActiveConnection.value?.name
-                        ?: latestMacState.value.connection?.name,
+                    pairedGatewayStatus = workspaceGatewayStatus(
+                        latestDialogueRole.value, latestGatewayState.value, latestMacState.value,
+                    ),
+                    hasTaskAttention = (activeTaskCountState.value ?: 0) > 0,
                     hasMessages = hasMessages,
                     proactiveBadgeCount = proactiveBadgeCountState.value ?: 0,
                     specialistBots = latestSpecialistBots.value,
@@ -717,6 +727,36 @@ fun PersonalAgentPage(
                         latestApplyBottomTabSelection.value(PersonalAgentModeTab.CENTER)
                     },
                     onOpenPairedGateway = { latestOpenGatewayPairing.value() },
+                    onOpenCouncil = {
+                        scope.launch {
+                            try {
+                                val objective = context.getString(R.string.council_room_default_objective)
+                                when (val result = koin.get<HomeCouncilRoomCreator>().create(objective)) {
+                                    is CouncilRoomOpResult.Ok -> navController.navigate(
+                                        Screen.CouncilRoom(result.room.conversationId.toString()),
+                                    )
+                                    is CouncilRoomOpResult.Err ->
+                                        toaster.show(result.message.ifBlank { result.code }, type = ToastType.Error)
+                                }
+                            } catch (cancel: CancellationException) {
+                                throw cancel
+                            } catch (error: Exception) {
+                                toaster.show(error.message ?: context.getString(R.string.error_title_operation), type = ToastType.Error)
+                            }
+                        }
+                    },
+                    onOpenMiniApps = { navController.navigate(Screen.MiniAppList) { launchSingleTop = true } },
+                    onOpenWebMount = { navController.navigate(Screen.SettingExperimentalWebMount) { launchSingleTop = true } },
+                    onApplyTheme = { id ->
+                        scope.launch {
+                            val error = when (koin.get<ThemePackageManager>().applyBuiltinPack(id)) {
+                                ThemePackageApplyResult.Applied, ThemePackageApplyResult.AlreadyApplied -> null
+                                ThemePackageApplyResult.Reverted -> R.string.setting_theme_library_apply_reverted_error
+                                else -> R.string.setting_theme_library_apply_error
+                            }
+                            if (error != null) toaster.show(context.getString(error), type = ToastType.Error)
+                        }
+                    },
                     onToggleShelf = onToggleShelf,
                     onHandoffConversation = onHandoffConversation,
                 )
@@ -961,5 +1001,22 @@ fun PersonalAgentPage(
                 LaunchedEffect(request) { proactiveDeepLinkInbox.consume(request) }
             }
         }
+    }
+}
+
+/** Prefer the conversation target, then the paired cloud or Mac slot. A saved pairing alone does not imply reachability. */
+internal fun workspaceGatewayStatus(
+    selected: GatewayEndpointRole?,
+    cloud: MacGatewayRepository.State,
+    mac: MacGatewayRepository.State,
+): Int? {
+    val hasCloud = cloud.loaded && !cloud.connection?.name.isNullOrBlank()
+    val hasMac = mac.loaded && !mac.connection?.name.isNullOrBlank()
+    if (!hasCloud && !hasMac) return null
+    val useMac = hasMac && (selected == GatewayEndpointRole.MAC || !hasCloud)
+    return when (if (useMac) mac.reachable else cloud.reachable) {
+        true -> if (useMac) R.string.personal_agent_drawer_mac else R.string.personal_agent_drawer_cloud
+        false -> R.string.personal_agent_drawer_offline
+        null -> R.string.personal_agent_drawer_paired
     }
 }

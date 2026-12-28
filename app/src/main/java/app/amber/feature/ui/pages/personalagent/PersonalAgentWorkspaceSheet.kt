@@ -3,6 +3,7 @@ package app.amber.feature.ui.pages.personalagent
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -12,10 +13,13 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
@@ -51,27 +55,40 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.testTagsAsResourceId
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import app.amber.agent.R
+import app.amber.core.settings.DisplaySetting
 import app.amber.feature.bot.SpecialistBot
 import app.amber.feature.ui.adaptive.WIDE_DRAWER_WIDTH_DP
+import app.amber.feature.ui.context.LocalSettings
+import app.amber.feature.ui.pages.setting.themeCardPreviewTokens
+import app.amber.feature.ui.theme.AmberArquielThemePresets
+import app.amber.feature.ui.theme.LocalDarkThemePalette
+import app.amber.feature.ui.theme.ThemePackTransfer
+import app.amber.feature.ui.theme.ThemePackageApplier
 import app.amber.feature.ui.theme.LocalAmberTokens
 import com.composables.icons.lucide.ArrowRightLeft
+import com.composables.icons.lucide.Bell
+import com.composables.icons.lucide.ChevronDown
+import com.composables.icons.lucide.Globe
+import com.composables.icons.lucide.Grid2x2
+import com.composables.icons.lucide.ListChecks
+import com.composables.icons.lucide.Users
 import com.composables.icons.lucide.ChevronRight
-import com.composables.icons.lucide.Inbox
 import com.composables.icons.lucide.Layers
-import com.composables.icons.lucide.LayoutDashboard
 import com.composables.icons.lucide.Link2
 import com.composables.icons.lucide.Lucide
 import com.composables.icons.lucide.Plus
@@ -97,7 +114,8 @@ fun PersonalAgentWorkspaceSheet(
     currentConversationId: Uuid,
     mainConversationId: Uuid,
     soulDisplayName: String,
-    pairedGatewayName: String?,
+    pairedGatewayStatus: Int?,
+    hasTaskAttention: Boolean,
     hasMessages: Boolean,
     proactiveBadgeCount: Int,
     specialistBots: List<SpecialistBot>,
@@ -113,6 +131,10 @@ fun PersonalAgentWorkspaceSheet(
     onOpenTasks: () -> Unit,
     onOpenProactiveCenter: () -> Unit,
     onOpenPairedGateway: () -> Unit,
+    onOpenCouncil: () -> Unit,
+    onOpenMiniApps: () -> Unit,
+    onOpenWebMount: () -> Unit,
+    onApplyTheme: (String) -> Unit,
     onToggleShelf: () -> Unit,
     onHandoffConversation: (() -> Unit)? = null,
     visible: Boolean = true,
@@ -191,7 +213,8 @@ fun PersonalAgentWorkspaceSheet(
                         mainConversationId = mainConversationId,
                         isMainCurrent = isMainCurrent,
                         soulDisplayName = soulDisplayName,
-                        pairedGatewayName = pairedGatewayName,
+                        pairedGatewayStatus = pairedGatewayStatus,
+                        hasTaskAttention = hasTaskAttention,
                         hasMessages = hasMessages,
                         proactiveBadgeCount = proactiveBadgeCount,
                         specialistBots = specialistBots,
@@ -210,6 +233,10 @@ fun PersonalAgentWorkspaceSheet(
                         onOpenTasks = onOpenTasks,
                         onOpenProactiveCenter = onOpenProactiveCenter,
                         onOpenPairedGateway = onOpenPairedGateway,
+                        onOpenCouncil = onOpenCouncil,
+                        onOpenMiniApps = onOpenMiniApps,
+                        onOpenWebMount = onOpenWebMount,
+                        onApplyTheme = onApplyTheme,
                         onToggleShelf = onToggleShelf,
                         onHandoffConversation = onHandoffConversation,
                         modifier = Modifier
@@ -262,7 +289,8 @@ fun PersonalAgentWorkspaceSheet(
             mainConversationId = mainConversationId,
             isMainCurrent = isMainCurrent,
             soulDisplayName = soulDisplayName,
-            pairedGatewayName = pairedGatewayName,
+            pairedGatewayStatus = pairedGatewayStatus,
+            hasTaskAttention = hasTaskAttention,
             hasMessages = hasMessages,
             proactiveBadgeCount = proactiveBadgeCount,
             specialistBots = specialistBots,
@@ -278,6 +306,10 @@ fun PersonalAgentWorkspaceSheet(
             onOpenTasks = onOpenTasks,
             onOpenProactiveCenter = onOpenProactiveCenter,
             onOpenPairedGateway = onOpenPairedGateway,
+            onOpenCouncil = onOpenCouncil,
+            onOpenMiniApps = onOpenMiniApps,
+            onOpenWebMount = onOpenWebMount,
+            onApplyTheme = onApplyTheme,
             onToggleShelf = onToggleShelf,
             onHandoffConversation = onHandoffConversation,
             modifier = Modifier
@@ -295,7 +327,8 @@ private fun PersonalAgentWorkspaceContent(
     mainConversationId: Uuid,
     isMainCurrent: Boolean,
     soulDisplayName: String,
-    pairedGatewayName: String?,
+    pairedGatewayStatus: Int?,
+    hasTaskAttention: Boolean,
     hasMessages: Boolean,
     proactiveBadgeCount: Int,
     specialistBots: List<SpecialistBot>,
@@ -311,6 +344,10 @@ private fun PersonalAgentWorkspaceContent(
     onOpenTasks: () -> Unit,
     onOpenProactiveCenter: () -> Unit,
     onOpenPairedGateway: () -> Unit,
+    onOpenCouncil: () -> Unit,
+    onOpenMiniApps: () -> Unit,
+    onOpenWebMount: () -> Unit,
+    onApplyTheme: (String) -> Unit,
     onToggleShelf: () -> Unit,
     onHandoffConversation: (() -> Unit)?,
     modifier: Modifier = Modifier,
@@ -399,7 +436,6 @@ private fun PersonalAgentWorkspaceContent(
                 // 1. Main Persona Primary Card (single-line title, no "+ 新话题")
                 AgentPrimaryCard(
                     soulDisplayName = soulDisplayName,
-                    pairedGatewayName = pairedGatewayName,
                     isCurrent = isMainCurrent,
                     isRunning = mainConversationId in runningConversationIds,
                     onSelectMain = {
@@ -429,70 +465,112 @@ private fun PersonalAgentWorkspaceContent(
                         modifier = Modifier.padding(horizontal = 4.dp),
                     )
 
-                    Surface(
-                        shape = RoundedCornerShape(16.dp),
-                        color = tokens.surface,
-                        border = BorderStroke(0.5.dp, tokens.floatingOutline),
-                        tonalElevation = 0.dp,
+                    WorkspaceFeatureCard {
+                        DrawerFeatureRow(
+                            icon = Lucide.Smartphone,
+                            title = stringResource(R.string.personal_agent_drawer_phone_automation),
+                            subtitle = stringResource(R.string.personal_agent_drawer_phone_automation_desc),
+                            onClick = { closeThen(onOpenPhoneAutomation) },
+                        )
+                        DrawerHairline()
+                        DrawerFeatureRow(
+                            icon = Lucide.ListChecks,
+                            title = stringResource(R.string.personal_agent_drawer_tasks),
+                            subtitle = stringResource(R.string.personal_agent_drawer_tasks_desc),
+                            showDot = hasTaskAttention,
+                            onClick = { closeThen(onOpenTasks) },
+                        )
+                        DrawerHairline()
+                        DrawerFeatureRow(
+                            icon = Lucide.Bell,
+                            title = stringResource(R.string.proactive_center_title),
+                            subtitle = stringResource(
+                                if (pairedGatewayStatus != null) R.string.personal_agent_drawer_proactive_desc
+                                else R.string.personal_agent_drawer_unpaired,
+                            ),
+                            badgeCount = proactiveBadgeCount,
+                            modifier = Modifier.testTag("personal-agent-menu-proactive-center"),
+                            onClick = { closeThen(onOpenProactiveCenter) },
+                        )
+                        DrawerHairline()
+                        DrawerFeatureRow(
+                            icon = Lucide.Link2,
+                            title = stringResource(R.string.personal_agent_drawer_connections),
+                            subtitle = stringResource(pairedGatewayStatus ?: R.string.personal_agent_drawer_unpaired),
+                            onClick = { closeThen(onOpenPairedGateway) },
+                        )
+                    }
+                }
+
+                var expanded by remember { mutableStateOf(false) }
+                val rotation by animateFloatAsState(if (expanded) 180f else 0f, label = "workspaceChevron")
+                Column {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 44.dp)
+                            .clickable { expanded = !expanded }
+                            .padding(horizontal = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Column(modifier = Modifier.fillMaxWidth()) {
-                            DrawerFeatureRow(
-                                icon = Lucide.Smartphone,
-                                title = stringResource(R.string.personal_agent_drawer_phone_automation),
-                                subtitle = stringResource(R.string.personal_agent_drawer_phone_automation_desc),
-                                onClick = { closeThen(onOpenPhoneAutomation) },
-                            )
-                            DrawerHairline()
-                            DrawerFeatureRow(
-                                icon = Lucide.LayoutDashboard,
-                                title = stringResource(R.string.personal_agent_tab_tasks),
-                                subtitle = stringResource(R.string.setting_agent_runtime_tasks_scope_desc),
-                                onClick = { closeThen(onOpenTasks) },
-                            )
-                            DrawerHairline()
-                            DrawerFeatureRow(
-                                icon = Lucide.Inbox,
-                                title = stringResource(R.string.proactive_center_title),
-                                subtitle = if (!pairedGatewayName.isNullOrBlank()) {
-                                    stringResource(R.string.proactive_center_entry_desc)
-                                } else {
-                                    stringResource(R.string.proactive_center_entry_unpaired_desc)
-                                },
-                                badgeCount = proactiveBadgeCount,
-                                modifier = Modifier.testTag("personal-agent-menu-proactive-center"),
-                                onClick = { closeThen(onOpenProactiveCenter) },
-                            )
-                            DrawerHairline()
-                            DrawerFeatureRow(
-                                icon = Lucide.Link2,
-                                title = stringResource(R.string.personal_agent_menu_paired_gateway),
-                                subtitle = if (!pairedGatewayName.isNullOrBlank()) {
-                                    stringResource(
-                                        R.string.personal_agent_menu_paired_gateway_connected,
-                                        pairedGatewayName,
+                        Text(
+                            text = stringResource(R.string.personal_agent_drawer_more),
+                            modifier = Modifier.weight(1f),
+                            fontSize = 12.5.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = tokens.ink3,
+                        )
+                        Icon(
+                            imageVector = Lucide.ChevronDown,
+                            contentDescription = stringResource(
+                                if (expanded) R.string.code_block_collapse else R.string.code_block_expand,
+                            ),
+                            tint = tokens.ink3,
+                            modifier = Modifier.size(16.dp).rotate(rotation),
+                        )
+                    }
+                    AnimatedVisibility(visible = expanded) {
+                        Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                            WorkspaceThemeStrip(onApplyTheme)
+                            WorkspaceFeatureCard {
+                                DrawerFeatureRow(
+                                    icon = Lucide.Users,
+                                    title = stringResource(R.string.personal_agent_drawer_council),
+                                    subtitle = stringResource(R.string.personal_agent_drawer_council_desc),
+                                    onClick = { closeThen(onOpenCouncil) },
+                                )
+                                DrawerHairline()
+                                DrawerFeatureRow(
+                                    icon = Lucide.Grid2x2,
+                                    title = stringResource(R.string.personal_agent_drawer_miniapps),
+                                    subtitle = stringResource(R.string.personal_agent_drawer_miniapps_desc),
+                                    onClick = { closeThen(onOpenMiniApps) },
+                                )
+                                DrawerHairline()
+                                DrawerFeatureRow(
+                                    icon = Lucide.Globe,
+                                    title = stringResource(R.string.personal_agent_drawer_web),
+                                    subtitle = stringResource(R.string.personal_agent_drawer_web_desc),
+                                    onClick = { closeThen(onOpenWebMount) },
+                                )
+                                if (hasMessages) {
+                                    DrawerHairline()
+                                    DrawerFeatureRow(
+                                        icon = Lucide.Layers,
+                                        title = stringResource(R.string.personal_agent_drawer_shelf),
+                                        subtitle = stringResource(R.string.personal_agent_drawer_shelf_desc),
+                                        onClick = { closeThen(onToggleShelf) },
                                     )
-                                } else {
-                                    stringResource(R.string.personal_agent_menu_paired_gateway_unpaired)
-                                },
-                                onClick = { closeThen(onOpenPairedGateway) },
-                            )
-                            if (hasMessages) {
-                                DrawerHairline()
-                                DrawerFeatureRow(
-                                    icon = Lucide.Layers,
-                                    title = stringResource(R.string.personal_agent_drawer_shelf),
-                                    subtitle = stringResource(R.string.personal_agent_drawer_shelf_desc),
-                                    onClick = { closeThen(onToggleShelf) },
-                                )
-                            }
-                            if (hasMessages && !pairedGatewayName.isNullOrBlank() && onHandoffConversation != null) {
-                                DrawerHairline()
-                                DrawerFeatureRow(
-                                    icon = Lucide.ArrowRightLeft,
-                                    title = "接力到其他设备",
-                                    subtitle = "将当前对话发到 Mac、iPhone 或其他设备一键接着聊",
-                                    onClick = { closeThen(onHandoffConversation) },
-                                )
+                                    if (pairedGatewayStatus != null && onHandoffConversation != null) {
+                                        DrawerHairline()
+                                        DrawerFeatureRow(
+                                            icon = Lucide.ArrowRightLeft,
+                                            title = stringResource(R.string.personal_agent_drawer_handoff),
+                                            subtitle = stringResource(R.string.personal_agent_drawer_handoff_desc),
+                                            onClick = { closeThen(onHandoffConversation) },
+                                        )
+                                    }
+                                }
                             }
                         }
                     }
@@ -506,7 +584,6 @@ private fun PersonalAgentWorkspaceContent(
 @Composable
 private fun AgentPrimaryCard(
     soulDisplayName: String,
-    pairedGatewayName: String?,
     isCurrent: Boolean,
     isRunning: Boolean,
     onSelectMain: () -> Unit,
@@ -552,33 +629,15 @@ private fun AgentPrimaryCard(
                 }
             }
 
-            Column(
+            Text(
+                text = stringResource(R.string.personal_agent_drawer_primary_title, soulDisplayName.ifBlank { "Amber" }),
                 modifier = Modifier.weight(1f),
-                verticalArrangement = Arrangement.spacedBy(3.dp),
-            ) {
-                Text(
-                    text = stringResource(
-                        R.string.personal_agent_drawer_primary_title,
-                        soulDisplayName.ifBlank { "Amber" },
-                    ),
-                    color = tokens.ink,
-                    fontSize = 15.5.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                Text(
-                    text = if (!pairedGatewayName.isNullOrBlank()) {
-                        stringResource(R.string.personal_agent_drawer_connected_subtitle, pairedGatewayName)
-                    } else {
-                        stringResource(R.string.personal_agent_drawer_default_subtitle)
-                    },
-                    color = tokens.ink3,
-                    fontSize = 12.sp,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
+                color = tokens.ink,
+                fontSize = 15.5.sp,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
 
             Surface(
                 onClick = onOpenAgentSoul,
@@ -818,11 +877,63 @@ private fun SpecialistBotsSection(
 }
 
 @Composable
+private fun WorkspaceThemeStrip(onApply: (String) -> Unit) {
+    val tokens = LocalAmberTokens.current
+    val display = LocalSettings.current.displaySetting
+    val darkPalette = LocalDarkThemePalette.current
+    Row(
+        modifier = Modifier.horizontalScroll(rememberScrollState()),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        AmberArquielThemePresets.all.forEach { preset ->
+            val active = display.appliedThemePackageId == preset.id && display.themePack == preset
+            val swatch = remember(preset, darkPalette) {
+                val preview = ThemePackageApplier.applyTokens(ThemePackTransfer.asPackage(preset), DisplaySetting())
+                themeCardPreviewTokens(preview, darkPalette).accent
+            }
+            Row(
+                modifier = Modifier
+                    .clip(CircleShape)
+                    .background(if (active) tokens.accent.copy(alpha = 0.12f) else tokens.surface)
+                    .border(0.8.dp, if (active) tokens.accent else tokens.floatingOutline, CircleShape)
+                    .clickable { onApply(preset.id) }
+                    .semantics { selected = active }
+                    .padding(horizontal = 11.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Box(Modifier.size(9.dp).background(swatch, CircleShape))
+                Text(
+                    text = preset.displayName,
+                    color = tokens.ink,
+                    fontSize = 12.sp,
+                    fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun WorkspaceFeatureCard(content: @Composable () -> Unit) {
+    val tokens = LocalAmberTokens.current
+    Surface(
+        shape = RoundedCornerShape(16.dp),
+        color = tokens.surface,
+        border = BorderStroke(0.5.dp, tokens.floatingOutline),
+    ) {
+        Column(Modifier.fillMaxWidth()) { content() }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
 private fun DrawerFeatureRow(
     icon: ImageVector,
     title: String,
     subtitle: String,
     badgeCount: Int = 0,
+    showDot: Boolean = false,
     modifier: Modifier = Modifier,
     onClick: () -> Unit,
 ) {
@@ -832,60 +943,48 @@ private fun DrawerFeatureRow(
             .fillMaxWidth()
             .heightIn(min = 50.dp)
             .clickable(onClick = onClick)
-            .padding(horizontal = 16.dp, vertical = 12.dp),
+            .padding(horizontal = 12.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(10.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        Icon(
-            imageVector = icon,
-            contentDescription = null,
-            tint = tokens.ink2,
-            modifier = Modifier.size(18.dp),
-        )
-        Text(
-            text = title,
-            color = tokens.ink,
-            fontSize = 15.sp,
-            fontWeight = FontWeight.Normal,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-        )
-        Box(
+        Icon(icon, contentDescription = null, tint = tokens.ink2, modifier = Modifier.size(18.dp))
+        // Keep the badge with its title. Large fonts can move the subtitle below it without clipping.
+        FlowRow(
             modifier = Modifier.weight(1f),
-            contentAlignment = Alignment.CenterEnd,
+            horizontalArrangement = Arrangement.SpaceBetween,
+            itemVerticalAlignment = Alignment.CenterVertically,
         ) {
-            if (badgeCount > 0) {
-                Box(
-                    modifier = Modifier
-                        .clip(CircleShape)
-                        .background(tokens.accent)
-                        .padding(horizontal = 6.dp, vertical = 1.dp),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Text(
-                        text = if (badgeCount > 99) "99+" else badgeCount.toString(),
-                        color = tokens.accentInk,
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.Bold,
-                    )
+            Row(
+                modifier = Modifier.padding(end = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
+            ) {
+                Text(text = title, color = tokens.ink, fontSize = 15.sp)
+                if (showDot) {
+                    val label = stringResource(R.string.personal_agent_drawer_tasks_attention)
+                    Box(Modifier.size(6.dp).background(tokens.accent, CircleShape).semantics { contentDescription = label })
                 }
-            } else {
-                Text(
-                    text = subtitle,
-                    color = tokens.ink3,
-                    fontSize = 12.5.sp,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    textAlign = TextAlign.End,
-                )
+                if (badgeCount > 0) {
+                    Box(
+                        modifier = Modifier
+                            .background(tokens.accent, CircleShape)
+                            .widthIn(min = 18.dp)
+                            .padding(horizontal = 5.dp, vertical = 1.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            text = if (badgeCount > 99) "99+" else badgeCount.toString(),
+                            color = tokens.accentInk,
+                            fontSize = 11.sp,
+                            lineHeight = 16.sp,
+                            fontWeight = FontWeight.Bold,
+                        )
+                    }
+                }
             }
+            Text(text = subtitle, color = tokens.ink3, fontSize = 12.5.sp)
         }
-        Icon(
-            imageVector = Lucide.ChevronRight,
-            contentDescription = null,
-            tint = tokens.ink3,
-            modifier = Modifier.size(14.dp),
-        )
+        Icon(Lucide.ChevronRight, contentDescription = null, tint = tokens.ink3, modifier = Modifier.size(14.dp))
     }
 }
 
@@ -893,7 +992,7 @@ private fun DrawerFeatureRow(
 private fun DrawerHairline() {
     val tokens = LocalAmberTokens.current
     HorizontalDivider(
-        modifier = Modifier.padding(start = 46.dp),
+        modifier = Modifier.padding(start = 38.dp),
         thickness = 0.6.dp,
         color = tokens.line,
     )

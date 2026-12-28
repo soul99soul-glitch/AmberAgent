@@ -15,6 +15,7 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
@@ -27,6 +28,12 @@ import app.amber.feature.ui.components.ds.AmberSegmentedTrack
 import app.amber.feature.ui.context.LocalNavController
 import app.amber.feature.ui.pages.setting.MultiDeviceCardSurface
 import app.amber.feature.ui.theme.LocalAmberTokens
+import com.composables.icons.lucide.CircleAlert
+import com.composables.icons.lucide.CircleCheck
+import com.composables.icons.lucide.CircleDot
+import com.composables.icons.lucide.CircleMinus
+import com.composables.icons.lucide.CircleX
+import com.composables.icons.lucide.Lucide
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 
@@ -252,7 +259,19 @@ private fun ActivityContent(
                         Text(it)
                     }
                     Text("进展", color = tokens.ink3)
-                    branch.progressText(entry).forEach { Text(it, style = MaterialTheme.typography.bodySmall) }
+                    branch.progressSteps(entry).forEach { step ->
+                        val (icon, tint) = when (step.state) {
+                            CollabProgressStepState.DONE -> Lucide.CircleCheck to Color(0xFF22A06B)
+                            CollabProgressStepState.ACTIVE -> Lucide.CircleDot to tokens.accent
+                            CollabProgressStepState.WAITING_APPROVAL -> Lucide.CircleAlert to Color(0xFFD97706)
+                            CollabProgressStepState.FAILED -> Lucide.CircleX to MaterialTheme.colorScheme.error
+                            CollabProgressStepState.CANCELLED -> Lucide.CircleMinus to tokens.ink3
+                        }
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Icon(icon, contentDescription = null, modifier = Modifier.size(16.dp), tint = tint)
+                            Text(step.label, style = MaterialTheme.typography.bodySmall)
+                        }
+                    }
                     val result = branch.text?.takeIf { it.isNotBlank() }
                     (result ?: entry.resultPreview?.takeIf { full.branches.size == 1 && it.isNotBlank() })?.let {
                         Text("结果", color = tokens.ink3)

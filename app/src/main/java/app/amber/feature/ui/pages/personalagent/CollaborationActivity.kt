@@ -4,6 +4,7 @@ import app.amber.feature.macgateway.CenterBranch
 import app.amber.feature.macgateway.CenterEntry
 import app.amber.feature.macgateway.field
 import app.amber.feature.macgateway.prose
+import app.amber.feature.ui.pages.personalagent.CollabProgressStepState.*
 import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
@@ -49,36 +50,47 @@ internal fun CenterEntry.activityTitle(role: String): String {
         ?.takeIf { it.isNotBlank() } ?: role
 }
 
-internal fun CenterEntry.statusText() = when {
-    aliasConflict -> "来源待核对"
-    missingAttachment -> "等待补齐附件"
-    canRetrySummary -> "汇总失败，可重试"
-    summaryFailed -> "汇总失败"
-    phase == "failed" -> if (retryable) "待重试" else "执行失败"
-    phase == "waiting_approval" || approvalStatus == "pending" -> "等待审批"
-    phase == "cancelled" -> "已取消"
-    state == "orphaned" -> "仅供查阅"
-    state in setOf("claimed", "prepared", "ready") -> "正在交付"
-    else -> phaseText(phase) ?: "执行中"
+internal enum class CollabProgressStepState { DONE, ACTIVE, WAITING_APPROVAL, FAILED, CANCELLED }
+internal data class CollabProgressStep(val label: String, val state: CollabProgressStepState)
+
+internal fun CenterEntry.statusText() = statusStep().label
+
+private fun CenterEntry.statusStep() = when {
+    aliasConflict -> CollabProgressStep("来源待核对", ACTIVE)
+    missingAttachment -> CollabProgressStep("等待补齐附件", ACTIVE)
+    canRetrySummary -> CollabProgressStep("汇总失败，可重试", FAILED)
+    summaryFailed -> CollabProgressStep("汇总失败", FAILED)
+    phase == "failed" -> CollabProgressStep(if (retryable) "待重试" else "执行失败", FAILED)
+    phase == "waiting_approval" || approvalStatus == "pending" -> CollabProgressStep("等待审批", WAITING_APPROVAL)
+    phase == "cancelled" -> CollabProgressStep("已取消", CANCELLED)
+    state == "orphaned" -> CollabProgressStep("仅供查阅", DONE)
+    state in setOf("claimed", "prepared", "ready") -> CollabProgressStep("正在交付", ACTIVE)
+    else -> CollabProgressStep(phaseText(phase) ?: "执行中", if (phase == "completed") DONE else ACTIVE)
 }
 
-internal fun CenterBranch.progressText(entry: CenterEntry): List<String> = buildList {
+internal fun CenterBranch.progressText(entry: CenterEntry): List<String> = progressSteps(entry).map { it.label }
+
+internal fun CenterBranch.progressSteps(entry: CenterEntry): List<CollabProgressStep> = buildList {
+    fun appendStep(step: CollabProgressStep) {
+        // A repeated label at the tail must carry the current state, not its historical checkmark.
+        if (lastOrNull()?.label == step.label) set(lastIndex, step) else add(step)
+    }
     for (step in timeline) {
         val text = step.prose() ?: continue
         val label = if (text == step.field("phase")) phaseText(text) ?: continue else text
-        if (lastOrNull() != label) add(label)
+        appendStep(CollabProgressStep(label, DONE))
     }
+    val status = entry.statusStep()
     val approval = when (approvalStatus ?: entry.approvalStatus) {
-        "approved" -> "审批通过"
-        "rejected", "denied" -> "审批已拒绝"
-        "answered" -> "已答复"
-        "expired" -> "审批已过期"
-        "pending" -> "等待审批"
+        "approved" -> CollabProgressStep("审批通过", DONE)
+        "rejected", "denied" -> CollabProgressStep("审批已拒绝", FAILED)
+        "answered" -> CollabProgressStep("已答复", DONE)
+        "expired" -> CollabProgressStep("审批已过期", FAILED)
+        "pending" -> CollabProgressStep("等待审批", if (status.state == ACTIVE) WAITING_APPROVAL else DONE)
         else -> null
     }
-    if (approval != null && lastOrNull() != approval) add(approval)
-    val status = entry.statusText()
-    if (lastOrNull() != status) add(status)
+    if (approval != null) appendStep(approval)
+    appendStep(status)
 }
 
 private fun phaseText(phase: String?) = when (phase) {

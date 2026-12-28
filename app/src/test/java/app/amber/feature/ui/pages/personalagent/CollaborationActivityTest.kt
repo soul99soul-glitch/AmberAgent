@@ -3,6 +3,7 @@ package app.amber.feature.ui.pages.personalagent
 import app.amber.feature.macgateway.CenterBranch
 import app.amber.feature.macgateway.CenterEntry
 import app.amber.feature.macgateway.CollabOrigin
+import app.amber.feature.ui.pages.personalagent.CollabProgressStepState.*
 import java.time.Instant
 import java.time.ZoneId
 import kotlinx.serialization.json.JsonPrimitive
@@ -69,6 +70,36 @@ class CollaborationActivityTest {
         assertEquals("办公 iMac 处理", done.roleText("local-id", mapOf("peer-id" to "办公 iMac")))
         val progress = branch.copy(approvalStatus = "approved", timeline = listOf(buildJsonObject { put("phase", "running") }))
         assertEquals(listOf("执行中", "审批通过", "已完成"), progress.progressText(done))
+    }
+
+    private val progress = CenterBranch(timeline = listOf("queued", "running", "executing").map {
+        buildJsonObject { put("phase", it) }
+    })
+
+    @Test fun completedProgressChecksEveryStepAndKeepsTheOriginalLabels() {
+        val branch = progress.copy(approvalStatus = "approved")
+        val labels = listOf("等待接手", "执行中", "审批通过", "已完成")
+        assertEquals(labels, branch.progressText(done))
+        assertEquals(labels.map { CollabProgressStep(it, DONE) }, branch.progressSteps(done))
+    }
+
+    @Test fun adjacentDuplicateLabelsKeepTheActiveTailUntilDeliveryFinishes() {
+        val running = done.copy(state = "waiting", phase = "running")
+        assertEquals(listOf(CollabProgressStep("等待接手", DONE), CollabProgressStep("执行中", ACTIVE)),
+            progress.progressSteps(running))
+        assertEquals(CollabProgressStep("正在交付", ACTIVE), progress.progressSteps(done.copy(state = "ready")).last())
+    }
+
+    @Test fun approvalAndTerminalFailuresKeepEarlierStepsChecked() {
+        fun states(entry: CenterEntry) = progress.progressSteps(entry).map { it.state }
+        assertEquals(listOf(DONE, DONE, WAITING_APPROVAL), states(done.copy(phase = "waiting_approval")))
+        assertEquals(listOf(DONE, DONE, WAITING_APPROVAL), states(done.copy(phase = "running", approvalStatus = "pending")))
+        assertEquals(listOf(DONE, DONE, FAILED), states(done.copy(phase = "failed")))
+        assertEquals(listOf(DONE, DONE, FAILED), states(done.copy(summaryFailed = true, retryable = true)))
+        assertEquals(listOf(DONE, DONE, CANCELLED), states(done.copy(phase = "cancelled")))
+        for (approval in listOf("rejected", "denied", "expired")) {
+            assertEquals(listOf(DONE, DONE, FAILED, FAILED), states(done.copy(phase = "failed", approvalStatus = approval)))
+        }
     }
 
     @Test fun staticLabelsUseLocalMidnightForGroups() {
