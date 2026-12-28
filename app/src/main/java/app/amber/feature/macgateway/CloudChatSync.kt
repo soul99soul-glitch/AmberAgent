@@ -10,14 +10,15 @@ import app.amber.agent.PersonalAgentMainSessionStore
 import app.amber.ai.core.MessageRole
 import app.amber.ai.ui.SyncedMessageOrigin
 import app.amber.ai.ui.UIMessage
-import app.amber.ai.ui.UIMessageAnnotation
 import app.amber.ai.ui.UIMessagePart
 import app.amber.core.context.ContextFactRedaction
 import app.amber.core.model.MessageNode
 import app.amber.core.repository.ConversationRepository
 import app.amber.core.service.ConversationStore
 import app.amber.core.service.DialogueNodeAppendResult
-import app.amber.feature.bot.BOT_RELAY_HOP_METADATA_KEY
+import app.amber.core.context.isLocalChatSource
+import app.amber.core.context.isOrdinaryChatSource
+import app.amber.core.context.ordinaryChatParts
 import app.amber.feature.bot.SpecialistBotStore
 import app.amber.feature.plugin.safePluginText
 import java.util.UUID
@@ -53,6 +54,9 @@ internal data class ChatSyncMessage(
     val originDeviceId: String = "",
     val originPlatform: String = "",
     val serverReceivedAtMs: Long = 0,
+    val scope: String? = null,
+    val messageKind: String? = null,
+    val deliveryId: String? = null,
 )
 
 @Serializable
@@ -101,18 +105,11 @@ private fun String.chatSyncText(): String {
 }
 
 internal fun UIMessage.chatUpload(key: String, deviceName: String): ChatSyncMessage? {
-    if (syncOrigin != null || originRef?.isLocalLedger() == false || originGatewayId != null ||
-        annotations.any { it !is UIMessageAnnotation.UrlCitation } ||
-        parts.any { it.metadata?.containsKey(BOT_RELAY_HOP_METADATA_KEY) == true } ||
-        (virtualScreenRunId != null && !virtualScreenResult)
-    ) return null
-    val wireRole = when (role) {
-        MessageRole.USER -> "user"
-        MessageRole.ASSISTANT -> if (finishedAt != null && getTools().none { !it.isExecuted }) "assistant" else return null
-        else -> return null
-    }
+    val reply = ordinaryChatParts()
+    if (reply.isEmpty()) return null
+    val wireRole = if (role == MessageRole.USER) "user" else "assistant"
     val name = syncDeviceLabel(deviceName, "Android")
-    val placeholders = parts.mapNotNull {
+    val placeholders = reply.mapNotNull {
         val type = when (it) {
             is UIMessagePart.Image -> "图片"
             is UIMessagePart.Audio -> "语音"
@@ -122,8 +119,6 @@ internal fun UIMessage.chatUpload(key: String, deviceName: String): ChatSyncMess
         }
         "[$type · 仅存于 $name]".take(120)
     }.take(8)
-    // Tool rounds may include interim narration. Only the final visible reply belongs in the transcript.
-    val reply = if (role == MessageRole.ASSISTANT) parts.drop(parts.indexOfLast { it is UIMessagePart.Tool } + 1) else parts
     val body = reply.filterIsInstance<UIMessagePart.Text>().joinToString("\n") { it.text }.chatSyncText()
     if (body.isBlank() && placeholders.isEmpty()) return null
     return ChatSyncMessage(
@@ -146,6 +141,7 @@ internal fun ChatSyncMessage.remoteNode(localId: String): MessageNode? {
         "assistant" -> MessageRole.ASSISTANT
         else -> return null
     }
+    if (!messageRole.isOrdinaryChatSource(scope, messageKind, deliveryId)) return null
     val content = (listOfNotNull(text, toolSummary?.trim()?.take(240)) +
         attachmentPlaceholders.take(8).map { it.take(120) })
         .filter { it.isNotBlank() }.joinToString("\n")
@@ -199,7 +195,7 @@ class ChatSyncConversations(
     private fun queueKey(target: MemorySyncTarget) = stringSetPreferencesKey("chat_pending_${target.gatewayId}_${target.deviceId}")
 
     internal suspend fun enqueue(data: DataStore<Preferences>, target: MemorySyncTarget, id: Uuid, node: MessageNode) {
-        if (id !in routes().values || node.currentMessage.syncOrigin != null) return
+        if (id !in routes().values || !node.currentMessage.isLocalChatSource()) return
         val key = queueKey(target)
         data.edit { it[key] = it[key].orEmpty() + pendingRef(id, node) }
     }

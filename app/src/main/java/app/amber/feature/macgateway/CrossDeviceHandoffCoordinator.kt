@@ -66,15 +66,12 @@ class CrossDeviceHandoffCoordinator(
     private val postGenerationRevealGraceMs: Long = DEFAULT_POST_GENERATION_REVEAL_GRACE_MS,
 ) {
     private class DeferredReturnResult(
-        var entry: CrossDeviceHandoffEntry,
+        val entry: CrossDeviceHandoffEntry,
+        val raw: DeviceReceipt,
         val aliasEntries: LinkedHashMap<String, CrossDeviceHandoffEntry> = LinkedHashMap(),
     ) {
         fun merge(incoming: CrossDeviceHandoffEntry) {
-            if (incoming.item.id == entry.item.id) {
-                entry = incoming
-            } else {
-                aliasEntries[incoming.item.id] = incoming
-            }
+            if (incoming.item.id != entry.item.id) aliasEntries[incoming.item.id] = incoming
         }
 
         fun allEntries(): List<CrossDeviceHandoffEntry> = buildList(1 + aliasEntries.size) {
@@ -158,7 +155,17 @@ class CrossDeviceHandoffCoordinator(
         roundtripOwner ?: conversationStore.findCrossDeviceCard("handoff:continued:$handoffId")?.first
     }
 
+    internal suspend fun admitRoundtrip(
+        record: PendingRoundtripReply, reserving: Boolean = false, action: () -> Boolean,
+    ): Boolean = macGatewayRepository.withRoundtripPairing(record) { connection ->
+        conversationStore.collab.rememberIncoming(record, connection.collabRealm, reserving) && action()
+    }
+
     private fun bindChatServiceHandlers(service: ChatService) {
+        service.bindRoundtripAdmission { record, action -> admitRoundtrip(record, action = action) }
+        service.bindRoundtripExecutionCounter {
+            macGatewayRepository.receipts.record(CrossDeviceReceipts.Event.EXECUTE_START)
+        }
         service.bindCrossDeviceRoundtripReturnHandler(::launchDeliverReturnResult)
         service.bindCrossDeviceApprovalSyncHandlers(
             onPaused = { conversationId, runId, pendingTools, roundtrip ->
@@ -176,6 +183,9 @@ class CrossDeviceHandoffCoordinator(
     }
 
     private suspend fun bindAndTriggerRoundtripReply(conversationId: Uuid, roundtripId: String) {
+        val record = CrossDeviceRoundtripReplyStore.get(context, roundtripId, nowMs()) ?: return
+        if (record.conversationId != conversationId.toString() || record.state != RoundtripReplyState.PENDING_REPLY ||
+            !admitRoundtrip(record) { true }) return
         triggerRoundtripReplyOverride?.let {
             it(conversationId, roundtripId)
             return
@@ -201,6 +211,7 @@ class CrossDeviceHandoffCoordinator(
 
     fun start() {
         if (!started.compareAndSet(false, true)) return
+        macGatewayRepository.slot(GatewayEndpointRole.CLOUD).recoverHandoff = ::applyReturnResultHandoff
         ensureTimingGateObserverStarted()
         if (triggerRoundtripReplyOverride == null) {
             runCatching {
@@ -396,7 +407,7 @@ class CrossDeviceHandoffCoordinator(
             if (deferredFlushJobs[conversationId]?.isActive == true) return
             val flushJob = appScope.launch(start = CoroutineStart.LAZY) {
                 val self = coroutineContext[Job]
-                var stoppedByRejection = false
+                var stoppedByRejection = true
                 try {
                     stoppedByRejection = !flushDeferredReturnResults(conversationId)
                 } catch (cancelled: CancellationException) {
@@ -425,6 +436,7 @@ class CrossDeviceHandoffCoordinator(
 
     private suspend fun flushDeferredReturnResults(conversationId: Uuid): Boolean {
         while (true) {
+            var committed: DeferredReturnResult? = null
             val outcome = ingestMutex.withLock {
                 if (isConversationBusyForReturnResult(conversationId)) return@withLock FlushStep.PAUSE
                 val queue = deferredReturnResults[conversationId]
@@ -436,8 +448,11 @@ class CrossDeviceHandoffCoordinator(
                 }
                 val key = first.key
                 val record = first.value
-                val applied = applyDeferredReturnResultLocked(record, conversationId)
-                if (!applied) return@withLock FlushStep.REJECTED
+                when (applyDeferredReturnResultLocked(record)) {
+                    ReturnWrite.REJECTED -> return@withLock FlushStep.REJECTED
+                    ReturnWrite.COMMITTED -> committed = record
+                    ReturnWrite.SKIP -> Unit // Missing media stays unacknowledged for a later redelivery.
+                }
                 queue.remove(key)
                 if (queue.isEmpty()) {
                     deferredReturnResults.remove(conversationId)
@@ -447,6 +462,7 @@ class CrossDeviceHandoffCoordinator(
                     FlushStep.CONTINUE
                 }
             }
+            committed?.let { confirmReturn(it.entry, it.raw) }
             when (outcome) {
                 FlushStep.CONTINUE -> continue
                 FlushStep.DONE, FlushStep.PAUSE -> return true
@@ -472,6 +488,7 @@ class CrossDeviceHandoffCoordinator(
         entry: CrossDeviceHandoffEntry,
     ): Boolean = ingestMutex.withLock {
         val item = entry.item
+        if (!item.canContinue) return@withLock false
         if (item.isUnifiedRoundtrip) {
             return@withLock ingestRoundtripHandoffLocked(requestedConversationId, entry)
         }
@@ -535,11 +552,42 @@ class CrossDeviceHandoffCoordinator(
     ): Boolean {
         val item = entry.item
         val key = item.roundtripKey()
+        val sourceSlot = macGatewayRepository.slot(entry.slotRole)
+        val conn = sourceSlot.state.value.connection ?: return false
+        if (!macGatewayRepository.isCurrentHandoff(entry) ||
+            item.targetDeviceId != null && item.targetDeviceId != conn.deviceId ||
+            item.sourceDeviceId.isBlank() || item.sourceDeviceId == conn.deviceId ||
+            item.realm != null && item.realm != conn.collabRealm || item.taskId != null && item.taskId != key ||
+            item.owner != null && item.owner != item.sourceDeviceId || item.executor != null && item.executor != conn.deviceId ||
+            item.origin != null && (item.origin.deviceId != item.sourceDeviceId ||
+                item.origin.conversationId != item.sourceConversationId)) return false
+        if (CollabPreferences(context).expired(item.createdAtMs, nowMs()) &&
+            conversationStore.collab.dao.alias(conn.collabRealm, "roundtrip_id", key) == null) {
+            conversationStore.collab.rememberHistory(conn.deviceId, conn.collabRealm, item)
+            return macGatewayRepository.dismissHandoff(entry)
+        }
+        if (item.requiredVersion != null && item.requiredVersion != 1) {
+            val event = CollabEnvelope(key, item.eventId ?: "incoming:$key",
+                item.origin ?: CollabOrigin(item.sourceDeviceId, item.sourceConversationId.orEmpty()),
+                conn.deviceId, realm = conn.collabRealm, requiredVersion = item.requiredVersion,
+                result = MacGatewayWireJson.encodeToJsonElement(ConversationHandoffItem.serializer(), item)
+                    as kotlinx.serialization.json.JsonObject)
+            if (conversationStore.collab.unsupported(event)) {
+                conversationStore.addError(UnsupportedDelivery(), requestedConversationId, "协作消息")
+            }
+            return false
+        }
         val now = nowMs()
         val existing = withContext(Dispatchers.IO) {
             CrossDeviceRoundtripReplyStore.get(context, key, now)
         }
         if (existing != null) {
+            if (!existing.endpointRole.equals(entry.slotRole.name, true) ||
+                existing.sourceDeviceId != item.sourceDeviceId ||
+                existing.pairingDeviceId.isNotBlank() && existing.pairingDeviceId != conn.deviceId ||
+                existing.sourceConversationId != (item.sourceConversationId ?: item.conversationId.orEmpty())) return false
+            if (existing.sourceConversationId.isNotBlank() && existing.pairingDeviceId.isNotBlank() &&
+                !conversationStore.collab.rememberIncoming(existing, conn.collabRealm)) return false
             val dismissed = macGatewayRepository.dismissHandoff(entry)
             when (existing.state) {
                 RoundtripReplyState.PENDING_REPLY -> {
@@ -558,11 +606,17 @@ class CrossDeviceHandoffCoordinator(
             return dismissed
         }
 
-        if (!macGatewayRepository.isCurrentHandoff(entry)) return false
-
+        val known = conversationStore.collab.dao.alias(conn.collabRealm, "roundtrip_id", key)
+        if (known != null && (known.conflict_flag || known.task_id != key || known.origin_device_id != item.sourceDeviceId ||
+                known.target_conversation_id != (item.sourceConversationId ?: item.conversationId.orEmpty()))) return false
+        val prior = conversationStore.collab.dao.receipt(conn.collabRealm, item.eventId ?: "incoming:$key")
+        if (prior != null) {
+            if (prior.source_device_id != item.sourceDeviceId || prior.task_id != key ||
+                prior.target_conversation_id != (item.sourceConversationId ?: item.conversationId.orEmpty())) return false
+            if (prior.status == "completed") return macGatewayRepository.dismissHandoff(entry)
+        }
         val messageId = roundtripIncomingMessageId(key)
         val destination = conversationStore.findDialogueNodeOwner(messageId) ?: requestedConversationId
-        val sourceSlot = macGatewayRepository.slot(entry.slotRole)
         val localAttachments = downloadHandoffAttachmentsBestEffort(
             attachments = item.resolvedMessages().flatMap { it.attachments }.distinctBy { it.relayId },
             destination = destination,
@@ -623,6 +677,8 @@ class CrossDeviceHandoffCoordinator(
         val pendingRecord = PendingRoundtripReply(
             roundtripId = key,
             handoffId = item.id,
+            deliveryId = item.deliveryId,
+            executeEventId = item.eventId,
             conversationId = destination.toString(),
             anchorMessageId = userNode.id.toString(),
             continuityPrompt = continuityRecord?.let {
@@ -632,7 +688,7 @@ class CrossDeviceHandoffCoordinator(
             sourceDeviceName = sourceLabel,
             sourceConversationId = item.sourceConversationId ?: item.conversationId.orEmpty(),
             endpointRole = entry.slotRole.name.lowercase(),
-            pairingDeviceId = sourceSlot.state.value.connection?.deviceId.orEmpty(),
+            pairingDeviceId = conn.deviceId,
             state = RoundtripReplyState.PENDING_REPLY,
             createdAtMs = acceptedAt,
             expiresAtMs = item.expiresAtMs.takeIf { it > 0L }
@@ -640,10 +696,13 @@ class CrossDeviceHandoffCoordinator(
             updatedAtMs = acceptedAt,
         )
         val stored = withContext(Dispatchers.IO) {
-            CrossDeviceRoundtripReplyStore.putIfAbsent(context, pendingRecord, acceptedAt) ||
-                CrossDeviceRoundtripReplyStore.get(context, key, acceptedAt) != null
+            admitRoundtrip(pendingRecord, reserving = true) {
+                sourceSlot.connectionGeneration.value == entry.connectionGeneration &&
+                    (CrossDeviceRoundtripReplyStore.putIfAbsent(context, pendingRecord, acceptedAt) ||
+                        CrossDeviceRoundtripReplyStore.get(context, key, acceptedAt) == pendingRecord)
+            }
         }
-        if (!stored) return false
+        if (!stored || !admitRoundtrip(pendingRecord) { true }) return false
 
         // Persist-Before-Ack (§4.2 step 4): acknowledge cloud only after both timeline message and
         // durable PendingRoundtripReply record are committed.
@@ -708,7 +767,6 @@ class CrossDeviceHandoffCoordinator(
                             CrossDeviceRoundtripReplyStore.markReturned(context, key, nowMs = nowMs())
                         }
                     }
-                    return true
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (error: Exception) {
@@ -724,7 +782,14 @@ class CrossDeviceHandoffCoordinator(
                     if (attempt < returnRetryDelaysMs.size) {
                         delay(returnRetryDelaysMs[attempt])
                     }
+                    continue
                 }
+                // A local detail update must never retry an already accepted network return.
+                slot.state.value.connection?.takeIf { it.deviceId == latest.pairingDeviceId }?.let { connection ->
+                    val state = if (latest.isFailureNotice) RoundtripReplyState.FAILED else RoundtripReplyState.RETURNED
+                    conversationStore.collab.rememberIncoming(latest.copy(state = state), connection.collabRealm)
+                }
+                return true
             }
             if (latest.isExpiredAt(nowMs())) {
                 withContext(Dispatchers.IO) {
@@ -887,24 +952,85 @@ class CrossDeviceHandoffCoordinator(
      * per-conversation in-memory FIFO queue (deduplicated by `roundtripId ?: handoffId`) and
      * flushes automatically once the conversation becomes idle.
      */
-    suspend fun applyReturnResultHandoff(entry: CrossDeviceHandoffEntry): Boolean = ingestMutex.withLock {
+    internal suspend fun applyReturnResultHandoff(
+        entry: CrossDeviceHandoffEntry, recovered: CollabEnvelope? = null,
+    ): Boolean {
+        val slot = macGatewayRepository.slot(entry.slotRole)
+        // Recovery already holds this task's gate. All paths acquire it before ingestMutex.
+        val task = entry.item.roundtripKey().takeIf { recovered == null }
+        return slot.deliveryGate.run(task) {
+            try {
+                applyReturnLocked(entry, recovered)
+            } catch (error: UnsupportedDelivery) {
+                if (error.first) conversationStore.addError(error,
+                    entry.item.targetConversationId?.let(Uuid::parseOrNull), "协作消息")
+                false
+            }
+        }
+    }
+
+    private suspend fun applyReturnLocked(
+        entry: CrossDeviceHandoffEntry, recovered: CollabEnvelope?,
+    ): Boolean = ingestMutex.withLock {
         val item = entry.item
         val sourceSlot = macGatewayRepository.slot(entry.slotRole)
-        val destinationId = item.returnDestination(sourceSlot.state.value.connection?.deviceId) ?: return@withLock false
-        if (!conversationStore.existsConversation(destinationId)) {
-            // Spec §4.2: if the origin conversation was deleted, discard safely and ACK.
+        val conn = sourceSlot.state.value.connection ?: return@withLock false
+        if (entry.connectionGeneration != sourceSlot.connectionGeneration.value) return@withLock false
+        val destinationId = item.returnDestination(conn.deviceId) ?: return@withLock false
+        val taskId = item.roundtripKey()
+        val task = sourceSlot.deviceTasks.value[taskId]
+        if (task != null && (task.snapshot.roundtripId != taskId || task.targetDeviceId != item.sourceDeviceId ||
+                !task.conversationId.equals(destinationId.toString(), true))) return@withLock false
+        val saved = conversationStore.collab.start(conn.collabRealm, taskId)
+        if (saved != null && conversationStore.collab.dao.receipt(saved.realm, saved.eventId)?.status in
+            setOf("rejected", "orphaned")) return@withLock false
+        val origin = saved?.origin ?: CollabOrigin(conn.deviceId, destinationId.toString())
+        if (item.realm != null && item.realm != conn.collabRealm || item.taskId != null && item.taskId != taskId ||
+            item.owner != null && item.owner != conn.deviceId || item.executor != null && item.executor != item.sourceDeviceId ||
+            item.origin != null && item.origin != origin ||
+            saved != null && (saved.origin.conversationId != destinationId.toString() || saved.executor != item.sourceDeviceId || saved.owner != conn.deviceId)
+        ) return@withLock false
+        if (saved == null && CollabPreferences(context).expired(item.createdAtMs, nowMs()) &&
+            conversationStore.collab.dao.latest(conn.collabRealm, taskId) == null) {
+            conversationStore.collab.rememberHistory(conn.deviceId, conn.collabRealm, item)
             return@withLock macGatewayRepository.dismissHandoff(entry)
         }
-
+        val local = CollabEnvelope(taskId, item.eventId ?: "handoff_created:${item.id}", origin, item.sourceDeviceId,
+            CollabAliases(roundtripId = item.roundtripId, handoffId = item.id, workItemId = item.workItemId),
+            conn.collabRealm, revision = item.revision ?: 0, messageKind = "raw_result", requiredVersion = item.requiredVersion,
+            deliveryMode = saved?.deliveryMode ?: "raw")
+        if (!local.supported) {
+            throw UnsupportedDelivery(conversationStore.collab.unsupported(local.copy(
+                result = MacGatewayWireJson.encodeToJsonElement(ConversationHandoffItem.serializer(), item)
+                    as kotlinx.serialization.json.JsonObject)))
+        }
+        val version = item.resultVersion ?: recovered?.resultVersion ?: 1
+        if (version < 1) return@withLock false
+        val authority = recovered ?: if (saved?.state == "waiting") {
+            val client = sourceSlot.deliveryClient(entry.connectionGeneration)
+            sourceSlot.collab?.committed(client, conn.deviceId, saved, version) ?: return@withLock false
+        } else null
+        if (authority == null && (item.deliveryId != null || version != 1 ||
+                item.deliveryMode != null && item.deliveryMode != local.deliveryMode)) return@withLock false
+        if (item.deliveryId != null && item.deliveryId != authority?.deliveryId) return@withLock false
+        val sealed = authority?.result?.let { MacGatewayJson.decodeFromJsonElement(ConversationHandoffItem.serializer(), it) }
+            ?: if (authority == null) item else return@withLock false
+        if (sealed.returnDestination(conn.deviceId) != destinationId || sealed.roundtripKey() != taskId ||
+            sealed.sourceDeviceId != item.sourceDeviceId) return@withLock false
+        val raw = sealed.rawReturn(destinationId)?.let {
+            sourceSlot.receipts.prepareRaw(it, item.sourceDeviceId)
+        }?.copy(delivery = authority ?: local) ?: return@withLock false
+        val key = if (version == 1) taskId else "revision:$version:$taskId"
         if (isConversationBusyForReturnResult(destinationId) || deferredReturnResults.containsKey(destinationId)) {
             ensureTimingGateObserverStarted()
             val queue = deferredReturnResults.getOrPut(destinationId) { LinkedHashMap() }
-            val dedupKey = item.roundtripKey()
-            val existing = queue[dedupKey]
+            val existing = queue[key]
             if (existing != null) {
+                if (existing.entry.item.sourceDeviceId != item.sourceDeviceId) return@withLock false
                 existing.merge(entry)
+                sourceSlot.receipts.record(CrossDeviceReceipts.Event.DUPLICATE_SUPPRESSED)
             } else {
-                queue[dedupKey] = DeferredReturnResult(entry)
+                queue[key] = DeferredReturnResult(entry, raw)
             }
             deferredConversationIds.add(destinationId)
 
@@ -918,85 +1044,83 @@ class CrossDeviceHandoffCoordinator(
             return@withLock true
         }
 
-        val persisted = persistReturnResultLocked(entry, destinationId, sourceSlot)
-        if (!persisted) return@withLock false
-        macGatewayRepository.dismissHandoff(entry)
+        if (persistReturnResultLocked(entry, raw, sourceSlot) != ReturnWrite.COMMITTED) return@withLock false
+        confirmReturn(entry, raw)
+        recovered != null || macGatewayRepository.dismissHandoff(entry)
+    }
+
+    private enum class ReturnWrite { COMMITTED, SKIP, REJECTED }
+
+    private suspend fun confirmReturn(entry: CrossDeviceHandoffEntry, raw: DeviceReceipt) {
+        val id = raw.delivery?.deliveryId ?: return
+        macGatewayRepository.slot(entry.slotRole).confirmReturnDelivery(entry.connectionGeneration, id)
     }
 
     private suspend fun applyDeferredReturnResultLocked(
         record: DeferredReturnResult,
-        destinationId: Uuid,
-    ): Boolean {
+    ): ReturnWrite {
         val primary = record.entry
         val sourceSlot = macGatewayRepository.slot(primary.slotRole)
-        if (primary.connectionGeneration != sourceSlot.connectionGeneration.value) {
-            return true
-        }
-        if (!conversationStore.existsConversation(destinationId)) {
-            record.allEntries().forEach { entry ->
-                if (entry.connectionGeneration == macGatewayRepository.slot(entry.slotRole).connectionGeneration.value) {
-                    macGatewayRepository.dismissHandoff(entry)
-                }
-            }
-            return true
-        }
-        val persisted = persistReturnResultLocked(primary, destinationId, sourceSlot)
-        if (!persisted) return false
+        if (primary.connectionGeneration != sourceSlot.connectionGeneration.value) return ReturnWrite.SKIP
+        val persisted = persistReturnResultLocked(primary, record.raw, sourceSlot)
+        if (persisted != ReturnWrite.COMMITTED) return persisted
         record.allEntries().forEach { entry ->
             if (entry.connectionGeneration == macGatewayRepository.slot(entry.slotRole).connectionGeneration.value) {
                 macGatewayRepository.dismissHandoff(entry)
             }
         }
-        return true
+        return ReturnWrite.COMMITTED
     }
 
     private suspend fun persistReturnResultLocked(
         entry: CrossDeviceHandoffEntry,
-        destinationId: Uuid,
+        raw: DeviceReceipt,
         sourceSlot: MacGatewayRepository,
-    ): Boolean {
-        val item = entry.item
-        val localAttachments = downloadHandoffAttachmentsBestEffort(
-            attachments = item.resolvedMessages().flatMap { it.attachments }.distinctBy { it.relayId },
-            destination = destinationId,
-            slot = sourceSlot,
-            generation = entry.connectionGeneration,
-        )
-        val attachmentParts = localAttachments.mapNotNull(::toMessageAttachmentPart)
-        val sourceLabel = item.sourceLabel()
-        val body = buildReturnResultBody(item, sourceLabel)
-
-        // Spec §4.2: deduplicate by roundtripId (fallback item.id) so B-side network retries never
-        // produce duplicate assistant replies on A.
-        val returnKey = item.roundtripKey()
-        val messageId = returnResultMessageId(returnKey)
+    ): ReturnWrite {
+        val event = checkNotNull(raw.delivery)
+        val connection = sourceSlot.state.value.connection ?: return ReturnWrite.SKIP
+        val target = CollabTarget(connection.collabRealm, connection.deviceId, entry.item.sourceDeviceId,
+            raw.conversationId.toString())
+        val attachments = (event.result?.let { MacGatewayJson.decodeFromJsonElement(
+            ConversationHandoffItem.serializer(), it) } ?: entry.item).resolvedMessages()
+            .flatMap { it.attachments }.distinctBy { it.relayId }
+        val existing = conversationStore.collab.dao.projection(event.realm, event.taskId, event.resultVersion)
+        val needsBody = event.deliveryMode == "raw" && existing == null && conversationStore.existsConversation(raw.conversationId)
+        val localAttachments = if (needsBody) downloadHandoffAttachmentsBestEffort(
+            attachments, raw.conversationId, sourceSlot, entry.connectionGeneration,
+        ) else emptyList()
+        val media = localAttachments.mapNotNull(::toMessageAttachmentPart)
+        if (needsBody && media.size != attachments.size) {
+            conversationStore.collab.attachmentFailure(event)
+            return ReturnWrite.SKIP
+        }
         val parts = buildList {
-            if (body.isNotBlank()) add(UIMessagePart.Text(body))
-            addAll(attachmentParts)
-        }.ifEmpty { listOf(UIMessagePart.Text("${sourceLabel}已返回处理结果")) }
-
+            (event.summaryText ?: raw.body).takeIf { it.isNotBlank() }?.let { add(UIMessagePart.Text(it)) }
+            addAll(media)
+        }
+        if (entry.connectionGeneration != sourceSlot.connectionGeneration.value) return ReturnWrite.SKIP
+        val messageId = returnResultMessageId(if (event.resultVersion == 1) raw.key else "delivery:${event.deliveryId}")
         val node = UIMessage(
             id = messageId,
             role = MessageRole.ASSISTANT,
             parts = parts,
-            annotations = listOf(UIMessageAnnotation.DialogueHostSource(sourceLabel)),
+            annotations = listOf(UIMessageAnnotation.DialogueHostSource(raw.source)),
         ).toMessageNode()
-        val outcome = conversationStore.appendDialogueNode(
-            conversationId = destinationId,
-            node = node,
-        )
-        when (outcome) {
-            DialogueNodeAppendResult.Rejected -> return false
-            DialogueNodeAppendResult.Inserted -> {
-                ChatSendTransitionTracker.markLiveAssistantArrival(messageId.toString())
-                macGatewayRepository.receipts.inserted(
-                    DeviceReceipt(destinationId, returnKey.ifBlank { messageId.toString() }, sourceLabel, body, item.status == "failed" || item.status == "error"),
-                    item.sourceDeviceId,
-                )
-            }
-            DialogueNodeAppendResult.AlreadyPresent -> Unit
+        val result = event.copy(branch = CenterBranch(workItemId = event.aliases.workItemId,
+            result = kotlinx.serialization.json.buildJsonObject { put("text", kotlinx.serialization.json.JsonPrimitive(raw.body)) },
+            attachmentRefs = attachments.map { it.relayId }), phase = raw.phase)
+        val card = conversationStore.findCrossDeviceCard("collab:${event.realm}:${event.taskId}")
+            ?.takeIf { it.first == raw.conversationId }?.second?.terminal(raw.phase)
+        val outcome = conversationStore.projectDelivery(target, result, node, card) {
+            entry.connectionGeneration == sourceSlot.connectionGeneration.value
         }
-        return true
+        if (outcome == DialogueNodeAppendResult.Rejected) return ReturnWrite.REJECTED
+        if (outcome == DialogueNodeAppendResult.Inserted) {
+            ChatSendTransitionTracker.markLiveAssistantArrival(messageId.toString())
+        }
+        sourceSlot.receipts.committedRaw(raw.copy(body = event.summaryText ?: raw.body), entry.item.sourceDeviceId, outcome)
+        sourceSlot.finishReturnResult(entry, raw.phase)
+        return ReturnWrite.COMMITTED
     }
 
     private suspend fun downloadHandoffAttachmentsBestEffort(
@@ -1092,6 +1216,11 @@ class CrossDeviceHandoffCoordinator(
                 .take(CrossDeviceUnifiedContract.MAX_HANDOFF_SUMMARY_CHARS)
             return ConversationHandoffCreateRequest(
                 kind = CrossDeviceWave2Contract.HANDOFF_KIND_RETURN_RESULT,
+                taskId = record.deliveryId?.let { record.roundtripId },
+                deliveryId = record.deliveryId,
+                eventId = record.deliveryId?.let { "return:$it" },
+                messageKind = record.deliveryId?.let { "raw_result" },
+                phase = record.deliveryId?.let { record.resultPhase },
                 roundtripId = record.roundtripId,
                 autoReturn = false,
                 conversationId = record.conversationId,
@@ -1119,16 +1248,26 @@ class CrossDeviceHandoffCoordinator(
             else -> "application/octet-stream"
         }
 
+        internal fun ConversationHandoffItem.rawReturn(destination: Uuid): DeviceReceipt? {
+            // Legacy return_result has no status. Explicit progress must never reserve a result ID.
+            val failed = when ((status ?: phase)?.trim()?.lowercase()) {
+                null, "", "ok", "completed", "success" -> false
+                "failed", "error", "cancelled" -> true
+                else -> return null
+            }
+            val source = sourceLabel()
+            val body = buildReturnResultBody(this, source)
+            if (body.isBlank() && resolvedMessages().none { it.attachments.isNotEmpty() }) return null
+            return DeviceReceipt(destination, roundtripKey(), source, body, failed, phase = (status ?: phase).resultPhase())
+        }
+
         internal fun buildReturnResultBody(item: ConversationHandoffItem, sourceLabel: String): String {
-            val msgs = item.resolvedMessages()
-            val tailText = msgs.mapNotNull { it.text.trim().takeIf(String::isNotEmpty) }
-                .joinToString("\n\n")
-                .trim()
-            val summary = item.summary.trim()
-            return when {
-                tailText.isNotEmpty() -> tailText
-                summary.isNotEmpty() -> summary
-                else -> "${sourceLabel}已返回处理结果"
+            val text = item.resolvedMessages().mapNotNull { it.text.trim().takeIf(String::isNotEmpty) }
+                .joinToString("\n\n").ifBlank { item.summary }.receiptProse()
+            return text ?: when ((item.status ?: item.phase)?.trim()?.lowercase()) {
+                "failed", "error" -> "${sourceLabel}未能完成操作"
+                "cancelled" -> "${sourceLabel}已取消操作"
+                else -> ""
             }
         }
 

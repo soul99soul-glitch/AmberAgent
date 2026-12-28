@@ -148,11 +148,18 @@ import kotlinx.serialization.json.JsonPrimitive
         ConversationActivitySeenEntity::class,
         ConversationActivityBaselineEntity::class,
         ProactiveCardEntity::class,
+        CollabReceipt::class,
+        CollabProjection::class,
+        CollabAlias::class,
+        CollabViewState::class,
+        CollabSyncCursor::class,
     ],
-    version = 24
+    version = 26
 )
 @TypeConverters(TokenUsageConverter::class)
 abstract class AppDatabase : RoomDatabase() {
+    abstract fun collabDao(): CollabDao
+
     abstract fun artifactDao(): ArtifactDAO
 
     abstract fun conversationDao(): ConversationDAO
@@ -710,6 +717,14 @@ abstract class AppDatabase : RoomDatabase() {
                     "CREATE INDEX IF NOT EXISTS `index_MemoryEntity_uid` ON `MemoryEntity` (`uid`)"
                 )
             }
+        }
+
+        val MIGRATION_25_26 = object : Migration(25, 26) {
+            override fun migrate(db: SupportSQLiteDatabase) = createCollabCenterTables(db)
+        }
+
+        val MIGRATION_24_25 = object : Migration(24, 25) {
+            override fun migrate(db: SupportSQLiteDatabase) = createCollabTables(db)
         }
 
         private const val AMBER_AGENT_ID_SQL = "7def1f55-3dd9-4a09-a95a-7d0c2554b346"

@@ -9,9 +9,7 @@ import kotlin.uuid.Uuid
 import app.amber.ai.ui.UIMessage
 import app.amber.ai.ui.UIMessagePart
 import app.amber.ai.ui.isEphemeralInterjectionMessage
-import app.amber.ai.ui.isVirtualScreenHandoffTrigger
 import app.amber.ai.ui.isVoiceCallSummary
-import app.amber.ai.ui.isVoiceDelegationTrigger
 
 object PreparedContextEditor {
     /** Approvals, playback and history still use the original nodes. */
@@ -47,8 +45,10 @@ object PreparedContextEditor {
     }
 
     fun memorySources(messages: List<UIMessage>): List<UIMessage> =
-        messages.filterNot { it.syncOrigin != null || it.isVirtualScreenHandoffTrigger || it.isVoiceDelegationTrigger }
-            .let { projectHistory(it, currentUserId = null) }
+        messages.mapNotNull { message ->
+            val text = message.ordinaryChatParts().filterIsInstance<UIMessagePart.Text>()
+            if (text.none { it.text.isNotBlank() }) null else message.copy(parts = text)
+        }
 
     /**
      * @param retainedToolCallIds Jev 压缩保留判定需保留原文的结果：只跳过清空，

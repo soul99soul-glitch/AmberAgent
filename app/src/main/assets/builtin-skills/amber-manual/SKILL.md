@@ -23,9 +23,9 @@ read-resources:
 | --- | --- | --- |
 | 没人说话多久挂断、陪聊续时、打断、伴读、语音条和外放隐私 | 01 语音与朗读 | `references/01-voice-and-tts.md` |
 | 聊天和语音模型、识图、生图、思考档位、Magpie 换线 | 02 模型与思考 | `references/02-models-and-thinking.md` |
-| 扫码、本机与云端、派活与回传、同步范围、锁屏交接、工具超时 | 03 多终端 | `references/03-cloud-and-cross-device.md` |
-| 盯进展、定时提醒、心跳预算、专职 Bot、任务超时和停止、`data_manage`、收件箱 | 04 主动关注与任务 | `references/04-proactive-and-tasks.md` |
-| 回车换行、多气泡、单行状态、历史、`memory_tool`、记忆归档、Wiki、上下文压缩 | 05 聊天与记忆 | `references/05-chat-memory-context.md` |
+| 扫码、本机与云端、派活与回传、协作中心、去重、原文直达、汇总回复、静默交付、正文保留期、同步范围、锁屏交接、工具超时 | 03 多终端 | `references/03-cloud-and-cross-device.md` |
+| 盯进展、定时提醒、心跳预算、专职 Bot、任务超时和停止、`data_manage`、主动消息收件箱 | 04 主动关注与任务 | `references/04-proactive-and-tasks.md` |
+| Mac 外部来信、回车换行、多气泡、单行状态、历史、`memory_tool`、记忆归档、Wiki、上下文压缩 | 05 聊天与记忆 | `references/05-chat-memory-context.md` |
 | 日常自动、完全托管、风控、批准、设备撤权、手机控制、虚拟屏与看屏 | 06 权限与操控 | `references/06-permissions-and-control.md` |
 | 插件触发与凭据槽、技能导入、MCP、Recipes、小应用更新与回滚、生成式 UI | 07 扩展与应用 | `references/07-plugins-skills-apps.md` |
 | `app_config`、设置地图、发送快捷键、右上角计时和 Todo、右侧栏排序、折叠屏 | 08 设置与界面 | `references/08-settings-and-ui.md` |

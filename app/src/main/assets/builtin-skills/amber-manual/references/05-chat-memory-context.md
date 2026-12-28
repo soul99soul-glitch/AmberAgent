@@ -2,9 +2,9 @@
 
 ## Mac 外部程序的消息在哪里
 
-左栏「外部收件箱」收本机程序的来信，不建个人会话、不写个人记忆、不回拨。按调用程序与自报编号分组，未署名显示「外部 CLI」。名称和编号不能证明身份。同来源同会话可沿用最近 6 次请求的成功问答。
+在 Mac 左栏「协作中心 → 收件箱」查看本机程序来信。沿用原有来信记录（`externalLetters`），与跨端任务分开处理，不建个人会话、不写个人记忆、不回拨。按调用程序与自报编号分组，未署名显示「外部 CLI」。名称和编号不能证明身份。同来源同会话可沿用最近 6 次请求的成功问答。
 
-`amber ask --intent notify --trace-id notice-1 --json "报告已准备好"` 只送通知。默认 ask 仅原路答复（inline_only）。notify、ack 或 expect_reply=false 只收件，不调模型，也不提供「允许回复一次」。--json 可取同 trace_id 的 ack，普通输出为文本。
+`amber ask --intent notify --trace-id notice-1 --json "报告已准备好"` 只送通知。默认 ask 仅原路答复（inline_only），不能调用工具转发到其他设备。notify、ack 或 expect_reply=false 只收件，不调模型，也不提供「允许回复一次」。--json 可取同 trace_id 的 ack，普通输出为文本。
 
 转交保留 trace_id 并传 --hop。重复发起、达到跳数（--max-hops 默认 1，上限 2）、同来源 60 秒已有 5 次或 10 分钟已有 20 次、整机每分钟已有 12 次自动回复请求时暂停。可手动放行一次，追加消息仍进原任务。
 

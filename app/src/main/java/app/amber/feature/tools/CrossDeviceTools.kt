@@ -124,6 +124,7 @@ data class CrossDeviceOutboundAuthorization(
     val scope: CrossDeviceOutboundScope,
     val targetConversationId: String? = null,
     val blockDigest: String? = null,
+    val requestAnchor: String? = null,
 ) : AbstractCoroutineContextElement(Key) {
     fun matches(
         expectedAction: CrossDeviceOutboundAction,
@@ -505,7 +506,10 @@ internal class MacGatewayCrossDeviceToolGateway(
 
     override suspend fun createHandoff(request: ConversationHandoffCreateRequest): ConversationHandoffItem {
         val slot = primarySlot()
-        return slot.createHandoff(request, expectedGeneration = slot.connectionGeneration.value)
+        return slot.createHandoff(
+            request, expectedGeneration = slot.connectionGeneration.value,
+            requestAnchor = currentCoroutineContext()[CrossDeviceOutboundAuthorization]?.requestAnchor,
+        )
     }
 
     override suspend fun delegateTask(

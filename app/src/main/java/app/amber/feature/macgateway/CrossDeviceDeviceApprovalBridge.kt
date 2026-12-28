@@ -218,7 +218,7 @@ class CrossDeviceDeviceApprovalBridge(
      *   `approvalId`, `ownerDeviceId`, `toolCallId`, `conversationId`, and live pending tool digest.
      */
     fun applyRemoteApprovalResolution(payload: ApprovalResolvedEventPayload): Boolean {
-        if (payload.isStatusOnlySync) return false
+        if (!payload.isApprovalEvent || payload.isStatusOnlySync) return false
         val approvalId = payload.id.trim()
         if (approvalId.isEmpty()) return false
 

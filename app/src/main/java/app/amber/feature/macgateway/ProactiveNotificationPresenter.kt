@@ -103,6 +103,7 @@ class ProactiveNotificationPresenter internal constructor(
     },
     private val nowMs: () -> Long = { System.currentTimeMillis() },
     private val isEventStreamActive: () -> Boolean = { false },
+    private val silentDelivery: suspend (ProactivePushMessage) -> Boolean = { false },
     private val onCrossDevicePushWake: suspend (ProactivePushMessage) -> Unit = {},
 ) {
     constructor(
@@ -121,6 +122,14 @@ class ProactiveNotificationPresenter internal constructor(
         alreadyHandled = receipts::handled,
         markCardNotified = receipts::notified,
         isEventStreamActive = { gatewayRepository.isEventStreamConnected() },
+        silentDelivery = { message ->
+            val ledger = gatewayRepository.collab?.ledger
+            val task = message.roundtripId ?: message.workItemId?.let {
+                ledger?.dao?.alias("cloud", "work_item_id", it)?.takeUnless { alias -> alias.conflict_flag }?.task_id
+            }
+            val start = task?.let { ledger?.start("cloud", it) }
+            start?.owner == message.deviceId && start.deliveryMode == "silent"
+        },
         onCrossDevicePushWake = { message ->
             val handoffId = message.handoffId
             if (message.type == ProactivePushType.HANDOFF && handoffId != null) {
@@ -151,6 +160,14 @@ class ProactiveNotificationPresenter internal constructor(
         }
 
         if (!message.matchesPairing(currentConnection())) return ProactivePushPresentationOutcome.DroppedInvalidOrMismatched
+        if ((message.type == ProactivePushType.CLOUD_REPLY ||
+                message.type == ProactivePushType.HANDOFF && message.handoffKind == CrossDeviceWave2Contract.HANDOFF_KIND_RETURN_RESULT)
+            && silentDelivery(message)
+        ) {
+            requestImmediatePoll(POLL_REASON_PUSH)
+            if (message.type == ProactivePushType.HANDOFF) onCrossDevicePushWake(message)
+            return ProactivePushPresentationOutcome.SuppressedAlreadyHandled
+        }
         if (isCloudMainStageVisible() || isEventStreamActive()) {
             requestImmediatePoll(POLL_REASON_PUSH)
             if (message.type in setOf(ProactivePushType.APPROVAL, ProactivePushType.HANDOFF, ProactivePushType.RELAY)) {

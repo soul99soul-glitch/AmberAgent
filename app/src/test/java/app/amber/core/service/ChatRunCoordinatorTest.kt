@@ -46,6 +46,8 @@ import app.amber.core.utils.JsonInstant
 import app.amber.feature.chat.api.ChatTurnArtifact
 import app.amber.feature.chat.api.ChatTurnInput
 import app.amber.feature.chat.impl.resolveMessagesAroundIncomingHandoffs
+import app.amber.feature.macgateway.CrossDeviceReceipts
+import app.amber.feature.macgateway.DeviceReceipt
 import app.amber.feature.macgateway.CrossDeviceRoundtripReplyStore
 import app.amber.feature.macgateway.PendingRoundtripReply
 import app.amber.feature.macgateway.RoundtripReplyState
@@ -241,7 +243,7 @@ class ChatRunCoordinatorTest : DurableRuntimeTestBase() {
     }
 
     @Test
-    fun receiptQueuedDuringApprovalResumesAfterInlineTurn() = runBlocking {
+    fun receiptQueuedDuringApprovalDoesNotAddATurnAfterResume() = runBlocking {
         withTimeout(15_000) {
             val f = fixture(durable = false)
             val id = Uuid.random()
@@ -253,39 +255,50 @@ class ChatRunCoordinatorTest : DurableRuntimeTestBase() {
             f.runner.firstSettled.complete(Unit)
             f.runner.publish(0, RunStatus.WAITING_USER)
             f.store.session(id).getJob()?.join()
-            f.coordinator.continueReceipt(id, "Mac finished")
+            val receipts = CrossDeviceReceipts { 1L }
+            for (key in listOf("rt-b", "rt-a")) {
+                receipts.expect(key, id.toString(), "mac")
+                val node = MessageNode.of(UIMessage(role = MessageRole.ASSISTANT, parts = listOf(UIMessagePart.Text("同文结果"))))
+                val raw = checkNotNull(receipts.prepareRaw(DeviceReceipt(id, key, "Mac", "同文结果", false), "mac"))
+                val outcome = f.store.appendDialogueNode(id, node)
+                assertEquals(DialogueNodeAppendResult.Inserted, outcome)
+                receipts.committedRaw(raw, "mac", outcome)
+                assertFalse(receipts.expects(key))
+            }
             assertEquals(1, f.runner.turns.size)
             f.coordinator.handleToolApproval(id, "call", true)
             f.runner.secondLaunched.await()
             assertFalse(f.runner.turns[1].disableTools)
             f.runner.publish(1, RunStatus.COMPLETED)
-            f.runner.thirdLaunched.await()
-            assertTrue(f.runner.turns[2].disableTools)
-            assertTrue(f.runner.turns[2].transientInternalUserPrompt.orEmpty().contains("Mac finished"))
-            f.runner.publish(2, RunStatus.COMPLETED)
             f.store.session(id).getJob()?.join()
+            assertEquals(2, f.runner.turns.size)
             Unit
         }
     }
 
     @Test
-    fun receiptWaitsForSettlementAndCannotStartAnotherRoundtrip() = runBlocking {
+    fun explicitFollowupAfterRawDeliveryStartsOnlyTheRequestedTurn() = runBlocking {
         withTimeout(15_000) {
             val fixture = fixture(durable = false)
             val id = Uuid.random()
             fixture.repo.insertConversation(Conversation.ofId(id))
             fixture.coordinator.sendMessage(id, listOf(UIMessagePart.Text("First")))
             fixture.runner.firstLaunched.await()
-            fixture.coordinator.continueReceipt(id, "Mac 已完成")
+            val node = MessageNode.of(UIMessage(role = MessageRole.ASSISTANT, parts = listOf(UIMessagePart.Text("Mac 已完成"))))
+            assertEquals(DialogueNodeAppendResult.Inserted, fixture.store.appendDialogueNode(id, node))
             fixture.runner.publish(0, RunStatus.COMPLETED)
             fixture.runner.firstSettlementEntered.await()
             assertEquals(1, fixture.runner.handles.size)
             fixture.runner.firstSettled.complete(Unit)
+            fixture.store.session(id).getJob()?.join()
+            assertEquals(1, fixture.runner.turns.size)
+            assertTrue(fixture.coordinator.sendMessage(id, listOf(UIMessagePart.Text("请再总结一次"))))
             fixture.runner.secondLaunched.await()
             val turn = fixture.runner.turns[1]
-            assertTrue(turn.disableTools)
+            assertFalse(turn.disableTools)
             assertTrue(turn.crossDeviceRoundtripId == null)
-            assertTrue(turn.transientInternalUserPrompt.orEmpty().contains("Mac 已完成"))
+            assertTrue(turn.transientInternalUserPrompt == null)
+            assertEquals("请再总结一次", turn.userMessageText)
             fixture.runner.publish(1, RunStatus.COMPLETED)
             fixture.store.session(id).getJob()?.join()
             Unit
@@ -585,6 +598,8 @@ class ChatRunCoordinatorTest : DurableRuntimeTestBase() {
             val cancelled = CrossDeviceRoundtripReplyStore.records.first {
                 it["rt-two"]?.state == RoundtripReplyState.PENDING_RETURN
             }.getValue("rt-two")
+            assertEquals("failed", failed.phase)
+            assertEquals("cancelled", cancelled.phase)
             assertTrue(cancelled.isFailureNotice)
             assertTrue(cancelled.replyText.orEmpty().contains("取消"))
         }
@@ -730,6 +745,7 @@ class ChatRunCoordinatorTest : DurableRuntimeTestBase() {
             storedResponseGateway = if (durable) gateway else null,
             storedResponseStopCancel = stopCancel,
         )
+        coordinator.admitRoundtrip = { _, action -> action() } // Isolate the runner from the paired gateway.
         @Suppress("UNCHECKED_CAST")
         val activeRuns = ChatRunCoordinator::class.java.getDeclaredField("activeKernelRuns").let {
             it.isAccessible = true

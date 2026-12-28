@@ -277,7 +277,7 @@ class CrossDeviceUnifiedP0Test {
                 File(tempDir, "prefs.preferences_pb")
             }
             val repo = MacGatewayRepository(
-                context = ContextWrapper(null),
+                context = org.robolectric.RuntimeEnvironment.getApplication(),
                 appScope = scope,
                 secretStore = SecretStore(InMemorySecretBackend(), NoopSecretCipher()),
                 dataStore = dataStore,
@@ -1080,7 +1080,7 @@ class CrossDeviceUnifiedP0Test {
                 File(tempDir, "prefs.preferences_pb")
             }
             val repo = MacGatewayRepository(
-                context = ContextWrapper(null),
+                context = org.robolectric.RuntimeEnvironment.getApplication(),
                 appScope = scope,
                 secretStore = SecretStore(InMemorySecretBackend(), NoopSecretCipher()),
                 dataStore = dataStore,

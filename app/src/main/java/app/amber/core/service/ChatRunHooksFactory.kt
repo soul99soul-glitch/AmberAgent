@@ -12,6 +12,7 @@ import app.amber.ai.provider.ResponseResumeStore
 import app.amber.ai.provider.providers.openai.supportsResponsesResume
 import app.amber.ai.ui.UIMessage
 import app.amber.ai.ui.UIMessagePart
+import app.amber.core.context.isLocalChatSource
 import app.amber.ai.ui.finishReasoning
 import app.amber.feature.voice.finishVoiceDelivery
 import app.amber.feature.voice.bindSpokenReply
@@ -548,7 +549,9 @@ class ChatRunHooksFactory(
                                 requestOverheadTokens = receipt?.let { it.promptOverheadTokens + it.toolSchemaTokens } ?: 0,
                             )
                         }
-                        if (allowMemoryExtraction && !finalConversation.hasPendingOrUnexecutedTools()) {
+                        if (allowMemoryExtraction && runReply?.isLocalChatSource() != false &&
+                            !finalConversation.hasPendingOrUnexecutedTools()
+                        ) {
                             appScope.launch(Dispatchers.IO + restoreWriteContext(generationRestoreEpoch)) {
                                 memoryExtractor.extractAfterConversation(
                                     conversationStore.loadFullConversationForGeneration(conversationId)

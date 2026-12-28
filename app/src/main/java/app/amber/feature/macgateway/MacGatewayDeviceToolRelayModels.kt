@@ -225,6 +225,7 @@ data class DeviceCapabilitiesSnapshot(
     val pushReachable: Boolean = false,
     @Transient
     val peerDirectConnected: Boolean = false,
+    val features: List<String> = emptyList(),
 ) {
     val presenceState: DevicePresenceState
         get() = when {

@@ -131,6 +131,9 @@ data class UIMessage(
     val virtualScreenRunId: String? = null,
     val virtualScreenResult: Boolean = false,
     val syncOrigin: SyncedMessageOrigin? = null,
+    /** Local provenance survives checkpoints and variant selection. Unlabelled legacy messages stay unchanged. */
+    val scope: String? = null,
+    val messageKind: String? = null,
     /** Visual projection of a pending native card. Never persisted or sent to providers. */
     @kotlinx.serialization.Transient val nativePreviewJson: String? = null,
 ) {

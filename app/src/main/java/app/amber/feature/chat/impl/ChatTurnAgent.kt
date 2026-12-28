@@ -20,6 +20,7 @@ import app.amber.core.ai.RunKernel
 import app.amber.core.utils.ChatSendTransitionTracker
 import app.amber.core.utils.withUnapprovedCredentialsWithheld
 import app.amber.core.service.ConversationAccess
+import app.amber.core.context.isLocalChatSource
 import app.amber.core.model.toMessageNode
 import java.time.Instant
 import kotlin.uuid.Uuid
@@ -62,6 +63,8 @@ class ChatTurnAgent(
         try {
             val session = sessionResolver.resolve(input, runId, events = scope.events)
             hooks = session.hooks
+            val internalTurn = session.crossDeviceRoundtrip || session.transientInternalUserPrompt != null ||
+                session.messages.lastOrNull { it.role == app.amber.ai.core.MessageRole.USER }?.isLocalChatSource() == false
 
             if (input.transientInternalUserPrompt == null) {
                 scope.events.commit(
@@ -135,7 +138,13 @@ class ChatTurnAgent(
                             preExistingAssistantIds,
                             chunk.retractedMessageIds,
                         ) ?: (chunk.messages to chunk.retractedMessageIds)
-                        val effectiveMessages = session.attachQuote?.invoke(preparedMessages, preExistingAssistantIds) ?: preparedMessages
+                        val quoted = session.attachQuote?.invoke(preparedMessages, preExistingAssistantIds) ?: preparedMessages
+                        // Mark before the first checkpoint. Never relabel previous replies in the same conversation.
+                        val effectiveMessages = if (!internalTurn) quoted else quoted.map { message ->
+                            if (message.role == app.amber.ai.core.MessageRole.ASSISTANT && message.id !in preExistingAssistantIds)
+                                message.copy(scope = "collaboration", messageKind = "raw_result")
+                            else message
+                        }
                         val screenRunId = hooks?.backgroundScreenId?.invoke()
                         val streamingTailId = effectiveMessages.lastOrNull()?.id?.takeIf { tailId ->
                             chunk.update.streamingTailMessageId != null &&

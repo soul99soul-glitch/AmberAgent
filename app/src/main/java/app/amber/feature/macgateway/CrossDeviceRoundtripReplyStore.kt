@@ -47,10 +47,14 @@ data class PendingRoundtripReply(
     val updatedAtMs: Long = 0L,
     val runId: String? = null,
     val continuityPrompt: String? = null,
+    val deliveryId: String? = null,
+    val executeEventId: String? = null,
+    val phase: String? = null,
 ) {
     fun isExpiredAt(nowMs: Long): Boolean = expiresAtMs > 0L && nowMs >= expiresAtMs
 
     fun isTerminal(): Boolean = RoundtripReplyState.isTerminal(state)
+    val resultPhase get() = phase ?: if (isFailureNotice) "failed" else "completed"
 }
 
 /**
@@ -71,6 +75,13 @@ object CrossDeviceRoundtripReplyStore {
 
     @Volatile
     private var loadedFromPrefs = false
+
+    // Migration must not start the normal TTL pruning / return retry lifecycle.
+    internal fun historical(context: Context): List<PendingRoundtripReply> {
+        val raw = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getString(KEY_ENTRIES, null) ?: return emptyList()
+        return runCatching { MacGatewayJson.decodeFromString(mapSerializer, raw).values.toList() }.getOrDefault(emptyList())
+    }
 
     fun load(context: Context?, nowMs: Long = System.currentTimeMillis()): Map<String, PendingRoundtripReply> =
         synchronized(lock) {
@@ -161,11 +172,13 @@ object CrossDeviceRoundtripReplyStore {
         roundtripId: String,
         nowMs: Long = System.currentTimeMillis(),
         runId: String? = null,
+        expected: PendingRoundtripReply? = null,
     ): PendingRoundtripReply? = synchronized(lock) {
         ensureLoadedLocked(context, nowMs)
         val key = roundtripId.trim()
         val current = _records.value[key] ?: return@synchronized null
-        if (current.state != RoundtripReplyState.PENDING_REPLY) return@synchronized null
+        if (current.state != RoundtripReplyState.PENDING_REPLY || expected != null && current != expected)
+            return@synchronized null
         val updated = current.copy(
             state = RoundtripReplyState.REPLYING,
             runId = runId,
@@ -189,6 +202,7 @@ object CrossDeviceRoundtripReplyStore {
         replyAttachmentPaths: List<String> = emptyList(),
         isFailureNotice: Boolean = false,
         nowMs: Long = System.currentTimeMillis(),
+        phase: String = if (isFailureNotice) "failed" else "completed",
     ): PendingRoundtripReply? = synchronized(lock) {
         ensureLoadedLocked(context, nowMs)
         val key = roundtripId.trim()
@@ -201,6 +215,7 @@ object CrossDeviceRoundtripReplyStore {
             replyText = replyText,
             replyAttachmentPaths = replyAttachmentPaths,
             isFailureNotice = isFailureNotice,
+            phase = phase,
             updatedAtMs = nowMs,
         )
         val next = LinkedHashMap(_records.value)
@@ -270,6 +285,17 @@ object CrossDeviceRoundtripReplyStore {
         if (!persistLocked(context, next, durable = true)) return@synchronized false
         _records.value = next.toMap()
         true
+    }
+
+    internal fun retirePending(context: Context, role: GatewayEndpointRole, pairing: String) = synchronized(lock) {
+        val now = System.currentTimeMillis()
+        ensureLoadedLocked(context, now)
+        val next = _records.value.mapValues { (_, record) ->
+            if (record.state == RoundtripReplyState.PENDING_REPLY && record.pairingDeviceId == pairing &&
+                record.endpointRole.equals(role.name, ignoreCase = true)
+            ) record.copy(state = RoundtripReplyState.FAILED, updatedAtMs = now) else record
+        }
+        if (next != _records.value && persistLocked(context, next, durable = true)) _records.value = next
     }
 
     internal fun resetForTest() = synchronized(lock) {

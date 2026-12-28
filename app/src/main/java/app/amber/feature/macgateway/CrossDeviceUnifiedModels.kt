@@ -97,6 +97,8 @@ data class DeviceCallStatusResponse(
     val result: JsonElement? = null,
     val error: DeviceCallError? = null,
     @kotlinx.serialization.Transient val progress: CrossDeviceTaskSnapshot? = null,
+    val scope: String? = null,
+    val messageKind: String? = null,
 )
 
 // ---------------------------------------------------------------------------
@@ -159,7 +161,12 @@ data class CrossDeviceCallReceipt(
     val result: JsonElement? = null,
     val error: DeviceCallError? = null,
     val createdAtMs: Long = 0L,
-)
+    val scope: String? = null,
+    val messageKind: String? = null,
+) {
+    internal val isDeviceResult: Boolean
+        get() = (scope == null || scope == "collaboration") && (messageKind == null || messageKind == "raw_result")
+}
 
 /** Old tool results identify their private Relay image even when the upload was unmarked. */
 internal fun CrossDeviceCallReceipt.screenRelayId(): String? {
@@ -285,7 +292,12 @@ data class ApprovalResolvedEventPayload(
     val origin: String? = null,
     val answer: String? = null,
     val reason: String? = null,
+    val scope: String? = null,
+    val messageKind: String? = null,
 ) {
+    internal val isApprovalEvent: Boolean
+        get() = (scope == null || scope == "collaboration") && (messageKind == null || messageKind == "approval")
+
     val isStatusOnlySync: Boolean
         get() = statusOnly ||
             localSync ||

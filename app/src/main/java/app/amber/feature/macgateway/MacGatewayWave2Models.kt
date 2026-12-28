@@ -372,6 +372,11 @@ data class ConversationHandoffCreateRequest(
     val targetDeviceId: String? = null,
     val targetPlatform: String? = null,
     val continuity: HandoffContinuityPacket? = null,
+    val taskId: String? = null,
+    val deliveryId: String? = null,
+    val eventId: String? = null,
+    val messageKind: String? = null,
+    val phase: String? = null,
 )
 
 @Serializable
@@ -399,14 +404,45 @@ data class ConversationHandoffItem(
     val createdAtMs: Long,
     val expiresAtMs: Long,
     val status: String? = null,
+    val phase: String? = null,
+    val realm: String? = null,
+    val taskId: String? = null,
+    val eventId: String? = null,
+    val revision: Long? = null,
+    val resultVersion: Int? = null,
+    val origin: CollabOrigin? = null,
+    val owner: String? = null,
+    val executor: String? = null,
+    val scope: String? = null,
+    val messageKind: String? = null,
+    val deliveryMode: String? = null,
+    val deliveryId: String? = null,
+    val claimEpoch: Long? = null,
+    val leaseUntilMs: Long? = null,
+    val claimRequestId: String? = null,
+    val aliases: CollabAliases? = null,
+    val requiredVersion: Int? = null,
 ) {
     fun returnDestination(localDeviceId: String?): kotlin.uuid.Uuid? {
-        if (!isReturnResult || localDeviceId.isNullOrBlank() || targetDeviceId != localDeviceId) return null
+        if (!canReturn || localDeviceId.isNullOrBlank() || targetDeviceId != localDeviceId) return null
         return targetConversationId?.let { runCatching { kotlin.uuid.Uuid.parse(it) }.getOrNull() }
     }
 
     val isReturnResult: Boolean
         get() = kind.equals(CrossDeviceWave2Contract.HANDOFF_KIND_RETURN_RESULT, ignoreCase = true)
+
+    internal val canContinue: Boolean
+        get() = kind.equals(CrossDeviceWave2Contract.HANDOFF_KIND_CONTINUE, ignoreCase = true) &&
+            if (autoReturn) {
+                (scope == null || scope == "collaboration") && (messageKind == null || messageKind == "execute")
+            } else {
+                (scope == null || scope == "chat") && (messageKind == null || messageKind == "user_direct") &&
+                    deliveryId == null && (requiredVersion == null || requiredVersion == 1)
+            }
+
+    internal val canReturn: Boolean
+        get() = isReturnResult && (scope == null || scope == "collaboration") &&
+            (messageKind == null || messageKind == "raw_result")
 
     val isUnifiedRoundtrip: Boolean
         get() = autoReturn && !isReturnResult

@@ -262,6 +262,90 @@ class MacGatewayClient(
     private val scheme: String = "https",
     private val endpointRole: GatewayEndpointRole? = null,
 ) {
+    // Disable only new negotiations. Existing tasks retain their pinned read/ACK path.
+    @Volatile internal var collabDeliveryEnabled = true
+    @Volatile private var supportsDelivery: Boolean? = null
+    private val readFeatures get() = if (endpointRole == GatewayEndpointRole.CLOUD && collabDeliveryEnabled)
+        mapOf(COLLAB_HEADER to COLLAB_FEATURE) else emptyMap()
+
+    @Volatile private var participantFeatures = emptyMap<String, List<String>>()
+
+    internal fun deliveryMode(peer: String, preference: String): String {
+        val features = participantFeatures[peer].orEmpty()
+        if (!collabDeliveryEnabled || supportsDelivery != true || COLLAB_FEATURE !in features) return "raw"
+        return when {
+            preference == "summary" && "summary" in features -> "summary"
+            preference == "silent" && "collab_center_v1" in features -> "silent"
+            else -> "raw"
+        }
+    }
+
+    internal suspend fun centerPage(after: Long): CenterPage = sendAndDecode(
+        method = "GET", segments = listOf("v2", "cross-device", "sync"),
+        queryParameters = mapOf("streamKey" to "tasks", "after" to after.toString()),
+        requireFixedPeer = true, headers = centerHeaders,
+    )
+
+    internal suspend fun commitCenterCursor(streamKey: String, cursor: Long) {
+        val saved = sendAndDecode<CenterCursor>(
+            method = "POST", segments = listOf("v2", "cross-device", "sync", "cursor"),
+            body = mapOf("streamKey" to streamKey, "cursor" to cursor),
+            requireFixedPeer = true, headers = centerHeaders, singleAttempt = true,
+        )
+        if (saved.streamKey != streamKey || saved.cursor < cursor) throw MacGatewayException.InvalidResponse()
+    }
+
+    internal suspend fun centerDetail(task: String): CenterEntry = sendAndDecode(
+        method = "GET", segments = listOf("v2", "cross-device", "tasks", "detail"),
+        queryParameters = mapOf("taskId" to task), requireFixedPeer = true, headers = centerHeaders,
+    )
+
+    internal suspend fun centerView(task: String, unread: Boolean?, archived: Boolean?): CenterEntry = sendAndDecode(
+        method = "POST", segments = listOf("v2", "cross-device", "tasks", "view"),
+        rawJsonBody = kotlinx.serialization.json.buildJsonObject {
+            put("taskId", JsonPrimitive(task))
+            unread?.let { put("unread", JsonPrimitive(it)) }
+            archived?.let { put("archived", JsonPrimitive(it)) }
+        }.toString(), requireFixedPeer = true, headers = centerHeaders, singleAttempt = true,
+    )
+
+    private val centerHeaders get() = mapOf(COLLAB_HEADER to "$COLLAB_FEATURE,summary,collab_center_v1")
+
+    private val capabilityHeaders get() = if (readFeatures.isEmpty()) emptyMap() else centerHeaders
+
+    internal suspend fun negotiateDelivery(): Boolean {
+        if (readFeatures.isEmpty()) return false
+        if (supportsDelivery == null) {
+            try {
+                listDeviceCapabilities()
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (_: MacGatewayException) {
+                return false
+            }
+        }
+        return collabDeliveryEnabled && supportsDelivery == true
+    }
+
+    internal suspend fun delivery(task: String, version: Int = 1): CollabEnvelope =
+        sendAndDecode(method = "GET", segments = listOf("v2", "cross-device", "delivery"),
+            queryParameters = mapOf("taskId" to task, "resultVersion" to version.toString()),
+            headers = mapOf(COLLAB_HEADER to COLLAB_FEATURE), requireFixedPeer = true)
+
+    internal suspend fun transition(action: DeliveryAction, command: DeliveryCommand): CollabEnvelope {
+        check(action != DeliveryAction.CLAIM || collabDeliveryEnabled)
+        val response = sendAndDecode<CollabEnvelope>(
+            method = "POST", segments = listOf("v2", "cross-device", "delivery", action.name.lowercase()),
+            rawJsonBody = MacGatewayWireJson.encodeToString(DeliveryCommand.serializer(), command),
+            headers = mapOf(COLLAB_HEADER to COLLAB_FEATURE), requireFixedPeer = true, singleAttempt = true,
+        )
+        if (response.taskId != command.taskId || response.deliveryId != command.deliveryId ||
+            response.resultVersion != command.resultVersion || response.realm != command.realm ||
+            response.claimEpoch != command.claimEpoch + (if (action == DeliveryAction.CLAIM) 1 else 0)
+        ) throw MacGatewayException.InvalidResponse()
+        return response
+    }
+
     private class PinMismatchException : CertificateException("SPKI pin mismatch")
 
     private val trustManager = object : X509TrustManager {
@@ -322,12 +406,12 @@ class MacGatewayClient(
     suspend fun pair(secret: String, deviceName: String): MacGatewayPairResponse =
         sendAndDecode(
             method = "POST",
-            segments = listOf("v1", "pair"),
+            segments = listOf("v1", "pair"), headers = capabilityHeaders,
             body = mapOf("secret" to secret, "platform" to "android", "deviceName" to deviceName),
         )
 
     suspend fun status(): MacGatewayStatus =
-        sendAndDecode(method = "GET", segments = listOf("v1", "status"))
+        sendAndDecode(method = "GET", segments = listOf("v1", "status"), headers = capabilityHeaders)
 
     suspend fun setMonitored(taskKey: String, monitored: Boolean) {
         send("POST", listOf("v1", "tasks", taskKey, "monitor"), mapOf("monitored" to monitored))
@@ -374,18 +458,14 @@ class MacGatewayClient(
             )
         }
         if (localApprovalOnly && allow) {
-            if (verifyForeground == null || !verifyForeground()) {
-                throw MacGatewayException.Forbidden(
-                    code = "high-risk actions must be approved on Mac",
-                    requiresLocalApproval = true,
-                    riskLevel = riskLevel ?: if (highRisk) "L3" else null,
-                    targetDevice = targetDevice,
-                    targetSummary = targetSummary,
-                    diffPreview = diffPreview,
-                )
-            }
-            submit(verified = true)
-            return
+            throw MacGatewayException.Forbidden(
+                code = "high-risk actions must be approved on Mac",
+                requiresLocalApproval = true,
+                riskLevel = riskLevel ?: if (highRisk) "L3" else null,
+                targetDevice = targetDevice,
+                targetSummary = targetSummary,
+                diffPreview = diffPreview,
+            )
         }
         try {
             submit(verified = false)
@@ -648,7 +728,11 @@ class MacGatewayClient(
 
     private fun dialogueHeaders(conversationId: String?): Map<String, String> = buildMap {
         put(CloudDialogueContract.VERSION_HEADER, CloudDialogueContract.VERSION)
-        put(CloudDialogueContract.FEATURES_HEADER, CloudDialogueContract.CLIENT_SUPPORTED_FEATURES_HEADER)
+        val features = CloudDialogueContract.CLIENT_SUPPORTED_FEATURES_HEADER
+        if (supportsDelivery == true && readFeatures.isNotEmpty()) {
+            put(COLLAB_HEADER, COLLAB_FEATURE)
+            put(CloudDialogueContract.FEATURES_HEADER, "$features,$COLLAB_FEATURE")
+        } else put(CloudDialogueContract.FEATURES_HEADER, features)
         conversationId?.let { put(CloudDialogueContract.CONVERSATION_HEADER, it) }
     }
 
@@ -913,6 +997,7 @@ class MacGatewayClient(
         return sendAndDecode(
             method = "PUT",
             segments = listOf("v2", "devices", "self", "capabilities"),
+            headers = capabilityHeaders,
             requireFixedPeer = true,
             rawJsonBodyProvider = {
                 MacGatewayWireJson.encodeToString(DeviceCapabilitiesRequest.serializer(), payload)
@@ -968,6 +1053,7 @@ class MacGatewayClient(
         return sendWithHeaders(
             method = "GET",
             segments = listOf("v2", "devices", "capabilities"),
+            headers = capabilityHeaders,
             queryParameters = query,
             requireFixedPeer = true,
         ) { payload ->
@@ -985,6 +1071,9 @@ class MacGatewayClient(
                 if (error is MacGatewayException) throw error
                 throw MacGatewayException.InvalidResponse()
             }
+            val advertised = payload.headers.values(COLLAB_HEADER).flatMap { it.split(',') }.map { it.trim() }
+            participantFeatures = devices.associate { it.deviceId to it.features.filter(advertised::contains) }
+            supportsDelivery = COLLAB_FEATURE in advertised
             val headerVal = payload.headers[PeerDirectContract.HEADER_PEER_DIRECT]?.trim()
             DeviceCapabilitiesListResult(
                 devices = devices,
@@ -1248,7 +1337,10 @@ class MacGatewayClient(
         )
 
     /** `POST /v2/handoff` — publish a conversation handoff to other paired devices (contract §2.3, max 128 KiB, TTL 900s). */
-    suspend fun createHandoff(request: ConversationHandoffCreateRequest): ConversationHandoffItem {
+    suspend fun createHandoff(request: ConversationHandoffCreateRequest): ConversationHandoffItem =
+        createHandoff(request, null)
+
+    internal suspend fun createHandoff(request: ConversationHandoffCreateRequest, report: CollabEnvelope?): ConversationHandoffItem {
         val summary = request.summary.trim().take(CrossDeviceUnifiedContract.MAX_HANDOFF_SUMMARY_CHARS)
         require(summary.isNotEmpty()) { "Handoff summary must not be blank" }
         val normalizedPlatform = request.targetPlatform?.let { raw ->
@@ -1313,12 +1405,16 @@ class MacGatewayClient(
             continuity = request.continuity?.sanitized(),
         )
         // Preserve the legacy transcript even when rich attachments make the request too large.
-        var encoded = MacGatewayWireJson.encodeToString(ConversationHandoffCreateRequest.serializer(), sanitized)
+        fun encode(): String {
+            val body = MacGatewayWireJson.encodeToString(ConversationHandoffCreateRequest.serializer(), sanitized)
+            return report?.attach(body) ?: body
+        }
+        var encoded = encode()
         while (encoded.toByteArray(Charsets.UTF_8).size > CrossDeviceContinuityContract.MAX_HANDOFF_BODY_BYTES &&
             !sanitized.messages.isNullOrEmpty()
         ) {
             sanitized = sanitized.copy(messages = sanitized.messages.drop(1).takeIf { it.isNotEmpty() })
-            encoded = MacGatewayWireJson.encodeToString(ConversationHandoffCreateRequest.serializer(), sanitized)
+            encoded = encode()
         }
         require(encoded.toByteArray(Charsets.UTF_8).size <= CrossDeviceContinuityContract.MAX_HANDOFF_BODY_BYTES) {
             "Handoff payload is too large"
@@ -1326,6 +1422,8 @@ class MacGatewayClient(
         return sendAndDecode(
             method = "POST",
             segments = listOf("v2", "handoff"),
+            headers = if (report == null && sanitized.deliveryId == null) emptyMap()
+                else if (report != null && report.deliveryMode != "raw") centerHeaders else mapOf(COLLAB_HEADER to COLLAB_FEATURE),
             requireFixedPeer = true,
             singleAttempt = true,
             rawJsonBody = encoded,
@@ -1383,6 +1481,10 @@ class MacGatewayClient(
     suspend fun createDeviceCall(
         targetDeviceId: String,
         request: DeviceCallCreateRequest,
+    ): DeviceCallStatusResponse = createDeviceCall(targetDeviceId, request, null)
+
+    internal suspend fun createDeviceCall(
+        targetDeviceId: String, request: DeviceCallCreateRequest, report: CollabEnvelope?,
     ): DeviceCallStatusResponse {
         val validTarget = RelayContract.validateResourceId(targetDeviceId)
         val validTool = request.tool.trim()
@@ -1396,7 +1498,13 @@ class MacGatewayClient(
         val body = send(
             method = "POST",
             segments = listOf("v2", "devices", validTarget, "calls"),
-            rawJsonBody = MacGatewayWireJson.encodeToString(DeviceCallCreateRequest.serializer(), sanitized),
+            rawJsonBody = MacGatewayWireJson.encodeToString(DeviceCallCreateRequest.serializer(), sanitized)
+                .let { report?.attach(it) ?: it },
+            headers = when {
+                report == null -> emptyMap()
+                report.deliveryMode != "raw" -> centerHeaders
+                else -> mapOf(COLLAB_HEADER to COLLAB_FEATURE)
+            },
             requireFixedPeer = true,
             singleAttempt = true,
             longPoll = clampedWait > 0,
@@ -1437,7 +1545,7 @@ class MacGatewayClient(
         val validCallId = RelayContract.validateResourceId(callId)
         return decodeDeviceCall(send(
             method = "GET",
-            segments = listOf("v2", "devices", "calls", validCallId),
+            segments = listOf("v2", "devices", "calls", validCallId), headers = readFeatures,
             requireFixedPeer = true,
         ))
     }
@@ -1453,12 +1561,12 @@ class MacGatewayClient(
     }
 
     internal suspend fun activeCrossDeviceTasks(): ActiveCrossDeviceTasks = sendAndDecode(
-        method = "GET", segments = listOf("v2", "cross-device", "tasks", "active"), requireFixedPeer = true,
+        method = "GET", segments = listOf("v2", "cross-device", "tasks", "active"), headers = readFeatures, requireFixedPeer = true,
     )
 
     internal suspend fun handoffStatus(roundtripId: String): CrossDeviceTaskSnapshot = sendAndDecode(
         method = "GET",
-        segments = listOf("v2", "handoffs", RelayContract.validateResourceId(roundtripId), "status"),
+        segments = listOf("v2", "handoffs", RelayContract.validateResourceId(roundtripId), "status"), headers = readFeatures,
         requireFixedPeer = true,
     )
 
@@ -1529,6 +1637,7 @@ class MacGatewayClient(
                 .url(url)
                 .get()
                 .header("Accept", "text/event-stream")
+                .apply { readFeatures.forEach { (key, value) -> header(key, value) } }
                 .header("Cache-Control", "no-cache")
                 .apply {
                     token?.let { header("Authorization", "Bearer $it") }
@@ -1659,7 +1768,7 @@ class MacGatewayClient(
     suspend fun getCrossDeviceInbox(sinceMs: Long? = null): CrossDeviceInboxResponse =
         sendAndDecode(
             method = "GET",
-            segments = listOf("v2", "cross-device", "inbox"),
+            segments = listOf("v2", "cross-device", "inbox"), headers = readFeatures,
             queryParameters = buildMap {
                 sinceMs?.takeIf { it > 0L }?.let { put("since", it.toString()) }
             },
@@ -1670,7 +1779,7 @@ class MacGatewayClient(
     suspend fun listLatestHandoffs(sinceMs: Long? = null): ConversationHandoffListResponse =
         sendAndDecode(
             method = "GET",
-            segments = listOf("v2", "handoff", "latest"),
+            segments = listOf("v2", "handoff", "latest"), headers = readFeatures,
             queryParameters = buildMap {
                 sinceMs?.takeIf { it > 0L }?.let { put("since", it.toString()) }
             },

@@ -24,6 +24,9 @@ data class CrossDeviceTaskSnapshot(
     val revision: Long,
     val approvalId: String? = null,
     val steps: List<OrchestrationStepItem>? = null,
+    val eventId: String? = null,
+    val messageKind: String? = null,
+    val scope: String? = null,
 ) {
     val id get() = callId ?: roundtripId
     val terminal get() = phase == "completed" || phase == "failed" || phase == "cancelled"
@@ -52,6 +55,8 @@ data class CrossDeviceTask(
     val clockOffsetMs: Long,
     val decision: String? = null,
     val resumed: Boolean = false,
+    // Local delivery ownership survives progress refreshes and expiry of the voice expectation.
+    val rawDelivery: Boolean = false,
 ) {
     val signalId get() = "device-task:$id"
     val settled get() = snapshot.terminal && snapshot.status != "pending"

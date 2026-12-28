@@ -1,5 +1,7 @@
 package app.amber.feature.ui.pages.setting
 
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.horizontalScroll
 import android.Manifest
 import android.content.Context
 import android.content.Intent
@@ -1307,6 +1309,31 @@ internal fun LocalDeviceMultiDeviceTab(
                     }
                 },
             )
+        }
+        item("collaboration_preferences") {
+            val prefs = remember(context) { app.amber.feature.macgateway.CollabPreferences(context) }
+            var mode by remember { mutableStateOf(prefs.mode) }
+            var days by remember { mutableStateOf(prefs.days) }
+            MultiDeviceSectionCard("协作交付") {
+                Text("默认方式")
+                Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    app.amber.feature.macgateway.deliveryLabels.forEach { (key, label) ->
+                        MultiDevicePillButton(label, primary = key == mode) {
+                            prefs.mode = key
+                            mode = key
+                        }
+                    }
+                }
+                Text("已确认的协作正文保留期")
+                Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    listOf(7, 30, 90, 180).forEach { count ->
+                        MultiDevicePillButton("$count 天", primary = days == count) {
+                            prefs.days = count
+                            days = count
+                        }
+                    }
+                }
+            }
         }
 
         // 2. Virtual Screen Live Preview Card (Brief ①: <= 5 fps preview + auto-refreshing status)

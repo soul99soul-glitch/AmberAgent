@@ -552,6 +552,11 @@ class CrossDeviceApprovalSyncAndAutoPolicyTest {
             val remote = ApprovalResolvedEventPayload(
                 id = l2Id, status = "approved", actorDeviceId = "iphone-18-pro", ownerDeviceId = "oppo-find-x8",
             )
+            val external = MacGatewayJson.decodeFromString<ApprovalResolvedEventPayload>(
+                """{"id":"$l2Id","status":"approved","actorDeviceId":"iphone-18-pro","ownerDeviceId":"oppo-find-x8",
+                    "scope":"external","messageKind":"receipt"}"""
+            )
+            assertFalse(bridge.applyRemoteApprovalResolution(external))
             assertFalse(bridge.applyRemoteApprovalResolution(remote.copy(ownerDeviceId = "another-phone")))
             assertFalse(bridge.applyRemoteApprovalResolution(remote.copy(toolCallId = "another-call")))
             assertFalse(bridge.applyRemoteApprovalResolution(remote.copy(conversationId = "another-conv")))

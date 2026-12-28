@@ -50,6 +50,8 @@ class ConversationRepository(
     private val restoreWriteGate: SyncRestoreWriteGate? = null,
     private val recapStore: app.amber.core.recap.ConversationRecapStore? = null,
 ) {
+    internal val collab = app.amber.feature.macgateway.CollabLedger(database)
+
     companion object {
         private const val PAGE_SIZE = 20
         private const val INITIAL_LOAD_SIZE = 40

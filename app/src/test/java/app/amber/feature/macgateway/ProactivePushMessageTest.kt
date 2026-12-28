@@ -541,6 +541,23 @@ class ProactivePushMessageTest {
         assertEquals("点击查看并自动回复", safeBody)
     }
 
+    @Test fun silentReturnWakesIngestionWithoutPostingNotification() = runBlocking {
+        var wakes = 0
+        val presenter = ProactiveNotificationPresenter(
+            context = context, awaitGatewayReady = {},
+            currentConnection = { pairedConnection }, isCloudMainStageVisible = { false },
+            requestImmediatePoll = {}, alreadyHandled = { _, _, _ -> false }, markCardNotified = { _, _, _, _ -> },
+            hasNotificationPermission = { true }, notifyPlatform = { _, _, _ -> error("unexpected notification") },
+            silentDelivery = { it.roundtripId == "rt_1234" }, onCrossDevicePushWake = { wakes++ },
+        )
+        val outcome = presenter.handleIncomingDataPush(mapOf("amber_v" to "1", "type" to "handoff",
+            "gateway_id" to pairedConnection.gatewayId, "device_id" to pairedConnection.deviceId,
+            "handoff_id" to "hnd_ret_1", "handoff_kind" to "return_result", "roundtrip_id" to "rt_1234",
+            "title" to "回复", "body" to "点击查看"))
+        assertEquals(ProactivePushPresentationOutcome.SuppressedAlreadyHandled, outcome)
+        assertEquals(1, wakes)
+    }
+
     @Test
     fun `roundtrip background fcm persists before ack resumes on foreground retries return and deduplicates return_result`() = runBlocking {
         CrossDeviceRoundtripReplyStore.resetForTest()
@@ -578,7 +595,7 @@ class ProactivePushMessageTest {
                     "messages": [
                       { "role": "user", "text": "帮我查一下明天北京天气" }
                     ],
-                    "createdAtMs": 1000,
+                    "createdAtMs": ${System.currentTimeMillis()},
                     "expiresAtMs": 9999999999999
                   }
                 ]
@@ -839,7 +856,7 @@ class ProactivePushMessageTest {
                         "sourcePlatform": "ios",
                         "targetDeviceId": "xiaomi-15",
                         "targetConversationId": "$originConvId",
-                        "createdAtMs": 3000,
+                        "createdAtMs": ${System.currentTimeMillis() - 10_000 + 3000},
                         "expiresAtMs": 9999999999999
                       },
                       {
@@ -856,7 +873,7 @@ class ProactivePushMessageTest {
                         "sourcePlatform": "ios",
                         "targetDeviceId": "xiaomi-15",
                         "targetConversationId": "$originConvId",
-                        "createdAtMs": 3001,
+                        "createdAtMs": ${System.currentTimeMillis() - 10_000 + 3001},
                         "expiresAtMs": 9999999999999
                       },
                       {
@@ -873,7 +890,7 @@ class ProactivePushMessageTest {
                         "sourcePlatform": "ios",
                         "targetDeviceId": "xiaomi-15",
                         "targetConversationId": "$deletedConvId",
-                        "createdAtMs": 3002,
+                        "createdAtMs": ${System.currentTimeMillis() - 10_000 + 3002},
                         "expiresAtMs": 9999999999999
                       }
                     ]

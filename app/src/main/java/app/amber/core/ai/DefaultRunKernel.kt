@@ -962,6 +962,7 @@ class DefaultRunKernel(
                             turnId = stepIndex,
                             ledger = toolEffectLedger!!,
                             messagePersistenceCursor = messages.lastOrNull()?.id?.toString(),
+                            userMessageId = messages.lastOrNull { it.role == MessageRole.USER }?.id?.toString(),
                             events = session.toolLifecycleEvents,
                             preparedEffects = preparedEffects,
                         )

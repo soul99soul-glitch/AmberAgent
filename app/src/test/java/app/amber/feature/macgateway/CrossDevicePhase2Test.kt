@@ -1,5 +1,7 @@
 package app.amber.feature.macgateway
 
+import app.amber.core.service.DialogueNodeAppendResult
+
 import android.content.ContextWrapper
 import androidx.datastore.preferences.core.PreferenceDataStoreFactory
 import app.amber.ai.ui.UIMessage
@@ -400,6 +402,7 @@ class CrossDevicePhase2Test {
         val cards = linkedMapOf<String, Pair<String, UIMessagePart.CrossDeviceCard>>()
         val remoteReplies = mutableListOf<Triple<String, String, String>>() // (conversationId, sourceLabel, text)
         val echoed = mutableListOf<String>()
+        var rejectWrite = false
         val sink = object : CloudDialogueTimelineSink by CloudDialogueTimelineSink.NoOp {
             override fun scopedToHost(hostRole: GatewayEndpointRole) = this
 
@@ -419,9 +422,10 @@ class CrossDevicePhase2Test {
                 sourceLabel: String,
                 text: String,
                 attachmentParts: List<UIMessagePart>,
-            ): Boolean {
+            ): DialogueNodeAppendResult {
+                if (rejectWrite) return DialogueNodeAppendResult.Rejected
                 remoteReplies += Triple(conversationId, sourceLabel, text)
-                return true
+                return DialogueNodeAppendResult.Inserted
             }
         }
         fun server(id: String) = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0).apply {
@@ -491,9 +495,10 @@ class CrossDevicePhase2Test {
 
             val conversationId = Uuid.random().toString()
             val spoken = mutableListOf<DeviceReceipt>()
-            repo.receipts.voice = { spoken.add(it) }
+            repo.receipts.voice = { spoken.add(it); false }
+            val requestId = Uuid.random().toString()
             repo.sendComposerMacTask(
-                target, conversationId, listOf(UIMessagePart.Text("整理报告")), Uuid.random().toString(), null, generation,
+                target, conversationId, listOf(UIMessagePart.Text("整理报告")), requestId, null, generation,
             )
             val request = checkNotNull(cloudPost.get())
             assertEquals("mac_run_task", request["tool"]?.jsonPrimitive?.content)
@@ -504,15 +509,46 @@ class CrossDevicePhase2Test {
             assertTrue(cards.isEmpty())
             assertTrue(remoteReplies.isEmpty())
 
+            suspend fun emit(status: String, text: String, accepted: Boolean = false, external: Boolean = false) {
+                repo.handleStreamEvent(checkNotNull(source.get()), CrossDeviceEventEnvelope(
+                    type = CrossDeviceEventType.DEVICE_CALL_COMPLETED,
+                    conversationId = conversationId,
+                    payload = buildJsonObject {
+                        put("callId", "call-1")
+                        if (external) {
+                            put("scope", "external")
+                            put("messageKind", "receipt")
+                        }
+                        put("status", status)
+                        put("result", buildJsonObject {
+                            put("summary", text)
+                            if (accepted) put("accepted", true)
+                        })
+                    },
+                ))
+            }
+            emit("completed", "外部回灌", external = true)
+            assertTrue(remoteReplies.isEmpty())
+            emit("accepted", "已经接手")
+            emit("completed", "已经接手", accepted = true)
+            emit("running", "还有一步")
+            emit("completed", """{"workItemId":"work"}""")
+            emit("completed", "")
+            assertTrue(remoteReplies.isEmpty())
+            assertTrue(repo.receipts.expects("device-call:call-1"))
+            assertFalse(repo.deviceTasks.value.getValue("call-1").settled)
             repo.handleStreamEvent(checkNotNull(source.get()), CrossDeviceEventEnvelope(
-                type = CrossDeviceEventType.DEVICE_CALL_COMPLETED,
-                conversationId = conversationId,
-                payload = buildJsonObject {
-                    put("callId", "call-1")
-                    put("status", "completed")
-                    put("result", buildJsonObject { put("summary", "报告已整理") })
-                },
+                type = CrossDeviceEventType.DEVICE_CALL_PROGRESS,
+                payload = MacGatewayJson.encodeToJsonElement(CrossDeviceTaskSnapshot.serializer(),
+                    CrossDeviceTaskSnapshot(callId = "call-1", phase = "completed", status = "completed", revision = 1)),
             ))
+            rejectWrite = true
+            emit("completed", "报告已整理")
+            assertTrue(repo.receipts.expects("device-call:call-1"))
+            assertFalse(repo.deviceTasks.value.getValue("call-1").settled)
+            assertTrue(spoken.isEmpty())
+            rejectWrite = false
+            repeat(11) { emit("completed", "报告已整理") }
             val (owner, sourceLabel, body) = remoteReplies.single()
             assertEquals("device-call:call-1", spoken.single().key)
             assertEquals(conversationId, spoken.single().conversationId.toString())
@@ -520,6 +556,12 @@ class CrossDevicePhase2Test {
             assertEquals(conversationId, owner)
             assertEquals("Mac", sourceLabel)
             assertEquals("报告已整理", body)
+            assertEquals(requestId, spoken.single().requestAnchor)
+            assertFalse(repo.receipts.expects("device-call:call-1"))
+            assertTrue(repo.deviceTasks.value.getValue("call-1").settled)
+            assertEquals(0L, repo.receipts.diagnostics()["report_start"])
+            assertEquals(1L, repo.receipts.diagnostics()["final_visible_insert"])
+            assertEquals(10L, repo.receipts.diagnostics()["duplicate_suppressed"])
             assertTrue(cards.isEmpty())
         } finally {
             scope.cancel()
@@ -540,9 +582,9 @@ class CrossDevicePhase2Test {
                 sourceLabel: String,
                 text: String,
                 attachmentParts: List<UIMessagePart>,
-            ): Boolean {
+            ): DialogueNodeAppendResult {
                 remoteReplies += Triple(conversationId, sourceLabel, text)
-                return true
+                return DialogueNodeAppendResult.Inserted
             }
         }
         val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0).apply {
@@ -664,10 +706,10 @@ class CrossDevicePhase2Test {
                 sourceLabel: String,
                 text: String,
                 attachmentParts: List<UIMessagePart>,
-            ): Boolean {
+            ): DialogueNodeAppendResult {
                 remoteReplies += Triple(conversationId, sourceLabel, text)
                 replyAppended.complete(Unit)
-                return true
+                return DialogueNodeAppendResult.Inserted
             }
         }
         val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0).apply {
@@ -721,8 +763,11 @@ class CrossDevicePhase2Test {
             val mac = checkNotNull(repo.onlineCloudMacDevice(requireTaskConsent = true))
             val conversationId = Uuid.random().toString()
 
+            val requestId = Uuid.random().toString()
+            val voice = CompletableDeferred<DeviceReceipt>()
+            repo.receipts.voice = { voice.complete(it) }
             repo.sendComposerMacTask(
-                mac, conversationId, listOf(UIMessagePart.Text("整理周报")), Uuid.random().toString(), null, generation,
+                mac, conversationId, listOf(UIMessagePart.Text("整理周报")), requestId, null, generation,
             )
 
             // SSE receipt arrives while local generation is active: must return promptly without injecting mid-turn.
@@ -743,10 +788,15 @@ class CrossDevicePhase2Test {
             delay(100L)
             assertTrue("Receipt must wait until active local generation completes", remoteReplies.isEmpty())
 
+            assertFalse(repo.deviceTasks.value.getValue("call-mac-defer-1").settled)
+            assertFalse(voice.isCompleted)
             // Release local generation -> deferred composer Mac receipt flushes cleanly afterward.
             generating.value = false
             idleGate.complete(Unit)
             withTimeout(3_000L) { replyAppended.await() }
+            val delivered = withTimeout(3_000L) { voice.await() }
+            assertEquals("device-call:call-mac-defer-1", delivered.key)
+            assertEquals(requestId, delivered.requestAnchor)
             val (owner, sourceLabel, body) = remoteReplies.single()
             assertEquals(conversationId, owner)
             assertEquals("Mac Studio", sourceLabel)

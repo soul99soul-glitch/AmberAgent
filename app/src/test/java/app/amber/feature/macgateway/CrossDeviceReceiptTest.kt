@@ -1,5 +1,6 @@
 package app.amber.feature.macgateway
 
+import app.amber.core.service.DialogueNodeAppendResult
 import app.amber.feature.ui.components.message.resolveAgentPersonaDisplayName
 import app.amber.feature.voice.CodexRealtimePromptBuilder
 import app.amber.feature.voice.GeminiLiveProtocol
@@ -30,29 +31,44 @@ class CrossDeviceReceiptTest {
         val call = VoiceCallUiState(conversationId = id, phase = VoiceCallPhase.SPEAKING)
         assertTrue(!call.copy(phase = VoiceCallPhase.ENDED).acceptsReceipt(receipt))
         router.voice = { call.acceptsReceipt(it) && spoken.add(it.summary) }
-        router.continueChat = { error("already spoken") }
-        router.inserted(receipt.copy(conversationId = Uuid.random()), "phone")
-        router.inserted(receipt, "phone")
-        router.voice = { false }
-        router.inserted(receipt, "phone")
+        assertTrue(router.prepareRaw(receipt.copy(conversationId = Uuid.random()), "phone") == null)
+        val raw = checkNotNull(router.prepareRaw(receipt, "phone"))
+        router.committedRaw(raw, "phone", DialogueNodeAppendResult.Inserted)
+        router.committedRaw(raw, "phone", DialogueNodeAppendResult.AlreadyPresent)
+        assertTrue(!router.expects("rt"))
         assertTrue(spoken.single().startsWith("小米执行失败"))
         assertTrue(spoken.single().length < 800 && spoken.single().contains("完整内容"))
     }
 
-    @Test fun onlyMatchedUnexpiredDeviceRequestsContinueOnce() {
+    @Test fun onlyCommittedRawClearsTheMatchingExpectation() {
         var now = 0L
         val router = CrossDeviceReceipts { now }
-        val turns = mutableListOf<String>()
-        router.continueChat = { turns.add(it.key) }
-        router.expect("rt", id.toString(), "phone")
-        router.inserted(receipt, "another")
-        router.inserted(receipt.copy(conversationId = Uuid.random()), "phone")
-        assertTrue(turns.isEmpty())
-        repeat(2) { router.inserted(receipt, "phone") }
-        router.expect("device-call:c", id.toString(), "mac")
+        router.voice = { error("Rejected writes and replay must stay silent") }
+        router.expect("rt", id.toString(), "phone", "origin")
+        assertTrue(router.prepareRaw(receipt, "another") == null)
+        val raw = checkNotNull(router.prepareRaw(receipt, "phone"))
+        assertEquals("origin", raw.requestAnchor)
+        router.committedRaw(raw, "phone", DialogueNodeAppendResult.Rejected)
+        assertTrue(router.expects("rt"))
+        router.committedRaw(raw, "phone", DialogueNodeAppendResult.AlreadyPresent)
+        assertTrue(!router.expects("rt"))
+        router.expect("device-call:c", id.toString(), "mac", "other")
         now += 3_600_000L
-        router.inserted(receipt.copy(key = "device-call:c"), "mac")
-        assertEquals(listOf("rt"), turns)
+        assertTrue(!router.expects("device-call:c"))
+        assertTrue(router.prepareRaw(receipt.copy(key = "device-call:c"), "mac")?.requestAnchor == null)
+    }
+
+    @Test fun onlyTerminalProseAndRealFailureCanReserveAReturnKey() {
+        val item = ConversationHandoffItem(id = "h", kind = "return_result", createdAtMs = 1, expiresAtMs = 2)
+        with(CrossDeviceHandoffCoordinator) {
+            for (status in listOf("accepted", "pending", "running", "progress")) {
+                assertTrue(item.copy(status = status, summary = "处理进度").rawReturn(id) == null)
+            }
+            assertTrue(item.rawReturn(id) == null)
+            assertTrue(item.copy(summary = """{"accepted":true}""").rawReturn(id) == null)
+            assertTrue(item.copy(status = "failed").rawReturn(id)!!.failed)
+            assertEquals("文件未找到", item.copy(status = "error", summary = "文件未找到").rawReturn(id)!!.body)
+        }
     }
 
     @Test fun adjacentBotHeadersPreserveEachSource() {

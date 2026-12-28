@@ -1,5 +1,9 @@
 package app.amber.feature.chat.impl
 
+import app.amber.core.context.PreparedContextEditor
+import app.amber.core.utils.JsonInstant
+import app.amber.feature.macgateway.chatUpload
+import kotlinx.serialization.encodeToString
 import app.amber.ai.core.MessageRole
 import app.amber.ai.core.Tool
 import app.amber.ai.provider.Model
@@ -688,5 +692,21 @@ class ChatTurnAgentTest {
             .first { it.currentMessage.id == userMsg.id }
             .currentMessage
         assertEquals("❤️", latestUser.reactions[app.amber.ai.ui.MESSAGE_REACTION_ACTOR_AGENT]?.emoji)
+    }
+
+    @Test fun executorReplyRemainsIsolatedAfterSerialization() = runTest {
+        val id = Uuid.random()
+        val conversation = conversation(id)
+        val access = FakeConversationAccess(conversation)
+        val agent = ChatTurnAgent(FakeKernel(CapturedCall(), replyText = "同文"), object : ChatSessionResolver {
+            override suspend fun resolve(input: ChatTurnInput, runId: String, events: app.amber.core.agent.runtime.AgentEventWriter?) =
+                sessionOf(conversation, null).copy(crossDeviceRoundtrip = true)
+        }, access)
+        agent.handler.handle(input(id).copy(crossDeviceRoundtripId = "rt"), LegacyRunScope(runId = AgentRunId("executor")))
+        val reply = access.getConversationFlow(id).value.currentMessages.single()
+        val persisted = JsonInstant.decodeFromString<UIMessage>(JsonInstant.encodeToString(reply.copy(finishedAt = reply.createdAt)))
+        assertEquals("同文", persisted.toText())
+        assertEquals(null, persisted.chatUpload("primary", "Android"))
+        assertEquals(emptyList<UIMessage>(), PreparedContextEditor.memorySources(listOf(persisted)))
     }
 }

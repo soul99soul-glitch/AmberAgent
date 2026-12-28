@@ -585,6 +585,7 @@ private fun CrossDeviceResultCard(
 
     val (statusBadge, badgeTone) = when (card.status.lowercase()) {
         CrossDeviceUnifiedContract.CARD_STATUS_RUNNING -> "执行中" to CardBadgeTone.ACCENT
+        "cancelled" -> "已取消" to CardBadgeTone.NEUTRAL
         CrossDeviceUnifiedContract.CARD_STATUS_FAILED -> "未完成" to CardBadgeTone.DANGER
         CrossDeviceUnifiedContract.CARD_STATUS_EXPIRED -> "已过期" to CardBadgeTone.NEUTRAL
         CrossDeviceUnifiedContract.CARD_STATUS_PENDING -> "等待中" to CardBadgeTone.WARNING

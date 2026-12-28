@@ -1,5 +1,6 @@
 package app.amber.feature.macgateway
 
+import app.amber.core.service.DialogueNodeAppendResult
 import java.io.IOException
 import android.content.Context
 import android.database.ContentObserver
@@ -122,6 +123,13 @@ class MacGatewayRepository(
 ) {
     internal val receipts: CrossDeviceReceipts = root?.receipts ?: CrossDeviceReceipts(nowMs)
 
+    internal var summarizeDelivery: suspend (String) -> String? = { null }
+    internal val collab = (timelineSink as? ConversationStoreCloudDialogueSink)?.let {
+        CollabSession(it.ledger, receipts, CollabPreferences(context)) { input -> summarizeDelivery(input) }
+    }
+
+    internal suspend fun deliveryClient(generation: Long) = requireClient(generation)
+
     data class State(
         val loaded: Boolean = false,
         val generation: Long = 0L,
@@ -153,6 +161,7 @@ class MacGatewayRepository(
     private val tokenVault = GatewayTokenVault(secretStore)
     private val pairingMutex: Mutex = root?.pairingMutex ?: Mutex()
     private val composerMacReceiptMutex = Mutex()
+    internal val deliveryGate = CollabTaskGate()
     private val pairRequestMutex: Mutex = root?.pairRequestMutex ?: Mutex()
     private val macTasksMutex = Mutex()
     private val prefix = if (endpointRole == GatewayEndpointRole.MAC) "mac_" else ""
@@ -243,6 +252,22 @@ class MacGatewayRepository(
 
     fun slot(role: GatewayEndpointRole): MacGatewayRepository =
         if (role == endpointRole) this else root?.slot(role) ?: macSlot
+
+    // Pairing changes and the pending -> replying CAS must not cross each other.
+    internal suspend fun withRoundtripPairing(
+        record: PendingRoundtripReply, action: suspend (MacGatewayConnection) -> Boolean,
+    ): Boolean {
+        val role = GatewayEndpointRole.entries.firstOrNull { it.name.equals(record.endpointRole, true) } ?: return false
+        val source = slot(role)
+        source.awaitReady()
+        return pairingMutex.withLock {
+            val connection = source.state.value.connection ?: return@withLock false
+            if (source.client == null || connection.deviceId != record.pairingDeviceId ||
+                connection.role != null && connection.role != role || record.sourceDeviceId == connection.deviceId
+            ) return@withLock false
+            action(connection)
+        }
+    }
 
     fun resolveLocalDeviceName(): String =
         AndroidDeviceNameResolver.normalize(localDeviceNameProvider())
@@ -751,7 +776,9 @@ class MacGatewayRepository(
     private val deviceCallTargetsLock = Any()
     private val composerCallsKey = stringPreferencesKey("${prefix}composer_mac_calls")
     @kotlinx.serialization.Serializable
-    private data class DeviceCallTarget(val conversationId: String, val label: String, val deviceId: String)
+    private data class DeviceCallTarget(
+        val conversationId: String, val label: String, val deviceId: String, val requestAnchor: String? = null,
+    )
     private val deviceCallTargets = LinkedHashMap<String, DeviceCallTarget>()
     private val deferredComposerMacRepliesLock = Any()
     private val deferredComposerMacReplies = HashMap<String, LinkedHashMap<String, PendingComposerMacReply>>()
@@ -759,12 +786,9 @@ class MacGatewayRepository(
 
     private data class PendingComposerMacReply(
         val source: MacGatewayClient,
-        val conversationId: String,
-        val deterministicKey: String,
+        val raw: DeviceReceipt,
         val target: String,
-        val failed: Boolean,
-        val sourceLabel: String,
-        val text: String,
+        val legacyCard: UIMessagePart.CrossDeviceCard?,
         val attachmentParts: List<UIMessagePart>,
     )
 
@@ -976,6 +1000,12 @@ class MacGatewayRepository(
                 cloudFullMemorySyncEnabled = memorySyncEnabled,
                 cloudChatSyncEnabled = chatEnabled,
             )
+            if (activeConnection != null && collab != null) {
+                backgroundScope.launch {
+                    collab.ledger.prune(activeConnection.collabRealm, activeConnection.deviceId,
+                        CollabPreferences(context).days, nowMs())
+                }
+            }
             client?.let { activeClient ->
                 if (endpointRole == GatewayEndpointRole.CLOUD && activeConnection != null) {
                     peerDirectRouter?.bindDomain(
@@ -985,6 +1015,17 @@ class MacGatewayRepository(
                     prefs[composerCallsKey]?.let { raw ->
                         val saved = runCatching { MacGatewayJson.decodeFromString<Map<String, DeviceCallTarget>>(raw) }
                         synchronized(deviceCallTargetsLock) { deviceCallTargets.putAll(saved.getOrDefault(emptyMap())) }
+                    }
+                    val macSink = timelineSink.scopedToHost(GatewayEndpointRole.MAC) as? ConversationStoreCloudDialogueSink
+                    if (collab != null && macSink != null) {
+                        val calls = synchronized(deviceCallTargetsLock) { deviceCallTargets.toMap() }
+                        val history = withContext(Dispatchers.IO) { CrossDeviceRoundtripReplyStore.historical(context) }
+                        collab.ledger.reconcile(activeConnection, history, calls.map { (id, target) ->
+                            CollabEnvelope(id, "result:$id", CollabOrigin(activeConnection.deviceId,
+                                target.conversationId, target.requestAnchor), target.deviceId, CollabAliases(callId = id),
+                                messageKind = "raw_result") to macSink.deterministicEventMessageId(
+                                    "remote-assistant", "device-call:$id").toString()
+                        })
                     }
                     restorePeerInbox(activeConnection)
                     peerDirectRouter?.setLifecycle(isForeground.value, peerDirectServiceActive)
@@ -1106,6 +1147,9 @@ class MacGatewayRepository(
                 deviceToolLoop?.detach()
                 eventStreamCoordinator?.detach()
                 deviceEventsCoordinator?.detach()
+                state.value.connection?.takeIf { it.deviceId != connection.deviceId }?.let {
+                    CrossDeviceRoundtripReplyStore.retirePending(context, endpointRole, it.deviceId)
+                }
                 val enabled = _selectedDialogueRole.value == endpointRole
                 val memorySyncEnabled = memorySyncStateStore.isEnabledFor(connection.gatewayId)
                 val chatEnabled = prefs[chatEnabledKey(connection.gatewayId)] == true
@@ -2158,17 +2202,37 @@ class MacGatewayRepository(
     suspend fun createHandoff(
         request: ConversationHandoffCreateRequest,
         expectedGeneration: Long? = null,
-    ): ConversationHandoffItem {
+        requestAnchor: String? = null,
+    ): ConversationHandoffItem = deliveryGate.run(request.roundtripId.takeIf { request.autoReturn }) {
         val activeClient = requireClient(expectedGeneration)
-        return try {
-            activeClient.createHandoff(request).also { created ->
+        try {
+            val connection = state.value.connection
+            val report = if (connection != null && request.autoReturn && !request.roundtripId.isNullOrBlank() &&
+                request.sourceConversationId != null && request.targetDeviceId != null
+            ) collab?.prepare(activeClient, connection, request.roundtripId, request.sourceConversationId,
+                request.targetDeviceId, requestAnchor, CollabAliases(roundtripId = request.roundtripId,
+                    workItemId = request.workItemId), request.pendingTask ?: request.summary) else null
+            if (client !== activeClient) throw MacGatewayException.Unreachable()
+            postDelivery(report) { activeClient.createHandoff(request, report) }.also { created ->
+                if (report != null && (created.taskId != report.taskId || created.roundtripId != report.taskId ||
+                        created.deliveryId.isNullOrBlank())) throw MacGatewayException.InvalidResponse()
                 if (request.autoReturn && !request.roundtripId.isNullOrBlank() &&
                     request.sourceConversationId != null && request.targetDeviceId != null
                 ) {
                     val id = created.roundtripId?.trim()?.takeIf { it.isNotEmpty() } ?: request.roundtripId.trim()
+                    if (client !== activeClient) return@also
+                    val phase = connection?.let { collab?.ledger?.settledPhase(it.collabRealm, id) }
+                    if (connection != null && requestAnchor != null &&
+                        collab?.ledger?.recordedMessage(request.sourceConversationId, requestAnchor) == true) {
+                        timelineSink.upsertCrossDeviceCard(request.sourceConversationId, UIMessagePart.CrossDeviceCard(
+                            kind = CrossDeviceUnifiedContract.CARD_KIND_RESULT, cardId = "collab:${connection.collabRealm}:$id",
+                            sourceDeviceId = request.targetDeviceId, title = "跨设备协作", status = "pending", createdAt = nowMs(),
+                        ).let { if (phase == null) it else it.terminal(phase) })
+                    }
+                    if (phase != null) return@also
                     pairingMutex.withLock {
                         if (client !== activeClient) return@withLock
-                        receipts.expect(id, request.sourceConversationId, request.targetDeviceId)
+                        receipts.expect(id, request.sourceConversationId, request.targetDeviceId, requestAnchor ?: created.id)
                         applyTaskLocked(CrossDeviceTaskSnapshot(
                             roundtripId = id, conversationId = request.sourceConversationId,
                             targetDeviceId = request.targetDeviceId, phase = "queued", revision = -1,
@@ -2351,17 +2415,8 @@ class MacGatewayRepository(
                 .filterNot { it.isExpiredAt(now) }
                 .map { CrossDeviceHandoffEntry(slot.endpointRole, connection.name, it, slot._connectionGeneration.value) }
         }.sortedByDescending { it.item.createdAtMs }
-        owner._crossDeviceHandoffs.value = allHandoffs.filterNot { it.item.isReturnResult }
-        owner._incomingReturnResultHandoffs.value = allHandoffs.filter { it.item.isReturnResult }
-        for (entry in owner._incomingReturnResultHandoffs.value) {
-            val item = entry.item
-            val task = owner._deviceTasks.value[item.roundtripId] ?: continue
-            if (!task.settled && task.snapshot.roundtripId == item.roundtripId &&
-                task.targetDeviceId == item.sourceDeviceId && task.snapshot.originDeviceId == item.targetDeviceId &&
-                task.conversationId.equals(item.targetConversationId, true)
-            ) owner.finishTaskLocked(task, "completed")
-        }
-
+        owner._crossDeviceHandoffs.value = allHandoffs.filter { it.item.canContinue }
+        owner._incomingReturnResultHandoffs.value = allHandoffs.filter { it.item.canReturn }
         owner._incomingRelayItems.value = cloudSlots
             .flatMap { slot -> slot.directInbox.value + slot._slotRelayItems.value.filter(slot::isVisibleRelayInboxItem) }
             .distinctBy { it.id }
@@ -2462,11 +2517,29 @@ class MacGatewayRepository(
         targetDeviceId: String,
         request: DeviceCallCreateRequest,
         expectedGeneration: Long? = null,
+    ): DeviceCallStatusResponse = submitDeviceCall(targetDeviceId, request, expectedGeneration, false, null)
+
+    private suspend fun <T> postDelivery(report: CollabEnvelope?, post: suspend () -> T): T = try {
+        post()
+    } catch (error: MacGatewayException) {
+        if (report != null) error.rejectionCode()?.let { collab?.ledger?.reject(report, it) }
+        throw error
+    }
+
+    private suspend fun submitDeviceCall(
+        targetDeviceId: String, request: DeviceCallCreateRequest, expectedGeneration: Long?,
+        composer: Boolean, report: CollabEnvelope?,
     ): DeviceCallStatusResponse {
         val activeClient = requireClient(expectedGeneration)
         return try {
-            val response = activeClient.createDeviceCall(targetDeviceId, request)
-            trackDeviceCall(activeClient, targetDeviceId, request, response)
+            val response = postDelivery(report) { activeClient.createDeviceCall(targetDeviceId, request, report) }
+            if (composer && response.callId.isBlank()) {
+                val code = response.error?.code ?: "mac_task_not_submitted"
+                if (report != null) collab?.ledger?.reject(report, code)
+                throw MacGatewayException.Server(response.error?.message?.takeIf { it.isNotBlank() } ?: code)
+            }
+            if (report != null && report.taskId != response.callId) throw MacGatewayException.InvalidResponse()
+            if (!composer) trackDeviceCall(activeClient, targetDeviceId, request, response)
             _crossDeviceFeatures.update { it.copy(deviceCallsSupported = true) }
             response
         } catch (auth: MacGatewayException.Unauthorized) {
@@ -2481,29 +2554,53 @@ class MacGatewayRepository(
     }
 
     // All mutations are serialized with pairing changes. Network reads always happen outside the lock.
-    private fun applyTaskLocked(snapshot: CrossDeviceTaskSnapshot, now: Long = nowMs()) {
+    private suspend fun applyTaskLocked(snapshot: CrossDeviceTaskSnapshot, now: Long = nowMs(), localCommit: Boolean = false) {
         if (endpointRole != GatewayEndpointRole.CLOUD) return
         val device = state.value.connection?.deviceId ?: return
         val id = snapshot.id ?: return
         val owner = snapshot.callId?.let(::resolveDeviceCallTarget)
         if (owner != null && (snapshot.conversationId != null && !owner.conversationId.equals(snapshot.conversationId, true) ||
                 snapshot.targetDeviceId != null && owner.deviceId != snapshot.targetDeviceId)) return
-        val task = snapshot.mergeTask(_deviceTasks.value[id], device, now) ?: return
-        _deviceTasks.value += id to task
+        // A remote execution snapshot can precede its local raw result.
+        val prior = _deviceTasks.value[id]
+        val registration = collab?.ledger?.dao?.receipt("cloud", "execute:$id")
+        if (!localCommit && registration?.status in setOf("rejected", "orphaned")) return
+        val raw = prior?.rawDelivery == true || owner != null || (snapshot.callId == null && receipts.expects(id)) ||
+            registration?.message_kind == "execute"
+        val next = if (snapshot.terminal && raw && !localCommit) snapshot.copy(status = "pending") else snapshot
+        val task = next.mergeTask(prior, device, now) ?: return
+        if (!localCommit && snapshot.revision >= 0 && collab != null) {
+            if (snapshot.messageKind == "raw_result") {
+                if (collab.ledger.dao.latest("cloud", id) != null) return
+            } else if (!collab.ledger.acceptProgress(task)) return
+        }
+        _deviceTasks.value += id to task.copy(rawDelivery = raw)
     }
 
-    private fun finishTaskLocked(task: CrossDeviceTask, status: String) {
+    private suspend fun finishTaskLocked(task: CrossDeviceTask, status: String) {
         val snap = task.snapshot
         val phase = if (snap.phase == "cancelled") "cancelled" else status
         applyTaskLocked(snap.copy(
             phase = phase, status = status, revision = snap.revision + 1, statusLine = null,
             approvalId = null, finishedAtMs = snap.finishedAtMs ?: (nowMs() + task.clockOffsetMs),
-        ))
+        ), localCommit = true)
     }
 
-    private fun finishCallLocked(receipt: CrossDeviceCallReceipt) {
+    internal suspend fun finishReturnResult(entry: CrossDeviceHandoffEntry, phase: String) {
+        pairingMutex.withLock {
+            if (entry.connectionGeneration != connectionGeneration.value) return
+            val item = entry.item
+            val task = _deviceTasks.value[item.roundtripKey()] ?: return
+            if (!task.settled && task.snapshot.roundtripId == task.id &&
+                task.targetDeviceId == item.sourceDeviceId && task.snapshot.originDeviceId == item.targetDeviceId &&
+                task.conversationId.equals(item.targetConversationId, true)
+            ) finishTaskLocked(task, phase)
+        }
+    }
+
+    private suspend fun finishCallLocked(receipt: CrossDeviceCallReceipt) {
         val task = _deviceTasks.value[receipt.callId] ?: return
-        if (task.settled || task.snapshot.callId == null ||
+        if (task.settled || task.snapshot.callId == null || task.rawDelivery ||
             !receipt.targetDeviceId.isNullOrBlank() && receipt.targetDeviceId != task.targetDeviceId) return
         when (receipt.status) {
             "completed", "ok" -> finishTaskLocked(task, "completed")
@@ -2523,13 +2620,109 @@ class MacGatewayRepository(
         }
         response.progress?.let { applyTaskLocked(it) }
         finishCallLocked(CrossDeviceCallReceipt(callId = response.callId, status = response.status))
-        incomingCallReceipts.value.firstOrNull { it.callId == response.callId }?.let(::finishCallLocked)
+        incomingCallReceipts.value.firstOrNull { it.callId == response.callId }?.let { finishCallLocked(it) }
+    }
+
+    internal var recoverHandoff: (suspend (CrossDeviceHandoffEntry, CollabEnvelope) -> Boolean)? = null
+
+    internal suspend fun retrySummary(entry: CenterEntry) {
+        val generation = connectionGeneration.value
+        val source = requireClient(generation)
+        recoverDelivery(source, generation, entry.taskId, entry)
+    }
+
+    // Do not hold pairingMutex over a network call. SSE, foreground and explicit retry share one
+    // task gate with POST. Only a still-processing row may claim after another caller finishes.
+    private suspend fun recoverDelivery(
+        source: MacGatewayClient, generation: Long, task: String, retry: CenterEntry? = null,
+    ) = deliveryGate.run(task) {
+        val session = collab ?: return@run
+        val connection = state.value.connection ?: return@run
+        fun current() = client === source && generation == connectionGeneration.value
+        if (!current()) return@run
+        val start = session.ledger.waiting(connection.deviceId, task) ?: return@run
+        try {
+            val record = session.committed(source, connection.deviceId, start, start.resultVersion, retry)
+            if (!current()) return@run
+            if (record.state == "orphaned") {
+                forgetUnprojectableTask(source, task)
+                return@run
+            }
+            val fields = record.result ?: return@run
+            if (start.aliases.callId == task) {
+                projectComposerMacReceiptLocked(source, CrossDeviceCallReceipt(callId = task), record)
+            } else if (start.aliases.roundtripId == task) {
+                val item = MacGatewayJson.decodeFromJsonElement(ConversationHandoffItem.serializer(), fields)
+                if (item.roundtripKey() == task) recoverHandoff?.invoke(
+                    CrossDeviceHandoffEntry(endpointRole, connection.name, item, generation), record)
+            }
+        } catch (error: UnsupportedDelivery) {
+            forgetUnprojectableTask(source, task)
+            unsupportedDelivery(start.origin.conversationId, error)
+        } catch (auth: MacGatewayException.Unauthorized) {
+            forget(source, auth)
+            if (retry != null) throw auth
+        } catch (error: MacGatewayException) {
+            if (retry != null) throw error
+        }
+    }
+
+    private fun scheduleDelivery(source: MacGatewayClient, task: String?) {
+        if (task.isNullOrBlank() || client !== source || endpointRole != GatewayEndpointRole.CLOUD || collab == null) return
+        val generation = connectionGeneration.value
+        backgroundScope.launch {
+            recoverDelivery(source, generation, task)
+        }
+    }
+
+    private suspend fun recoverDeliveries(source: MacGatewayClient) {
+        val session = collab ?: return
+        val connection = state.value.connection ?: return
+        val generation = connectionGeneration.value
+        for (row in session.ledger.dao.pendingAck(connection.deviceId)) {
+            if (client !== source) return
+            confirmDelivery(source, row.delivery_id, resume = true)
+        }
+        for (start in session.ledger.waiting(connection.deviceId)) {
+            recoverDelivery(source, generation, start.taskId)
+        }
+    }
+
+    internal suspend fun confirmReturnDelivery(generation: Long, id: String) {
+        val source = client ?: return
+        if (connectionGeneration.value == generation) confirmDelivery(source, id)
+    }
+
+    private suspend fun confirmDelivery(source: MacGatewayClient, id: String, resume: Boolean = false) {
+        if (client !== source) return
+        try {
+            collab?.confirm(source, id, resume)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (auth: MacGatewayException.Unauthorized) {
+            forget(source, auth)
+        } catch (_: Exception) {
+            // Room owns the projected row. pendingAck resumes it without replaying the answer.
+        }
+    }
+
+    private suspend fun forgetUnprojectableTask(source: MacGatewayClient, task: String) {
+        pairingMutex.withLock {
+            if (client !== source) return
+            _deviceTasks.value -= task
+            if (synchronized(deviceCallTargetsLock) { deviceCallTargets.remove(task) } != null) saveComposerCallsLocked()
+        }
+    }
+
+    private fun unsupportedDelivery(conversation: String, error: UnsupportedDelivery) {
+        (timelineSink as? ConversationStoreCloudDialogueSink)?.reportUnsupported(conversation, error)
     }
 
     internal suspend fun refreshDeviceTasks(source: MacGatewayClient, reset: Boolean = false) {
         if (endpointRole != GatewayEndpointRole.CLOUD || client !== source) return
         if (reset) taskRefreshMutex.lock() else if (!taskRefreshMutex.tryLock()) return
         try {
+            recoverDeliveries(source)
             val before = _deviceTasks.value
             val active = source.activeCrossDeviceTasks()
             val listed = active.items.mapNotNullTo(mutableSetOf()) { it.id }
@@ -2559,12 +2752,12 @@ class MacGatewayRepository(
                         if (snapshot.callId == null && snapshot.roundtripId == task.id) pairingMutex.withLock {
                             if (client === source) applyTaskLocked(snapshot)
                         }
-                    } else if (task.settled && resolveDeviceCallTarget(task.id) != null) {
+                    } else if (task.snapshot.terminal && resolveDeviceCallTarget(task.id) != null) {
                         val result = source.getDeviceCall(task.id)
                         if (result.callId == task.id && result.status != "pending") {
                             projectComposerMacReceipt(source, CrossDeviceCallReceipt(
                                 callId = task.id, targetDeviceId = task.targetDeviceId, status = result.status,
-                                result = result.result, error = result.error,
+                                result = result.result, error = result.error, scope = result.scope, messageKind = result.messageKind,
                             ))
                         }
                     }
@@ -2658,44 +2851,75 @@ class MacGatewayRepository(
         expectedGeneration: Long,
     ) {
         ready.await()
-        val (source, pairingId) = pairingMutex.withLock {
-            requireClientLocked(expectedGeneration) to requireNotNull(state.value.connection).gatewayId
-        }
+        val source = requireClient(expectedGeneration)
+        val preference = collab?.preference ?: "raw"
         val prepared = CloudDialogueAttachmentUploader.prepare(
             context, conversationId, parts, this, expectedGeneration, targetDeviceId = mac.deviceId,
         )
         val relayIds = prepared.attachments.map {
             it.relayId ?: throw IllegalArgumentException("当前云端暂不支持向 Mac 发送附件")
         }
-        val response = createDeviceCall(
-            targetDeviceId = mac.deviceId,
-            request = DeviceCallCreateRequest(
-                tool = "mac_run_task",
-                arguments = buildJsonObject {
-                    put("task", prepared.effectiveText)
-                    if (relayIds.isNotEmpty()) put("inputRelayIds", buildJsonArray {
-                        relayIds.forEach { add(JsonPrimitive(it)) }
-                    })
-                },
-                waitSeconds = 0,
-                conversationId = conversationId,
-            ),
-            expectedGeneration = expectedGeneration,
-        )
-        if (response.callId.isBlank()) throw MacGatewayException.Server("mac_task_not_submitted")
-        val sink = timelineSink.scopedToHost(GatewayEndpointRole.MAC)
-        (sink as? RichCloudDialogueTimelineSink)?.appendLocalUserMessageWithParts(
-            conversationId, prepared.effectiveText, eventId = null, requestId = requestId,
-            replyTo = replyTo, parts = prepared.localParts,
-        ) ?: sink.appendLocalUserMessage(conversationId, prepared.effectiveText, null, requestId)
-        receipts.expect("device-call:${response.callId}", conversationId, mac.deviceId)
-        pairingMutex.withLock {
-            if (client !== source) return
-            rememberDeviceCallTarget(response.callId, conversationId, mac.deviceName.ifBlank { "Mac" }, mac.deviceId)
-            saveComposerCallsLocked()
+        val binding = state.value.connection ?: throw MacGatewayException.Unreachable()
+        val previous = collab?.ledger?.dao?.alias(binding.collabRealm, "request_id", requestId)
+        val id = previous?.task_id ?: Uuid.random().toString()
+        val response = deliveryGate.run(id) {
+            val report = collab?.prepare(source, binding, id, conversationId, mac.deviceId, requestId,
+                CollabAliases(callId = id, requestId = requestId), prepared.effectiveText,
+                preference, requireNegotiation = previous == null)
+            val response = submitDeviceCall(
+                targetDeviceId = mac.deviceId,
+                request = DeviceCallCreateRequest(
+                    tool = "mac_run_task",
+                    arguments = buildJsonObject {
+                        put("task", prepared.effectiveText)
+                        if (relayIds.isNotEmpty()) put("inputRelayIds", buildJsonArray {
+                            relayIds.forEach { add(JsonPrimitive(it)) }
+                        })
+                    },
+                    waitSeconds = 0,
+                    conversationId = conversationId,
+                ),
+                expectedGeneration = expectedGeneration,
+                composer = true, report = report,
+            )
+            val sink = timelineSink.scopedToHost(GatewayEndpointRole.MAC)
+            val anchor = (sink as? RichCloudDialogueTimelineSink)?.appendLocalUserMessageWithParts(
+                conversationId, prepared.effectiveText, eventId = null, requestId = requestId,
+                replyTo = replyTo, parts = prepared.localParts,
+            ) ?: run {
+                sink.appendLocalUserMessage(conversationId, prepared.effectiveText, null, requestId)
+                requestId
+            }
+            if (client !== source) return@run response
+            if (collab != null && collab.ledger.start(binding.collabRealm, response.callId) == null) {
+                collab.ledger.register(CollabEnvelope(response.callId, "execute:${response.callId}",
+                    CollabOrigin(binding.deviceId, conversationId, anchor), mac.deviceId,
+                    CollabAliases(callId = response.callId), binding.collabRealm,
+                    deliveryMode = if (preference == "silent") "silent" else "raw"),
+                    false, prepared.effectiveText)
+            }
+            val phase = collab?.ledger?.settledPhase(binding.collabRealm, response.callId)
+            if (collab != null) sink.upsertCrossDeviceCard(conversationId, CrossDeviceInboxCardProjector.composerMacTaskCard(
+                "mac-task:${binding.gatewayId}:${response.callId}", mac, nowMs()).let {
+                if (phase == null) it else it.terminal(phase)
+            })
+            if (phase != null) return@run response
+            pairingMutex.withLock {
+                if (client !== source) return@withLock
+                receipts.expect("device-call:${response.callId}", conversationId, mac.deviceId, anchor)
+                rememberDeviceCallTarget(response.callId, DeviceCallTarget(conversationId, mac.deviceName.ifBlank { "Mac" }, mac.deviceId, anchor))
+                applyTaskLocked(CrossDeviceTaskSnapshot(
+                    callId = response.callId, conversationId = conversationId, targetDeviceId = mac.deviceId,
+                    phase = "queued", revision = -1,
+                ))
+                response.progress?.let { applyTaskLocked(it) }
+                saveComposerCallsLocked()
+            }
+            response
         }
         val initial = CrossDeviceCallReceipt(
             callId = response.callId, status = response.status, result = response.result, error = response.error,
+            scope = response.scope, messageKind = response.messageKind,
         )
         val receipt = incomingCallReceipts.value.firstOrNull { it.callId == response.callId } ?: initial
         try {
@@ -2717,9 +2941,9 @@ class MacGatewayRepository(
         }
     }
 
-    private fun rememberDeviceCallTarget(callId: String, conversationId: String, sourceLabel: String, target: String) {
+    private fun rememberDeviceCallTarget(callId: String, target: DeviceCallTarget) {
         synchronized(deviceCallTargetsLock) {
-            deviceCallTargets[callId] = DeviceCallTarget(conversationId, sourceLabel, target)
+            deviceCallTargets[callId] = target
             while (deviceCallTargets.size > 64) {
                 val oldest = deviceCallTargets.keys.firstOrNull() ?: break
                 deviceCallTargets.remove(oldest)
@@ -2732,37 +2956,72 @@ class MacGatewayRepository(
 
     private suspend fun projectComposerMacReceipt(
         source: MacGatewayClient,
-        receipt: CrossDeviceCallReceipt,
+        incoming: CrossDeviceCallReceipt,
+    ) = deliveryGate.run(incoming.callId) {
+        if (client !== source) return@run
+        try {
+            projectComposerMacReceiptLocked(source, incoming)
+        } catch (error: UnsupportedDelivery) {
+            val start = collab?.ledger?.start("cloud", incoming.callId) ?: return@run
+            forgetUnprojectableTask(source, incoming.callId)
+            unsupportedDelivery(start.origin.conversationId, error)
+        }
+    }
+
+    private suspend fun projectComposerMacReceiptLocked(
+        source: MacGatewayClient, incoming: CrossDeviceCallReceipt, recovered: CollabEnvelope? = null,
     ): Unit =
         composerMacReceiptMutex.withLock {
-            if (receipt.callId.isBlank() || client !== source) return
+            val connection = state.value.connection ?: return
+            val start = collab?.ledger?.start(connection.collabRealm, incoming.callId)
+            if (start != null && (start.owner != connection.deviceId ||
+                collab.ledger.dao.receipt(start.realm, start.eventId)?.status in setOf("rejected", "orphaned"))) return
+            val authority = recovered ?: if (start?.state == "waiting" && start.aliases.callId == incoming.callId &&
+                incoming.status in setOf("ok", "completed", "failed", "error", "cancelled")
+            ) collab.committed(source, connection.deviceId, start, 1) else null
+            val receipt = if (authority == null) incoming else {
+                val fields = authority.result ?: return
+                val sealed = MacGatewayJson.decodeFromJsonElement(CrossDeviceCallReceipt.serializer(), fields)
+                if (sealed.callId != incoming.callId) return
+                sealed.copy(targetDeviceId = authority.executor, targetDeviceName = incoming.targetDeviceName)
+            }
+            if (!receipt.isDeviceResult || receipt.callId.isBlank() || client !== source) return
             val pairingId = state.value.connection?.gatewayId ?: return
             val sink = timelineSink.scopedToHost(GatewayEndpointRole.MAC)
             val legacyCard = sink.findCrossDeviceCard("mac-task:$pairingId:${receipt.callId}")
-            val tracked = resolveDeviceCallTarget(receipt.callId)
+            val tracked = resolveDeviceCallTarget(receipt.callId) ?: authority?.let {
+                DeviceCallTarget(it.origin.conversationId, "Mac", it.executor, it.origin.anchorMessageId)
+            }
             // Strict gate: only project receipts originating from the composer's explicit "交给 Mac" task
             // (tracked via sendComposerMacTask) or a legacy mac-task card; never fall back to SSE
             // originConversationId for internal CrossDeviceTools calls.
-            if (tracked == null && legacyCard == null) return
-            if (tracked != null && !receipt.targetDeviceId.isNullOrBlank() && tracked.deviceId != receipt.targetDeviceId) return
-            val conversationId = tracked?.conversationId ?: legacyCard?.first ?: return
             val result = receipt.result as? JsonObject
-            val acceptanceOnly = receipt.status == "accepted" ||
-                ((result?.get("accepted") as? JsonPrimitive)?.booleanOrNull == true &&
-                    (result?.get("summary") as? JsonPrimitive)?.contentOrNull.isNullOrBlank())
-            if (acceptanceOnly) return
-            val terminalDone = receipt.status in setOf("ok", CrossDeviceUnifiedContract.CALL_STATUS_COMPLETED)
-            val terminalFailed = receipt.status in setOf("error", CrossDeviceUnifiedContract.CALL_STATUS_FAILED)
-            if (!terminalDone && !terminalFailed) return
-
+            val terminalFailed = when (receipt.status) {
+                "failed", "error", "cancelled" -> true
+                "ok", "completed" -> {
+                    if ((result?.get("accepted") as? JsonPrimitive)?.booleanOrNull == true) return
+                    false
+                }
+                else -> return
+            }
+            if (tracked == null && legacyCard == null) {
+                val prior = _deviceTasks.value[receipt.callId] ?: return
+                if (prior.rawDelivery && prior.settled && prior.snapshot.callId == receipt.callId &&
+                    (receipt.targetDeviceId.isNullOrBlank() || receipt.targetDeviceId == prior.targetDeviceId)
+                ) receipts.record(CrossDeviceReceipts.Event.DUPLICATE_SUPPRESSED)
+                return
+            }
+            val conversationId = tracked?.conversationId ?: legacyCard?.first ?: return
+            val target = tracked?.deviceId ?: legacyCard?.second?.sourceDeviceId.orEmpty()
+            if (!receipt.targetDeviceId.isNullOrBlank() && target.isNotBlank() && receipt.targetDeviceId != target) return
             val sourceLabel = receipt.targetDeviceName?.trim()?.takeIf { it.isNotEmpty() }
                 ?: receipt.sourceDeviceName?.trim()?.takeIf { it.isNotEmpty() }
                 ?: tracked?.label
                 ?: "Mac"
-            val proseText = ((result?.get("detailText") ?: result?.get("text") ?: result?.get("output") ?: result?.get("summary")) as? JsonPrimitive)
-                ?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
-                ?: receipt.summary?.trim()?.takeIf { it.isNotEmpty() }
-                ?: receipt.error?.message?.trim()?.takeIf { it.isNotEmpty() && !it.contains("HTTP", ignoreCase = true) }
+            val proseText = listOf("detailText", "text", "output", "summary").firstNotNullOfOrNull { field ->
+                (result?.get(field) as? JsonPrimitive)?.takeIf { it.isString }?.content.receiptProse()
+            } ?: receipt.summary.receiptProse()
+                ?: receipt.error?.message.receiptProse()?.takeIf { terminalFailed && !it.contains("HTTP", ignoreCase = true) }
             val attachments = (result?.get("attachments") as? JsonArray).orEmpty().mapNotNull { entry ->
                 val fields = entry as? JsonObject ?: return@mapNotNull null
                 val mimeType = (fields["mimeType"] as? JsonPrimitive)?.contentOrNull ?: return@mapNotNull null
@@ -2773,30 +3032,44 @@ class MacGatewayRepository(
                     dataBase64 = (fields["dataBase64"] as? JsonPrimitive)?.contentOrNull,
                 )
             }
-            val localParts = if (attachments.isNotEmpty() && filesManager != null) {
+            val mode = authority?.deliveryMode ?: start?.deliveryMode ?: "raw"
+            val localParts = if (mode == "raw" && attachments.isNotEmpty() && filesManager != null) {
                 receiveCloudDialogueAttachments(source, filesManager, conversationId, pairingId, attachments, allowInline = true)
             } else emptyList()
             if (client !== source) return
-            val fallbackBody = if (proseText.isNullOrBlank() && localParts.isEmpty()) {
-                if (terminalFailed) "${sourceLabel}未能完成操作" else "${sourceLabel}已完成操作"
-            } else {
-                proseText.orEmpty()
+            if (mode == "raw" && localParts.size != attachments.size) {
+                start?.let { collab.ledger.attachmentFailure(it) }
+                return
             }
-            val pending = PendingComposerMacReply(
-                source = source,
-                conversationId = conversationId,
-                deterministicKey = "device-call:${receipt.callId}",
-                target = receipt.targetDeviceId?.takeIf { it.isNotBlank() } ?: tracked?.deviceId.orEmpty(),
-                failed = terminalFailed,
-                sourceLabel = sourceLabel,
-                text = fallbackBody,
-                attachmentParts = localParts,
-            )
+            if (!terminalFailed && proseText == null && attachments.isEmpty()) return
+            val phase = if (receipt.status == "cancelled" || _deviceTasks.value[receipt.callId]?.snapshot?.phase == "cancelled")
+                "cancelled" else receipt.status.resultPhase()
+            val raw = receipts.prepareRaw(DeviceReceipt(
+                conversationId = Uuid.parseOrNull(conversationId) ?: return,
+                key = "device-call:${receipt.callId}",
+                source = sourceLabel,
+                body = authority?.summaryText ?: proseText ?: if (terminalFailed) "${sourceLabel}未能完成操作" else "",
+                failed = terminalFailed, phase = phase,
+                requestAnchor = tracked?.requestAnchor,
+                delivery = (authority ?: CollabEnvelope(receipt.callId, "result:${receipt.callId}",
+                    CollabOrigin(connection.deviceId, conversationId, tracked?.requestAnchor), target,
+                    CollabAliases(callId = receipt.callId), connection.collabRealm, messageKind = "raw_result",
+                    deliveryMode = start?.deliveryMode ?: "raw")).copy(phase = phase,
+                    branch = CenterBranch(callId = receipt.callId, result = buildJsonObject {
+                        put("text", proseText.orEmpty())
+                    }, attachmentRefs = attachments.mapNotNull { it.relayId ?: it.filename })),
+            ), target) ?: return
+            val card = legacyCard?.takeIf { it.first == conversationId }?.second?.let {
+                // Only update the existing card's status. The attributed message owns the body.
+                if (phase == "cancelled") it.terminal(phase)
+                else CrossDeviceInboxCardProjector.applyComposerMacReceipt(it, CrossDeviceCallReceipt(status = receipt.status))
+            }
+            val pending = PendingComposerMacReply(source, raw, target, card, localParts)
             val deferred = synchronized(deferredComposerMacRepliesLock) {
                 val hasPending = !deferredComposerMacReplies[conversationId].isNullOrEmpty()
                 if (sink.isConversationGenerating(conversationId) || hasPending) {
                     val queue = deferredComposerMacReplies.getOrPut(conversationId) { LinkedHashMap() }
-                    queue[pending.deterministicKey] = pending
+                    if (queue.putIfAbsent(raw.key, pending) != null) receipts.record(CrossDeviceReceipts.Event.DUPLICATE_SUPPRESSED)
                     scheduleDeferredComposerMacFlushLocked(conversationId)
                     true
                 } else {
@@ -2806,22 +3079,34 @@ class MacGatewayRepository(
             if (!deferred) {
                 // Spec §5.2 & user decision #3: write remote human-readable results directly as a normal
                 // attributed assistant message back into the originating conversation.
-                persistComposerReply(sink, pending)
+                persistComposerReply(sink, pending)?.let { confirmDelivery(source, it) }
             }
         }
 
-    private suspend fun persistComposerReply(sink: CloudDialogueTimelineSink, reply: PendingComposerMacReply) {
-        val inserted = sink.appendRemoteAssistantReply(
-            reply.conversationId, reply.deterministicKey, reply.sourceLabel, reply.text, reply.attachmentParts,
-        )
+    private suspend fun persistComposerReply(sink: CloudDialogueTimelineSink, reply: PendingComposerMacReply): String? {
+        val raw = reply.raw
+        val conversationId = raw.conversationId.toString()
+        val connection = state.value.connection ?: return null
+        val event = checkNotNull(raw.delivery)
+        val outcome = if (sink is ConversationStoreCloudDialogueSink) {
+            val target = CollabTarget(connection.collabRealm, connection.deviceId, reply.target, conversationId)
+            sink.appendDelivery(conversationId, raw.key, raw.source, raw.body, reply.attachmentParts,
+                target, event, reply.legacyCard) { client === reply.source }
+        } else sink.appendRemoteAssistantReply(conversationId, raw.key, raw.source, raw.body, reply.attachmentParts)
+        if (outcome == DialogueNodeAppendResult.Rejected || client !== reply.source) return null
+        receipts.committedRaw(raw, reply.target, outcome)
         pairingMutex.withLock {
-            if (client !== reply.source) return
-            val callId = reply.deterministicKey.removePrefix("device-call:")
-            if (synchronized(deviceCallTargetsLock) { deviceCallTargets.remove(callId) } != null) saveComposerCallsLocked()
+            if (client !== reply.source) return null
+            val callId = raw.key.removePrefix("device-call:")
+            val removed = synchronized(deviceCallTargetsLock) { deviceCallTargets.remove(callId) }
+            val task = _deviceTasks.value[callId]
+            if (task != null && !task.settled && task.snapshot.callId == callId &&
+                task.conversationId.equals(conversationId, true) && task.targetDeviceId == reply.target
+            ) finishTaskLocked(task, raw.phase)
+            if (removed != null) saveComposerCallsLocked()
         }
-        if (!inserted) return
-        val id = kotlin.uuid.Uuid.parseOrNull(reply.conversationId) ?: return
-        receipts.inserted(DeviceReceipt(id, reply.deterministicKey, reply.sourceLabel, reply.text, reply.failed), reply.target)
+        if (sink !is ConversationStoreCloudDialogueSink) reply.legacyCard?.let { sink.upsertCrossDeviceCard(conversationId, it) }
+        return event.deliveryId
     }
 
     private fun scheduleDeferredComposerMacFlushLocked(conversationId: String) {
@@ -2850,18 +3135,17 @@ class MacGatewayRepository(
 
                     if (sink.isConversationGenerating(conversationId)) continue
 
-                    composerMacReceiptMutex.withLock {
-                        if (client === next.source) {
-                            persistComposerReply(sink, next)
-                        }
+                    val delivery = composerMacReceiptMutex.withLock {
+                        if (client === next.source) persistComposerReply(sink, next) else null
                     }
                     synchronized(deferredComposerMacRepliesLock) {
                         val queue = deferredComposerMacReplies[conversationId]
-                        queue?.remove(next.deterministicKey)
+                        queue?.remove(next.raw.key)
                         if (queue.isNullOrEmpty()) {
                             deferredComposerMacReplies.remove(conversationId)
                         }
                     }
+                    if (delivery != null) confirmDelivery(next.source, delivery)
                 }
             } finally {
                 synchronized(deferredComposerMacRepliesLock) {
@@ -2908,6 +3192,7 @@ class MacGatewayRepository(
                 val parsed = runCatching {
                     MacGatewayJson.decodeFromJsonElement(ApprovalResolvedEventPayload.serializer(), envelope.payload)
                 }.getOrNull() ?: return
+                if (!parsed.isApprovalEvent) return
                 val resolved = if (envelope.type == CrossDeviceEventType.APPROVAL_STATUS_SYNCED) {
                     parsed.copy(statusOnly = true)
                 } else {
@@ -3002,14 +3287,25 @@ class MacGatewayRepository(
                     MacGatewayJson.decodeFromJsonElement(CrossDeviceTaskSnapshot.serializer(), envelope.payload)
                 }.getOrNull() ?: return
                 pairingMutex.withLock {
-                    if (client === sourceClient) applyTaskLocked(snapshot)
+                    if (client !== sourceClient) return
+                    applyTaskLocked(snapshot)
                 }
+                if (snapshot.terminal && snapshot.scope in setOf(null, "collaboration") &&
+                    (snapshot.callId == null || snapshot.status != "pending") &&
+                    (snapshot.taskId == null || snapshot.taskId == snapshot.id) &&
+                    (snapshot.originDeviceId == null || snapshot.originDeviceId == state.value.connection?.deviceId)
+                ) scheduleDelivery(sourceClient, snapshot.id)
             }
 
             CrossDeviceEventType.DEVICE_CALL_COMPLETED -> {
                 val receipt = runCatching {
                     MacGatewayJson.decodeFromJsonElement(CrossDeviceCallReceipt.serializer(), envelope.payload)
                 }.getOrNull() ?: return
+                if (receipt.messageKind == "progress" && (receipt.scope == null || receipt.scope == "collaboration")) {
+                    scheduleDelivery(sourceClient, receipt.callId)
+                    return
+                }
+                if (!receipt.isDeviceResult) return
                 pairingMutex.withLock {
                     if (client !== sourceClient) return
                     finishCallLocked(receipt)
@@ -3234,6 +3530,7 @@ class MacGatewayRepository(
                         MacGatewayJson.decodeFromJsonElement(ApprovalResolvedEventPayload.serializer(), payload)
                     }.getOrNull()
                 }
+                if (parsed?.isApprovalEvent == false) return
                 val resolvedId = parsed?.id?.takeIf { it.isNotBlank() } ?: event.entityId.orEmpty()
                 if (resolvedId.isNotBlank()) {
                     pairingMutex.withLock {
@@ -3500,6 +3797,7 @@ class MacGatewayRepository(
                     }
                 }
                 if (response != null) {
+                    val callReceipts = response.callReceipts.filter { it.isDeviceResult }
                     val dismissalsKey = handoffDismissalsKey(connection)
                     val prefs = dataStore.data.first()
                     val now = nowMs()
@@ -3542,7 +3840,7 @@ class MacGatewayRepository(
                         val mergedReceipts = LinkedHashMap<String, CrossDeviceCallReceipt>(
                             _slotCallReceipts.value.associateBy(::receiptKey),
                         )
-                        response.callReceipts
+                        callReceipts
                             .distinctBy(::receiptKey)
                             .forEach { mergedReceipts[receiptKey(it)] = it }
 
@@ -3555,7 +3853,7 @@ class MacGatewayRepository(
                         _slotRelayItems.value = mergedRelay.values
                             .sortedByDescending { it.createdAtMs }
                             .take(50)
-                        response.callReceipts.forEach(::finishCallLocked)
+                        callReceipts.forEach { finishCallLocked(it) }
                         _slotCallReceipts.value = mergedReceipts.values
                             .sortedByDescending { it.createdAtMs }
                             .take(50)
@@ -3563,7 +3861,7 @@ class MacGatewayRepository(
                     }
                     // Publish receipts before projection so a concurrent composer send can find
                     // its terminal receipt even if the result arrived before its card existed.
-                    response.callReceipts.forEach { projectComposerMacReceipt(source, it) }
+                    callReceipts.forEach { projectComposerMacReceipt(source, it) }
                     pairingMutex.withLock {
                         if (client === source && response.now > 0L) {
                             lastInboxSinceMs = if (fullSnapshot) response.now else maxOf(lastInboxSinceMs, response.now)
@@ -3573,7 +3871,7 @@ class MacGatewayRepository(
                         approvals = response.approvals.distinctBy { it.id },
                         handoffs = response.handoffs.distinctBy { it.id },
                         relayItems = response.relayItems.filter(::isVisibleRelayInboxItem).distinctBy { it.id },
-                        callReceipts = response.callReceipts.distinctBy { it.callId.trim().ifEmpty { "${it.tool}:${it.createdAtMs}" } },
+                        callReceipts = callReceipts.distinctBy { it.callId.trim().ifEmpty { "${it.tool}:${it.createdAtMs}" } },
                     )
                 }
             }
@@ -4427,6 +4725,9 @@ class MacGatewayRepository(
                 deviceEventsCoordinator?.detach()
                 val credential = storedCredential(dataStore.data.first())
                 dataStore.edit { clearPairing(it) }
+                state.value.connection?.let {
+                    CrossDeviceRoundtripReplyStore.retirePending(context, endpointRole, it.deviceId)
+                }
                 cloudCoordinator.restore(enabled = false, connection = null, persisted = null) {
                     val next = _connectionGeneration.value + 1L
                     _connectionGeneration.value = next

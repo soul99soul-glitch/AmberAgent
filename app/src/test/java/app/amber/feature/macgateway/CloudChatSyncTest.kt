@@ -1,5 +1,9 @@
 package app.amber.feature.macgateway
 
+import app.amber.ai.ui.UIMessageAnnotation
+import app.amber.core.context.PreparedContextEditor
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 import app.amber.ai.ui.UIMessage
 import app.amber.ai.ui.UIMessagePart
 import app.amber.core.ai.withChatSyncSource
@@ -109,5 +113,48 @@ class CloudChatSyncTest {
         assertEquals("赵匡胤", resolveAgentPersonaDisplayName(false, "赵匡胤"))
         assertFalse(MacGatewayRepository.State().cloudChatSyncEnabled)
         assertFalse(MacGatewayRepository.State().cloudFullMemorySyncEnabled)
+    }
+
+    @Test fun explicitWireSourceMustMatchOrdinaryRole() {
+        fun decode(source: String) = MacGatewayJson.decodeFromString<ChatSyncMessage>(
+            """{"clientMessageId":"m","conversationKey":"primary","originDeviceId":"peer","createdAtMs":1,
+                "role":"assistant","text":"同文",$source}"""
+        ).remoteNode("local")
+        assertNotNull(decode(""""scope":"chat","messageKind":"final""""))
+        for (source in listOf(
+            """"scope":"external"""", """"scope":"collaboration"""", """"scope":"unknown"""",
+            """"messageKind":"receipt"""", """"messageKind":"user_direct"""", """"messageKind":"progress"""",
+            """"messageKind":"raw_result"""", """"deliveryId":"dedicated"""",
+        )) assertNull(source, decode(source))
+    }
+
+    @Test fun onlyLocalOrdinaryTextIsMemoryEvidence() {
+        val user = UIMessage.user("同文")
+        val reply = UIMessage.assistant("同文").copy(finishedAt = user.createdAt)
+        val internal = listOf(
+            user.copy(annotations = listOf(UIMessageAnnotation.DialogueHostSource("来自 Mac"))),
+            reply.copy(annotations = listOf(UIMessageAnnotation.DialogueHostSource("cloud"))),
+            user.copy(originGatewayId = "gateway"),
+            user.copy(scope = "external", messageKind = "user_direct"),
+            reply.copy(scope = "external", messageKind = "receipt"),
+            reply.copy(scope = "collaboration", messageKind = "final"),
+            reply.copy(parts = reply.parts + UIMessagePart.CrossDeviceCard("task", "task-id")),
+            reply.copy(messageKind = "progress"),
+            user.copy(parts = listOf(UIMessagePart.Text("同文", metadata = buildJsonObject { put("bot_relay_hop", 1) }))),
+            UIMessage.system("内部"),
+        )
+        internal.forEach { assertNull(it.chatUpload("primary", "手机")) }
+        assertEquals(listOf(user, reply), PreparedContextEditor.memorySources(internal + user + reply))
+    }
+
+    @Test fun toolNarrationAndPayloadAreNotMemoryEvidence() {
+        val draft = UIMessage.assistant("").copy(parts = listOf(
+            UIMessagePart.Text("内部过程"), UIMessagePart.Reasoning("推理"),
+            UIMessagePart.Tool("id", "read", "{}", listOf(UIMessagePart.Text("回执"))),
+            UIMessagePart.Text("回答"),
+        ))
+        val answer = draft.copy(finishedAt = draft.createdAt)
+        assertEquals(listOf(UIMessagePart.Text("回答")), PreparedContextEditor.memorySources(listOf(answer)).single().parts)
+        assertTrue(PreparedContextEditor.memorySources(listOf(draft)).isEmpty())
     }
 }

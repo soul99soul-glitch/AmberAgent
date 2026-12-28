@@ -312,6 +312,22 @@ data class CloudDialogueEvent(
     val createdAtMs: Long? = null,
     val updatedAtMs: Long? = null,
     val attachments: List<DialogueAttachmentWire>? = null,
+    val taskId: String? = null,
+    val deliveryId: String? = null,
+    val eventId: String? = null,
+    val realm: String? = null,
+    val owner: String? = null,
+    val origin: CollabOrigin? = null,
+    val executor: String? = null,
+    val scope: String? = null,
+    val messageKind: String? = null,
+    val state: String? = null,
+    val aliases: CollabAliases? = null,
+    val revision: Long? = null,
+    val resultVersion: Int? = null,
+    val claimEpoch: Long? = null,
+    val deliveryMode: String? = null,
+    val requiredVersion: Int? = null,
     val voiceMessage: CloudVoiceMessage? = null,
 ) {
     internal fun resolvedLedgerId(default: String = DEFAULT_CLOUD_ORIGIN_LEDGER_ID): String =
@@ -1979,7 +1995,7 @@ class CloudDialogueCoordinator(
             "task_result" -> {
                 val workId = event.workItemId ?: event.topicId
                 val existing = tasksById[workId]
-                val convId = resolvedConvId ?: existing?.conversationId?.takeIf(String::isNotBlank)
+                val convId = provenConversation ?: existing?.conversationId?.takeIf(String::isNotBlank)
                 val title = existing?.title ?: titleForTopicLocked(event.topicId, workId)
                 val outcome = event.outcome ?: if (event.outcomeUnknown) "outcome_unknown" else "completed"
                 val mergedRefs = (existing?.sourceRefs.orEmpty() + event.sourceRefs.orEmpty())
@@ -2029,7 +2045,19 @@ class CloudDialogueCoordinator(
                 if (convId != null) {
                     val originRef = provenConversation?.let { MessageOriginRef(it, resolvedLedger, event.id) }
                     val taskAttachments = attachments
-                    richTimelineSink?.appendTaskResultWithParts(
+                    val storeSink = richTimelineSink as? ConversationStoreCloudDialogueSink
+                    if (storeSink != null) {
+                        val inserted = try {
+                            storeSink.projectTaskResult(
+                                deviceId, convId, workId, event, event.voiceText(attachments), originRef,
+                                resolvedReplyTo, foldedReactionMapForTargetLocked(originRef), attachments,
+                            ) { isGenerationCurrentFast(pollGen) }
+                        } catch (error: UnsupportedDelivery) {
+                            storeSink.reportUnsupported(convId, error)
+                            return ApplyEventOutcome.Applied
+                        }
+                        if (!inserted) return ApplyEventOutcome.Applied
+                    } else richTimelineSink?.appendTaskResultWithParts(
                         conversationId = convId,
                         workItemId = workId,
                         taskTitle = title,

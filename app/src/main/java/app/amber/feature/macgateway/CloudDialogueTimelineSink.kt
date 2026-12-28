@@ -11,6 +11,7 @@ import app.amber.ai.ui.UIMessageAnnotation
 import app.amber.ai.ui.UIMessagePart
 import app.amber.core.model.toMessageNode
 import app.amber.core.service.ConversationStore
+import app.amber.core.service.DialogueNodeAppendResult
 import app.amber.core.utils.ChatSendTransitionTracker
 import java.util.UUID
 import kotlin.uuid.Uuid
@@ -46,7 +47,7 @@ interface CloudDialogueTimelineSink {
         sourceLabel: String,
         text: String,
         attachmentParts: List<UIMessagePart> = emptyList(),
-    ): Boolean = false
+    ): DialogueNodeAppendResult = DialogueNodeAppendResult.Rejected
 
     suspend fun appendUserMessage(
         conversationId: String,
@@ -260,6 +261,12 @@ class ConversationStoreCloudDialogueSink(
     private val hostRole: GatewayEndpointRole = GatewayEndpointRole.CLOUD,
     private val gatewayId: String? = null,
 ) : RichCloudDialogueTimelineSink {
+    internal val ledger get() = conversationStore.collab
+
+    internal fun reportUnsupported(conversation: String, error: UnsupportedDelivery) {
+        if (error.first) conversationStore.addError(error, Uuid.parseOrNull(conversation), "协作消息")
+    }
+
     override fun scopedToHost(hostRole: GatewayEndpointRole): CloudDialogueTimelineSink =
         if (this.hostRole == hostRole) this else ConversationStoreCloudDialogueSink(conversationStore, hostRole)
 
@@ -295,15 +302,21 @@ class ConversationStoreCloudDialogueSink(
         sourceLabel: String,
         text: String,
         attachmentParts: List<UIMessagePart>,
-    ): Boolean {
-        val uuid = runCatching { Uuid.parse(conversationId) }.getOrNull() ?: return false
-        if (!conversationStore.existsConversation(uuid)) return false
+    ): DialogueNodeAppendResult = appendDelivery(conversationId, deterministicKey, sourceLabel, text, attachmentParts)
+
+    internal suspend fun appendDelivery(
+        conversationId: String, deterministicKey: String, sourceLabel: String, text: String,
+        attachmentParts: List<UIMessagePart>, target: CollabTarget? = null, event: CollabEnvelope? = null,
+        card: UIMessagePart.CrossDeviceCard? = null, isCurrent: () -> Boolean = { true },
+    ): DialogueNodeAppendResult {
+        val uuid = runCatching { Uuid.parse(conversationId) }.getOrNull() ?: return DialogueNodeAppendResult.Rejected
+        if (target == null && !conversationStore.existsConversation(uuid)) return DialogueNodeAppendResult.Rejected
         val body = text.trim()
         val parts = buildList {
             if (body.isNotEmpty()) add(UIMessagePart.Text(body))
             addAll(attachmentParts)
         }
-        if (parts.isEmpty()) return false
+        if (parts.isEmpty() && event?.deliveryMode != "silent") return DialogueNodeAppendResult.Rejected
         val messageId = deterministicEventMessageId("remote-assistant", deterministicKey)
         val normalizedSource = sourceLabel.trim().ifEmpty { hostRole.dialogueSourceKey }
         val node = UIMessage(
@@ -313,17 +326,19 @@ class ConversationStoreCloudDialogueSink(
             annotations = listOf(UIMessageAnnotation.DialogueHostSource(normalizedSource)),
             originGatewayId = gatewayId,
         ).toMessageNode()
-        val inserted = conversationStore.appendCloudDialogueNode(conversationId = uuid, node = node)
-        if (inserted) {
+        val outcome = if (target != null && event != null)
+            conversationStore.projectDelivery(target, event, node, card, isCurrent)
+        else conversationStore.appendDialogueNode(conversationId = uuid, node = node)
+        if (outcome == DialogueNodeAppendResult.Inserted) {
             ChatSendTransitionTracker.markLiveAssistantArrival(messageId.toString())
         }
-        return inserted
+        return outcome
     }
 
     private val hostSourceAnnotations: List<UIMessageAnnotation>
         get() = listOf(UIMessageAnnotation.DialogueHostSource(hostRole.dialogueSourceKey))
 
-    private fun deterministicEventMessageId(
+    internal fun deterministicEventMessageId(
         kind: String,
         key: String?,
         originLedgerId: String? = null,
@@ -592,7 +607,45 @@ class ConversationStoreCloudDialogueSink(
         initialReactions: Map<String, MessageReactionState>,
         attachmentParts: List<UIMessagePart>,
     ) {
-        val uuid = runCatching { Uuid.parse(conversationId) }.getOrNull() ?: return
+        writeTaskResult(conversationId, workItemId, text, eventId, topicId, outcomeUnknown, originRef,
+            replyTo, initialReactions, attachmentParts)
+    }
+
+    internal suspend fun projectTaskResult(
+        device: String, conversation: String, work: String, wire: CloudDialogueEvent, text: String,
+        ref: MessageOriginRef?, reply: MessageReplyTo?, reactions: Map<String, MessageReactionState>,
+        attachments: List<UIMessagePart>, current: () -> Boolean,
+    ): Boolean {
+        val realm = if (hostRole == GatewayEndpointRole.CLOUD) "cloud" else "gateway:$gatewayId"
+        val peer = hostRole.dialogueSourceKey
+        val alias = ledger.dao.alias(realm, "work_item_id", work)
+        // A delegated branch cannot also publish through the native dialogue feed.
+        if (alias != null && (alias.conflict_flag || alias.task_id != work)) return false
+        val origin = wire.origin ?: CollabOrigin(device, conversation, wire.causedByInputId,
+            originLedgerId = ref?.originLedgerId)
+        if (work.isBlank() || wire.taskId != null && wire.taskId != work ||
+            wire.aliases?.workItemId?.let { it != work } == true ||
+            origin.originLedgerId != null && origin.originLedgerId != ref?.originLedgerId) return false
+        val event = CollabEnvelope(work, wire.eventId ?: wire.id, origin, wire.executor ?: peer,
+            CollabAliases(workItemId = work), wire.realm ?: realm, wire.revision ?: 0, wire.resultVersion ?: 1,
+            wire.owner ?: device, wire.scope ?: "collaboration", wire.messageKind ?: "raw_result",
+            wire.deliveryMode ?: "raw", wire.deliveryId, wire.claimEpoch ?: 0, state = wire.state,
+            resultRef = "dialogue:${wire.id}", requiredVersion = wire.requiredVersion, phase = wire.outcome.resultPhase(),
+            branch = CenterBranch(workItemId = work, result = kotlinx.serialization.json.buildJsonObject {
+                put("text", kotlinx.serialization.json.JsonPrimitive(text))
+            }, attachmentRefs = wire.attachments.orEmpty().mapNotNull { it.relayId ?: it.filename }))
+        val target = CollabTarget(realm, device, peer, conversation)
+        return writeTaskResult(conversation, work, text, wire.id, wire.topicId, wire.outcomeUnknown,
+            ref, reply, reactions, attachments, target, event, current)
+    }
+
+    private suspend fun writeTaskResult(
+        conversationId: String, workItemId: String, text: String, eventId: String, topicId: String,
+        outcomeUnknown: Boolean, originRef: MessageOriginRef?, replyTo: MessageReplyTo?,
+        initialReactions: Map<String, MessageReactionState>, attachmentParts: List<UIMessagePart>,
+        target: CollabTarget? = null, event: CollabEnvelope? = null, current: () -> Boolean = { true },
+    ): Boolean {
+        val uuid = Uuid.parseOrNull(conversationId) ?: return false
         val detail = text.trim().ifBlank {
             if (outcomeUnknown) "暂时无法确认执行结果，可在任务页查看。"
             else "对方设备没有返回更多详情。"
@@ -619,9 +672,11 @@ class ConversationStoreCloudDialogueSink(
             replyTo = replyTo,
             reactions = initialReactions,
         ).toMessageNode()
-        if (conversationStore.appendCloudDialogueNode(conversationId = uuid, node = node)) {
-            ChatSendTransitionTracker.markLiveAssistantArrival(messageId.toString())
-        }
+        val inserted = if (target != null && event != null) {
+            conversationStore.projectDelivery(target, event, node, isCurrent = current) == DialogueNodeAppendResult.Inserted
+        } else conversationStore.appendCloudDialogueNode(conversationId = uuid, node = node)
+        if (inserted) ChatSendTransitionTracker.markLiveAssistantArrival(messageId.toString())
+        return inserted
     }
 
     override suspend fun bindMessageOrigin(

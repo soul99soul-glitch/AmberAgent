@@ -253,6 +253,16 @@ class ChatService(
     internal suspend fun recoverCrossDeviceRoundtripReplies() =
         runCoordinator.recoverCrossDeviceRoundtripReplies()
 
+    internal fun bindRoundtripAdmission(
+        admission: suspend (app.amber.feature.macgateway.PendingRoundtripReply, () -> Boolean) -> Boolean,
+    ) {
+        runCoordinator.admitRoundtrip = admission
+    }
+
+    internal fun bindRoundtripExecutionCounter(counter: () -> Unit) {
+        runCoordinator.onRoundtripExecution = counter
+    }
+
     fun bindCrossDeviceRoundtripReturnHandler(
         handler: (app.amber.feature.macgateway.PendingRoundtripReply) -> Unit,
     ) {

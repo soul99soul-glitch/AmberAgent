@@ -693,36 +693,46 @@ internal fun PersonalAgentTasksPanelBody(
         )
     }
 
-    PersonalTasksInboxContent(
-        projection = projection,
-        onToggleComplete = { entry ->
-            if (entry.isExternal) {
-                todoStore.toggleExternalCompleted(entry.rawId)
-            } else {
-                todoStore.toggleCompleted(entry.rawId)
-            }
-        },
-        onTogglePin = { entry ->
-            if (entry.isExternal) {
-                todoStore.toggleExternalPinned(entry.rawId)
-            } else {
-                todoStore.togglePinned(entry.rawId)
-            }
-        },
-        onDelete = { entry ->
-            if (entry.isExternal) {
-                todoStore.dismissExternal(entry.rawId)
-            } else {
-                todoStore.delete(entry.rawId)
-            }
-        },
-        onOpenConversation = onOpenConversation,
-        onDelegateSuggestion = onDelegateSuggestion,
-        onClearCompleted = {
-            todoStore.clearCompleted(projection.completedExternalIdsInView)
-        },
-        modifier = modifier,
-    )
+    var showCenter by remember { mutableStateOf(false) }
+    if (showCenter) {
+        CollaborationCenter(macGatewayRepository, modifier) { showCenter = false }
+        return
+    }
+    Column(modifier) {
+        androidx.compose.material3.TextButton(onClick = { showCenter = true }, modifier = Modifier.fillMaxWidth()) {
+            Text("协作中心", color = LocalAmberTokens.current.accent)
+        }
+        PersonalTasksInboxContent(
+            projection = projection,
+            onToggleComplete = { entry ->
+                if (entry.isExternal) {
+                    todoStore.toggleExternalCompleted(entry.rawId)
+                } else {
+                    todoStore.toggleCompleted(entry.rawId)
+                }
+            },
+            onTogglePin = { entry ->
+                if (entry.isExternal) {
+                    todoStore.toggleExternalPinned(entry.rawId)
+                } else {
+                    todoStore.togglePinned(entry.rawId)
+                }
+            },
+            onDelete = { entry ->
+                if (entry.isExternal) {
+                    todoStore.dismissExternal(entry.rawId)
+                } else {
+                    todoStore.delete(entry.rawId)
+                }
+            },
+            onOpenConversation = onOpenConversation,
+            onDelegateSuggestion = onDelegateSuggestion,
+            onClearCompleted = {
+                todoStore.clearCompleted(projection.completedExternalIdsInView)
+            },
+            modifier = Modifier.weight(1f),
+        )
+    }
 }
 
 @Composable

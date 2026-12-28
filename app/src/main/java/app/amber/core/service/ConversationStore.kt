@@ -8,6 +8,8 @@ import app.amber.core.files.FilesManager
 import app.amber.core.model.AMBER_AGENT_ID
 import app.amber.core.model.Conversation
 import app.amber.core.model.MessageNode
+import app.amber.feature.macgateway.CollabEnvelope
+import app.amber.feature.macgateway.CollabTarget
 import app.amber.feature.voice.insertDelivery
 import app.amber.core.repository.ConversationRepository
 import app.amber.core.repository.IndexedMessageNode
@@ -51,7 +53,7 @@ data class LocalMessageReactionResult(
     val changed: Boolean,
 )
 
-internal enum class DialogueNodeAppendResult { Inserted, AlreadyPresent, Rejected }
+enum class DialogueNodeAppendResult { Inserted, AlreadyPresent, Rejected, Silent }
 
 /** Loaded conversation windows and the durable rules that keep them consistent. */
 class ConversationStore(
@@ -556,6 +558,7 @@ class ConversationStore(
         ensureInitialized(conversationId)
         fun mergeCard(part: UIMessagePart): UIMessagePart {
             if (part !is UIMessagePart.CrossDeviceCard || part.cardId != card.cardId) return part
+            if (card.status == "pending" && part.status in setOf("done", "failed", "cancelled", "expired")) return part
             // An inbox snapshot taken before the download must not replace the resolved attachment.
             if (card.kind == "file" && "localPath" in part.payload && "localPath" !in card.payload) return part
             return card.copy(createdAt = part.createdAt)
@@ -577,8 +580,6 @@ class ConversationStore(
                 val patched = node.copy(messages = node.messages.map { msg ->
                     msg.copy(parts = msg.parts.map { part ->
                         if (part !is app.amber.ai.ui.UIMessagePart.CrossDeviceCard || part.cardId != card.cardId) {
-                            part
-                        } else if (card.status == "pending" && part.status in setOf("done", "failed", "expired")) {
                             part
                         } else {
                             mergeCard(part).also { if (part != it) changed = true }
@@ -708,6 +709,73 @@ class ConversationStore(
             check(persistConversationWindowInternal(conversationId, updated, indexFts = true, titleOverride = resolvedTitle))
             updateConversationState(conversationId) { updated }
             updated
+        }
+    }
+
+    internal val collab get() = conversationRepo.collab
+
+    /** Serialize with window checkpoints. Publish to the session only after Room commits. */
+    internal suspend fun projectDelivery(
+        target: CollabTarget,
+        event: CollabEnvelope,
+        node: MessageNode,
+        card: UIMessagePart.CrossDeviceCard? = null,
+        isCurrent: () -> Boolean = { true },
+    ): DialogueNodeAppendResult {
+        val id = Uuid.parseOrNull(target.conversation) ?: return DialogueNodeAppendResult.Rejected
+        val messageId = node.currentMessage.id
+        val cardId = card?.let { crossDeviceCardNodeId(it.cardId) }
+        val start = reopenedMainStarts[id]
+        if (existsConversation(id)) ensureInitialized(id)
+        fun patch(message: app.amber.ai.ui.UIMessage) = message.copy(parts = message.parts.map {
+            if (card != null && it is UIMessagePart.CrossDeviceCard && it.cardId == card.cardId &&
+                it.status in setOf("pending", "running"))
+                card.copy(createdAt = it.createdAt) else it
+        })
+        fun merge(nodes: List<MessageNode>, insert: Boolean): List<MessageNode> {
+            val patched = if (cardId == null) nodes else nodes.map {
+                if (it.id == cardId) it.copy(messages = it.messages.map(::patch)) else it
+            }
+            return if (insert && patched.none { it.id == messageId }) patched + node.copy(id = messageId) else patched
+        }
+        return withConversationWrite {
+            withTimelineLock(id) {
+                persistMutexes.computeIfAbsent(id) { Mutex() }.withLock {
+                    val window = sessionOrNull(id)
+                    var changed = false
+                    val outcome = collab.project(target, event, messageId.toString(), cardId?.toString(), repairCard = card != null) { insert ->
+                        val current = checkNotNull(window).state.value
+                        val load = window.timelineLoadState.value
+                        check(load.initialized && start == reopenedMainStarts[id] && !isSuperseded(current))
+                        if (cardId != null && current.messageNodes.none { it.id == cardId }) {
+                            conversationRepo.updateStoredMessageMetadata(id, cardId, ::patch)
+                            invalidatePrewarmedOlderPage()
+                        }
+                        val nodes = merge(current.messageNodes, insert)
+                        val dirty = nodes.mapIndexedNotNull { index, entry ->
+                            if (current.messageNodes.getOrNull(index) == entry) null
+                            else IndexedMessageNode(load.oldestLoadedIndex + index, entry)
+                        }
+                        if (dirty.isNotEmpty()) {
+                            val updated = current.copy(messageNodes = nodes, updateAt = Instant.now())
+                            conversationRepo.upsertConversationDirtyNodes(
+                                updated, dirty, ftsNodes = dirty.map { it.node },
+                                ftsDeleteNodeIds = listOfNotNull(cardId?.toString()),
+                            )
+                            changed = true
+                        }
+                        check(isCurrent() && id !in deletedConversationIds && start == reopenedMainStarts[id])
+                    }
+                    if (changed) {
+                        persistedWindows.remove(id)
+                        updateConversationState(id) { latest ->
+                            latest.copy(messageNodes = merge(latest.messageNodes, outcome == DialogueNodeAppendResult.Inserted),
+                                updateAt = Instant.now())
+                        }
+                    }
+                    outcome
+                }
+            }
         }
     }
 

@@ -77,6 +77,7 @@ data class ToolLedgerContext(
     val turnId: Int,
     val ledger: ToolEffectLedger,
     val messagePersistenceCursor: String? = null,
+    val userMessageId: String? = null,
     /**
      * Step 3 protocol event sink: every ledger transition below also emits a
      * [ToolLifecycleEvent] carrying the same effectId, so the run's event
@@ -669,7 +670,7 @@ class AgentToolDispatcher(
                     toolName = resolved.name,
                     conversationId = permissionContext?.conversationId,
                     args = executionArgs,
-                )
+                )?.copy(requestAnchor = ledgerContext?.userMessageId ?: obsRunId ?: tool.toolCallId)
             } else {
                 null
             }
