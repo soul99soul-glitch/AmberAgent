@@ -14,13 +14,12 @@ import kotlinx.serialization.json.*
 
 internal const val DAY_MS = 86_400_000L
 internal val deliveryLabels = mapOf("raw" to "原文直达", "summary" to "汇总回复", "silent" to "静默交付")
-internal val centerLabels = mapOf("inbox" to "收件箱", "sent" to "已发送", "running" to "执行中",
-    "pending" to "待处理", "archive" to "历史归档")
 
 internal class CollabPreferences(context: Context) {
     private val prefs = context.getSharedPreferences("amber_collaboration", Context.MODE_PRIVATE)
     var mode: String
-        get() = prefs.getString("mode", null)?.takeIf { it in deliveryLabels } ?: "raw"
+        // Only new tasks use this default. Existing deliveries keep their negotiated mode.
+        get() = if (prefs.getString("mode", null) == "silent") "silent" else "raw"
         set(value) {
             require(value in deliveryLabels)
             prefs.edit().putString("mode", value).apply()
@@ -51,7 +50,9 @@ internal data class CenterEntry(
     val lastViewedAtMs: Long? = null, val approvalStatus: String? = null, val summaryFailed: Boolean = false,
     val aliasConflict: Boolean = false, val missingAttachment: Boolean = false, val retryable: Boolean = false,
     val buckets: List<String> = emptyList(), val branches: List<CenterBranch> = emptyList(),
-    val prunedAtMs: Long? = null,
+    val prunedAtMs: Long? = null, val createdAtMs: Long? = null,
+    val requestPreview: String? = null, val resultPreview: String? = null,
+    @kotlinx.serialization.Transient val participantId: String = "",
 ) {
     fun valid(device: String) = realm == "cloud" && device.isNotBlank() && device in listOf(owner, executor) &&
         owner == origin.deviceId && owner != executor && taskId.isNotBlank() && !deliveryId.isNullOrBlank() &&
@@ -63,6 +64,18 @@ internal data class CenterEntry(
 
     val pending get() = summaryFailed || aliasConflict || missingAttachment || retryable || phase in
         setOf("failed", "waiting_approval") || approvalStatus == "pending" || "pending" in buckets || state == "orphaned"
+
+    // Legacy buckets also govern retention. The activity UI uses actual task state instead.
+    val needsAction get() = archivedAtMs == null && (aliasConflict || missingAttachment || summaryFailed ||
+        phase == "failed" || phase == "waiting_approval" || approvalStatus == "pending" ||
+        state in setOf("ready", "claimed", "prepared") && phase != "cancelled" ||
+        state == "waiting" && phase !in setOf("completed", "cancelled"))
+
+    val silentDelivery get() = participantId == owner && archivedAtMs == null && deliveryMode == "silent" &&
+        state in setOf("committed", "projected", "acked") && phase != "cancelled"
+    val canRetrySummary get() = participantId == owner && summaryFailed && retryable
+    val needsAttention get() = needsAction || (silentDelivery && unread)
+    val activityAtMs get() = createdAtMs?.takeIf { it > 0 } ?: updatedAtMs
 
     fun folders(device: String): Set<String> = buildSet {
         if (device != owner && device != executor) return@buildSet
@@ -84,6 +97,7 @@ internal data class CenterBranch(
     val callId: String? = null, val workItemId: String? = null, val request: JsonElement? = null,
     val result: JsonObject? = null, val timeline: List<JsonObject> = emptyList(),
     val attachmentRefs: List<String> = emptyList(), val approvalStatus: String? = null,
+    val terminalPhase: String? = null,
 ) {
     val text get() = result?.prose()
     val prompt get() = (request as? JsonPrimitive)?.contentOrNull ?: (request as? JsonObject)?.prose()
@@ -143,10 +157,13 @@ internal suspend fun CollabLedger.saveCenterEntry(device: String, item: CenterEn
         check(old.message_kind == "control" && old.task_id == item.taskId && old.delivery_id == item.deliveryId)
         if (old.updated_at_ms > item.updatedAtMs) return@withTransaction
     }
+    val cached = item.copy(branches = emptyList(),
+        requestPreview = item.requestPreview.takeIf { item.prunedAtMs == null },
+        resultPreview = item.resultPreview.takeIf { item.prunedAtMs == null })
     val row = CollabReceipt(item.realm, key, item.taskId, item.resultVersion, 0, "control", "collaboration",
         item.executor, item.origin.conversationId, item.origin.anchorMessageId, item.deliveryId,
-        MacGatewayWireJson.encodeToString(item.copy(branches = emptyList())), "completed", null,
-        old?.created_at_ms ?: item.updatedAtMs, item.updatedAtMs)
+        MacGatewayWireJson.encodeToString(cached), "completed", null,
+        item.createdAtMs ?: old?.created_at_ms ?: item.updatedAtMs, item.updatedAtMs)
     if (old == null) dao.insert(row) else dao.update(row)
     dao.save(CollabViewState(item.realm, device, item.taskId, item.unread, item.archivedAtMs,
         item.lastViewedAtMs, item.updatedAtMs))
@@ -223,36 +240,45 @@ internal suspend fun CollabLedger.center(realm: String, device: String): List<Ce
         val phase = when {
             resultError != null -> resultError
             rejected -> "failed"
+            raw?.terminalPhase != null -> raw.terminalPhase
             row != null || raw?.result != null -> "completed"
             else -> remote?.phase ?: progress.lastOrNull()?.payload_ref ?: "queued"
         }
         val request = log.firstOrNull { it.event_id == "request:$task" }?.payload_ref
             ?: incoming?.takeIf { it.error_code == "history" }?.payload_ref
         val work = keys.filter { it.alias_type == "work_item_id" }.map { it.alias_value }
-        val branches = work.ifEmpty { listOf(null) }.map { workId ->
+        val branches = work.ifEmpty { listOf(null) }.mapIndexed { index, workId ->
             val branch = raw?.takeIf { workId == it.workItemId || work.size <= 1 } ?: CenterBranch()
             branch.copy(workItemId = workId ?: branch.workItemId,
                 callId = keys.firstOrNull { it.alias_type == "call_id" }?.alias_value ?: branch.callId,
-                request = request?.let(::JsonPrimitive) ?: branch.request, timeline = progress.map { event ->
+                request = branch.request ?: request?.takeIf { index == 0 }?.let(::JsonPrimitive),
+                timeline = progress.map { event ->
                     buildJsonObject { put("phase", event.payload_ref); put("revision", event.revision) }
                 })
         }
+        val mode = row?.delivery_mode ?: start?.deliveryMode ?: remote?.deliveryMode ?: "raw"
+        val preview = remote?.takeIf { it.resultVersion == version && (row == null || it.deliveryId == row.delivery_id) }
+        val history = incoming?.error_code == "history"
+        val unread = !history && (if (mode == "silent") device == owner else phase != "completed") &&
+            (view?.unread ?: (row != null || incoming != null))
         CenterEntry(realm, task, owner, executor, origin, row?.delivery_id ?: remote?.deliveryId ?: incoming?.delivery_id
                 ?: log.firstOrNull { it.error_code == "summary_failed" }?.delivery_id,
-            version, row?.delivery_mode ?: start?.deliveryMode ?: remote?.deliveryMode ?: "raw",
+            version, mode,
             row?.state ?: "rejected".takeIf { rejected } ?: remote?.state ?: when {
                 incoming?.error_code == "history" -> "orphaned"
-                raw?.result != null -> "committed"
+                raw?.result != null || raw?.terminalPhase != null -> "committed"
                 else -> "waiting"
             }, phase,
             maxOf(log.maxOfOrNull { it.updated_at_ms } ?: 0, row?.updated_at_ms ?: 0),
-            view?.unread ?: (row != null || incoming != null), view?.archived_at_ms, view?.last_viewed_at_ms,
+            unread, view?.archived_at_ms, view?.last_viewed_at_ms,
             remote?.approvalStatus?.takeUnless { settled && it == "pending" } ?: "pending".takeIf { phase == "waiting_approval" },
             summaryFailed || (row == null && remote?.summaryFailed == true),
             keys.any { it.conflict_flag } || remote?.aliasConflict == true,
             controls?.missingAttachment == true || log.any { it.error_code == "missing_attachment" },
             summaryFailed || controls?.retryable == true,
-            remote?.buckets.orEmpty().filterNot { settled && it == "pending" }, branches, remote?.prunedAtMs)
+            remote?.buckets.orEmpty().filterNot { settled && it == "pending" }, branches, remote?.prunedAtMs,
+            createdAtMs = remote?.createdAtMs ?: execute?.created_at_ms ?: row?.committed_at_ms ?: row?.created_at_ms,
+            requestPreview = preview?.requestPreview, resultPreview = preview?.resultPreview, participantId = device)
     }.sortedByDescending { it.updatedAtMs }
 }
 
@@ -284,6 +310,12 @@ internal suspend fun CollabLedger.prune(realm: String, device: String, days: Int
                 dao.update(row.copy(raw_result_ref = retained, answer_ref = null))
         }
         for (event in log) {
+            if (event.event_id == "center:${device.length}:$device:${entry.taskId}" && event.message_kind == "control" &&
+                event.payload_ref != null && (entry.requestPreview != null || entry.resultPreview != null)) {
+                val control = MacGatewayJson.decodeFromString<CenterEntry>(event.payload_ref)
+                dao.update(event.copy(payload_ref = MacGatewayWireJson.encodeToString(
+                    control.copy(requestPreview = null, resultPreview = null))))
+            }
             if (event.payload_ref != null && (event.event_id == "request:${entry.taskId}" ||
                     event.event_id == "summary:${event.delivery_id}" || event.message_kind in setOf("raw_result", "final", "receipt"))) {
                 dao.update(event.copy(payload_ref = null))

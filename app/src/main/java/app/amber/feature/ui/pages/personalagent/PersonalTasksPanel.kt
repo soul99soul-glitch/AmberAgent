@@ -65,6 +65,7 @@ import androidx.lifecycle.repeatOnLifecycle
 import app.amber.agent.R
 import app.amber.core.service.sanitizeSingleLineStatusText
 import app.amber.feature.bot.SpecialistBot
+import app.amber.feature.macgateway.CenterEntry
 import app.amber.feature.macgateway.CloudTaskSession
 import app.amber.feature.todo.PersonalTodoItem
 import app.amber.feature.todo.PersonalTodoKind
@@ -587,10 +588,13 @@ internal fun computeTaskInboxBadgeCountFromKeys(
     macTasks: List<TaskBadgeSessionKey>,
     localTasks: List<TaskBadgeSessionKey>,
     subAgentTasks: List<TaskBadgeSubAgentKey>,
+    collaboration: List<CenterEntry> = emptyList(),
 ): Int {
     val dismissed = todoMask.dismissedExternalIds
     val completed = todoMask.completedExternalIds
     var badgeCount = 0
+    val countedCloud = mutableSetOf<String>()
+    val countedMac = mutableSetOf<String>()
     for (task in cloudTasks) {
         if (isExternalSessionTaskCountedInBadge(
                 extId = PersonalTodoStore.cloudExternalId(task.workItemId),
@@ -603,6 +607,7 @@ internal fun computeTaskInboxBadgeCountFromKeys(
                 completedExternalIds = completed,
             )
         ) {
+            countedCloud.add(task.workItemId)
             badgeCount++
         }
     }
@@ -618,6 +623,7 @@ internal fun computeTaskInboxBadgeCountFromKeys(
                 completedExternalIds = completed,
             )
         ) {
+            countedMac.add(task.workItemId)
             badgeCount++
         }
     }
@@ -645,6 +651,12 @@ internal fun computeTaskInboxBadgeCountFromKeys(
                 completedExternalIds = completed,
             )
         ) {
+            badgeCount++
+        }
+    }
+    for (entry in collaboration) {
+        val counted = if (entry.realm == "cloud") countedCloud else countedMac
+        if (entry.needsAttention && entry.taskId !in counted && entry.branches.none { it.workItemId in counted }) {
             badgeCount++
         }
     }

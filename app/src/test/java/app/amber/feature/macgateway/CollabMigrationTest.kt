@@ -23,6 +23,8 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
+import kotlinx.datetime.TimeZone
+import kotlinx.datetime.toInstant
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.*
 import org.junit.After
@@ -194,7 +196,7 @@ class CollabMigrationTest {
         val anchor = CrossDeviceHandoffCoordinator.roundtripIncomingMessageId("incoming").toString()
         val saved = PendingRoundtripReply("incoming", "packet", conversation, anchor, "peer", "source",
             "remote-conversation", pairingDeviceId = "owner", state = RoundtripReplyState.RETURNED,
-            expiresAtMs = 1)
+            createdAtMs = 10L, updatedAtMs = 15L, expiresAtMs = 20L)
         val raw = MacGatewayWireJson.encodeToString(mapOf("incoming" to saved))
         prefs.edit().putString("entries", raw).commit()
         val connection = MacGatewayConnection("gateway", "cloud", emptyList(), 1, "", "owner", GatewayEndpointRole.CLOUD)
@@ -212,6 +214,13 @@ class CollabMigrationTest {
             assertEquals(raw, prefs.getString("entries", null))
             assertEquals("incoming", ledger.dao.alias("cloud", "handoff_id", "packet")?.task_id)
             assertEquals(visible, ledger.dao.latest("cloud", "task")?.visible_message_id)
+            val entries = ledger.center("cloud", "owner").associateBy { it.taskId }
+            val original = JsonInstant.decodeFromString<List<UIMessage>>(before.single { it.id == visible }.messages).single()
+            assertEquals(original.createdAt.toInstant(TimeZone.currentSystemDefault()).toEpochMilliseconds(),
+                entries.getValue("task").activityAtMs)
+            assertEquals(10L, entries.getValue("incoming").activityAtMs)
+            assertTrue(entries.values.none { it.unread || it.needsAttention })
+            assertTrue(ledger.dao.views("cloud", "owner").none { it.unread })
             assertTrue(ledger.waiting("owner").isEmpty())
             assertTrue(ledger.dao.pendingAck("owner").isEmpty())
         }
@@ -322,6 +331,37 @@ class CollabMigrationTest {
             assertEquals(7L, db.collabDao().cursor("cloud", "owner", "tasks")?.cursor_value)
             assertEquals(listOf("old", id), db.messageNodeDao().getNodesOfConversation(conversation).map { it.id })
             assertEquals(53L, prefs.data.first()[key])
+        }
+    }
+
+    @Test fun centerReadsLegacyAndPreviewFeedsWithoutRevivingDeliveredChatOrBumpingHistory() = runBlocking {
+        createV24(25)
+        withDatabase { db ->
+            val ledger = CollabLedger(db)
+            val legacy = entry.copy(phase = "completed", state = "acked", buckets = listOf("inbox", "sent"))
+            val json = MacGatewayWireJson.encodeToJsonElement(legacy).jsonObject
+            assertFalse("requestPreview" in json || "resultPreview" in json)
+            val upgraded = MacGatewayJson.decodeFromJsonElement<CenterEntry>(JsonObject(json + mapOf(
+                "requestPreview" to JsonPrimitive("核对日程"), "resultPreview" to JsonNull, "createdAtMs" to JsonPrimitive(10L))))
+            val silent = upgraded.copy(taskId = "silent", deliveryId = "d2", deliveryMode = "silent", resultPreview = "已核对")
+            ledger.mergePage("owner", 0, CenterPage(listOf(legacy, upgraded.copy(taskId = "summary",
+                deliveryId = "d1", deliveryMode = "summary"), silent), 3, false, "tasks"))
+            val records = ledger.center("cloud", "owner")
+            assertEquals("silent", records.single { it.needsAttention }.taskId)
+            assertEquals(1, records.count { it.unread })
+            assertEquals("核对日程", records.single { it.taskId == "summary" }.requestPreview)
+            assertEquals("已核对", records.single { it.taskId == "silent" }.resultPreview)
+            ledger.saveCenterEntry("peer", silent)
+            val executed = ledger.center("cloud", "peer").single()
+            assertFalse(executed.silentDelivery)
+            assertFalse(executed.unread)
+            assertFalse(executed.needsAttention)
+            assertTrue(ledger.center("cloud", "owner").single { it.taskId == "silent" }.needsAttention)
+            ledger.changeView("owner", silent, unread = false, now = 900L)
+            val read = ledger.center("cloud", "owner").single { it.taskId == "silent" }
+            assertFalse(read.needsAttention)
+            assertEquals(10L, read.activityAtMs)
+            assertTrue(ledger.dao.deliveries("cloud").isEmpty())
         }
     }
 

@@ -1312,18 +1312,19 @@ internal fun LocalDeviceMultiDeviceTab(
         }
         item("collaboration_preferences") {
             val prefs = remember(context) { app.amber.feature.macgateway.CollabPreferences(context) }
-            var mode by remember { mutableStateOf(prefs.mode) }
+            var silent by remember(prefs) { mutableStateOf(prefs.mode == "silent") }
             var days by remember { mutableStateOf(prefs.days) }
             MultiDeviceSectionCard("协作交付") {
-                Text("默认方式")
-                Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    app.amber.feature.macgateway.deliveryLabels.forEach { (key, label) ->
-                        MultiDevicePillButton(label, primary = key == mode) {
-                            prefs.mode = key
-                            mode = key
-                        }
-                    }
-                }
+                LocalCapabilitySwitchRow(
+                    title = "默认静默交付",
+                    subtitle = "开启后，结果留在「静默与来信」，不打断主对话",
+                    checked = silent,
+                    enabled = true,
+                    onCheckedChange = { checked ->
+                        prefs.mode = if (checked) "silent" else "raw"
+                        silent = checked
+                    },
+                )
                 Text("已确认的协作正文保留期")
                 Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     listOf(7, 30, 90, 180).forEach { count ->

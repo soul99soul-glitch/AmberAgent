@@ -975,6 +975,37 @@ class CrossDeviceReturnResultTimingGateTest {
         }
     }
 
+    @Test fun legacySummaryPreferenceDefaultsNewTasksToRawUntilSilentIsEnabled() = runBlocking {
+        val h = createHarness(initialForeground = false, startCoordinator = false)
+        val storage = context.getSharedPreferences("amber_collaboration", Context.MODE_PRIVATE)
+        val old = storage.getString("mode", null)
+        try {
+            h.capabilities()
+            val repo = h.macRepo
+            val session = checkNotNull(repo.collab)
+            val client = repo.deliveryClient(h.generation)
+            val connection = checkNotNull(repo.state.value.connection)
+            val prefs = CollabPreferences(context)
+            suspend fun prepare(id: String) = session.prepare(client, connection, id, h.convC.toString(),
+                "iphone-18-pro", null, CollabAliases(roundtripId = id))?.deliveryMode
+
+            storage.edit().remove("mode").apply()
+            assertEquals("raw", prefs.mode)
+            storage.edit().putString("mode", "summary").apply()
+            assertEquals("raw", prefs.mode)
+            assertEquals("raw", prepare("legacy"))
+            assertEquals("summary", storage.getString("mode", null))
+            prefs.mode = "silent"
+            assertEquals("silent", prepare("quiet"))
+            prefs.mode = "raw"
+            assertEquals("raw", prepare("normal"))
+            assertEquals("silent", prepare("quiet"))
+        } finally {
+            storage.edit().putString("mode", old).apply()
+            h.close()
+        }
+    }
+
     @Test fun roundtripSummaryFromEarlyTerminalProgress() = earlyDelivery(false, "summary")
     @Test fun roundtripSilentFromEarlyTerminalProgress() = earlyDelivery(false, "silent")
     @Test fun composerSummaryFromConcurrentTerminalEvents() = earlyDelivery(true, "summary")
@@ -1006,6 +1037,15 @@ class CrossDeviceReturnResultTimingGateTest {
             }
             val user = UIMessage.user("请求")
             if (!composer) h.convStore.appendDialogueNode(h.convC, user.toMessageNode())
+            if (mode == "summary") {
+                // Resume a previously negotiated summary after the default has changed to raw.
+                val id = if (composer) Uuid.random().toString() else "rt"
+                val aliases = if (composer) CollabAliases(callId = id, requestId = user.id.toString())
+                    else CollabAliases(roundtripId = id)
+                val locked = checkNotNull(repo.collab).prepare(client, checkNotNull(repo.state.value.connection),
+                    id, conversation, peer, user.id.toString(), aliases, "请求", preference = mode)
+                assertEquals("summary", locked?.deliveryMode)
+            }
             val sending = async(Dispatchers.IO) {
                 if (composer) repo.sendComposerMacTask(DeviceCapabilitiesSnapshot(peer, "Mac"), conversation,
                     user.parts, user.id.toString(), null, h.generation)

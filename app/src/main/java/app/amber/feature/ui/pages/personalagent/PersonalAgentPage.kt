@@ -17,6 +17,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
@@ -36,7 +37,10 @@ import app.amber.feature.bot.visibleBots
 import app.amber.feature.bot.SpecialistBotStore
 import app.amber.feature.todo.PersonalTodoItem
 import app.amber.feature.todo.PersonalTodoStore
+import app.amber.feature.macgateway.CenterEntry
 import app.amber.feature.macgateway.CloudProactiveRepository
+import app.amber.feature.macgateway.center
+import app.amber.feature.macgateway.collabRealm
 import app.amber.feature.macgateway.GatewayEndpointRole
 import app.amber.feature.macgateway.MacGatewayRepository
 import app.amber.feature.macgateway.ProactiveDeepLinkInbox
@@ -213,7 +217,21 @@ fun PersonalAgentPage(
     }
     val proactiveBadgeCountState = rememberUpdatedState(notesProjection.value?.unreadCount)
 
+    // One Room observer for both badges and the panel, even before the panel is mounted.
+    val activityEntries = key(activeConnection, macState.connection) {
+        val entries = remember(macGatewayRepository) {
+            val ledger = macGatewayRepository.collab?.ledger
+            val connections = listOfNotNull(activeConnection, macState.connection)
+            if (ledger == null || connections.isEmpty()) flowOf(emptyList<CenterEntry>())
+            else ledger.db.invalidationTracker.createFlow("collab_event_receipt", "collab_task_alias",
+                "collab_delivery_projection", "collab_participant_view_state").map {
+                connections.flatMap { ledger.center(it.collabRealm, it.deviceId) }.sortedByDescending { it.activityAtMs }
+            }.flowOn(Dispatchers.Default)
+        }
+        entries.collectAsStateWithLifecycle(initialValue = emptyList())
+    }
     val activeTaskCountFlow = remember(
+        activityEntries,
         personalTodoStore,
         macGatewayRepository,
         macSlot,
@@ -238,15 +256,17 @@ fun PersonalAgentPage(
             }
             .distinctUntilChanged()
 
+        val activity = snapshotFlow { activityEntries.value }
         combine(
-            todoMaskFlow,
+            todoMaskFlow.combine(activity) { mask, rows -> mask to rows },
             cloudKeysFlow,
             macKeysFlow,
             localKeysFlow,
             subAgentKeysFlow,
-        ) { todoMask, cloudKeys, macKeys, localKeys, subAgentKeys ->
+        ) { (todoMask, rows), cloudKeys, macKeys, localKeys, subAgentKeys ->
             computeTaskInboxBadgeCountFromKeys(
                 todoMask = todoMask,
+                collaboration = rows,
                 cloudTasks = cloudKeys,
                 macTasks = macKeys,
                 localTasks = localKeys,
@@ -860,6 +880,7 @@ fun PersonalAgentPage(
 
     CompositionLocalProvider(
         LocalProactiveCardDetailOpener provides openProactiveCardDetail,
+        LocalCollaborationEntries provides activityEntries,
     ) {
         Box(modifier = Modifier.fillMaxSize()) {
             key(resolvedId) {

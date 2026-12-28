@@ -581,7 +581,7 @@ private fun StagePanelContent(
             StageContentKind.PERSONA -> heroInfo.displayName
         }
         val secondaryMeta = when (kind) {
-            StageContentKind.TASKS -> if (activeTaskCount > 0) "$activeTaskCount 进行中" else ""
+            StageContentKind.TASKS -> if (activeTaskCount > 0) "$activeTaskCount 项需关注" else ""
             StageContentKind.NOTES -> if (unreadNotesCount > 0) "$unreadNotesCount 未读" else ""
             StageContentKind.ARTIFACTS -> {
                 if (stageState.artifactSubKind == StageArtifactSubKind.SHELF && artifactCount > 0) {

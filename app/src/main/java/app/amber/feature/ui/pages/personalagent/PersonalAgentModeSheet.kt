@@ -363,6 +363,7 @@ internal fun PersonalAgentModeSheetOverlay(
                                         panelBodyContent(PersonalAgentModeTab.TASKS)
                                     } else {
                                         PersonalAgentTasksPanelBody(
+                                            isActive = activeTab == PersonalAgentModeTab.TASKS,
                                             mainConversationId = mainConversationId,
                                             onOpenConversation = { convId ->
                                                 onSelectTab(PersonalAgentModeTab.CHAT)
@@ -655,6 +656,7 @@ internal fun PersonalAgentTasksPanelBody(
     onOpenConversation: (String) -> Unit,
     onDelegateSuggestion: (PersonalTodoItem) -> Unit,
     modifier: Modifier = Modifier,
+    isActive: Boolean = true,
 ) {
     val todoStore: PersonalTodoStore = koinInject()
     val specialistBotStore: SpecialistBotStore = koinInject()
@@ -693,15 +695,7 @@ internal fun PersonalAgentTasksPanelBody(
         )
     }
 
-    var showCenter by remember { mutableStateOf(false) }
-    if (showCenter) {
-        CollaborationCenter(macGatewayRepository, modifier) { showCenter = false }
-        return
-    }
-    Column(modifier) {
-        androidx.compose.material3.TextButton(onClick = { showCenter = true }, modifier = Modifier.fillMaxWidth()) {
-            Text("协作中心", color = LocalAmberTokens.current.accent)
-        }
+    CollaborationCenter(macGatewayRepository, modifier, isActive) { inboxModifier ->
         PersonalTasksInboxContent(
             projection = projection,
             onToggleComplete = { entry ->
@@ -730,7 +724,7 @@ internal fun PersonalAgentTasksPanelBody(
             onClearCompleted = {
                 todoStore.clearCompleted(projection.completedExternalIdsInView)
             },
-            modifier = Modifier.weight(1f),
+            modifier = inboxModifier,
         )
     }
 }

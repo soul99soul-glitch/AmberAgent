@@ -8,6 +8,8 @@ import app.amber.agent.data.db.CollabReceipt
 import app.amber.ai.ui.UIMessage
 import app.amber.core.service.DialogueNodeAppendResult
 import app.amber.core.utils.JsonInstant
+import kotlinx.datetime.TimeZone
+import kotlinx.datetime.toInstant
 import kotlinx.serialization.encodeToString
 
 /** The authenticated slot supplies these values independently of the incoming envelope. */
@@ -114,7 +116,7 @@ internal class CollabLedger(internal val db: AppDatabase) {
     // "received" reserves the Room identity before the pending preference is published. If
     // interrupted there, redelivery can finish the reservation instead of dismissing the task.
     suspend fun rememberIncoming(
-        record: PendingRoundtripReply, realm: String, reserving: Boolean = false,
+        record: PendingRoundtripReply, realm: String, reserving: Boolean = false, backfill: Boolean = false,
     ): Boolean = db.withTransaction {
         if (record.sourceDeviceId.isBlank() || record.sourceConversationId.isBlank() ||
             record.roundtripId.isBlank() || record.pairingDeviceId.isBlank()) return@withTransaction false
@@ -125,7 +127,8 @@ internal class CollabLedger(internal val db: AppDatabase) {
             CollabOrigin(record.sourceDeviceId, record.sourceConversationId), record.pairingDeviceId,
             CollabAliases(roundtripId = record.roundtripId, handoffId = record.handoffId), realm,
             deliveryId = record.deliveryId)
-        val now = System.currentTimeMillis()
+        val now = if (backfill) record.updatedAtMs.takeIf { it > 0 } ?: record.createdAtMs else System.currentTimeMillis()
+        val created = record.createdAtMs.takeIf { it > 0 } ?: now
         val old = dao.receipt(realm, event.eventId)
         if (old != null && (old.task_id != record.roundtripId || old.source_device_id != record.sourceDeviceId ||
             old.message_kind != "execute" || old.scope != "collaboration" || old.payload_ref != anchor ||
@@ -142,13 +145,13 @@ internal class CollabLedger(internal val db: AppDatabase) {
         if (!bind(event, now)) return@withTransaction false
         if (old == null) {
             val status = if (reserving) "received" else "completed"
-            dao.insert(event.receipt(status, now, anchor).copy(source_device_id = record.sourceDeviceId))
+            dao.insert(event.receipt(status, now, anchor).copy(source_device_id = record.sourceDeviceId, created_at_ms = created))
         } else if (!reserving && old.status == "received") {
             dao.update(old.copy(status = "completed", updated_at_ms = now))
         }
         val view = dao.views(realm, record.pairingDeviceId).firstOrNull { it.task_id == record.roundtripId }
         if (view == null) dao.save(app.amber.agent.data.db.CollabViewState(
-            realm, record.pairingDeviceId, record.roundtripId, true, null, null, now))
+            realm, record.pairingDeviceId, record.roundtripId, !backfill, null, null, now))
         val key = "incoming-detail:${record.roundtripId}"
         val prior = dao.receipt(realm, key)
         if (prior == null || record.isTerminal() && prior.message_kind == "control" && prior.task_id == record.roundtripId) {
@@ -156,12 +159,13 @@ internal class CollabLedger(internal val db: AppDatabase) {
             val request = node?.let { JsonInstant.decodeFromString<List<UIMessage>>(it.messages) }
                 ?.firstOrNull { it.id.toString() == anchor }?.toText()
             val detail = CenterBranch(request = request?.let { kotlinx.serialization.json.JsonPrimitive(it) },
+                terminalPhase = record.resultPhase.takeIf { record.isTerminal() && record.replyText == null },
                 result = record.replyText?.let { kotlinx.serialization.json.buildJsonObject {
                     put("text", kotlinx.serialization.json.JsonPrimitive(it))
                 } })
             val receipt = event.copy(eventId = key, messageKind = "control")
                 .receipt("completed", now, MacGatewayWireJson.encodeToString(detail))
-                .copy(source_device_id = record.sourceDeviceId, error_code = record.resultPhase.takeUnless { it == "completed" })
+                .copy(source_device_id = record.sourceDeviceId, created_at_ms = created, error_code = record.resultPhase.takeUnless { it == "completed" })
             if (prior == null) dao.insert(receipt)
             else if (prior.payload_ref != receipt.payload_ref || prior.error_code != receipt.error_code) dao.update(receipt.copy(created_at_ms = prior.created_at_ms))
         }
@@ -174,15 +178,23 @@ internal class CollabLedger(internal val db: AppDatabase) {
     ) {
         history.filter { it.pairingDeviceId == connection.deviceId && it.endpointRole == "cloud" }
             .chunked(32).forEach { batch ->
-                db.withTransaction { batch.forEach { rememberIncoming(it, connection.collabRealm) } }
+                db.withTransaction { batch.forEach { rememberIncoming(it, connection.collabRealm, backfill = true) } }
             }
         composer.chunked(32).forEach { batch ->
             db.withTransaction {
                 for ((event, visible) in batch) {
                     val conversation = event.origin.conversationId
-                    if (start(event.realm, event.taskId) != null || !recordedMessage(conversation, visible)) continue
-                    project(CollabTarget(connection.collabRealm, connection.deviceId, event.executor, conversation),
-                        event, visible, null) { check(!it) }
+                    if (start(event.realm, event.taskId) != null) continue
+                    val message = findRecordedMessage(conversation, visible) ?: continue
+                    val created = message.createdAt.toInstant(TimeZone.currentSystemDefault()).toEpochMilliseconds()
+                    val first = dao.latest(event.realm, event.taskId) == null
+                    val outcome = project(CollabTarget(connection.collabRealm, connection.deviceId, event.executor, conversation),
+                        event.copy(committedAtMs = event.committedAtMs ?: created), visible, null) { check(!it) }
+                    if (first && outcome == DialogueNodeAppendResult.AlreadyPresent &&
+                        dao.latest(event.realm, event.taskId)?.visible_message_id == visible) {
+                        val view = dao.views(event.realm, connection.deviceId).firstOrNull { it.task_id == event.taskId }
+                        if (view != null) dao.save(view.copy(unread = false, updated_at_ms = created))
+                    }
                 }
             }
         }
@@ -216,8 +228,11 @@ internal class CollabLedger(internal val db: AppDatabase) {
     }
 
     suspend fun recordedMessage(conversation: String, id: String): Boolean =
-        db.messageNodeDao().getNodesMentioningId(conversation, "\"$id\"").any { node ->
-            JsonInstant.decodeFromString<List<UIMessage>>(node.messages).any { it.id.toString() == id }
+        findRecordedMessage(conversation, id) != null
+
+    private suspend fun findRecordedMessage(conversation: String, id: String): UIMessage? =
+        db.messageNodeDao().getNodesMentioningId(conversation, "\"$id\"").firstNotNullOfOrNull { node ->
+            JsonInstant.decodeFromString<List<UIMessage>>(node.messages).firstOrNull { it.id.toString() == id }
         }
 
     /** The callback writes through the same Room database, and must not publish UI state or do IO. */
