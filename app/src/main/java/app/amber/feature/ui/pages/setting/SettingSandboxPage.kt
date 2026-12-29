@@ -29,6 +29,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.res.stringResource
@@ -37,6 +38,8 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import app.amber.agent.R
 import app.amber.core.utils.plus
 import app.amber.feature.terminal.AlpineRuntimeInstaller
+import app.amber.feature.tools.TinyAsrModels
+import app.amber.feature.voice.VoiceSettingsStore
 import app.amber.feature.terminal.InstallStatus
 import app.amber.feature.terminal.TerminalRuntime
 import app.amber.feature.terminal.TerminalRuntimeKind
@@ -77,6 +80,11 @@ fun SettingSandboxPage(
     var workspaceMutationRunning by remember { mutableStateOf(false) }
     var installStatus by remember { mutableStateOf<InstallStatus?>(null) }
     var installingRuntime by remember { mutableStateOf(false) }
+    val context = LocalContext.current
+    val models = remember(context) { TinyAsrModels(context) }
+    var installed by remember(models) { mutableStateOf<Set<String>?>(null) }
+    var downloading by remember(models) { mutableStateOf<String?>(null) }
+    LaunchedEffect(models) { installed = models.installed() }
     LaunchedEffect(alpineRuntimeInstaller) {
         installStatus = alpineRuntimeInstaller.getInstallStatus()
     }
@@ -206,6 +214,56 @@ fun SettingSandboxPage(
                             )
                         },
                     )
+                }
+            }
+            item {
+                val voice: VoiceSettingsStore = koinInject()
+                val config by voice.settings.collectAsStateWithLifecycle()
+                val providers = remember(settings.providers) {
+                    voice.availableOpenAICompatibleProviders(settings.providers).filter { it.hasApiKey }
+                }
+                SandboxDisclosure("离线转写", summary = "TinyASR · 按需安装", forceExpanded = downloading != null) {
+                    if (providers.isNotEmpty() || config.cloudAsrLinkedProviderId != null) {
+                        SandboxSettingsRow("优先云端转写", summary = "仅上传附件音轨", trailing = {
+                            SandboxSelect(
+                                options = listOf("") + providers.map { it.id },
+                                selectedOption = config.cloudAsrLinkedProviderId.orEmpty(),
+                                onOptionSelected = { id ->
+                                    voice.update { it.copy(cloudAsrLinkedProviderId = id.ifEmpty { null }) }
+                                },
+                                optionToString = { id -> providers.find { it.id == id }?.name ?: "不绑定" },
+                            )
+                        })
+                    }
+                    for ((lang, label) in listOf("zh" to "中文 · 35.5 MiB", "en" to "英文 · 31.9 MiB")) {
+                        SandboxSettingsRow(label, trailing = {
+                            SandboxAction(
+                                label = when {
+                                    downloading == lang -> "安装中"
+                                    lang in installed.orEmpty() -> "已安装"
+                                    else -> "安装"
+                                },
+                                enabled = installed != null && downloading == null && lang !in installed.orEmpty(),
+                                onClick = {
+                                    downloading = lang
+                                    scope.launch {
+                                        try {
+                                            models.install(lang)
+                                            installed = models.installed()
+                                        } catch (cancelled: CancellationException) {
+                                            throw cancelled
+                                        } catch (_: Exception) {
+                                            toaster.show("下载或校验失败，请重试", type = ToastType.Error)
+                                        } finally {
+                                            downloading = null
+                                        }
+                                    }
+                                },
+                            )
+                        })
+                    }
+                    Text("首次安装另含约 6 MiB 共用模型", style = type.secondary,
+                        color = colors.muted, modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp))
                 }
             }
             item {

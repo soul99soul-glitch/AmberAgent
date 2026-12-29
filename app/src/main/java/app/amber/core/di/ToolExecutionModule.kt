@@ -60,6 +60,8 @@ val toolExecutionModule = module {
             filesManager = get(),
             screenAutomationTools = get(),
             activityStore = get(),
+            voiceSettings = get(),
+            settings = get(),
         )
     }
 

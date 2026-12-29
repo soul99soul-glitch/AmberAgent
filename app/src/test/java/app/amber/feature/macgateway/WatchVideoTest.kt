@@ -345,6 +345,28 @@ class WatchVideoTest {
         assertNull(denied(ExecutionPolicy(allowedDomains = listOf("example.org"))))
     }
 
+    @Test fun attachmentFocusAndCredentialsStayOnTheLocalBranch() = runBlocking {
+        var calls = 0
+        val reader = WatchVideo(repo, attachments = { request, owner ->
+            calls++
+            assertEquals(chat.toString(), owner)
+            assertEquals("demo.m4a", request.attachment)
+            assertEquals(12, request.start)
+            assertEquals(18, request.end)
+            buildJsonObject { put("excerpt", "Authorization: Bearer sensitive-value") }
+        })
+        val args = buildJsonObject { put("attachment_id", "demo.m4a"); put("focus", "time:12-18") }
+        val report = reader.read(args, chat.toString())
+        assertTrue(report.contains("凭据"))
+        assertFalse(report.contains("sensitive-value"))
+        reader.read(args, null)
+        reader.read(JsonObject(args + ("focus_start_sec" to JsonPrimitive(12))), chat.toString())
+        reader.read(JsonObject(args + ("question" to JsonPrimitive("sig%253Dsecret"))), chat.toString())
+        assertEquals(1, calls)
+        assertTrue(submitted.isEmpty())
+        assertSilent()
+    }
+
     @Test fun invalidRequestsAndLocalAttachmentsNeverUseMailbox() = runBlocking {
         for (args in listOf(
             """{"attachment_id":"a1"}""", """{"url":"$url","attachment_id":"a1"}""",

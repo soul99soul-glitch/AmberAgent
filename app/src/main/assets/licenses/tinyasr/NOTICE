@@ -1,0 +1,7 @@
+TinyASR and Amber TinyASR runner — GPL-3.0-or-later
+Upstream: https://github.com/dkaraush/tinyasr/tree/8bdecc4d2bdd3eb53f3c7961372f8b102ea86dd0
+Models (optional, downloaded only on request): https://huggingface.co/TelegramMessenger/TinyASR/tree/fd84d0d9d53869464859e521b7e783ddae89f056
+The additional permission in LICENSE-EXCEPTION.md applies to the upstream code and models.
+Amber modification (2026-12-29): file decoding limits each acoustic pass to 9 seconds.
+Runner, native/tinyasr/file-window.patch and build instructions: native/tinyasr/main.rs and scripts/build-tinyasr.sh
+in the matching https://github.com/soul99soul-glitch/AmberAgent source distribution.

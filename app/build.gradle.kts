@@ -697,6 +697,9 @@ fun verifyApk16KbPageSize(apk: File): List<String> {
         val soEntries = zip.entries().asSequence()
             .filter { it.name.startsWith("lib/") && it.name.endsWith(".so") }
             .toList()
+        if (soEntries.none { it.name == "lib/arm64-v8a/libtinyasr.so" }) {
+            issues += "Missing installer-extracted TinyASR executable"
+        }
         if (soEntries.none { it.name == "lib/arm64-v8a/libproot-loader.so" }) {
             issues += "Missing installer-extracted proot loader"
         }

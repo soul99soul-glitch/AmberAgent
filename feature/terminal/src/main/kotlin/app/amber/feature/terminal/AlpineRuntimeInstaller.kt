@@ -84,6 +84,10 @@ class AlpineRuntimeInstaller(private val context: Context) {
                 executable = true,
                 overwrite = overwriteRuntimeFiles
             )
+            copyRuntimeAsset("amberagent-terminal/tinyasr.sh", localBinDir.resolve("tinyasr"),
+                executable = true, overwrite = overwriteRuntimeFiles)
+            copyRuntimeAsset("amberagent-terminal/tinyasr-models.txt", localBinDir.resolve("tinyasr-models.txt"),
+                overwrite = overwriteRuntimeFiles)
             check(loaderFile.isFile && loaderFile.canExecute()) {
                 "Missing installer-extracted proot loader: ${loaderFile.absolutePath}"
             }
@@ -194,6 +198,8 @@ class AlpineRuntimeInstaller(private val context: Context) {
         RuntimeFile("libtalloc.so.2", context.filesDir.resolve("libtalloc.so.2")),
         RuntimeFile("alpine.tar.gz", context.filesDir.resolve("alpine.tar.gz")),
         RuntimeFile("libproot-loader.so", loaderFile, executable = true),
+        RuntimeFile("tinyasr", localBinDir.resolve("tinyasr"), executable = true),
+        RuntimeFile("tinyasr-models.txt", localBinDir.resolve("tinyasr-models.txt")),
         RuntimeFile("init-host", localBinDir.resolve("init-host"), executable = true),
         RuntimeFile("init", localBinDir.resolve("init"), executable = true),
     )
@@ -214,7 +220,7 @@ class AlpineRuntimeInstaller(private val context: Context) {
 
     private companion object {
         // Bump whenever the embedded archive, proot binaries, or init scripts change.
-        const val RUNTIME_ASSET_REVISION = "alpine-3.24.1-proot-e2d843ee-16kb-v3"
+        const val RUNTIME_ASSET_REVISION = "alpine-3.24.1-proot-e2d843ee-16kb-v4"
     }
 }
 

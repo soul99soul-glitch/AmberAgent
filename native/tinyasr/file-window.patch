@@ -1,0 +1,7 @@
+--- a/src/file.rs
++++ b/src/file.rs
+@@ -17 +17 @@
+-use crate::session::{CAP, FR, PAD, SR, close, compress, longest_pause, open_end};
++use crate::session::{FR, PAD, SR, close, compress, longest_pause, open_end};
+@@ -23,0 +24 @@
++const CAP: i64 = 9 * SR;

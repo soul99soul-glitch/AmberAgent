@@ -109,7 +109,10 @@ data class MacScheduleDraft(
 }
 
 @Serializable
-internal data class MacBoardResponse(val board: List<MacBoardItem>)
+internal class MacBoardResponse(@SerialName("board") private val items: List<MacBoardItem>) {
+    // Older gateways mix external coding sessions into both Mac and cloud boards.
+    val board get() = items.filterNot { it.kind.equals("agentSession", ignoreCase = true) }
+}
 
 @Serializable
 internal data class MacSchedulesResponse(val schedules: List<MacGatewaySchedule>)

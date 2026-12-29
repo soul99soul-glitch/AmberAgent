@@ -18,7 +18,7 @@ private fun JsonObject.strings(key: String) = (this[key] as? JsonArray).orEmpty(
 
 internal fun videoFailure(reason: String, source: String = "web") = failedReport(reason, source).toString()
 
-private fun failedReport(reason: String, source: String = "web") = buildJsonObject {
+internal fun failedReport(reason: String, source: String = "web") = buildJsonObject {
     put("ok", false)
     put("source", source)
     put("executor", "android_local")
@@ -104,8 +104,9 @@ internal fun videoReport(raw: JsonObject, request: VideoRequest, ref: String?): 
     }
     fun encode(compact: Boolean, body: String) = buildJsonObject {
         put("ok", ok)
-        put("source", raw.string("source")?.takeIf { it in setOf("web", "bilibili", "youtube") } ?: "web")
-        put("executor", "mac_remote")
+        put("source", if (request.attachment != null) "local"
+            else raw.string("source")?.takeIf { it in setOf("web", "bilibili", "youtube") } ?: "web")
+        put("executor", if (request.attachment != null) "android_local" else "mac_remote")
         if (ok && ref != null) put("source_ref", ref)
         for (key in listOf("title", "author")) raw.string(key)?.let { put(key, if (compact) it.utf8Prefix(256) else it) }
         (raw["duration_seconds"] as? JsonPrimitive)?.takeIf { !it.isString && it.doubleOrNull?.isFinite() == true }

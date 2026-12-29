@@ -514,6 +514,10 @@ class AgentToolDispatcher(
                         )
                     }
                     toolDef.copy(execute = { args -> withContext(invocation) { toolDef.execute(args) } })
+                } else if (toolDef != null && tool.toolName == "watch_video") {
+                    toolDef.copy(execute = { args ->
+                        withContext(app.amber.feature.tools.VideoRunPolicy(executionPolicy)) { toolDef.execute(args) }
+                    })
                 } else toolDef,
                 decision = decision,
                 invocationContext = invocationContext,

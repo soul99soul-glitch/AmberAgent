@@ -470,14 +470,7 @@ class MacGatewayRepository(
                 },
                 onFullCapabilitiesSynced = { activeTransport, listResult ->
                     val sourceClient = (activeTransport as? MacGatewayClientDeviceToolTransport)?.client
-                    val conn = _state.value.connection
-                    if (listResult.peerDirectFullSync && sourceClient != null && client === sourceClient && conn != null) {
-                        peerDirectRouter?.applyVerifiedFullSync(
-                            domain = PeerDirectDomainKey.fromConnection(conn),
-                            generation = _connectionGeneration.value,
-                            snapshots = listResult.devices,
-                        )
-                    }
+                    if (sourceClient != null) applyDeviceTrust(sourceClient, listResult)
                 },
                 shouldPreserveRemoteVirtualScreen = {
                     val router = peerDirectRouter
@@ -1420,21 +1413,33 @@ class MacGatewayRepository(
         val activeClient = requireClient(expectedGeneration)
         return try {
             val listResult = activeClient.listDeviceCapabilitiesWithPeerDirect(peerDirectFull = true)
-            val conn = _state.value.connection
-            if (listResult.peerDirectFullSync && conn != null && client === activeClient) {
-                peerDirectRouter?.applyVerifiedFullSync(
-                    domain = PeerDirectDomainKey.fromConnection(conn),
-                    generation = _connectionGeneration.value,
-                    snapshots = listResult.devices,
-                )
-            }
-            val devices = projectPairedDevices(listResult.devices)
-            deviceToolLoop?.updatePairedDevices(activeClient, listResult.devices.sortedByPresence())
-            devices
+            commitDeviceList(activeClient, listResult)
         } catch (auth: MacGatewayException.Unauthorized) {
             forget(activeClient, auth)
             throw auth
         }
+    }
+
+    // Both foreground and mailbox commits call this under the source client's membership mutex.
+    private suspend fun applyDeviceTrust(source: MacGatewayClient, result: DeviceCapabilitiesListResult) {
+        val current = _state.value
+        if (client !== source || current.connection == null) throw MacGatewayException.Conflict("gateway_pairing_changed")
+        if (result.peerDirectFullSync) {
+            peerDirectRouter?.applyVerifiedFullSync(
+                domain = PeerDirectDomainKey.fromConnection(current.connection),
+                generation = current.generation,
+                snapshots = result.devices,
+            )
+        }
+    }
+
+    internal suspend fun commitDeviceList(
+        source: MacGatewayClient,
+        result: DeviceCapabilitiesListResult,
+    ): List<DeviceCapabilitiesSnapshot> = source.withMembership(result.membershipRevision) {
+        applyDeviceTrust(source, result)
+        deviceToolLoop?.updatePairedDevices(source, result.devices)
+        projectPairedDevices(result.devices)
     }
 
     /**
@@ -1665,22 +1670,58 @@ class MacGatewayRepository(
             forget(activeClient, auth)
             throw auth
         }
-        val locallyUpdated = deviceToolLoopState.value.pairedDevices.map { device ->
-            if (device.deviceId == deviceId) device.copy(deviceName = resolvedName) else device
-        }.sortedByPresence()
-        deviceToolLoop?.updatePairedDevices(activeClient, locallyUpdated)
-        return try {
-            val refreshed = activeClient.listDeviceCapabilities().sortedByPresence()
-            deviceToolLoop?.updatePairedDevices(activeClient, refreshed)
-            refreshed
-        } catch (auth: MacGatewayException.Unauthorized) {
-            forget(activeClient, auth)
-            throw auth
-        } catch (cancelled: CancellationException) {
-            throw cancelled
-        } catch (_: Exception) {
-            locallyUpdated
+        activeClient.withMembership {
+            val updated = deviceToolLoopState.value.pairedDevices.map { device ->
+                if (device.deviceId == deviceId) device.copy(deviceName = resolvedName) else device
+            }
+            deviceToolLoop?.updatePairedDevices(activeClient, updated)
         }
+        return refreshAfterDeviceChange(activeClient, peerDirectFull = false)
+    }
+
+    internal suspend fun removeDevice(deviceId: String, expectedGeneration: Long): List<DeviceCapabilitiesSnapshot> {
+        val id = RelayContract.validateResourceId(deviceId)
+        ready.await()
+        // Once confirmed, leaving settings cancels only the wait, not the DELETE or its local cleanup.
+        return backgroundScope.async {
+            val (activeClient, connection) = pairingMutex.withLock {
+                requireClientLocked(expectedGeneration) to (_state.value.connection ?: throw MacGatewayException.Unreachable())
+            }
+            require(connection.isOtherDevice(id))
+            try {
+                activeClient.removeDevice(id)
+            } catch (auth: MacGatewayException.Unauthorized) {
+                forget(activeClient, auth)
+                throw auth
+            }
+
+            withContext(NonCancellable + Dispatchers.IO) {
+                activeClient.withMembership {
+                    peerDirectRouter?.removePairedPeer(PeerDirectDomainKey.fromConnection(connection), expectedGeneration, id)
+                    val devices = deviceToolLoopState.value.pairedDevices.filterNot { it.deviceId == id }
+                    deviceToolLoop?.updatePairedDevices(activeClient, devices)
+                }
+            }
+            refreshAfterDeviceChange(activeClient, peerDirectFull = true)
+        }.await()
+    }
+
+    private suspend fun refreshAfterDeviceChange(
+        source: MacGatewayClient,
+        peerDirectFull: Boolean,
+    ): List<DeviceCapabilitiesSnapshot> = try {
+        if (client !== source) throw MacGatewayException.Conflict("gateway_pairing_changed")
+        commitDeviceList(source, source.listDeviceCapabilitiesWithPeerDirect(peerDirectFull))
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (auth: MacGatewayException.Unauthorized) {
+        forget(source, auth)
+        throw auth
+    } catch (error: Exception) {
+        if (error is MacGatewayException.Conflict && error.code == "gateway_pairing_changed") throw error
+        if (client !== source) throw MacGatewayException.Conflict("gateway_pairing_changed")
+        // A newer membership update or a failed GET cannot undo an acknowledged mutation.
+        projectPairedDevices()
     }
 
     suspend fun createRelayItem(
@@ -3400,19 +3441,31 @@ class MacGatewayRepository(
                 cloudCoordinator.applyStreamProcessEvent(sourceClient, process)
             }
 
-            CrossDeviceEventType.DEVICE_PRESENCE -> {
-                val snapshot = runCatching {
-                    MacGatewayJson.decodeFromJsonElement(DeviceCapabilitiesSnapshot.serializer(), envelope.payload)
-                }.getOrNull() ?: return
-                if (snapshot.deviceId.isNotBlank()) {
-                    val current = deviceToolLoopState.value.pairedDevices
-                    val updated = (current.filterNot { it.deviceId == snapshot.deviceId } + snapshot)
-                        .sortedByPresence()
-                    deviceToolLoop?.updatePairedDevices(sourceClient, updated)
-                    // Contract §1.2 & §2: SSE presence triggers a verified full-list refresh; never updates trust directly.
-                    backgroundScope.launch {
-                        runCatching { listPairedDeviceCapabilities(_connectionGeneration.value) }
+            CrossDeviceEventType.DEVICE_PRESENCE, CrossDeviceEventType.DEVICE_REMOVED -> {
+                val generation = pairingMutex.withLock {
+                    if (client !== sourceClient) return
+                    _connectionGeneration.value
+                }
+                if (envelope.type == CrossDeviceEventType.DEVICE_REMOVED) {
+                    // SSE is a refresh hint. Only a verified full list can revoke another client's direct trust.
+                    sourceClient.invalidateMembership()
+                } else {
+                    val snapshot = runCatching {
+                        MacGatewayJson.decodeFromJsonElement(DeviceCapabilitiesSnapshot.serializer(), envelope.payload)
+                    }.getOrNull() ?: return
+                    if (snapshot.deviceId.isBlank()) return
+                    sourceClient.applyPresence(snapshot.deviceId) {
+                        val current = deviceToolLoopState.value.pairedDevices
+                        // A delayed presence cannot add a missing member. Discover new pairings via the GET.
+                        if (current.any { it.deviceId == snapshot.deviceId }) {
+                            deviceToolLoop?.updatePairedDevices(sourceClient, current.map {
+                                if (it.deviceId == snapshot.deviceId) snapshot else it
+                            })
+                        }
                     }
+                }
+                backgroundScope.launch {
+                    runCatching { listPairedDeviceCapabilities(generation) }
                 }
             }
 

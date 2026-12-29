@@ -65,7 +65,7 @@ internal fun matchesReadingSecret(text: String, matches: (String) -> Boolean): B
     return false
 }
 
-private fun hasVideoCredentials(value: JsonElement): Boolean = when (value) {
+internal fun hasVideoCredentials(value: JsonElement): Boolean = when (value) {
     is JsonObject -> value.keys.any { key ->
         matchesReadingSecret(key) {
             credentialKey.matches(it) || credentialField.containsMatchIn(it.filter(Char::isLetterOrDigit).lowercase())
@@ -79,6 +79,7 @@ internal val videoFocus = Regex("""time:([0-9]+)-([0-9]+)""")
 
 internal data class VideoRequest(
     val url: String, val question: String?, val frames: Boolean?, val start: Int?, val end: Int?, val ref: String?,
+    val attachment: String? = null,
 ) {
     val focused get() = start != null || end != null
 
@@ -105,13 +106,17 @@ private fun parseVideo(input: JsonObject): VideoRequest {
         }) { "媒体参数或类型无效。" }
     }
     require(("url" in input) xor ("attachment_id" in input)) { "请在公开链接和当前对话附件中选一个。" }
-    val url = input["url"]?.jsonPrimitive?.content?.trim()
-        ?: throw IllegalArgumentException("Android 暂不能在本机提取此附件的字幕、音轨或画面，未上传附件。")
-    val uri = runCatching { URI(url) }.getOrNull()
-    require(uri != null && uri.scheme?.lowercase() in setOf("https", "http") &&
-        !uri.host.isNullOrBlank() && uri.userInfo == null && !url.isPrivateNetworkTarget() &&
-        !hasVideoCredentials(input)
-    ) { "仅支持不含凭据的公开 HTTP(S) 链接和问题。" }
+    val url = input.string("url")?.trim().orEmpty()
+    val attachment = input.string("attachment_id")?.trim()
+    if (attachment == null) {
+        val uri = runCatching { URI(url) }.getOrNull()
+        require(uri != null && uri.scheme?.lowercase() in setOf("https", "http") &&
+            !uri.host.isNullOrBlank() && uri.userInfo == null && !url.isPrivateNetworkTarget() &&
+            !hasVideoCredentials(input)
+        ) { "仅支持不含凭据的公开 HTTP(S) 链接和问题。" }
+    } else {
+        require(!hasVideoCredentials(input)) { "附件参数含凭据，已忽略。" }
+    }
     var start = input["focus_start_sec"]?.jsonPrimitive?.int
     var end = input["focus_end_sec"]?.jsonPrimitive?.int
     val focus = input["focus"]?.jsonPrimitive?.content
@@ -126,13 +131,14 @@ private fun parseVideo(input: JsonObject): VideoRequest {
         "精读起点须非负，终点须晚于起点并在可读范围内。"
     }
     return VideoRequest(url, input["question"]?.jsonPrimitive?.content?.utf8Prefix(4096),
-        input["include_frames"]?.jsonPrimitive?.boolean, start, end, input["source_ref"]?.jsonPrimitive?.content)
+        input["include_frames"]?.jsonPrimitive?.boolean, start, end, input["source_ref"]?.jsonPrimitive?.content, attachment)
 }
 
-/** Only the association is local. The Mac owns the materials and checks permissions again on each read. */
+/** Web materials and source handles stay on the paired Mac. Attachments never use that mailbox. */
 internal class WatchVideo(
     private val cloud: MacGatewayRepository,
     private val timeoutMs: Long = 180_000,
+    private val attachments: (suspend (VideoRequest, String) -> JsonObject)? = null,
 ) {
     private data class Owner(val generation: Long, val conversation: String, val urlDigest: String)
     private data class Binding(val owner: Owner, val mac: String, val created: Long)
@@ -157,17 +163,28 @@ internal class WatchVideo(
 
     suspend fun read(input: JsonObject, conversationId: String?): String {
         return try {
-            withTimeoutOrNull(timeoutMs) {
+            val timeout = if ("attachment_id" in input) TimeUnit.MINUTES.toMillis(30) else timeoutMs
+            withTimeoutOrNull(timeout) {
                 val request = try {
                     parseVideo(input)
                 } catch (error: IllegalArgumentException) {
                     return@withTimeoutOrNull videoFailure(error.message.orEmpty(), if ("attachment_id" in input) "local" else "web")
                 }
                 val chat = conversationId?.trim()?.takeIf { it.isNotEmpty() && it.length <= 128 && it.none(Char::isISOControl) }
-                remote(request, chat)
-            } ?: videoFailure("等待 Mac 读取超时。")
+                if (request.attachment == null) return@withTimeoutOrNull remote(request, chat)
+                if (attachments == null || chat == null) {
+                    return@withTimeoutOrNull videoFailure("请提供当前对话的音视频附件。", "local")
+                }
+                val report = attachments(request, chat)
+                if (hasVideoCredentials(report)) videoFailure("转写结果含凭据，已忽略。", "local") else report.toString()
+            } ?: if ("attachment_id" in input) videoFailure("转写超时，请指定较短时段。", "local")
+                else videoFailure("等待 Mac 读取超时。")
         } catch (cancelled: CancellationException) {
             throw cancelled
+        } catch (_: UnsafeTranscript) {
+            videoFailure("转写结果含凭据，已忽略。", "local")
+        } catch (_: AsrUnavailable) {
+            videoFailure("云端转写失败。$TINY_ASR_GUIDE", "local")
         } catch (_: MacGatewayException.NotFound) {
             videoFailure("当前云端不支持媒体读取，或请求已失效。")
         } catch (_: MacGatewayException.Forbidden) {
@@ -175,7 +192,8 @@ internal class WatchVideo(
         } catch (_: MacGatewayException.InvalidResponse) {
             videoFailure("无法解析设备返回的阅读结果。")
         } catch (_: Exception) {
-            videoFailure("未能从已配对的 Mac 取得材料，请检查连接。")
+            if ("attachment_id" in input) videoFailure("无法转写，请检查音轨或转写配置。", "local")
+            else videoFailure("未能从已配对的 Mac 取得材料，请检查连接。")
         }
     }
 

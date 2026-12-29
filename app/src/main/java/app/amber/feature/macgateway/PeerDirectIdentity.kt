@@ -749,6 +749,10 @@ class PeerDirectTrustStore(
         persistToDiskLocked()
     }
 
+    internal fun removePeer(domain: PeerDirectDomainKey, deviceId: String) = synchronized(lock) {
+        if (domains[domain.storageKey]?.remove(deviceId) != null) persistToDiskLocked()
+    }
+
     fun clearDomain(domain: PeerDirectDomainKey) = synchronized(lock) {
         if (domains.remove(domain.storageKey) != null) {
             persistToDiskLocked()

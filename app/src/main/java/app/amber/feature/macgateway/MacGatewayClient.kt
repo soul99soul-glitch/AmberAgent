@@ -20,6 +20,8 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
@@ -118,6 +120,9 @@ data class MacGatewayConnection(
     val deviceId: String,
     val role: GatewayEndpointRole? = null,
 )
+
+internal fun MacGatewayConnection.isOtherDevice(id: String): Boolean =
+    id.isNotBlank() && id.trim() != deviceId.trim()
 
 /** `GET /v1/status`. Dates are seconds since 1970; absent optionals are omitted by the Mac. */
 @Serializable
@@ -269,6 +274,24 @@ class MacGatewayClient(
         mapOf(COLLAB_HEADER to COLLAB_FEATURE) else emptyMap()
 
     @Volatile private var participantFeatures = emptyMap<String, List<String>>()
+
+    // Scoped to this pairing. A stale capability response must not restore a revoked peer or its pin.
+    private val pendingRemovals = mutableSetOf<String>()
+    @Volatile private var membershipRevision = 0L
+    private val membershipMutex = Mutex()
+
+    // Serialize the final trust + list writes with removal, never the network round trip.
+    internal suspend fun <T> withMembership(revision: Long? = null, block: suspend () -> T): T =
+        membershipMutex.withLock {
+            if (revision != null && revision != membershipRevision) throw MacGatewayException.Conflict("device_list_changed")
+            block()
+        }
+
+    internal suspend fun invalidateMembership() = withMembership { membershipRevision++ }
+
+    internal suspend fun applyPresence(id: String, update: () -> Unit) = withMembership {
+        if (id !in pendingRemovals) update()
+    }
 
     internal fun deliveryMode(peer: String, preference: String): String {
         val features = participantFeatures[peer].orEmpty()
@@ -1049,15 +1072,16 @@ class MacGatewayClient(
     suspend fun listDeviceCapabilitiesWithPeerDirect(
         peerDirectFull: Boolean = true,
     ): DeviceCapabilitiesListResult {
+        val revision = membershipRevision
         val query = if (peerDirectFull) mapOf("peerDirect" to "1") else emptyMap()
-        return sendWithHeaders(
+        val (snapshots, headers) = sendWithHeaders(
             method = "GET",
             segments = listOf("v2", "devices", "capabilities"),
             headers = capabilityHeaders,
             queryParameters = query,
             requireFixedPeer = true,
         ) { payload ->
-            val devices = runCatching {
+            val snapshots = runCatching {
                 val parsed = MacGatewayJson.parseToJsonElement(payload.body)
                 val array = when (parsed) {
                     is JsonArray -> parsed
@@ -1071,13 +1095,21 @@ class MacGatewayClient(
                 if (error is MacGatewayException) throw error
                 throw MacGatewayException.InvalidResponse()
             }
-            val advertised = payload.headers.values(COLLAB_HEADER).flatMap { it.split(',') }.map { it.trim() }
+            snapshots to payload.headers
+        }
+        return withMembership(revision) {
+            val devices = if (pendingRemovals.isEmpty()) snapshots else {
+                pendingRemovals.retainAll(snapshots.map { it.deviceId }.toSet())
+                snapshots.filterNot { it.deviceId in pendingRemovals }
+            }
+            val advertised = headers.values(COLLAB_HEADER).flatMap { it.split(',') }.map { it.trim() }
             participantFeatures = devices.associate { it.deviceId to it.features.filter(advertised::contains) }
             supportsDelivery = COLLAB_FEATURE in advertised
-            val headerVal = payload.headers[PeerDirectContract.HEADER_PEER_DIRECT]?.trim()
+            val headerVal = headers[PeerDirectContract.HEADER_PEER_DIRECT]?.trim()
             DeviceCapabilitiesListResult(
                 devices = devices,
                 peerDirectFullSync = peerDirectFull && headerVal == "1",
+                membershipRevision = revision,
             )
         }
     }
@@ -1101,6 +1133,30 @@ class MacGatewayClient(
                 ?: obj["device"]?.jsonObject?.get("name")?.jsonPrimitive?.contentOrNull
             AndroidDeviceNameResolver.normalize(returned) ?: trimmed
         }.getOrDefault(trimmed)
+    }
+
+    suspend fun removeDevice(deviceId: String) {
+        val id = RelayContract.validateResourceId(deviceId)
+        try {
+            sendWithHeaders(
+                method = "DELETE",
+                segments = listOf("v2", "devices", id),
+                requireFixedPeer = true,
+                singleAttempt = true,
+            ) { response ->
+                val receipt = decode<JsonObject>(response.body)
+                if (response.code != 200 || receipt["ok"] != JsonPrimitive(true) ||
+                    receipt["removed"] != JsonPrimitive(true) || receipt["deviceId"] != JsonPrimitive(id)
+                ) throw MacGatewayException.InvalidResponse()
+            }
+        } catch (missing: MacGatewayException.NotFound) {
+            // Only an explicit device tombstone confirms removal on an older or mixed fleet.
+            if (missing.code != "device_not_found") throw missing
+        }
+        withMembership {
+            pendingRemovals += id
+            membershipRevision++
+        }
     }
 
     /** `POST /v2/relay/items` — upload an Amber Drop clipboard/image/file relay item (decoded <= 8 MB). */

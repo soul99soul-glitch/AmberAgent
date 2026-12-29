@@ -240,11 +240,7 @@ class CloudDeviceToolLoop(
                         runLoop(activeTransport, gen)
                     } else {
                         activeTransport.putDeviceCapabilities(executor.buildCapabilitiesRequest(appVersion))
-                        val list = activeTransport.listDeviceCapabilitiesWithPeerDirect()
-                        if (generation.get() == gen) {
-                            onFullCapabilitiesSynced(activeTransport, list)
-                            updateState(gen) { it.copy(pairedDevices = list.devices.sortedByPresence()) }
-                        }
+                        refreshPairedDevices(activeTransport, gen)
                     }
                 } catch (cancelled: CancellationException) {
                     throw cancelled
@@ -268,6 +264,17 @@ class CloudDeviceToolLoop(
         }
     }
 
+    private suspend fun refreshPairedDevices(source: CloudDeviceToolTransport, expectedGen: Long) {
+        val result = source.listDeviceCapabilitiesWithPeerDirect()
+        suspend fun commit() {
+            if (generation.get() != expectedGen) return
+            onFullCapabilitiesSynced(source, result)
+            updateState(expectedGen) { it.copy(pairedDevices = result.devices.sortedByPresence()) }
+        }
+        val client = (source as? MacGatewayClientDeviceToolTransport)?.client
+        if (client == null) commit() else client.withMembership(result.membershipRevision) { commit() }
+    }
+
     private suspend fun runLoop(
         activeTransport: CloudDeviceToolTransport,
         expectedGen: Long,
@@ -280,10 +287,7 @@ class CloudDeviceToolLoop(
                     activeTransport.putDeviceCapabilities(executor.buildCapabilitiesRequest(appVersion))
                     // Capability listing was added after device-tool/1. Its absence doesn't disable polling.
                     try {
-                        val listResult = activeTransport.listDeviceCapabilitiesWithPeerDirect()
-                        val devices = listResult.devices.sortedByPresence()
-                        onFullCapabilitiesSynced(activeTransport, listResult)
-                        updateState(expectedGen) { it.copy(pairedDevices = devices) }
+                        refreshPairedDevices(activeTransport, expectedGen)
                     } catch (error: MacGatewayException) {
                         if (error is MacGatewayException.Unauthorized) throw error
                     }

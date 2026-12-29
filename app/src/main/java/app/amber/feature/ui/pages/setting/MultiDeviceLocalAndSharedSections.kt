@@ -105,6 +105,7 @@ import app.amber.feature.macgateway.PeerDirectRouter
 import app.amber.feature.macgateway.PeerDirectWire
 import app.amber.feature.macgateway.RelayContract
 import app.amber.feature.macgateway.RelayItemCreateRequest
+import app.amber.feature.macgateway.isOtherDevice
 import app.amber.feature.macgateway.sortedByPresence
 import app.amber.feature.ui.components.ai.VirtualDisplayOperationPreviewThumbnail
 import app.amber.feature.ui.components.ai.formatDockedVirtualDisplayAppLabel
@@ -469,6 +470,15 @@ internal fun SingleRowConnectionStatusCard(
     }
 }
 
+internal fun deviceRemovalError(error: Exception): String? = when {
+    error is MacGatewayException.NotFound ||
+        error is MacGatewayException.Server && error.statusCode == 405 -> "当前云端暂不支持移除设备"
+    error is MacGatewayException.Server && error.statusCode == 400 && error.message == "cannot_remove_self" ->
+        "请用「断开连接」解绑本机"
+    error is MacGatewayException.MutationUnconfirmed -> "未确认移除结果，请刷新设备列表"
+    else -> null
+}
+
 @OptIn(ExperimentalLayoutApi::class, ExperimentalFoundationApi::class)
 @Composable
 internal fun OnlineDevicesListCard(
@@ -512,6 +522,31 @@ internal fun OnlineDevicesListCard(
     var renameTarget by remember(connection?.gatewayId) { mutableStateOf<DeviceCapabilitiesSnapshot?>(null) }
     var renameDraft by remember { mutableStateOf("") }
     var renameSubmitting by remember { mutableStateOf(false) }
+    var removalTarget by remember(connection?.gatewayId, state.generation) {
+        mutableStateOf<DeviceCapabilitiesSnapshot?>(null)
+    }
+    var removing by remember(state.generation) { mutableStateOf(false) }
+
+    fun submitRemoval(target: DeviceCapabilitiesSnapshot) {
+        if (removing || connection?.isOtherDevice(target.deviceId) != true) return
+        removing = true
+        scope.launch {
+            try {
+                val refreshed = repository.removeDevice(target.deviceId, state.generation)
+                if (repository.connectionGeneration.value != state.generation) return@launch
+                devices = refreshed
+                expandedDeviceId = null
+                onNotice("已移除设备", false, null)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                onNotice(deviceRemovalError(error) ?: error.describe(context), true, null)
+            } finally {
+                removing = false
+                removalTarget = null
+            }
+        }
+    }
 
     fun openRenameDialog(target: DeviceCapabilitiesSnapshot) {
         val currentName = target.deviceName.ifBlank {
@@ -696,7 +731,7 @@ internal fun OnlineDevicesListCard(
         if (uri != null && target != null) sendFile(target, uri)
     }
 
-    MultiDeviceSectionCard(title = "在线设备") {
+    MultiDeviceSectionCard(title = "我的设备") {
         if (connection == null) {
             Text(
                 text = "连接后可查看已配对设备并远程看屏、发文件或接力对话。",
@@ -706,12 +741,12 @@ internal fun OnlineDevicesListCard(
             return@MultiDeviceSectionCard
         }
         val visibleDevices = devices.filter { device ->
-            device.deviceId != connection.deviceId &&
+            connection.isOtherDevice(device.deviceId) &&
                 (!macOnly || device.platform.lowercase() in setOf("mac", "macos"))
         }.sortedByPresence()
         if (visibleDevices.isEmpty()) {
             Text(
-                text = "暂未发现其他在线设备。",
+                text = "暂无其他已配对设备。",
                 style = MaterialTheme.typography.bodySmall,
                 color = workspace.muted,
             )
@@ -974,6 +1009,9 @@ internal fun OnlineDevicesListCard(
                                 MultiDevicePillButton("重命名", enabled = !busy, primary = false) {
                                     openRenameDialog(device)
                                 }
+                                MultiDevicePillButton("移除设备", enabled = !busy && !removing, danger = true) {
+                                    removalTarget = device
+                                }
                             }
                         }
                     }
@@ -1027,6 +1065,23 @@ internal fun OnlineDevicesListCard(
             },
             confirmButton = {
                 TextButton(onClick = { screenPreviewDialog = null }) { Text("关闭") }
+            },
+        )
+    }
+
+    removalTarget?.let { target ->
+        val name = target.deviceName.ifBlank { CrossDeviceWave2Contract.formatPlatformLabel(target.platform) }
+        AlertDialog(
+            onDismissRequest = { if (!removing) removalTarget = null },
+            title = { Text("移除「$name」？") },
+            text = { Text("移除后该设备将断开连接，需要重新扫码配对。") },
+            confirmButton = {
+                TextButton(enabled = !removing, onClick = { submitRemoval(target) }) {
+                    Text(if (removing) "移除中…" else "移除", color = workspace.red)
+                }
+            },
+            dismissButton = {
+                TextButton(enabled = !removing, onClick = { removalTarget = null }) { Text("取消") }
             },
         )
     }

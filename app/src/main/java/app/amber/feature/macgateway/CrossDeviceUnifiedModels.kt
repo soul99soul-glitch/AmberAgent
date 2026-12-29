@@ -284,6 +284,7 @@ object CrossDeviceEventType {
     const val DIALOGUE_EVENT = "dialogue.event"
     const val DIALOGUE_PROCESS = "dialogue.process"
     const val DEVICE_PRESENCE = "device.presence"
+    const val DEVICE_REMOVED = "device.removed"
     const val SYNC_HINT = "sync.hint"
     const val ORCHESTRATION_STEP_UPDATED = "orchestration.step_updated"
     const val STREAM_RESET = "stream.reset"

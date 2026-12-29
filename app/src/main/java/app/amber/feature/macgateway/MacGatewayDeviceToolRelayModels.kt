@@ -244,6 +244,7 @@ data class DeviceCapabilitiesSnapshot(
 data class DeviceCapabilitiesListResult(
     val devices: List<DeviceCapabilitiesSnapshot>,
     val peerDirectFullSync: Boolean,
+    val membershipRevision: Long = 0L,
 )
 
 fun List<DeviceCapabilitiesSnapshot>.sortedByPresence(): List<DeviceCapabilitiesSnapshot> =

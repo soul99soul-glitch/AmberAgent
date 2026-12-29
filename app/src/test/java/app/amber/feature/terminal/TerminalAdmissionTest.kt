@@ -210,6 +210,8 @@ class TerminalAdmissionTest {
             File(context.applicationInfo.nativeLibraryDir, "libproot-loader.so"),
             installer.localBinDir.resolve("init-host"),
             installer.localBinDir.resolve("init"),
+            installer.localBinDir.resolve("tinyasr"),
+            installer.localBinDir.resolve("tinyasr-models.txt"),
         ).forEach { file ->
             file.parentFile?.mkdirs()
             file.writeText("fixture")

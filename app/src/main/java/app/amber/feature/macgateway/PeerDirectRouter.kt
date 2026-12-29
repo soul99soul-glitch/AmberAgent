@@ -1191,6 +1191,19 @@ class PeerDirectRouter(
         }
     }
 
+    // A confirmed DELETE revokes just this peer, even if the subsequent full sync is offline.
+    internal suspend fun removePairedPeer(domain: PeerDirectDomainKey, generation: Long, deviceId: String) {
+        val session = stateMutex.withLock {
+            if (activeDomain != domain || activeGeneration != generation || deviceId == domain.localDeviceId) return
+            trustStore.removePeer(domain, deviceId)
+            lastVerifiedHostByPeer.remove(deviceId)
+            nonceCache.clearPeer(deviceId)
+            sessionsByPeer.remove(deviceId)
+        }
+        session?.close(1000, "peer_removed_from_pairing")
+        publishConnectedPeers()
+    }
+
     /** Applies a verified `X-Amber-Peer-Direct: 1` full sync response from Cloud for [generation]. */
     suspend fun applyVerifiedFullSync(
         domain: PeerDirectDomainKey,

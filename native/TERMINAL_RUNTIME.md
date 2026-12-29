@@ -43,3 +43,56 @@ from the system-extracted native library directory.
 Upstream license texts are included in `app/src/main/assets/licenses/proot`
 and `app/src/main/assets/licenses/talloc`. The runtime revision changes only
 refresh the host binaries; existing Alpine user data is retained.
+
+## TinyASR speech recognition
+
+The launcher in `app/src/main/assets/amberagent-terminal/tinyasr.sh` and
+`watch_video` use the same installer-extracted `libtinyasr.so`. It is an
+ARM64 PIE executable, never a JNI library. Android launches it directly.
+PRoot binds the executable at its original path and the launcher as
+`/usr/local/bin/tinyasr`. The existing Android /system, /apex and linker
+configuration binds supply the Bionic interpreter. No guest glibc or
+musl cross-toolchain is needed. The runtime revision refreshes the launcher
+and model catalog without replacing the guest rootfs.
+
+Rebuild from a **local** checkout of [TinyASR](https://github.com/dkaraush/tinyasr)
+at `8bdecc4d2bdd3eb53f3c7961372f8b102ea86dd0` with Rust 1.97.1
+(`aarch64-linux-android` installed), patch and NDK 27.0.12077973:
+
+```sh
+ANDROID_NDK_HOME=/path/to/ndk/27.0.12077973 scripts/build-tinyasr.sh /path/to/tinyasr
+./gradlew :app:assembleFullGraphite --offline
+```
+
+Only Cargo.toml and the upstream src tree are read. The script applies
+`native/tinyasr/file-window.patch` in a temporary build directory. The file
+recognizer keeps the original pause selection and overlap logic but limits
+one full-context pass to nine seconds to reduce memory use. Each 300-second
+window starts a fresh recognizer. The Rust entry point uses the upstream v10
+Rust API, streams one-second PCM blocks into each recognizer and drains its
+output. JSON returns an array of segments with start/end in seconds, lang and
+text. Automatic language identification chooses among installed languages
+once per window. A boundary can split a sentence.
+
+```sh
+tinyasr models
+tinyasr download zh
+tinyasr download en
+tinyasr --lang auto --json /workspace/meeting.m4a
+tinyasr --lang zh /workspace/meeting.mp4
+tinyasr --lang en - < /workspace/speech.s16le
+```
+
+File input needs Alpine ffmpeg (install explicitly with `apk add ffmpeg`).
+Stdin takes 16 kHz mono signed little-endian PCM16. Android uses the platform
+media decoder and works without Alpine. Download only through the explicit
+commands or the language buttons in Agent 运行环境. The shared directory is
+`no_backup/tinyasr` under the app data directory. The catalog pins the
+TelegramMessenger/TinyASR revision and hashes of compressed and unpacked files.
+Only verified files are renamed into place. Android retains interrupted
+compressed transfers for a Range retry. The Alpine launcher cleans up failed
+transfers and starts fresh on retry.
+
+GPL-3.0-or-later. When distributing the executable, provide the pinned upstream
+source, runner, patch and build script with the license and exception under
+`app/src/main/assets/licenses/tinyasr/`. Model weights are not APK inputs.

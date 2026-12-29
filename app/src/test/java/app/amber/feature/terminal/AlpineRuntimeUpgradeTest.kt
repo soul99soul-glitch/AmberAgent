@@ -69,6 +69,15 @@ class AlpineRuntimeUpgradeTest {
         assertFalse(versionFile.readText() == "alpine-3.24.1-proot-b6326a3b")
         assertTrue(context.filesDir.resolve("proot").length() > 100)
         assertFalse(installer.localBinDir.resolve("proot").exists())
+        val bin = installer.localBinDir
+        assertTrue(bin.resolve("tinyasr").canExecute())
+        assertTrue(bin.resolve("init-host").readText().contains(":/usr/local/bin/tinyasr"))
+        assertTrue(bin.resolve("init-host").readText().contains("NATIVE_LIB_DIR/libtinyasr.so"))
+        val catalog = bin.resolve("tinyasr-models.txt").readLines()
+        assertTrue(catalog.first().startsWith("https://huggingface.co/TelegramMessenger/TinyASR/resolve/"))
+        assertEquals(setOf("zh.tzf", "en-ru-uk.tzf", "silero_vad.onnx", "tinylid.bin", "tinypar.tpar"),
+            catalog.drop(1).map { it.split(' ')[1] }.toSet())
+        assertFalse(root.resolve("no_backup/tinyasr").exists())
         assertFalse(installer.localLibDir.resolve("libtalloc.so.2").exists())
     }
 

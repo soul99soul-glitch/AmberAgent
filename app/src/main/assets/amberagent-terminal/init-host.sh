@@ -45,6 +45,9 @@ ARGS="$ARGS -b /dev"
 ARGS="$ARGS -b /dev/urandom:/dev/random"
 ARGS="$ARGS -b /proc"
 ARGS="$ARGS -b $PREFIX"
+# PRoot translates the script shebang and the Android PIE interpreter via /system and /apex above.
+ARGS="$ARGS -b $PREFIX/local/bin/tinyasr:/usr/local/bin/tinyasr"
+ARGS="$ARGS -b $NATIVE_LIB_DIR/libtinyasr.so"
 ARGS="$ARGS -b $FIPS_COMPAT_FILE:/proc/.sysctl_crypto_fips_enabled"
 
 if [ -n "$AMBERAGENT_HOST_WORKSPACE" ]; then

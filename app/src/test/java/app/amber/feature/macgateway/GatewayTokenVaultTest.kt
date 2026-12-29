@@ -493,6 +493,23 @@ class GatewayTokenVaultTest {
     }
 
     @Test
+    fun legacyBoardHidesExternalSessionsButKeepsAmberTasksApprovalsAndSchedules() {
+        val board = MacGatewayJson.decodeFromString<MacBoardResponse>(
+            """{"board":[
+                {"id":"external:1","kind":"agentSession","column":"needsYou","title":"Codex","detail":"Waiting","updatedAt":5},
+                {"id":"run:1","kind":"run","column":"running","title":"检查 Codex 配置","detail":"","updatedAt":4},
+                {"id":"external:2","kind":"AGENTSESSION","column":"running","title":"Claude Code","detail":"","updatedAt":3},
+                {"id":"run:2","kind":"run","column":"needsYou","title":"请求确认","detail":"","updatedAt":2,
+                 "approval":{"sessionKey":"amber:run","toolCallId":"tool-1","tool":"request"}},
+                {"id":"schedule:1","kind":"schedule","column":"scheduled","title":"日报","detail":"","updatedAt":1,"nextRunAt":60}
+            ]}""",
+        ).board
+        assertEquals(listOf("run:1", "run:2", "schedule:1"), board.map { it.id })
+        assertEquals("tool-1", board[1].approval?.toolCallId)
+        assertEquals(60.0, board[2].nextRunAt)
+    }
+
+    @Test
     fun macBoardAndScheduleActionsUseOnlyMacPairingAndServerCapabilities() = runBlocking {
         val tempDir = Files.createTempDirectory("amber-mac-schedule").toFile()
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
