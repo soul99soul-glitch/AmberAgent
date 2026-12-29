@@ -29,10 +29,35 @@
 - Magpie 在 iOS、macOS、Android 可设局域网主、备及公网隧道。探测主备各 **600 毫秒**，公网 **2.5 秒**，失败冷却 **30 秒**。iOS、Android 纯蜂窝时只用公网。探测时间不等于模型生成期限。鸿蒙按通用服务商配置，未提供同款专用双路选择。
 - Android 到「设置 → 服务商 → Magpie」至少填一个地址，非回环需配置网关认证，公网用 HTTPS，地址统一到 /v1。成功偏好保持 30 秒，全部冷却仍可尝试，刷新模型列表会重新探测。仅在响应正文前遇到可换线错误（如 502、503、504）才换线。已有正文不重放，关闭该网关的常规生成重试，请求失败也不自动改用视觉重试。Apple 端探测遇 400、401、403、429 先查参数、认证或额度。
 
-## 源码依据
+## 谁来操作界面
 
-- iOS `iosApp/iosApp/ModelDefaultsView.swift`、`iosApp/iosApp/Chat/Generation/ChatAuxiliaryGeneration.swift`、`iosApp/iosApp/IOSMagpieGatewayRouter.swift`
-- macOS `macApp/AmberMac/Runtime/` 下 DesktopSettings.swift、DesktopModelConfiguration.swift、DesktopMagpieGatewayRouter.swift
-- Android `core/settings/src/main/kotlin/app/amber/core/settings/` 下 PreferencesStore.kt、TaskModels.kt，`ai/src/main/java/app/amber/ai/provider/magpie/MagpieGateway.kt`
-- 鸿蒙 `harmony/chat/src/main/ets/chat/reasoning_levels.ts`、`harmony/entry/src/main/ets/di/ProviderModelRuntime.ets`
-- amberd `cloud-daemon/src/jvmMain/kotlin/app/amber/cloud/` 下 config/CloudDaemonConfig.kt、runtime/CloudAgentKernel.kt、orchestration/OrchestrationModelAdapters.kt
+| 执行端 | 可以交给谁 |
+| --- | --- |
+| iOS | 主 LLM 或快速判断模型 |
+| macOS | 本机可按动态目标操作，远端限固定步骤或单步 |
+| Android | 建立虚拟屏无需判断模型 |
+| 鸿蒙 | 请求在线配对设备操作 |
+| 云端 amberd | 无本机界面，不能代授权 |
+
+### iPhone 操作主导
+
+iOS「设置 → 运行环境 → 本机手机控制 → 操作主导」默认主 LLM。改选决策模型后，需配置模型和密钥，启用「手机快速操作」（phoneActions），允许任务文本与手机界面文字。缺配置或权限、认证暂停或冷却时回到主 LLM，保留偏好。配对、授权和喊停见第 06 章。
+
+- 在已打开的授权 App 内用 `phone_run_goal` 跨页推进，决策主导默认 20 步，最多 30 步、180 秒。`goal_reached` 随下一步和阻碍一起判断，沿用 phoneActions，主 LLM 看屏核实。独立复核另需 phoneVerification。可用 `text_slots` 提供最多 4 项非敏感文字，每项输入成功后移除。振荡、无进展、缺输入或遇阻时交回主 LLM。
+- 经授权且安全时，稀疏或重名页可附 896 像素编号图，稠密页按需补图一次。新版 Runner 用 `/amber/act` 执行并取回界面，旧版分步请求。
+
+### Mac 操作桌面
+
+「设置 → 连接与权限 → 权限」开辅助功能，看图另开屏幕录制，急停缺权限时开输入监控。正式版普通本机聊天开启工具并获授权后常驻三项。
+
+- `mac_ui_snapshot` 读前台窗口，Amber 在前时找下层应用，否则可回落到主屏。无控件且模型和权限允许时可自动截图，`image=false` 禁用该次截图。画面和控件可发给本轮模型，自绘内容可能敏感。
+- `mac_ui_act` 单步打开应用、聚焦窗口或按最新观察操作。支持覆写非安全框 `set_value`、按路径选菜单 `invoke_menu`、只读等待 `wait_until` 和扩展快捷键。批量读取辅助功能属性，按需增强 Electron，用 AXObserver 等待界面稳定（静默 120 毫秒，最多等 1.5 秒）。动作后可自动取回紧凑行式新帧，查看 `mask_coverage` 判断遮罩是否完整。
+- `mac_ui_run` 按目标连做，最多 20 步、180 秒。「设置 → 服务商与模型 → 桌面操作决策」默认关闭（off）。任务与控件、遮罩截图默认都不发送给决策模型。选供应商和模型，密钥按供应商独立存入钥匙串。仅观察（shadow）可发请求但不采用答案。关闭、仅观察或缺密钥时须给 1–12 步确定流程（Flow）。本机启用（active）且配置有效、允许发送控件后可省略步骤或先执行固定步骤再动态判断。
+
+本机完全托管且关闭风控时，已授权动作和明确要求的提交自动执行。谨慎模式或远端请求遇 L3 动作仍须审批。密码和系统授权请本人处理。键鼠执行期间按 Esc 或 150 毫秒内移动鼠标至少 48 点可急停，不能撤销已发动作。结果不明时先核对，禁止重放。
+
+手机用 `mac_run_task` 派单，须在 Mac 授权远程任务和屏幕画面。仅看屏不授权操作。高风险批准须独立设备前台生物验证，旧端缺证明时到 Mac 处理。
+
+### 助手自控
+
+用 `app_config` 的 `settings` 域读写新增非密钥选项。iOS 用 `phoneControlDriver`（main_llm 或 decision_first），另可分别改手机操作和效果检查的模式及数据授权。Mac 用 `macUIMode`、`macUIProvider`、`macUIModel`、`macUIControls`、`macUIScreenshots`。用 `runtime_status` 查生效路由和降级原因，密钥不回显。

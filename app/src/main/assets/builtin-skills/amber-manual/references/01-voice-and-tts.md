@@ -14,6 +14,13 @@
 
 标准或全能依次做识别、聊天模型生成、朗读。优先使用设备或系统识别，朗读默认系统声音、1.0 倍，实时转写默认开。极速使用独立实时会话，改「语音对话模型」通常只改变标准或全能通道。Android 和鸿蒙的 Gemini Live 默认 Gemini 3.8 Live、Kore，Codex 默认 Cove。鸿蒙须在本机对话清空草稿、收起附件面板，等发送或编辑结束后点波形按钮。
 
+## TinyASR 音视频转写
+
+`watch_video` 不自动下载语言包，不影响通话识别。Mac 终端和 iOS 内置 iSH 均可用 `tinyasr models` 查看，按需运行 `tinyasr download zh` 或 `tinyasr download en`。
+
+- Mac 优先字幕，再用云端转写。未配云端可用本地模型。先装独立的 `tinyasr` 命令行工具，再到设置 → 语音与朗读 → 音视频离线转写下载中文或英语包。切页继续，返回可取消。
+- iOS GPL 版在云端未配、超限或失败时用已装模型，每 5 分钟分片，选段≤60 秒。缺包仅提示，设置 → 运行环境 → 离线转写可下载或移除。iSH 示例 `tinyasr /workspace/a.m4a --start 30 --end 90 --json`。默认自动选语言、纯文本。保持前台，Agent 长录音设 `timeout_seconds=180`。
+
 ## 为什么挂断比 9 分钟晚
 
 1. 每约 1 秒检查一次。用户说话并产生有效转写、在通话内成功发文字或文件会重新计时。正常助手回复或朗读结束也可更新互动时间。问候后无人回应仍按原起点计。环境噪声可能延后空闲判断，不能当作完成一次互动。
@@ -51,6 +58,6 @@
 
 - iOS `iosApp/iosApp/Voice/` 下 VoiceCallProactivity.swift、VoiceCallSession.swift、VoiceCallState.swift、VoiceReading.swift、RingReadout.swift、CloudTTSProviders.swift
 - macOS `macApp/AmberMac/Voice/DesktopVoiceCallSession.swift`、同目录 DesktopVoiceReading.swift、`macApp/AmberMac/Runtime/DesktopSpeechPlayer.swift`
-- Android `app/src/main/java/app/amber/feature/voice/` 下 VoiceCompanion.kt、VoiceCallSessionManager.kt、VoiceCallControls.kt、VoiceReadout.kt
-- 鸿蒙 `harmony/chat/src/main/ets/voice/voice_call_state.ts`、`harmony/entry/src/main/ets/platform_impl/voice/VoiceCallController.ets`
-- amberd `cloud-daemon/src/jvmMain/kotlin/app/amber/cloud/orchestration/OrchestrationModelAdapters.kt`
+- Android VoiceCompanion.kt、VoiceCallSessionManager.kt、VoiceCallControls.kt、VoiceReadout.kt
+- 鸿蒙 `voice_call_state.ts`、`VoiceCallController.ets`
+- amberd `OrchestrationModelAdapters.kt`
