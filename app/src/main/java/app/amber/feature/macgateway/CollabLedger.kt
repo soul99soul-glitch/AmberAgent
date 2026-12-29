@@ -218,6 +218,9 @@ internal class CollabLedger(internal val db: AppDatabase) {
             aliases = registered.aliases.copy(workItemId = snap.workItemId ?: registered.aliases.workItemId))
         val now = System.currentTimeMillis()
         if (!bind(event, now)) return@withTransaction false
+        // SSE and detail may name the same revision differently. Allow the in-memory
+        // projection to catch up without appending a second step to the Room timeline.
+        if (last?.message_kind == "progress" && last.revision == snap.revision) return@withTransaction true
         dao.insert(event.receipt("completed", now, snap.phase))
         true
     }

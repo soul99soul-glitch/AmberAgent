@@ -92,6 +92,35 @@ internal data class CenterEntry(
     }
 }
 
+internal fun CenterEntry.sameDelivery(other: CenterEntry, device: String) =
+    other.valid(device) && other.taskId == taskId && other.deliveryId == deliveryId &&
+        other.resultVersion == resultVersion && other.owner == owner && other.executor == executor &&
+        other.origin.conversationId == origin.conversationId
+
+internal fun CenterEntry.ownerProgress(device: String): CrossDeviceTaskSnapshot? {
+    if (!valid(device) || owner != device || aliasConflict || prunedAtMs != null ||
+        state == "orphaned" || origin.conversationId.isBlank()) return null
+    val latest = branches.asSequence().flatMap { branch ->
+        branch.timeline.asSequence().mapNotNull { frame ->
+            val snap = try {
+                MacGatewayJson.decodeFromJsonElement(CrossDeviceTaskSnapshot.serializer(), frame)
+            } catch (_: IllegalArgumentException) {
+                return@mapNotNull null
+            }
+            snap.takeIf {
+                it.id == taskId && (it.taskId == null || it.taskId == taskId) && it.revision >= 0 &&
+                    it.originDeviceId == device && it.targetDeviceId == executor && it.conversationId == origin.conversationId &&
+                    (branch.callId == null || it.callId == branch.callId) &&
+                    (branch.workItemId == null || it.workItemId == null || it.workItemId == branch.workItemId) &&
+                    it.scope in setOf(null, "collaboration") && it.messageKind in setOf(null, "progress")
+            }
+        }
+    }.maxByOrNull { it.revision } ?: return null
+    if (latest.phase != phase || !latest.terminal && state != "waiting") return null
+    // Detail stores the event's timestamp. Only live snapshots can calibrate the local clock.
+    return latest.copy(serverTimeMs = null)
+}
+
 @Serializable
 internal data class CenterBranch(
     val callId: String? = null, val workItemId: String? = null, val request: JsonElement? = null,
@@ -169,11 +198,14 @@ internal suspend fun CollabLedger.saveCenterEntry(device: String, item: CenterEn
         item.lastViewedAtMs, item.updatedAtMs))
 }
 
-internal suspend fun CollabLedger.sync(client: MacGatewayClient, device: String) {
+internal suspend fun CollabLedger.sync(
+    client: MacGatewayClient, device: String, onEntry: suspend (CenterEntry) -> Unit = {},
+) {
     var after = dao.cursor("cloud", device, "tasks")?.cursor_value ?: 0L
     do {
         val page = client.centerPage(after)
         if (!mergePage(device, after, page)) return
+        for (item in page.items) onEntry(item)
         // Room owns the read position. A lost POST is retried even if the next page is empty.
         if (page.nextCursor > page.cursor) client.commitCenterCursor(page.streamKey, page.nextCursor)
         after = page.nextCursor

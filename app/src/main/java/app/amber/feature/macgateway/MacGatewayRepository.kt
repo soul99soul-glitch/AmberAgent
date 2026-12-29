@@ -2553,6 +2553,62 @@ class MacGatewayRepository(
         }
     }
 
+    internal suspend fun syncCollabCenter(source: MacGatewayClient, device: String) {
+        val ledger = collab?.ledger ?: return
+        ledger.sync(source, device) { item ->
+            if (client !== source || item.owner != device || item.aliasConflict || item.prunedAtMs != null) return@sync
+            val tracked = _deviceTasks.value[item.taskId]
+            if (tracked?.settled == true || tracked == null &&
+                (item.state != "waiting" || ledger.waiting(device, item.taskId) == null)) return@sync
+            if (item.branches.isNotEmpty()) {
+                applyCenterProgress(source, item)
+            } else {
+                // Sync pages normally contain summaries only. A detail failure must not block the cursor.
+                try {
+                    collabDetail(source, item)
+                } catch (_: MacGatewayException) {
+                    // SSE and the active-task refresh can still catch up.
+                }
+            }
+        }
+    }
+
+    internal suspend fun collabDetail(source: MacGatewayClient, entry: CenterEntry): CenterEntry {
+        val item = source.centerDetail(entry.taskId)
+        val device = state.value.connection?.deviceId
+        if (client !== source || device == null || !entry.sameDelivery(item, device))
+            throw MacGatewayException.InvalidResponse()
+        applyCenterProgress(source, item)
+        return item
+    }
+
+    private suspend fun applyCenterProgress(source: MacGatewayClient, item: CenterEntry) {
+        val ledger = collab?.ledger ?: return
+        val device = state.value.connection?.deviceId ?: return
+        val snapshot = item.ownerProgress(device) ?: return
+        pairingMutex.withLock {
+            if (client !== source || state.value.connection?.deviceId != device) return
+            val prior = _deviceTasks.value[item.taskId]
+            if (prior?.settled == true) return
+            val start = ledger.start("cloud", item.taskId) ?: return
+            if (!item.matches(start.copy(deliveryId = item.deliveryId)) ||
+                start.aliases.callId != snapshot.callId || start.aliases.roundtripId != snapshot.roundtripId) return
+            val projection = ledger.dao.latest("cloud", item.taskId)
+            if (projection != null) {
+                if (prior != null && projection.delivery_id == item.deliveryId &&
+                    projection.result_version == item.resultVersion && projection.owner_device_id == device &&
+                    projection.target_conversation_id == prior.conversationId && prior.targetDeviceId == item.executor
+                ) ledger.settledPhase("cloud", item.taskId)?.let { finishTaskLocked(prior, it) }
+                return
+            }
+            if (prior == null && snapshot.terminal) return
+            applyTaskLocked(snapshot)
+            val applied = _deviceTasks.value[item.taskId]?.snapshot
+            if (snapshot.terminal && applied?.revision == snapshot.revision && applied.phase == snapshot.phase)
+                scheduleDelivery(source, item.taskId)
+        }
+    }
+
     // All mutations are serialized with pairing changes. Network reads always happen outside the lock.
     private suspend fun applyTaskLocked(snapshot: CrossDeviceTaskSnapshot, now: Long = nowMs(), localCommit: Boolean = false) {
         if (endpointRole != GatewayEndpointRole.CLOUD) return

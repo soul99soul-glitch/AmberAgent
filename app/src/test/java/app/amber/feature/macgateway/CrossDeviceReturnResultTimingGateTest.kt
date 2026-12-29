@@ -16,6 +16,7 @@ import app.amber.ai.ui.UIMessagePart
 import app.amber.ai.ui.UIMessage
 import app.amber.core.model.toMessageNode
 import app.amber.core.service.DialogueNodeAppendResult
+import kotlinx.serialization.json.encodeToJsonElement
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import app.amber.core.files.FilesManager
@@ -972,6 +973,71 @@ class CrossDeviceReturnResultTimingGateTest {
     private fun Harness.capabilities() {
         server.createContext("/v2/devices/capabilities") {
             it.respond("""[{"deviceId":"iphone-18-pro","features":["collab_delivery_v1","summary","collab_center_v1"]}]""")
+        }
+    }
+
+    @Test fun centerSyncAndDetailCatchUpQueuedTaskWithoutReplayingProgress() = runBlocking {
+        val h = createHarness(initialForeground = false, startCoordinator = false)
+        try {
+            val repo = h.macRepo
+            val client = repo.deliveryClient(h.generation)
+            val ledger = checkNotNull(repo.collab).ledger
+            val device = "xiaomi-15"
+            val chat = h.convC.toString()
+            val origin = CollabOrigin(device, chat)
+            val entry = CenterEntry("cloud", "rt", device, "peer", origin, "d", 1, "raw",
+                "waiting", "running", 12_000, false)
+            ledger.register(CollabEnvelope("rt", "execute:rt", origin, "peer", CollabAliases(roundtripId = "rt")), true)
+            val queued = CrossDeviceTaskSnapshot(roundtripId = "rt", taskId = "rt", conversationId = chat,
+                originDeviceId = device, targetDeviceId = "peer", phase = "queued", revision = -1)
+            suspend fun emit(snapshot: CrossDeviceTaskSnapshot) = repo.handleStreamEvent(client,
+                CrossDeviceEventEnvelope(type = "device_call.progress", payload = MacGatewayWireJson.encodeToJsonElement(snapshot)))
+            emit(queued)
+            fun task() = repo.deviceTasks.value.getValue("rt")
+            assertEquals("等待接手", task().elapsedLabel(12_000))
+            val running = queued.copy(phase = "running", revision = 3, startedAtMs = 1_000,
+                serverTimeMs = 12_000, eventId = "stream-3", steps = listOf(OrchestrationStepItem("s", "整理材料")))
+            assertTrue(ledger.acceptProgress(running.mergeTask(null, device, 12_000)!!))
+            fun detail(snap: CrossDeviceTaskSnapshot) = entry.copy(phase = snap.phase, branches = listOf(
+                CenterBranch(timeline = listOf(snap, queued.copy(revision = 0)).map {
+                    MacGatewayWireJson.encodeToJsonElement(it).jsonObject
+                })))
+            val response = AtomicReference(detail(running.copy(eventId = "detail-3")))
+            h.server.createContext("/v2/cross-device/sync") {
+                it.respond(MacGatewayWireJson.encodeToString(CenterPage(listOf(entry), 1, false, "tasks")))
+            }
+            h.server.createContext("/v2/cross-device/sync/cursor") { it.respond("""{"streamKey":"tasks","cursor":1}""") }
+            h.server.createContext("/v2/cross-device/tasks/detail") { it.respond(MacGatewayWireJson.encodeToString(response.get())) }
+            repo.syncCollabCenter(client, device)
+            assertEquals("running", ledger.center("cloud", device).single().phase)
+            assertEquals("running", task().snapshot.phase)
+            assertEquals("整理材料", task().snapshot.steps?.single()?.title)
+            assertEquals("▸ 00:11", task().elapsedLabel(12_000 - task().clockOffsetMs))
+            assertEquals(1, ledger.dao.events("cloud").count { it.message_kind == "progress" })
+            response.set(detail(running.copy(revision = 4, eventId = "detail-4", phase = "waiting_approval", approvalId = "a")))
+            repo.collabDetail(client, entry)
+            assertTrue(task().waiting)
+            assertTrue(task().rawDelivery)
+            emit(running)
+            assertTrue(task().waiting)
+            val completed = running.copy(phase = "completed", status = "completed", revision = 5, eventId = "detail-5")
+            response.set(detail(completed.copy(originDeviceId = "other")))
+            repo.collabDetail(client, entry)
+            assertTrue(task().waiting)
+            response.set(detail(completed))
+            repo.collabDetail(client, entry)
+            assertEquals("正在带回结果", task().line)
+            val result = CollabEnvelope("rt", "result:rt", origin, "peer", CollabAliases(roundtripId = "rt"),
+                messageKind = "raw_result", deliveryId = "d", state = "committed")
+            val message = UIMessage(role = MessageRole.ASSISTANT, parts = listOf(UIMessagePart.Text("结果")))
+            h.convStore.projectDelivery(CollabTarget("cloud", device, "peer", chat), result, message.toMessageNode(), null)
+            repo.collabDetail(client, entry)
+            assertTrue(task().settled)
+            response.set(detail(running.copy(revision = 6, eventId = "detail-6")))
+            repo.collabDetail(client, entry)
+            assertTrue(repo.deviceTasks.value.values.tasksForChat(chat).isEmpty())
+        } finally {
+            h.close()
         }
     }
 

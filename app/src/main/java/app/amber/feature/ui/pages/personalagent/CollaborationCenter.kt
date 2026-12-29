@@ -61,7 +61,7 @@ internal fun CollaborationCenter(
         offline = false
         try {
             val client = root.deliveryClient(cloudState.generation)
-            if (client.negotiateDelivery()) ledger.sync(client, device)
+            if (client.negotiateDelivery()) root.syncCollabCenter(client, device)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -179,23 +179,18 @@ private fun ActivityContent(
         }
         val device = entry.participantId
         val remote = entry.realm == "cloud" && entry.deliveryId?.startsWith("local:") == false
-        fun sameDelivery(item: CenterEntry) = item.valid(device) && item.taskId == entry.taskId &&
-            item.deliveryId == entry.deliveryId && item.resultVersion == entry.resultVersion &&
-            item.owner == entry.owner && item.executor == entry.executor
         var detail by remember(selected, entry.deliveryId, entry.resultVersion, entry.prunedAtMs) { mutableStateOf<CenterEntry?>(null) }
         LaunchedEffect(selected, refresh, entry.deliveryId, entry.resultVersion, entry.state, entry.prunedAtMs) {
             if (!remote) return@LaunchedEffect
             try {
-                val item = root.deliveryClient(generation).centerDetail(entry.taskId)
-                if (sameDelivery(item)) {
-                    detail = item.copy(branches = item.branches.map { branch ->
-                        val saved = entry.branches.singleOrNull { it.callId == branch.callId && it.workItemId == branch.workItemId }
-                            ?: entry.branches.singleOrNull()?.takeIf { item.branches.size == 1 }
-                        branch.copy(request = branch.request ?: saved?.request, result = branch.result ?: saved?.result,
-                            timeline = branch.timeline.ifEmpty { saved?.timeline.orEmpty() },
-                            attachmentRefs = branch.attachmentRefs.ifEmpty { saved?.attachmentRefs.orEmpty() })
-                    })
-                }
+                val item = root.collabDetail(root.deliveryClient(generation), entry)
+                detail = item.copy(branches = item.branches.map { branch ->
+                    val saved = entry.branches.singleOrNull { it.callId == branch.callId && it.workItemId == branch.workItemId }
+                        ?: entry.branches.singleOrNull()?.takeIf { item.branches.size == 1 }
+                    branch.copy(request = branch.request ?: saved?.request, result = branch.result ?: saved?.result,
+                        timeline = branch.timeline.ifEmpty { saved?.timeline.orEmpty() },
+                        attachmentRefs = branch.attachmentRefs.ifEmpty { saved?.attachmentRefs.orEmpty() })
+                })
             } catch (_: MacGatewayException) {
                 notice = "暂时只能查看本机记录"
             }
@@ -214,7 +209,7 @@ private fun ActivityContent(
         }
         suspend fun syncView(unread: Boolean? = null, archive: Boolean? = null) {
             val item = root.deliveryClient(generation).centerView(entry.taskId, unread, archive)
-            check(sameDelivery(item))
+            check(entry.sameDelivery(item, device))
             ledger.saveCenterEntry(device, item)
         }
         fun view(unread: Boolean? = null, archive: Boolean? = null) = action {
