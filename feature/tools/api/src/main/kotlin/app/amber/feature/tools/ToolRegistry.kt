@@ -339,6 +339,10 @@ fun InetAddress.isPrivateNetworkAddress(): Boolean {
         (a == 100 && b in 64..127)
 }
 
+private val pageVisualQuestion = Regex("配图|图片|图中|图表|插图|看图|读图|截图|照片|image|picture|diagram|chart", RegexOption.IGNORE_CASE)
+
+fun pageNeedsImages(question: String?): Boolean = pageVisualQuestion.containsMatchIn(question.orEmpty())
+
 fun Tool.invocationPolicy(input: JsonElement?): ToolInvocationPolicy {
     val baseMutates = mutatesState()
     val baseRiskProfile = riskProfile()
@@ -347,6 +351,7 @@ fun Tool.invocationPolicy(input: JsonElement?): ToolInvocationPolicy {
     var risk = baseRisk
     var riskExplicit = baseRiskProfile.explicit
     var mandatoryApprovalEffective = mandatoryApproval ||
+        (name == "read_page" && pageNeedsImages(input.stringValue("question"))) ||
         name in ACCESSIBILITY_L3_ACTION_TOOLS ||
         name == "handoff_to_device" ||
         name == "delegate_to" ||
@@ -726,7 +731,7 @@ internal fun Tool.category(): String = when {
     // the runtime that terminal_* executes commands over.
     name.startsWith("ssh_profile_") || name.startsWith("ssh_key_") -> "terminal"
     name.startsWith("terminal_") -> "terminal"
-    name in setOf("search_web", "scrape_web", "search_sources_status", "search_strategy_explain", "http_request") -> "web"
+    name in setOf("search_web", "scrape_web", "read_page", "search_sources_status", "search_strategy_explain", "http_request") -> "web"
     name.startsWith("webview_") -> "webview"
     name.startsWith("wm_") -> "webmount"
     name.startsWith("hn_") -> "webmount_hackernews"

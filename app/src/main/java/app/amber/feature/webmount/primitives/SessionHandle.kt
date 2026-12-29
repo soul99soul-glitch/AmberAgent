@@ -47,6 +47,9 @@ class SessionHandle internal constructor(
     val networkLog: NetworkLog = NetworkLog(),
 ) {
     private val _loadState = MutableStateFlow(LoadState.idle())
+    // Installed only on the short-lived read_page WebView, never on interactive tabs.
+    internal var readingNavigation: ((String) -> Boolean)? = null
+    internal var readingBlocked = false
     val loadState: StateFlow<LoadState> = _loadState.asStateFlow()
 
     private val loadSeq = AtomicLong(0L)

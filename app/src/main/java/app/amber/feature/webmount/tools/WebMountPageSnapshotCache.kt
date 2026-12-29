@@ -7,6 +7,9 @@ import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonObject
 
 internal object WebMountPageSnapshotCache {
+    // Reading handles outlive one ephemeral WebView. Never put a live DOM snapshot in this cache.
+    val readings = PageReadingCache()
+
     private const val TTL_MS = 3_000L
     private const val MAX_ENTRIES = 32
     private val lock = Any()
@@ -45,6 +48,7 @@ internal object WebMountPageSnapshotCache {
     }
 
     fun clear() {
+        readings.clear()
         synchronized(lock) {
             entries.clear()
         }

@@ -4,6 +4,7 @@
   "version": 2,
   "origins": [
     "https://www.bilibili.com",
+    "https://m.bilibili.com",
     "https://api.bilibili.com",
     "https://passport.bilibili.com",
     "https://space.bilibili.com",

@@ -155,6 +155,7 @@ class WebMountCookieProvider {
      * Returns the count of cookies expired across all URLs.
      */
     fun clearCookiesFor(urls: List<String>, fieldHints: List<CookieFieldHint> = emptyList()): Int {
+        app.amber.feature.webmount.tools.WebMountPageSnapshotCache.readings.clear()
         val cookieManager = CookieManager.getInstance()
         val hintsByName = fieldHints.associateBy { it.name }
         var cleared = 0

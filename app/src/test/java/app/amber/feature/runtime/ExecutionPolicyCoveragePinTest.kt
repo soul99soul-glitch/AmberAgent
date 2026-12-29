@@ -105,7 +105,7 @@ class ExecutionPolicyCoveragePinTest {
 
         /** Pinned snapshot of [ExecutionPolicyGate.NETWORK_URL_ARGS] (domain dimension). */
         private val EXPECTED_NETWORK_URL_ARGS = setOf(
-            "http_request", "download_file", "scrape_web",
+            "http_request", "download_file", "scrape_web", "watch_video", "read_page",
             "webview_open", "webview_open_link",
             "wm_open", "wm_signed_fetch", "wm_site_add",
             "screen_open_url",
@@ -139,7 +139,7 @@ class ExecutionPolicyCoveragePinTest {
             Capability.WORKSPACE_DELETE to setOf("external_file_delete"),
             Capability.MEDIA_EXPORT to setOf("save_to_gallery", "save_to_downloads", "share_file", "share_text"),
             Capability.NETWORK_CONNECT to setOf(
-                "http_request", "search_web", "scrape_web",
+                "http_request", "search_web", "scrape_web", "watch_video", "read_page",
                 "webview_open", "webview_search_open", "webview_read", "webview_wait_for_load",
                 "webview_find_text", "webview_links", "webview_open_link",
                 "wm_open", "wm_get", "wm_state", "wm_observe", "wm_screenshot", "wm_visual_read",

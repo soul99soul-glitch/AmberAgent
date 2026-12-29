@@ -725,6 +725,26 @@
     }
   }
 
+  // read_page only. Unknown storage may hold a session. Never return keys or values.
+  function readingStorageClear() {
+    try {
+      var guest = /(^|\.)bilibili\.com$/.test(location.hostname) ? ['bilibili_player_settings', 'buvid3', 'buvid4'] :
+        /(^|\.)youtube\.com$/.test(location.hostname) ? ['yt-player-volume', 'yt-player-quality', 'yt-player-bandwidth'] : [];
+      return [window.localStorage, window.sessionStorage].every(function (store) {
+        for (var i = 0; i < store.length; i++) {
+          if (guest.indexOf(store.key(i)) < 0) return false;
+        }
+        return true;
+      });
+    } catch (_) { return false; }
+  }
+
+  // Keep media addresses inside the WebView, including signed CDN URLs.
+  function readingSource(el) {
+    return hashString(JSON.stringify([el.tagName, el.currentSrc, el.src, el.srcset, el.poster,
+      el.getAttribute('data-src'), el.getAttribute('data-srcset'), backgroundImageUrl(el)]));
+  }
+
   function extractVisualSnapshot(args) {
     args = args || {};
     var requestedMax = args.max_candidates == null ? 30 : (args.max_candidates | 0);
@@ -745,9 +765,13 @@
         source = 'background';
       }
       var remembered = rememberSnapshotNode(el, visualCandidate(el, source));
+      if (args.reading === true) {
+        remembered.reading_source = readingSource(el);
+        window.__amberWmSnapshot.entries[remembered.ref].reading_source = remembered.reading_source;
+      }
       nodes.push(remembered);
     }
-    return {
+    var result = {
       mode: 'visual_snapshot',
       snapshot_id: snapshotId,
       url: redactedUrl(location.href),
@@ -758,11 +782,21 @@
       total_candidates: els.length,
       blind_spots: nodes.filter(function (n) { return n.source === 'canvas' || n.cross_origin === true; }).length,
     };
+    if (args.reading === true) {
+      result.reading_media = hashString(els.map(readingSource).join(','));
+      result.storage_clear = readingStorageClear();
+    }
+    return result;
   }
 
   function targetRegion(args) {
     var resolved = resolveTarget(args, { requireUnique: true, allowFingerprintFallback: false, requireStableRect: true });
     if (!resolved.ok) return resolved;
+    if (args.reading === true && (resolved.match_level !== 'exact_ref' || resolved.el.tagName !== 'IMG' ||
+        !isElementInViewport(resolved.el) || !readingStorageClear() ||
+        window.__amberWmSnapshot.entries[resolved.ref].reading_source !== readingSource(resolved.el))) {
+      return targetError('stale_target', 'reading image changed');
+    }
     return {
       ok: true,
       target: candidateSummary(resolved.el, resolved.ref),
@@ -1390,6 +1424,9 @@
           return;
         case 'visual_snapshot':
           AmberWM.resolve(reqId, safeJson(extractVisualSnapshot(args)));
+          return;
+        case 'reading_context':
+          AmberWM.resolve(reqId, safeJson({ storage_clear: readingStorageClear() }));
           return;
         case 'restore_snapshot_refs':
           AmberWM.resolve(reqId, safeJson(restoreSnapshotRefs(args)));

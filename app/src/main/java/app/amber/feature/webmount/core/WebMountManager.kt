@@ -109,6 +109,10 @@ class WebMountManager(
 
     fun adapterOf(id: String): WebMountAdapter? = adapterMap[id]
 
+    /** Sites are active by membership unless the user explicitly disabled the adapter. */
+    internal fun explicitlyDisabled(id: String): Boolean =
+        prefs.contains(keyEnabled(id)) && !prefs.getBoolean(keyEnabled(id), false)
+
     /** Toggle a self-managed station. No-op for wrapping adapters. */
     fun setEnabled(id: String, enabled: Boolean) {
         val adapter = adapterMap[id] ?: return

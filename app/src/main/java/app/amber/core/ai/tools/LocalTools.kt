@@ -165,7 +165,7 @@ class LocalTools(
         if (options.contains(LocalToolOption.ICloudDrive)) {
             tools.addAll(iCloudDriveTools.getTools())
         }
-        tools.addAll(webMountTools.getTools(conversationId?.toString(), runId))
+        tools.addAll(webMountTools.getTools(conversationId?.toString(), runId, crossDeviceTools))
         tools.add(permissionsStatusTool)
         tools.add(jevStatusTool)
         tools.add(healthSummaryTool)
@@ -181,7 +181,8 @@ class LocalTools(
         // Spec 2026-12-06 §2: AmberDropTools (relay_*) are no longer registered to the LLM so
         // cross-device messaging routes exclusively through send_to_device. Manual settings relay UI
         // calls MacGatewayRepository.createRelayItem directly.
-        crossDeviceTools?.let { tools.addAll(it.getTools(conversationId)) }
+        // Bind watch_video and other device tools to the originating chat for the entire run.
+        crossDeviceTools?.let { tools.addAll(it.getTools(conversationId = conversationId)) }
 
         imageGenerationTools.getTool(conversationId)?.let(tools::add)
 

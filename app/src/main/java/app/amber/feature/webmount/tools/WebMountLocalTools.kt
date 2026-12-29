@@ -10,7 +10,11 @@ class WebMountLocalTools(
     private val manager: WebMountManager,
     private val userSiteRegistry: UserSiteRegistry,
 ) {
-    fun getTools(conversationId: String?, runId: String?): List<Tool> {
+    fun getTools(
+        conversationId: String?,
+        runId: String?,
+        devices: app.amber.feature.tools.CrossDeviceTools? = null,
+    ): List<Tool> {
         // The global settings, rather than the removed assistant options,
         // govern both native adapters and the primitive catalog.
         if (!manager.globalEnabled) return emptyList()
@@ -38,7 +42,7 @@ class WebMountLocalTools(
                 }
             }
             .toList()
-        return tools + adapterTools
+        return tools + primitiveTools.readPageTool(conversationId, runId, devices) + adapterTools
     }
 
     /** Release leases even if WebMount was disabled after this run started. */

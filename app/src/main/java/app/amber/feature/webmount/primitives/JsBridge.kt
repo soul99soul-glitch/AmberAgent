@@ -27,6 +27,7 @@ class JsBridge(
     private val sessionId: String,
     private val observer: Observer = Observer.NoOp,
 ) {
+    @Volatile internal var readingOnly = false
     private val pending = ConcurrentHashMap<String, CompletableDeferred<JsonElement>>()
 
     /** Public API for [SessionHandle] / [WebViewPool] to await a roundtrip. */
@@ -53,7 +54,7 @@ class JsBridge(
     fun resolve(requestId: String, jsonPayload: String) {
         val deferred = pending.remove(requestId)
         if (deferred == null) {
-            Log.w(TAG, "[$sessionId] resolve for unknown requestId=$requestId, payload chars=${jsonPayload.length}")
+            if (!readingOnly) Log.w(TAG, "[$sessionId] resolve for unknown requestId=$requestId, payload chars=${jsonPayload.length}")
             return
         }
         val parsed = runCatching { JSON.parseToJsonElement(jsonPayload) }
@@ -70,7 +71,7 @@ class JsBridge(
     fun reject(requestId: String, errorMessage: String) {
         val deferred = pending.remove(requestId)
         if (deferred == null) {
-            Log.w(TAG, "[$sessionId] reject for unknown requestId=$requestId: $errorMessage")
+            if (!readingOnly) Log.w(TAG, "[$sessionId] reject for unknown requestId=$requestId: $errorMessage")
             return
         }
         deferred.completeExceptionally(JsBridgeException(errorMessage))
@@ -79,16 +80,19 @@ class JsBridge(
     /** Async event — page-level or network. Routed to [observer]. */
     @JavascriptInterface
     fun onNetworkEvent(jsonPayload: String) {
+        if (readingOnly) return
         observer.onEvent(BridgeEvent.Network(parseOrNull(jsonPayload)))
     }
 
     @JavascriptInterface
     fun onDomMutation(jsonPayload: String) {
+        if (readingOnly) return
         observer.onEvent(BridgeEvent.DomMutation(parseOrNull(jsonPayload)))
     }
 
     @JavascriptInterface
     fun log(level: String, message: String) {
+        if (readingOnly) return
         when (level) {
             "error" -> Log.e(TAG, "[$sessionId][js] $message")
             "warn" -> Log.w(TAG, "[$sessionId][js] $message")

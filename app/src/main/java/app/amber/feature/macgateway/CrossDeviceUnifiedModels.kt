@@ -1,6 +1,11 @@
 package app.amber.feature.macgateway
 
+import kotlinx.serialization.KSerializer
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.builtins.nullable
+import kotlinx.serialization.builtins.serializer
+import kotlinx.serialization.encoding.Decoder
+import kotlinx.serialization.json.JsonDecoder
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -90,6 +95,17 @@ data class DeviceCallError(
     val message: String = "",
 )
 
+internal const val VIDEO_WATCH_RPC = "video.watch"
+
+// The default decoder also accepts quoted booleans. Only wire booleans control delivery.
+private object OriginToolOnlySerializer : KSerializer<Boolean?> by Boolean.serializer().nullable {
+    override fun deserialize(decoder: Decoder): Boolean? = when ((decoder as JsonDecoder).decodeJsonElement()) {
+        JsonPrimitive(true) -> true
+        JsonPrimitive(false) -> false
+        else -> null
+    }
+}
+
 @Serializable
 data class DeviceCallStatusResponse(
     val callId: String = "",
@@ -99,6 +115,8 @@ data class DeviceCallStatusResponse(
     @kotlinx.serialization.Transient val progress: CrossDeviceTaskSnapshot? = null,
     val scope: String? = null,
     val messageKind: String? = null,
+    @Serializable(with = OriginToolOnlySerializer::class) val originToolOnly: Boolean? = null,
+    @kotlinx.serialization.Transient internal val rejectedBeforeQueue: Boolean = false,
 )
 
 // ---------------------------------------------------------------------------
@@ -163,9 +181,11 @@ data class CrossDeviceCallReceipt(
     val createdAtMs: Long = 0L,
     val scope: String? = null,
     val messageKind: String? = null,
+    @Serializable(with = OriginToolOnlySerializer::class) val originToolOnly: Boolean? = null,
 ) {
+    internal val toolOnly: Boolean get() = originToolOnly == true || tool == VIDEO_WATCH_RPC
     internal val isDeviceResult: Boolean
-        get() = (scope == null || scope == "collaboration") && (messageKind == null || messageKind == "raw_result")
+        get() = !toolOnly && (scope == null || scope == "collaboration") && (messageKind == null || messageKind == "raw_result")
 }
 
 /** Old tool results identify their private Relay image even when the upload was unmarked. */

@@ -273,7 +273,7 @@ private fun kotlinx.serialization.json.JsonElement.explicitRegion(): WebViewScre
     }
 }
 
-private fun kotlinx.serialization.json.JsonElement.regionFromTarget(): WebViewScreenshot.Region {
+internal fun kotlinx.serialization.json.JsonElement.regionFromTarget(): WebViewScreenshot.Region {
     val rect = jsonObject["rect"]?.jsonArray
         ?: jsonObject["target"]?.jsonObject?.get("rect")?.jsonArray
         ?: error("target did not return a readable rect")

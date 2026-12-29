@@ -197,7 +197,7 @@ fun capabilityForTool(name: String): Capability? = when (name) {
     -> Capability.WORKSPACE_DELETE
 
     // ---- network.connect: outbound network / logged-in web sessions / cross-device relay ----
-    "http_request", "search_web", "scrape_web",
+    "http_request", "search_web", "scrape_web", "watch_video", "read_page",
     "webview_open", "webview_search_open", "webview_read", "webview_wait_for_load",
     "webview_find_text", "webview_links", "webview_open_link",
     "wm_open", "wm_get", "wm_state", "wm_observe", "wm_screenshot", "wm_visual_read",

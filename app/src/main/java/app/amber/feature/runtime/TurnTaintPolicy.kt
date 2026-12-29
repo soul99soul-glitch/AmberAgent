@@ -34,6 +34,8 @@ object TurnTaintPolicy {
         "本轮已读取不可信外部内容，为防止提示注入外泄，此外发或高危写入操作需要你手动确认。"
 
     private val UNTRUSTED_INGESTION_TOOLS = setOf(
+        "read_page",
+        "watch_video",
         "scrape_web",
         "search_web",
         "http_request",
@@ -115,7 +117,7 @@ object TurnTaintPolicy {
         "icloud_write",
     )
 
-    private val WEB_URL_TOOLS = setOf("scrape_web", "webview_open", "webview_open_link", "wm_open")
+    private val WEB_URL_TOOLS = setOf("scrape_web", "read_page", "webview_open", "webview_open_link", "wm_open")
 
     private val SENSITIVE_HEADER_TOKENS = listOf(
         "auth",

@@ -681,6 +681,8 @@ class AgentToolDispatcher(
                     retrySetting = retrySetting,
                     execute = {
                         when {
+                            resolved.name == "read_page" && outboundAuthorized ->
+                                withContext(app.amber.feature.webmount.tools.ApprovedPageVision) { resolved.execute(executionArgs) }
                             resolved.name == "screen_run_goal" && decision.action == PermissionDecisionAction.ALLOW ->
                                 kotlinx.coroutines.withContext(ApprovedScreenGoal) { resolved.execute(executionArgs) }
                             turnTainted && (resolved.name.startsWith("recipe_") || resolved.name.startsWith("script__") || resolved.name == "block_call") ->

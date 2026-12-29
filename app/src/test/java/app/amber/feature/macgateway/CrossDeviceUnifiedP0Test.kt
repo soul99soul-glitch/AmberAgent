@@ -392,6 +392,7 @@ class CrossDeviceUnifiedP0Test {
             assertEquals(
                 setOf(
                     TOOL_DEVICE_LIST,
+                    app.amber.feature.tools.TOOL_WATCH_VIDEO,
                     TOOL_SEND_TO_DEVICE,
                     TOOL_DEVICE_CALL,
                     TOOL_DEVICE_SCREEN_SNAPSHOT,

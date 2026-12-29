@@ -572,20 +572,42 @@ class WebViewPool(
     private inner class WebMountWebViewClient(
         private val handle: SessionHandle,
     ) : WebViewClient() {
+        private fun blocked(url: String?): Boolean {
+            val check = handle.readingNavigation ?: return false
+            if (!handle.readingBlocked && url != null && check(url)) return false
+            handle.readingBlocked = true
+            handle.onReceivedError(-1, "reading stopped")
+            return true
+        }
+
+        override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean =
+            request?.isForMainFrame == true && blocked(request.url.toString())
+
+        override fun onReceivedHttpError(
+            view: WebView?, request: WebResourceRequest?, response: android.webkit.WebResourceResponse?,
+        ) {
+            if (request?.isForMainFrame == true && handle.readingNavigation != null) blocked(null)
+        }
+
         override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
+            if (blocked(url)) {
+                view?.stopLoading()
+                return
+            }
             handle.cancelPendingJsDialogsFor(view ?: handle.webView, "primary navigation")
             url?.let {
                 handle.onPageStarted(it)
-                onSessionStateChanged(handle.sessionId, handle.loadState.value)
+                if (handle.readingNavigation == null) onSessionStateChanged(handle.sessionId, handle.loadState.value)
             }
         }
 
         override fun onPageFinished(view: WebView?, url: String?) {
+            if (blocked(url)) return
             android.webkit.CookieManager.getInstance().flush()
             WebMountWebViewCompat.injectFeishuCompatibility(view, url)
             handle.reinjectBridge()
             handle.onPageFinished(url ?: "", view?.title)
-            onSessionStateChanged(handle.sessionId, handle.loadState.value)
+            if (handle.readingNavigation == null) onSessionStateChanged(handle.sessionId, handle.loadState.value)
         }
 
         override fun onReceivedError(
@@ -598,7 +620,7 @@ class WebViewPool(
             val code = error?.errorCode ?: 0
             val msg = error?.description?.toString() ?: "load failed"
             handle.onReceivedError(code, msg)
-            onSessionStateChanged(handle.sessionId, handle.loadState.value)
+            if (handle.readingNavigation == null) onSessionStateChanged(handle.sessionId, handle.loadState.value)
         }
     }
 
@@ -624,6 +646,10 @@ class WebViewPool(
             isUserGesture: Boolean,
             resultMsg: android.os.Message?,
         ): Boolean {
+            if (handle.readingNavigation != null) {
+                handle.readingBlocked = true
+                return false
+            }
             val transport = resultMsg?.obj as? WebView.WebViewTransport ?: return false
             val popupId = handle.nextPopupId()
             val popup = createPopupOnMain(handle, popupId)

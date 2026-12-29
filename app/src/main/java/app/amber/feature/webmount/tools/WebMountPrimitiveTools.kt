@@ -124,6 +124,10 @@ class WebMountPrimitiveTools(
         )
     }
 
+    internal fun readPageTool(conversationId: String?, runId: String?, devices: app.amber.feature.tools.CrossDeviceTools?) =
+        createReadPageTool(deps, manager, userSiteRegistry, profileRegistry, cookieProvider, settingsStore,
+            WebMountPageSnapshotCache.readings, conversationId, runId, devices)
+
     private val openTool by lazy { createOpenTool(deps, profileRegistry, cookieProvider, manager) }
     private val goalTool by lazy { createGoalTool(deps, goalRunner) }
     private val stateTool by lazy { createStateTool(deps, profileRegistry, cookieProvider, manager) }

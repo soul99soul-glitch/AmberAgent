@@ -2666,7 +2666,10 @@ class MacGatewayRepository(
 
     private suspend fun trackDeviceCall(
         source: MacGatewayClient, target: String?, request: DeviceCallCreateRequest?, response: DeviceCallStatusResponse,
+        originToolOnly: Boolean = false,
     ) = pairingMutex.withLock {
+        // A dedicated read stays local to its tool, including legacy GETs without a flag or request.
+        if (originToolOnly || response.originToolOnly == true || request?.tool == VIDEO_WATCH_RPC) return@withLock
         if (client !== source || response.callId.isBlank()) return@withLock
         if (request?.conversationId != null && target != null && response.status == "pending") {
             applyTaskLocked(CrossDeviceTaskSnapshot(
@@ -2835,15 +2838,19 @@ class MacGatewayRepository(
         }
     }
 
+    internal suspend fun cancelDeviceCall(callId: String, generation: Long) =
+        requireClient(generation).cancelDeviceCall(callId)
+
     /** Poll status of a client-initiated device call (`GET /v2/devices/calls/{callId}`, contract §2.1). */
     suspend fun getDeviceCall(
         callId: String,
         expectedGeneration: Long? = null,
+        originToolOnly: Boolean = false,
     ): DeviceCallStatusResponse {
         val activeClient = requireClient(expectedGeneration)
         return try {
             activeClient.getDeviceCall(callId).also {
-                if (it.callId == callId) trackDeviceCall(activeClient, null, null, it)
+                if (it.callId == callId) trackDeviceCall(activeClient, null, null, it, originToolOnly)
             }
         } catch (auth: MacGatewayException.Unauthorized) {
             forget(activeClient, auth)
@@ -3357,6 +3364,7 @@ class MacGatewayRepository(
                 val receipt = runCatching {
                     MacGatewayJson.decodeFromJsonElement(CrossDeviceCallReceipt.serializer(), envelope.payload)
                 }.getOrNull() ?: return
+                if (receipt.toolOnly) return
                 if (receipt.messageKind == "progress" && (receipt.scope == null || receipt.scope == "collaboration")) {
                     scheduleDelivery(sourceClient, receipt.callId)
                     return
@@ -3762,7 +3770,7 @@ class MacGatewayRepository(
             withTimeoutOrNull(60_000L) {
                 while (response.status == CrossDeviceUnifiedContract.CALL_STATUS_PENDING) {
                     delay(1_500L)
-                    response = getDeviceCall(response.callId, generation)
+                    response = getDeviceCall(response.callId, generation, routed.response.originToolOnly == true)
                 }
             }
         }

@@ -1550,14 +1550,25 @@ class MacGatewayClient(
         ))
     }
 
+    internal suspend fun cancelDeviceCall(callId: String): DeviceCallStatusResponse = decodeDeviceCall(send(
+        method = "POST",
+        segments = listOf("v2", "devices", "calls", RelayContract.validateResourceId(callId), "cancel"),
+        requireFixedPeer = true, singleAttempt = true,
+    ))
+
     private fun decodeDeviceCall(body: String): DeviceCallStatusResponse {
-        val fields = decode<JsonObject>(body)
-        val response = runCatching { MacGatewayJson.decodeFromJsonElement(DeviceCallStatusResponse.serializer(), fields) }
+        val raw = decode<JsonObject>(body)
+        val response = runCatching { MacGatewayJson.decodeFromJsonElement(DeviceCallStatusResponse.serializer(), raw) }
             .getOrElse { throw MacGatewayException.InvalidResponse() }
         // Older daemons only send status. Optional progress must never invalidate a result.
-        if ("phase" !in fields) return response
-        val progress = runCatching { MacGatewayJson.decodeFromJsonElement(CrossDeviceTaskSnapshot.serializer(), fields) }
-        return response.copy(progress = progress.getOrNull())
+        val progress = if ("phase" in raw) runCatching {
+            MacGatewayJson.decodeFromJsonElement(CrossDeviceTaskSnapshot.serializer(), raw)
+        }.getOrNull() else null
+        return response.copy(
+            progress = progress,
+            rejectedBeforeQueue = raw["callId"] == JsonPrimitive("") &&
+                raw["status"] == JsonPrimitive(CrossDeviceUnifiedContract.CALL_STATUS_FAILED),
+        )
     }
 
     internal suspend fun activeCrossDeviceTasks(): ActiveCrossDeviceTasks = sendAndDecode(

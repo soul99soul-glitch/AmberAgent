@@ -101,6 +101,7 @@ object ToolProfileFilter {
     private val WEB_READ_TOOLS = setOf(
         "search_web",
         "scrape_web",
+        "read_page",
         "search_sources_status",
         "search_strategy_explain",
         "webview_open",

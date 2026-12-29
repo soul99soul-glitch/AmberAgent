@@ -229,6 +229,8 @@ internal object ExecutionPolicyGate {
     internal val NETWORK_URL_ARGS: Map<String, UrlArg> = mapOf(
         "http_request" to UrlArg("url", required = true),
         "download_file" to UrlArg("url", required = true),
+        "read_page" to UrlArg("url", required = true),
+        "watch_video" to UrlArg("url", required = false),
         "scrape_web" to UrlArg("url", required = true),
         "webview_open" to UrlArg("url", required = true),
         "webview_open_link" to UrlArg("url", required = true),
