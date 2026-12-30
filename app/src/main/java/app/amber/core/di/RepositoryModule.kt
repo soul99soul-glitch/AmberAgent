@@ -60,6 +60,14 @@ val repositoryModule = module {
             promptConfigRepository = get(),
             context = get(),
             workspaceManager = get(),
+            personaImage = { id ->
+                val bot = get<app.amber.feature.bot.SpecialistBotStore>().findByConversationId(id.toString())
+                if (bot != null) bot.avatarPath?.let { java.io.File(it).readBytes() }
+                else get<app.amber.feature.prompts.AgentPersonaAvatarStore>().run {
+                    awaitLoaded()
+                    avatar.value
+                }
+            },
         )
     }
 

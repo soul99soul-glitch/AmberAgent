@@ -5,6 +5,7 @@ import app.amber.ai.provider.ProviderSetting
 import app.amber.ai.provider.providers.openai.OpenAICodexAuthStore
 import app.amber.ai.provider.providers.openai.OpenAICodexOAuthClient
 import app.amber.ai.ui.UIMessage
+import app.amber.ai.ui.voiceCallTranscriptCallId
 import app.amber.ai.ui.isVirtualScreenHandoffTrigger
 import app.amber.ai.ui.isVoiceCallSummary
 import app.amber.ai.ui.isVoiceDelegationTrigger
@@ -1196,6 +1197,7 @@ object CodexRealtimePromptBuilder {
         memoryContext: String? = null,
         isReconnectContinuation: Boolean = false,
         geminiLive: Boolean = false,
+        nativeDelegation: Boolean = false,
         supportsSendToChat: Boolean = false,
     ): String {
         val name = agentName.trim().ifEmpty { "Amber" }
@@ -1211,7 +1213,7 @@ object CodexRealtimePromptBuilder {
             }
         }
 
-        val delegate = if (geminiLive) "调用 `${GeminiLiveProtocol.DELEGATION_TOOL_NAME}`" else "发起 client 委派"
+        val delegate = if (geminiLive && !nativeDelegation) "调用 `${GeminiLiveProtocol.DELEGATION_TOOL_NAME}`" else "发起 client 委派"
         val sections = mutableListOf(
             identityLine,
             VoiceCallPromptPolicy.spokenStylePrompt,
@@ -1250,11 +1252,13 @@ object CodexRealtimePromptBuilder {
         messages: List<UIMessage>,
         maxMessages: Int = 8,
         maxTotalChars: Int = 2_400,
+        callId: String? = null,
     ): List<CodexRealtimeInitialItem> {
         val collected = mutableListOf<CodexRealtimeInitialItem>()
         var usedChars = 0
 
         for (message in messages.asReversed()) {
+            if (callId != null && message.voiceCallTranscriptCallId?.let { it != callId } == true) continue
             if (message.isVoiceDelegationTrigger || message.isVirtualScreenHandoffTrigger || message.isVoiceCallSummary) continue
             if (collected.size >= maxMessages) break
             val role = when (message.role) {

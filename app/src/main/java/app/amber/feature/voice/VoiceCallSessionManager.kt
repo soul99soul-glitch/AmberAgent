@@ -773,7 +773,7 @@ class VoiceCallSessionManager(
     private var explicitConfirmationAtSpeechStart = false
     private var suppressRealtimeDelegationForUserTurn = false
     private var pendingReconnectDelegation: CodexRealtimeDelegationCarryOver? = null
-    private var pendingGeminiResumptionHandle: String? = null
+    private var pendingGeminiResumptionHandle: GeminiLiveVoiceTransport.Resume? = null
     private val hasPendingApprovalInteraction: Boolean
         get() = currentPendingTool != null || currentCrossDeviceApproval != null
     private val hasSpeechApproval: Boolean
@@ -1241,6 +1241,10 @@ class VoiceCallSessionManager(
         }
         if (trimmed.isEmpty() && attachment == null) return false
         val transport = activeTransport ?: return false
+        if (transport is GeminiLiveVoiceTransport && !transport.acceptsText) {
+            showTransientFallbackNotice("Gemini Duplex 通话仅支持实时音频输入")
+            return false
+        }
         if (!transport.handlesFullDuplexAudio && hasPendingApprovalInteraction) {
             showTransientFallbackNotice("请先处理通话中的待确认事项")
             return false
@@ -1568,6 +1572,7 @@ class VoiceCallSessionManager(
     fun endCall() = endCall(cancelMainBrainTurn = true)
 
     private fun endCall(cancelMainBrainTurn: Boolean) {
+        (activeTransport as? GeminiLiveVoiceTransport)?.flushCaptions()
         val currentState = _uiState.value
         val conversationId = activeConversationId
         val realtimeId = activeRealtimeSession?.callId
@@ -1922,11 +1927,7 @@ class VoiceCallSessionManager(
                     } else {
                         checkpointRealtimeSession(recoverable = true)
                         cleanupResources()
-                        val defaultFailure = if (engineMode == VoiceCallEngineMode.GEMINI_LIVE) {
-                            "Gemini Live 语音连接失败"
-                        } else {
-                            "ChatGPT 极速语音连接失败"
-                        }
+                        val defaultFailure = "${engineMode.title}连接失败"
                         _uiState.update {
                             it.copy(
                                 phase = VoiceCallPhase.FAILED,
@@ -1950,7 +1951,7 @@ class VoiceCallSessionManager(
         realtimeSession: RealtimeVoiceCallTranscriptSession,
         generation: Long,
         isReconnectContinuation: Boolean,
-        geminiResumptionHandle: String? = null,
+        geminiResumptionHandle: GeminiLiveVoiceTransport.Resume? = null,
     ): RealtimeDelegationTransport {
         val delegationExecutor = AmberMainBrainDelegationExecutor(
             conversationId = conversationId,
@@ -1970,10 +1971,13 @@ class VoiceCallSessionManager(
                 } else controls.execute(conversationId, controls.generation, action, immediate = false).toString()
             },
         )
+        val voiceSettings = voiceSettingsStore.current
+        val dash = voiceSettings.dashScopeVoice.takeIf { engineMode == VoiceCallEngineMode.DASHSCOPE_REALTIME }
         val recentMessages = chatService.getConversationFlow(conversationId).value.currentMessages
         val delivery = VoiceCallRuntimeRegistry.deliveryFor(conversationId)
         val instructions = CodexRealtimePromptBuilder.buildInstructions(
-            geminiLive = engineMode == VoiceCallEngineMode.GEMINI_LIVE,
+            geminiLive = engineMode != VoiceCallEngineMode.CODEX_REALTIME,
+            nativeDelegation = dash?.live == true,
             supportsSendToChat = delivery != null,
             agentName = persona.soul.displayName,
             soulMarkdown = persona.soul.soulMarkdown,
@@ -1982,7 +1986,7 @@ class VoiceCallSessionManager(
             memoryContext = memoryContext,
             isReconnectContinuation = isReconnectContinuation,
         )
-        val initialItems = CodexRealtimePromptBuilder.buildInitialItems(recentMessages)
+        val initialItems = CodexRealtimePromptBuilder.buildInitialItems(recentMessages, callId = realtimeSession.callId)
         val shouldSuppressDelegationFn: () -> Boolean = {
             callGeneration == generation &&
                 (suppressRealtimeDelegationForUserTurn || _uiState.value.phase.isConnecting)
@@ -1994,29 +1998,34 @@ class VoiceCallSessionManager(
                 )
         }
 
-        val transport: RealtimeDelegationTransport = if (engineMode == VoiceCallEngineMode.GEMINI_LIVE) {
-            val voiceSettings = voiceSettingsStore.current
-            val resolvedCredential = voiceSettingsStore.resolvedGeminiVoiceCredential(
-                providers = settingsStore.settingsFlow.value.providers,
-            ) ?: throw CodexRealtimeException.Disconnected(
-                "请先在「语音与朗读」的 Gemini Live 设置中填写 API Key，也可到「模型服务商」配置。",
-                recoverable = false,
+        val transport: RealtimeDelegationTransport = if (engineMode != VoiceCallEngineMode.CODEX_REALTIME) {
+            val providers = settingsStore.settingsFlow.value.providers
+            val gemini = if (dash == null) voiceSettingsStore.resolvedGeminiVoiceCredential(providers) else null
+            val target = dash?.socketTarget()
+            val key = if (target != null) voiceSettingsStore.resolveDashScopeKey(providers, target) else gemini?.apiKey
+            if (key == null) throw CodexRealtimeException.Disconnected(
+                "请先在「语音与朗读」或模型服务商中配置${engineMode.shortBadge} API Key。", false,
             )
-            val wsUrl = GeminiLiveEndpointResolver.buildWebSocketUrl(
-                baseUrl = resolvedCredential.baseUrl,
-                apiKey = resolvedCredential.apiKey,
+            val model = if (dash == null) voiceSettings.geminiLiveModel else GeminiLiveModel.DEFAULT
+            val wsUrl = if (target != null) dash.socketUrl(target) else GeminiLiveEndpointResolver.callEndpoint(
+                checkNotNull(gemini).baseUrl, model == GeminiLiveModel.DUPLEX,
             )
+            val connector = OkHttpGeminiLiveWebSocketConnector(okHttpClient)
             GeminiLiveVoiceTransport(
                 wsUrl = wsUrl,
-                apiKey = resolvedCredential.apiKey,
-                model = voiceSettings.geminiLiveModel,
+                apiKey = key,
+                model = model,
                 voice = voiceSettings.geminiLiveVoice,
-                webSocketConnector = OkHttpGeminiLiveWebSocketConnector(okHttpClient),
+                dashScope = dash,
+                customVoice = if (dash == null) voiceSettingsStore.geminiCustomVoice() else "",
+                webSocketConnector = connector,
+                createInteraction = connector::createInteraction,
+                ending = { controls.ending && generation == callGeneration },
                 audioEngine = AndroidGeminiLiveAudioEngine(appContext),
                 delegationExecutor = delegationExecutor,
                 instructions = instructions,
                 initialItems = initialItems,
-                initialResumptionHandle = geminiResumptionHandle,
+                initialResumptionHandle = geminiResumptionHandle?.forConnection(wsUrl, model, key),
                 companionControl = { name, args -> companionAction(conversationId, generation, name, args) },
                 sendToChat = delivery?.let { sender -> { args, active -> sender.send(args, active = active) } },
                 scope = scope,
@@ -2031,7 +2040,6 @@ class VoiceCallSessionManager(
                 authStore = authStore,
                 oauthClient = oauthClient,
             )
-            val voiceSettings = voiceSettingsStore.current
             val signalingClient = CodexRealtimeSignalingClient(
                 voice = voiceSettings.codexRealtimeVoice,
                 credentialProvider = credProvider,
@@ -2095,6 +2103,43 @@ class VoiceCallSessionManager(
 
         transport.attach(
             VoiceCallTransportCallbacks(
+                onSessionEnded = {
+                    if (activeTransport === transport && callGeneration == generation) endCall(cancelMainBrainTurn = false)
+                },
+                onCaptionSaved = { user, text ->
+                    if (activeTransport !== transport || callGeneration != generation) return@VoiceCallTransportCallbacks
+                    if (user) {
+                        realtimeSession.onUserTurnCompleted(text, appendTranscript, updateTranscript)
+                        _uiState.update { it.copy(liveUserTranscript = "") }
+                    } else {
+                        realtimeSession.onAssistantTranscriptCompleted(text)
+                        realtimeSession.onAssistantTurnCompleted(appendTranscript)
+                    }
+                },
+                onCaptionPreview = { user, text ->
+                    if (activeTransport !== transport || callGeneration != generation) return@VoiceCallTransportCallbacks
+                    val state = _uiState.value
+                    if (user) {
+                        if (text.isNotBlank()) userInteracted()
+                        if (state.liveUserTranscript.isBlank()) {
+                            suppressRealtimeDelegationForUserTurn = false
+                            capturePendingSpeechTarget()
+                            if (reading.state == VoiceReadingState.READING) pauseReading()
+                        }
+                        _uiState.update { it.copy(liveUserTranscript = text.takeLast(200)) }
+                    } else {
+                        controls.onRealtimeOutputStarted()
+                        realtimeOutputPending.value = true
+                        if (awaitingRealtimeReadingEnd) realtimeReadingStarted = true
+                        val frames = transport.playbackFrames
+                        if (state.liveAgentCaption.isBlank()) progress = RealtimeSentenceProgress(frames?.played ?: 0L)
+                        _uiState.update { it.copy(
+                            liveAgentCaption = text,
+                            playingSentence = progress?.update(text, frames),
+                            phase = if (it.phase.isConnecting || realtimeSession.isDelegationInFlight) it.phase else VoiceCallPhase.SPEAKING,
+                        ) }
+                    }
+                },
                 onAssistantTextDelta = { delta ->
                     if (activeTransport !== transport || callGeneration != generation) return@VoiceCallTransportCallbacks
                     if (awaitingRealtimeReadingEnd) realtimeReadingStarted = true
@@ -2320,7 +2365,7 @@ class VoiceCallSessionManager(
         pauseReading()
         interruptedReadingOutput?.cancel()
         interruptedReadingOutput = null
-        pendingGeminiResumptionHandle = (activeTransport as? GeminiLiveVoiceTransport)?.latestResumptionHandle
+        pendingGeminiResumptionHandle = (activeTransport as? GeminiLiveVoiceTransport)?.resumeToken()
         val carried = (activeTransport as? RealtimeDelegationTransport)?.takeDelegationForReconnect()
         if (carried != null) {
             pendingReconnectDelegation?.cancel()
@@ -2721,6 +2766,7 @@ class VoiceCallSessionManager(
         pacing = VoiceCompanion()
         syncCompanion(SystemClock.elapsedRealtime())
         controls.reset()
+        pendingGeminiResumptionHandle = null
         ignoredBackchannel = false
         resetPatience()
         connectJob?.cancel()
@@ -3472,7 +3518,7 @@ class VoiceCallSessionManager(
         engineMode: VoiceCallEngineMode,
         dialogueRole: GatewayEndpointRole?,
     ): String = when {
-        engineMode == VoiceCallEngineMode.GEMINI_LIVE -> VoiceCallEngineMode.GEMINI_LIVE.shortBadge
+        engineMode == VoiceCallEngineMode.GEMINI_LIVE || engineMode == VoiceCallEngineMode.DASHSCOPE_REALTIME -> engineMode.shortBadge
         engineMode == VoiceCallEngineMode.CODEX_REALTIME -> VoiceCallEngineMode.CODEX_REALTIME.shortBadge
         dialogueRole == GatewayEndpointRole.CLOUD -> "全能 · 云端"
         dialogueRole == GatewayEndpointRole.MAC -> "全能 · Mac"

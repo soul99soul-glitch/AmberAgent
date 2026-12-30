@@ -1,5 +1,7 @@
 package app.amber.feature.runtime
 
+import app.amber.core.ai.tools.requestedImageReferences
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import app.amber.feature.tools.capabilityForTool
 import app.amber.feature.tools.SafeMediaSourceResolver
 import java.net.URI
@@ -269,14 +271,36 @@ internal object ExecutionPolicyGate {
         }
         // Locals: cross-module public properties do not smart cast.
         val allowedRoots = policy.allowedPathRoots
-        if (allowedRoots != null) {
+        if (toolName == "generate_image" && (allowedRoots != null || policy.allowedDomains != null)) {
+            val args = parsedArgs(toolName, input, json) ?: return failClosed(toolName, "invalid arguments", "path")
+            val refs = runCatching { requestedImageReferences(args) }.getOrNull()
+                ?: return failClosed(toolName, "invalid image references", "path")
+            for (ref in refs) {
+                val url = ref.source.toHttpUrlOrNull()
+                if (url != null) {
+                    policy.allowedDomains?.let { domains ->
+                        if (domains.none { url.host == it.trim().lowercase() || url.host.endsWith("." + it.trim().lowercase()) }) {
+                            return failClosed(toolName, "image host is outside allowed domains", "domain")
+                        }
+                    }
+                } else if (allowedRoots != null) {
+                    if (ref.source in setOf("attached", "all_attached", "latest", "latest_generated", "persona")) {
+                        return failClosed(toolName, "requires an explicit image path", "path")
+                    }
+                    val source = JsonObject(mapOf("source_image_url" to JsonPrimitive(ref.source)))
+                    checkPathArgs(toolName, source, FILE_PATH_ARGS.getValue(toolName), allowedRoots)?.let { return it }
+                }
+            }
+        } else if (allowedRoots != null) {
             UNMODELED_ROOT_PATH_TOOLS[toolName]?.let { rootDomain ->
                 return "Tool '$toolName' operates in $rootDomain, a root domain this run's path " +
                     "policy does not model; denied while allowedPathRoots is narrowed " +
                     "(fail-closed v1 boundary)."
             }
             FILE_PATH_ARGS[toolName]?.let { pathArgs ->
-                checkPathArgs(toolName, input, pathArgs, allowedRoots, json)?.let { return it }
+                val args = parsedArgs(toolName, input, json)
+                    ?: return failClosed(toolName, "arguments could not be parsed as a JSON object", "path")
+                checkPathArgs(toolName, args, pathArgs, allowedRoots)?.let { return it }
             }
         }
         val allowedDomains = policy.allowedDomains
@@ -297,19 +321,10 @@ internal object ExecutionPolicyGate {
 
     private fun checkPathArgs(
         toolName: String,
-        input: String,
+        args: JsonObject,
         pathArgs: List<PathArg>,
         roots: List<String>,
-        json: Json,
     ): String? {
-        val args = parsedArgs(toolName, input, json)
-            ?: return failClosed(toolName, "arguments could not be parsed as a JSON object", "path")
-        if (toolName == "generate_image" &&
-            (args["mode"] as? JsonPrimitive)?.contentOrNull == "edit" &&
-            (args["source_image_url"] as? JsonPrimitive)?.contentOrNull.isNullOrBlank()
-        ) {
-            return failClosed(toolName, "requires an explicit image source for edit mode", "path")
-        }
         // Compare canonical-to-canonical: File.canonicalPath resolves symlinked
         // ancestors (e.g. /tmp -> /private/tmp), so the roots must be
         // canonicalized with the same rule as the candidate paths.

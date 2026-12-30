@@ -331,6 +331,10 @@ data class VoiceCallTransportCallbacks(
     val onDelegationStarted: ((itemId: String) -> Unit)? = null,
     val onDelegationFinished: ((itemId: String, producedVisibleTimelineReply: Boolean) -> Unit)? = null,
     val onRealtimeOutputFinished: (() -> Unit)? = null,
+    val onCaptionPreview: ((user: Boolean, text: String) -> Unit)? = null,
+    /** Persist a partial caption without running spoken commands or approvals. */
+    val onCaptionSaved: ((user: Boolean, text: String) -> Unit)? = null,
+    val onSessionEnded: (() -> Unit)? = null,
 )
 
 interface VoiceCallTransport {

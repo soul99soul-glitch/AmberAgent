@@ -66,6 +66,35 @@ class VoiceProfileStorageTest {
     private fun store() = VoiceSettingsStore(RuntimeEnvironment.getApplication(), SecretStore(backend, cipher))
 
     @Test
+    fun dashScopeCredentialsFollowResolvedWorkspaceAndRegion() {
+        val voice = store()
+        val options = DashScopeVoiceOptions(model = DashScopeVoiceOptions.LIVE, workspaceId = "ws-b", region = "ap-southeast-1")
+        voice.update { it.copy(dashScopeVoice = options) }
+        fun provider(host: String, key: String) = app.amber.ai.provider.ProviderSetting.OpenAI(
+            baseUrl = "https://$host/compatible-mode/v1", apiKey = key,
+        )
+        fun resolve(providers: List<app.amber.ai.provider.ProviderSetting>) =
+            voice.resolveDashScopeKey(providers, voice.current.dashScopeVoice.socketTarget())
+        val other = listOf(provider("dashscope.aliyuncs.com", "beijing"),
+            provider("ws-a.ap-southeast-1.maas.aliyuncs.com", "other-workspace"))
+        val shared = provider("dashscope-intl.aliyuncs.com", "singapore")
+        val exact = provider("ws-b.ap-southeast-1.maas.aliyuncs.com", "exact")
+        assertEquals("exact", resolve(other + shared + exact))
+        assertNull(resolve(other))
+        assertEquals("singapore", resolve(other + shared))
+        val direct = options.copy(baseUrl = exact.baseUrl, workspaceId = "ignored", region = "cn-beijing")
+        assertEquals("exact", voice.resolveDashScopeKey(other + exact, direct.socketTarget()))
+        assertNull(voice.resolveDashScopeKey(other + exact, options.copy(baseUrl = "proxy.test").socketTarget()))
+        val slot = voice.dashScopeSlot(options.socketTarget())
+        voice.saveRealtimeSecret("dedicated", slot)
+        assertEquals("dedicated", resolve(other + exact))
+        voice.update { it.copy(dashScopeVoice = options.copy(workspaceId = "ws-a")) }
+        assertNull(resolve(emptyList()))
+        voice.update { it.copy(dashScopeVoice = options.copy(region = "cn-beijing")) }
+        assertNull(resolve(emptyList()))
+    }
+
+    @Test
     fun privacyStopsReplacementWhilePreparingAndAfterPause() {
         val context = RuntimeEnvironment.getApplication()
         val scope = AppScope()

@@ -78,6 +78,9 @@ import kotlinx.serialization.json.put
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import okhttp3.OkHttpClient
+import kotlinx.coroutines.flow.collect
+import app.amber.ai.provider.providers.openai.ResponseAPI
+import app.amber.ai.provider.OpenAIAuthMode
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
@@ -159,6 +162,106 @@ class ChatGenerationRoundEngineTest : DurableRuntimeTestBase() {
             providerSetting: ProviderSetting.OpenAI,
             params: ImageGenerationParams,
         ): ImageGenerationResult = error("not used")
+    }
+
+    @Test
+    fun generatedImagePreviewReachesVisionOnlyOnWire() = runBlocking {
+        val user = UIMessage.user("生成后检查图片")
+        val conversation = conversationFor(listOf(user))
+        val dir = context.filesDir.resolve("chat_images/" + conversation.id).apply { mkdirs() }
+        val file = dir.resolve("output.png")
+        val bitmap = android.graphics.Bitmap.createBitmap(2048, 1024, android.graphics.Bitmap.Config.ARGB_8888)
+        file.outputStream().use { bitmap.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, it) }
+        bitmap.recycle()
+        val image = UIMessagePart.Image("file://$file")
+        val receipt = UIMessagePart.Tool("gen", "generate_image", "{}", listOf(image, UIMessagePart.Text("image_uris: file://$file")))
+        val message = UIMessage(role = MessageRole.ASSISTANT, parts = listOf(receipt))
+        val messages = listOf(user, message)
+        val gateway = ScriptedGateway(List(2) { ScriptedGateway.Attempt(listOf(completeChunk("ok"))) })
+        val writer = RecordingWriter()
+        for (model in listOf(visionModel(), visionModel().copy(inputModalities = listOf(Modality.TEXT)))) {
+            engine(gateway).generateRound(request(model, settings(model, providerSetting(model)), messages,
+                conversation, stream = false, events = writer)) {}
+        }
+        val sent = gateway.received.first()
+        val preview = sent.flatMap { it.parts }.filterIsInstance<UIMessagePart.Image>().single()
+        assertTrue(preview.url.startsWith("data:image/jpeg;base64,"))
+        val data = java.util.Base64.getDecoder().decode(preview.url.substringAfter(','))
+        assertTrue(data.size in 1..524_288)
+        val bounds = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        android.graphics.BitmapFactory.decodeByteArray(data, 0, data.size, bounds)
+        assertTrue(bounds.outWidth in 1..1024 && bounds.outHeight in 1..1024)
+        val textOnly = gateway.received.last()
+        assertFalse(textOnly.flatMap { it.parts }.any { it is UIMessagePart.Image })
+        assertTrue(textOnly.flatMap { it.getTools() }.single().output.toString().contains("不支持看图"))
+        assertTrue(textOnly.flatMap { it.getTools() }.single().output.toString().contains("image_uris"))
+        assertTrue(writer.snapshots.none { "data:image" in it.renderedPreview })
+        assertEquals(image, message.getTools().single().output.first())
+        assertTrue(image.url.startsWith("file://"))
+
+        // Capture the actual adapter requests locally.
+        val bodies = mutableListOf<String>()
+        val client = OkHttpClient.Builder().addInterceptor { chain ->
+            bodies += okio.Buffer().also { chain.request().body!!.writeTo(it) }.readUtf8()
+            throw java.io.IOException("captured")
+        }.build()
+        val params = TextGenerationParams(visionModel())
+        val openai = app.amber.ai.provider.providers.OpenAIProvider(client, null)
+        val setting = ProviderSetting.OpenAI(apiKey = "fixture", useResponseApi = false)
+        runCatching { openai.complete(setting, sent, params) }
+        runCatching { openai.complete(setting.copy(useResponseApi = true), sent, params) }
+        runCatching { ResponseAPI(client).streamText(setting.copy(authMode = OpenAIAuthMode.CODEX_OAUTH), sent, params).collect() }
+        runCatching { app.amber.ai.provider.providers.ClaudeProvider(client, null).complete(ProviderSetting.Claude(apiKey = "fixture"), sent, params) }
+        runCatching { app.amber.ai.provider.providers.GoogleProvider(client, null).complete(ProviderSetting.Google(apiKey = "fixture"), sent, params) }
+        assertEquals(5, bodies.size)
+        listOf("image_url", "input_image", "input_image", "base64", "inlineData").forEachIndexed { i, key ->
+            assertTrue("missing $key at $i", key in bodies[i])
+            assertTrue("missing preview at $i", preview.url.substringAfter(',') in bodies[i])
+        }
+    }
+
+    @Test
+    fun followUpReceivesGeneratedImageButNoOldScreenAndExpiresAfterAnotherUserTurn() = runBlocking {
+        val user = UIMessage.user("draw")
+        val conversation = conversationFor(listOf(user))
+        val file = context.filesDir.resolve("chat_images/" + conversation.id + "/test.png")
+        file.parentFile!!.mkdirs()
+        val bitmap = android.graphics.Bitmap.createBitmap(16, 16, android.graphics.Bitmap.Config.ARGB_8888)
+        file.outputStream().use { bitmap.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, it) }
+        bitmap.recycle()
+        val result = UIMessage(role = MessageRole.ASSISTANT, parts = listOf(
+            UIMessagePart.Tool("gen", "generate_image", "{}", listOf(UIMessagePart.Image("file://$file"))),
+            screenResult("old-screen"),
+        ))
+        val followUp = listOf(user, result, UIMessage.user("describe it"))
+        val gateway = ScriptedGateway(List(2) { ScriptedGateway.Attempt(listOf(completeChunk("ok"))) })
+        val model = visionModel()
+        for (messages in listOf(followUp, followUp + UIMessage.assistant("ok") + UIMessage.user("next"))) {
+            engine(gateway).generateRound(request(model, settings(model, providerSetting(model)), messages,
+                conversation, stream = false)) {}
+        }
+        val images = gateway.received.map { sent -> sent.flatMap { it.parts }.filterIsInstance<UIMessagePart.Image>() }
+        assertEquals(listOf(1, 0), images.map { it.size })
+        assertTrue(images.first().single().url.startsWith("data:image/jpeg;base64,"))
+    }
+
+    @Test
+    fun generatedPreviewOnlyUsesLatestOwnedResults() = runBlocking {
+        val user = UIMessage.user("edit")
+        fun result(id: String, count: Int) = UIMessage(role = MessageRole.ASSISTANT,
+            parts = listOf(UIMessagePart.Tool(id, "generate_image", "{}", List(count) { UIMessagePart.Image("file:///outside/$id-$it.png") })))
+        val history = listOf(user, result("old", 1), result("new", 5))
+        val observation = withScreenCaptureForModel(history, true, user.id).last()
+        val images = observation.parts.filterIsInstance<UIMessagePart.Image>()
+        assertEquals(4, images.size)
+        assertTrue(images.all { "new" in it.url })
+        val twoTurns = listOf(user, result("previous", 3), UIMessage.user("again"), result("latest", 2))
+        val recent = withScreenCaptureForModel(twoTurns, true, twoTurns[2].id).last().parts.filterIsInstance<UIMessagePart.Image>()
+        assertEquals(listOf("previous-1.png", "previous-2.png", "latest-0.png", "latest-1.png"),
+            recent.map { it.url.substringAfterLast('/') })
+        val safe = materializeGeneratedImages(observation, context.filesDir)
+        assertTrue(safe.parts.none { it is UIMessagePart.Image })
+        assertTrue(safe.toText().contains("预览不可用"))
     }
 
     private fun visionModel() = Model(

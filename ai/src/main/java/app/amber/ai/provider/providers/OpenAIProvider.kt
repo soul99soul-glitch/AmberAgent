@@ -56,6 +56,8 @@ import app.amber.ai.util.mergeCustomBody
 import app.amber.ai.util.toHeaders
 import app.amber.common.http.await
 import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import okio.ByteString.Companion.toByteString
 import okhttp3.MultipartBody
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -143,6 +145,7 @@ class OpenAIProvider internal constructor(
                 Model(
                     modelId = id,
                     displayName = id,
+                    type = ModelRegistry.registrationType(id),
                 )
             }
         }
@@ -446,9 +449,24 @@ class OpenAIProvider internal constructor(
         params: ImageGenerationParams
     ): ImageGenerationResult = withContext(Dispatchers.IO) {
         when (providerSetting.authMode) {
-            OpenAIAuthMode.API_KEY -> when (params.mode) {
-                ImageGenerationMode.EDIT -> generateImageViaImagesEditEndpoint(providerSetting, params)
-                ImageGenerationMode.CREATE -> generateImageViaImagesEndpoint(providerSetting, params)
+            OpenAIAuthMode.API_KEY -> when {
+                usesBailianImageEdit(providerSetting, params.model.modelId) -> {
+                    if (ModelRegistry.isQwenImage(params.model.modelId)) {
+                        val host = providerSetting.baseUrl.toHttpUrlOrNull()?.host
+                        require(host != "dashscope.aliyuncs.com" && host != "dashscope-intl.aliyuncs.com") {
+                            "百炼通用域名不支持 Qwen Image 兼容生图。请将服务商 Base URL 改为 " +
+                                "https://{WorkspaceId}.{Region}.maas.aliyuncs.com/compatible-mode/v1，" +
+                                "将占位符替换为业务空间 ID 和对应地域（如 cn-beijing）。"
+                        }
+                    }
+                    // Bailian allows only n=1 for b64_json. Keep the requested total.
+                    val items = List(params.numOfImages) {
+                        generateImageViaImagesEndpoint(providerSetting, params.copy(numOfImages = 1), bailian = true).items
+                    }.flatten()
+                    ImageGenerationResult(items = items)
+                }
+                params.mode == ImageGenerationMode.EDIT -> generateImageViaImagesEditEndpoint(providerSetting, params)
+                else -> generateImageViaImagesEndpoint(providerSetting, params)
             }
             // Codex OAuth tokens cannot hit /v1/images/generations directly, but the
             // Codex backend exposes image generation as a built-in tool on its
@@ -470,15 +488,16 @@ class OpenAIProvider internal constructor(
     private suspend fun generateImageViaImagesEndpoint(
         providerSetting: ProviderSetting.OpenAI,
         params: ImageGenerationParams,
+        bailian: Boolean = false,
     ): ImageGenerationResult {
         val key = keyRoulette.next(providerSetting.apiKey, providerSetting.id.toString())
 
         val request = Request.Builder()
-            .url("${providerSetting.baseUrl}/images/generations")
+            .url("${providerSetting.baseUrl.trimEnd('/')}/images/generations")
             .headers(params.customHeaders.toHeaders())
             .addHeader("Authorization", "Bearer $key")
             .addHeader("Content-Type", "application/json")
-            .post(buildImagesGenerationsBody(params).toRequestBody("application/json".toMediaType()))
+            .post(buildImagesGenerationsBody(params, bailian).toRequestBody("application/json".toMediaType()))
             .build()
 
         val bodyStr = withCancellableCall {
@@ -506,7 +525,7 @@ class OpenAIProvider internal constructor(
         val key = keyRoulette.next(providerSetting.apiKey, providerSetting.id.toString())
 
         val request = Request.Builder()
-            .url("${providerSetting.baseUrl}/images/edits")
+            .url("${providerSetting.baseUrl.trimEnd('/')}/images/edits")
             .headers(params.customHeaders.toHeaders())
             .addHeader("Authorization", "Bearer $key")
             .post(buildImagesEditMultipart(params))
@@ -584,7 +603,7 @@ class OpenAIProvider internal constructor(
                     }
                 })
             }
-        }.mergeCustomBody(params.customBody)
+        }.mergeCustomBody(params.customBody.filterNot { it.key == "tools" })
 
         // [Review fix] Build a fresh request after any token refresh so the
         // ChatGPT-Account-Id header reflects the post-refresh tokens. The
@@ -791,50 +810,61 @@ class OpenAIProvider internal constructor(
 
     private fun defaultCodexOAuthModels(): List<Model> = defaultCodexOAuthModelList()
 
-    /**
-     * P6-02: request body for the create path (`/images/generations`). Kept
-     * byte-identical to the pre-P6-02 shape — no mode / source fields leak
-     * into create requests (test: create 不受影响).
-     */
-    internal fun buildImagesGenerationsBody(params: ImageGenerationParams): String =
+    internal fun buildImagesGenerationsBody(params: ImageGenerationParams, bailian: Boolean = false): String =
         json.encodeToString(
             buildJsonObject {
                 put("model", params.model.modelId)
-                put("prompt", params.prompt)
+                put("prompt", if (bailian) params.labelledPrompt() else params.prompt)
                 put("n", params.numOfImages)
-                put("size", imageSizeString(params))
-            }.mergeCustomBody(params.customBody)
+                put("size", imageSizeString(params, bailian))
+                if (bailian) put("response_format", "b64_json")
+                if (params.mode == ImageGenerationMode.EDIT) {
+                    val refs = params.references
+                    val limit = bailianReferenceLimit(params.model.modelId)
+                    require(refs.size in 1..limit) { "百炼当前模型需要 1 至 $limit 张参考图" }
+                    val images = refs.map { ref ->
+                        val url = ref.source
+                        if (url.toHttpUrlOrNull() != null) url else {
+                            val (file, mime) = localEditSource(url, BAILIAN_EDIT_MAX_SOURCE_BYTES)
+                            "data:$mime;base64," + file.readBytes().toByteString().base64()
+                        }
+                    }
+                    if (images.size == 1) put("image", images.single())
+                    else putJsonArray("image") { images.forEach { add(kotlinx.serialization.json.JsonPrimitive(it)) } }
+                }
+            }.mergeCustomBody(params.customBody.filterNot { if (bailian) it.key == "image" else it.key == "size" })
         )
 
-    /**
-     * P6-02: multipart body for the edit path (`/images/edits`). Carries the
-     * source image file plus prompt / model / n / size. Exposed internally so
-     * JVM tests can assert the constructed request without a live server.
-     */
-    internal fun buildImagesEditMultipart(params: ImageGenerationParams): MultipartBody {
-        val sourceUrl = params.sourceImageUrl
-            ?: error("mode=EDIT requires a source image URL")
+    private fun localEditSource(sourceUrl: String, maxBytes: Long): Pair<File, String> {
+        require(sourceUrl.isNotBlank()) { "mode=EDIT requires a source image URL" }
         val sourceFile = File(sourceUrl.removePrefix("file://"))
-        require(sourceFile.exists()) {
+        require(sourceFile.isFile) {
             "Source image not found: ${sourceFile.absolutePath}"
         }
-        require(sourceFile.length() <= IMAGE_EDIT_MAX_SOURCE_BYTES) {
-            "Source image exceeds the ${IMAGE_EDIT_MAX_SOURCE_BYTES / (1024 * 1024)}MB edit limit"
+        val size = sourceFile.length()
+        require(size > 0) { "Source image is empty" }
+        require(size <= maxBytes) {
+            "Source image exceeds the ${maxBytes / (1024 * 1024)}MB edit limit"
         }
         val mimeType = sourceImageMimeType(sourceFile.name)
             ?: error("Unsupported source image format: ${sourceFile.name} (expected png/jpg/jpeg/webp)")
-        return MultipartBody.Builder()
+        return sourceFile to mimeType
+    }
+
+    internal fun buildImagesEditMultipart(params: ImageGenerationParams): MultipartBody {
+        val refs = params.references
+        require(refs.isNotEmpty()) { "mode=EDIT requires a source image URL" }
+        val body = MultipartBody.Builder()
             .setType(MultipartBody.FORM)
             .addFormDataPart("model", params.model.modelId)
-            .addFormDataPart("prompt", params.prompt)
+            .addFormDataPart("prompt", params.labelledPrompt())
             .addFormDataPart("n", params.numOfImages.toString())
             .addFormDataPart("size", imageSizeString(params))
-            .addFormDataPart(
-                "image",
-                sourceFile.name,
-                sourceFile.asRequestBody(mimeType.toMediaType()),
-            )
-            .build()
+        for (ref in refs) {
+            val (file, mime) = localEditSource(ref.source, IMAGE_EDIT_MAX_SOURCE_BYTES)
+            body.addFormDataPart(if (refs.size == 1) "image" else "image[]", file.name, file.asRequestBody(mime.toMediaType()))
+        }
+        return body.build()
     }
 
     /**
@@ -843,27 +873,40 @@ class OpenAIProvider internal constructor(
      * size ceiling and format allowlist so the two layers cannot drift.
      */
     companion object {
+        fun bailianReferenceLimit(modelId: String): Int =
+            if (modelId.substringAfterLast('/').startsWith("qwen-image-3.0", true)) 3 else 10
+
+        fun usesBailianImageEdit(provider: ProviderSetting.OpenAI, modelId: String): Boolean =
+            provider.authMode == OpenAIAuthMode.API_KEY && (ModelRegistry.isQwenImage(modelId) ||
+                provider.baseUrl.toHttpUrlOrNull()?.host?.endsWith(".aliyuncs.com") == true)
+
         /** P6-02: client-side ceiling for edit source uploads (gpt-image-1 max). */
         const val IMAGE_EDIT_MAX_SOURCE_BYTES: Long = 5L * 1024 * 1024
+        const val BAILIAN_EDIT_MAX_SOURCE_BYTES: Long = 10L * 1024 * 1024
 
-        /**
-         * Custom-size-aware size string. Prefers [ImageGenerationParams.customWidth]
-         * / [customHeight] when both are set, otherwise falls back to the
-         * [ImageAspectRatio] preset mapping.
-         */
-        fun imageSizeString(params: ImageGenerationParams): String {
+        /** Only Bailian accepts the scaled ratios. API-key and Codex requests share fixed presets. */
+        fun imageSizeString(params: ImageGenerationParams, bailian: Boolean = false): String {
             val width = params.customWidth
             val height = params.customHeight
-            if (width != null && height != null) {
-                return "${width}x${height}"
+            if (bailian) {
+                if (width != null && height != null) return "${width}x$height"
+                val edge = when (params.resolution) {
+                    "4K", "2K" -> 2048
+                    "1K" -> 1024
+                    else -> if (params.aspectRatio == ImageAspectRatio.SQUARE) 1024 else 1536
+                }
+                return params.aspectRatio.size(edge)
             }
-            return imageSizeString(params.aspectRatio)
+            return if (width != null && height != null) imagePreset(width, height)
+                else imageSizeString(params.aspectRatio)
         }
 
-        fun imageSizeString(aspectRatio: ImageAspectRatio): String = when (aspectRatio) {
-            ImageAspectRatio.SQUARE -> "1024x1024"
-            ImageAspectRatio.LANDSCAPE -> "1536x1024"
-            ImageAspectRatio.PORTRAIT -> "1024x1536"
+        fun imageSizeString(aspectRatio: ImageAspectRatio): String = imagePreset(aspectRatio.width, aspectRatio.height)
+
+        private fun imagePreset(width: Int, height: Int): String = when {
+            width > height -> "1536x1024"
+            height > width -> "1024x1536"
+            else -> "1024x1024"
         }
 
         fun sourceImageMimeType(fileName: String): String? = when (

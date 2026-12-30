@@ -10,6 +10,7 @@ import app.amber.ai.provider.providers.openai.OpenAICodexAuthStore
 import app.amber.ai.provider.providers.openai.OpenAICodexAuthTokens
 import app.amber.core.settings.secret.SecretDescriptor
 import app.amber.core.settings.secret.SecretStore
+import okhttp3.HttpUrl
 import java.util.UUID
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -217,40 +218,48 @@ enum class VoiceCallEngineMode(
     GEMINI_LIVE(
         title = "Gemini Live 极速语音",
         shortBadge = "Gemini 极速",
-        detail = "WebSocket 直连 Gemini 3.8 Live 实时语音，支持原生双工打断、异步主脑委派与无缝续连",
-    );
-
-    val isRealtime: Boolean
-        get() = this == CODEX_REALTIME || this == GEMINI_LIVE
-}
-
-@Serializable
-enum class GeminiLiveModel(
-    val wireId: String,
-    val displayName: String,
-    val supportsThinkingLevel: Boolean,
-) {
-    @SerialName("gemini-3.8-live")
-    GEMINI_3_8_LIVE(
-        wireId = "gemini-3.8-live",
-        displayName = "Gemini 3.8 Live",
-        supportsThinkingLevel = false,
+        detail = "Gemini Live 1 与 Duplex 1 实验档",
     ),
 
-    @SerialName("gemini-3.8-live-extended-thinking")
-    GEMINI_3_8_LIVE_EXTENDED_THINKING(
-        wireId = "gemini-3.8-live-extended-thinking",
-        displayName = "Gemini 3.8 Live（深度思考）",
-        supportsThinkingLevel = true,
-    );
+    @SerialName("dashscope_realtime")
+    DASHSCOPE_REALTIME("阿里云百炼", "百炼", "Qwen Audio 与 Omni 实时通话");
+
+    val isRealtime: Boolean get() = this != CASCADED
+}
+
+@OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
+@Serializable
+enum class GeminiLiveModel(val id: String) {
+    @kotlinx.serialization.json.JsonNames("gemini-3.8-live")
+    @SerialName("gemini-live-1")
+    STANDARD("gemini-live-1"),
+
+    @kotlinx.serialization.json.JsonNames("gemini-3.8-live-extended-thinking")
+    @SerialName("gemini-live-1-extended-thinking")
+    THINKING("gemini-live-1-extended-thinking"),
+
+    @SerialName("gemini-live-duplex-1")
+    DUPLEX("gemini-live-duplex-1");
+
+    val wireId get() = if (this == DUPLEX) id else STANDARD.id
+    val supportsThinkingLevel get() = this == THINKING
+
+    fun voiceName(preset: GeminiLiveVoice, custom: String): String {
+        val name = custom.trim().ifBlank { preset.wireId }
+        return if (this == DUPLEX && isReplica(name)) GeminiLiveVoice.DEFAULT.wireId else name
+    }
 
     companion object {
-        val DEFAULT: GeminiLiveModel = GEMINI_3_8_LIVE
+        val DEFAULT = STANDARD
+        fun isReplica(name: String) = name.startsWith("voice_", true) || name.startsWith("voicekey_", true)
     }
 }
 
 @Serializable
 enum class GeminiLiveVoice(val wireId: String, val displayName: String) {
+    @SerialName("Fola")
+    FOLA("Fola", "Fola（默认）"),
+
     @SerialName("Kore")
     KORE("Kore", "Kore（坚定清晰）"),
 
@@ -276,7 +285,7 @@ enum class GeminiLiveVoice(val wireId: String, val displayName: String) {
     ORUS("Orus", "Orus（从容低沉）");
 
     companion object {
-        val DEFAULT: GeminiLiveVoice = KORE
+        val DEFAULT: GeminiLiveVoice = FOLA
     }
 }
 
@@ -516,6 +525,7 @@ data class AndroidVoiceSettings(
     val codexRealtimeVoice: CodexRealtimeVoice = CodexRealtimeVoice.COVE,
     val geminiLiveModel: GeminiLiveModel = GeminiLiveModel.DEFAULT,
     val geminiLiveVoice: GeminiLiveVoice = GeminiLiveVoice.DEFAULT,
+    val dashScopeVoice: DashScopeVoiceOptions = DashScopeVoiceOptions(),
     val geminiLiveLinkedProviderId: String? = null,
     val geminiVoiceBaseUrl: String = "",
     val callInterruptMode: VoiceCallInterruptMode = VoiceCallInterruptMode.AUTO,
@@ -823,13 +833,57 @@ class VoiceSettingsStore(
         return explicit.ifEmpty { profile.provider.defaultBaseUrl }
     }
 
+    // Changing a proxy through settings or app_config must not forward an existing key to another origin.
+    internal fun geminiSlot(address: String, customVoice: Boolean = false): SecretDescriptor {
+        val base = realtimeBase(address, GeminiLiveCredentialResolver.DEFAULT_BASE_URL)
+        val suffix = if (base.isHttps && base.port == 443 && base.host == "generativelanguage.googleapis.com") ""
+            else "_${base.scheme}_${base.host}_${base.port}"
+        return SecretDescriptor(SECRET_SCOPE_VOICE, "gemini_live$suffix", if (customVoice) "custom_voice" else "api_key")
+    }
+
+    // The legacy shared slot has no origin information, so it cannot safely be reused.
+    internal fun dashScopeSlot(target: HttpUrl) = SecretDescriptor(
+        SECRET_SCOPE_VOICE, "dashscope_realtime_${target.scheme}_${target.host}_${target.port}", "api_key",
+    )
+
+    internal fun realtimeSecret(slot: SecretDescriptor) = secretStore.read(slot).orEmpty()
+
+    internal fun geminiCustomVoice() = realtimeSecret(geminiSlot(current.geminiVoiceBaseUrl, true))
+
+    internal fun saveRealtimeSecret(value: String, slot: SecretDescriptor) {
+        if (value.isBlank()) secretStore.delete(slot) else secretStore.update(slot, value.trim())
+        _geminiVoiceKeyRevision.value += 1
+    }
+
+    internal fun resolveDashScopeKey(providers: List<ProviderSetting>, target: HttpUrl): String? {
+        GeminiLiveCredentialResolver.firstUsableApiKey(realtimeSecret(dashScopeSlot(target)))?.let { return it }
+        fun matches(address: String, host: String): Boolean {
+            if (address.isBlank()) return false
+            val base = runCatching { realtimeBase(address, DashScopeVoiceOptions.DEFAULT_BASE) }.getOrNull() ?: return false
+            return base.isHttps && base.port == 443 && base.host == host
+        }
+        for (host in DashScopeVoiceOptions.credentialHosts(target)) {
+            for (provider in providers.filterIsInstance<ProviderSetting.OpenAI>()) {
+                if (provider.enabled && provider.authMode == OpenAIAuthMode.API_KEY && matches(provider.baseUrl, host)) {
+                    GeminiLiveCredentialResolver.firstUsableApiKey(provider.apiKey)?.let { return it }
+                }
+            }
+            for (profile in current.profiles) {
+                if (profile.provider == TtsProviderKind.COSYVOICE && matches(resolvedTtsBaseUrl(profile, providers), host)) {
+                    resolvedTtsApiKey(profile, providers)?.let { return it }
+                }
+            }
+        }
+        return null
+    }
+
     fun storedGeminiVoiceApiKey(): String? {
-        val loaded = secretStore.read(geminiVoiceSecretDescriptor())?.trim()
+        val loaded = secretStore.read(geminiSlot(current.geminiVoiceBaseUrl))?.trim()
         return loaded?.takeIf { it.isNotEmpty() && !isMaskedSecret(it) }
     }
 
     fun setGeminiVoiceApiKey(apiKey: String?, baseUrl: String? = null) {
-        val descriptor = geminiVoiceSecretDescriptor()
+        val descriptor = geminiSlot(baseUrl ?: current.geminiVoiceBaseUrl)
         val trimmed = apiKey?.trim().orEmpty()
         if (trimmed.isNotEmpty()) {
             secretStore.update(descriptor, trimmed)
@@ -844,10 +898,11 @@ class VoiceSettingsStore(
 
     fun resolvedGeminiVoiceCredential(providers: List<ProviderSetting>): ResolvedGeminiVoiceCredential? {
         val s = _settings.value
+        if (runCatching { realtimeBase(s.geminiVoiceBaseUrl, GeminiLiveCredentialResolver.DEFAULT_BASE_URL) }.isFailure) return null
         return GeminiLiveCredentialResolver.resolveVoiceCredential(
             dedicatedApiKey = storedGeminiVoiceApiKey(),
             dedicatedBaseUrl = s.geminiVoiceBaseUrl,
-            providers = providers,
+            providers = if (s.geminiVoiceBaseUrl.isBlank()) providers else emptyList(),
             preferredProviderId = s.geminiLiveLinkedProviderId,
         )
     }

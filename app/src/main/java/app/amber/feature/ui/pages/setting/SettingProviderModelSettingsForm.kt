@@ -200,13 +200,16 @@ internal fun ModelSettingsForm(
     }
 
     fun setModelId(id: String) {
+        val fallback = if (ModelRegistry.isImageGenerator(model.modelId)) ModelType.CHAT else model.type
+        val inferredType = ModelRegistry.registrationType(id, fallback)
         val inputModality = ModelRegistry.MODEL_INPUT_MODALITIES.getData(id)
         val outputModality = ModelRegistry.MODEL_OUTPUT_MODALITIES.getData(id)
-        val abilities = if (model.abilitiesExplicit) model.abilities else ModelRegistry.registrationAbilities(id, model.type, parentProvider)
+        val abilities = if (model.abilitiesExplicit) model.abilities else ModelRegistry.registrationAbilities(id, inferredType, parentProvider)
         val contextWindowTokens = ModelRegistry.MODEL_CONTEXT_WINDOW.getData(id)
         onModelChange(
             model.copy(
                 modelId = id,
+                type = inferredType,
                 // A display name the user already typed (or renamed) must survive
                 // typing the rest of the model id.
                 displayName = if (model.displayName.isBlank() || model.displayName == model.modelId) id else model.displayName,

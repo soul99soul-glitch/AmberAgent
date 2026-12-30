@@ -439,6 +439,23 @@ class VoiceCallControlsTest {
     }
 
     @Test
+    fun quietPcmStillInQueueDefersHangup() = runTest {
+        val call = Fixture(this)
+        call.mode = VoiceCallEngineMode.DASHSCOPE_REALTIME
+        call.start()
+        call.action("end")
+        call.controls.onRealtimeOutputFinished(queued = true)
+        repeat(7) {
+            call.controls.onRealtimeAudioLevel(0f, VoicePlaybackFrames(it.toLong(), 10))
+            advanceTimeBy(1_000)
+        }
+        assertEquals(0, call.ends)
+        call.controls.onRealtimeAudioLevel(0f, VoicePlaybackFrames(10, 10))
+        advanceTimeBy(1_001)
+        assertEquals(1, call.ends)
+    }
+
+    @Test
     fun realtimeHangupWaitsForAudioAndResetsItsBufferWhenPlaybackResumes() = runTest {
         val call = Fixture(this)
         call.mode = VoiceCallEngineMode.CODEX_REALTIME

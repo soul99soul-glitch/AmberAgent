@@ -28,6 +28,10 @@ import app.amber.ai.util.MediaEncodingException
 import app.amber.ai.util.earlierTurnMediaPlaceholder
 import app.amber.ai.util.historicalMediaPlaceholder
 import app.amber.ai.util.localFileFromUrl
+import app.amber.ai.util.generatedImagePreview
+import java.io.File
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import app.amber.core.ai.vision.ImageAttachmentValidator
 import app.amber.core.ai.transformers.transforms
 import app.amber.core.ai.transformers.OcrStrings
@@ -38,6 +42,8 @@ import app.amber.core.ai.generative.GenerativeUiRepairPolicy.hasMeaningfulVisibl
 import app.amber.core.ai.generative.GenerativeUiRepairPolicy.withDocumentProseOrNotice
 import app.amber.core.ai.generative.GenerativeUiRepairPolicy.withGenerativeUiVisibleFallbackPrompt
 import app.amber.core.ai.generative.GenerativeUiRepairPolicy.withLocalGenerativeUiFallbackWidget
+import app.amber.core.automation.isVisibleMainChatMediaDelivery
+import app.amber.core.automation.mainChatScreenProjection
 import app.amber.core.context.ConversationContextEngine
 import app.amber.feature.macgateway.CrossDeviceContinuityBuilder
 import app.amber.feature.macgateway.CrossDeviceContinuityStore
@@ -134,8 +140,10 @@ class ChatGenerationRoundEngine(
             messages
         }
         val vision = Modality.IMAGE in model.inputModalities
-        val withObservations = withScreenCaptureForModel(history, vision, request.firstTurnUserId)
-        val observation = withObservations.getOrNull(history.size)
+        val withObservations = withScreenCaptureForModel(history, vision, request.firstTurnUserId, messages)
+        val observation = withObservations.getOrNull(history.size)?.let {
+            materializeGeneratedImages(it, conversation?.id?.let { id -> File(context.filesDir, "chat_images/$id") })
+        }
         val preparedContext = conversationContextEngine.prepareContext(
             conversation = conversation,
             settings = settings.context,
@@ -599,20 +607,38 @@ class ChatGenerationRoundEngine(
     }
 }
 
-/**
- * Strips timeline-only live-interjection messages (status replies / steer acks / stop acks)
- * and merges consecutive USER messages (e.g. after thinking-phase draft retraction) so
- * provider role alternation stays strictly valid without altering timeline bubbles.
- */
+private fun recentGeneratedImages(messages: List<UIMessage>): List<UIMessagePart.Image> {
+    // projectHistory turns old tool receipts into text. Read only visible image deliveries
+    // from the originals, counting user turns even when they contain no generation.
+    val images = mutableListOf<UIMessagePart.Image>()
+    var userTurns = 0
+    for (message in messages.asReversed()) {
+        if (message.isEphemeralInterjectionMessage || message.isVoiceCallSummary) continue
+        val visible = message.mainChatScreenProjection(showPending = false) ?: continue
+        if (visible.role == MessageRole.USER && ++userTurns == 2) break
+        if (visible.role != MessageRole.ASSISTANT) continue
+        for (tool in visible.getTools().asReversed()) {
+            if (tool.toolName != "generate_image" || !tool.isVisibleMainChatMediaDelivery()) continue
+            for (part in tool.output.asReversed()) {
+                if (part is UIMessagePart.Image) images.add(part)
+                if (images.size == 4) return images.asReversed()
+            }
+        }
+    }
+    return images.asReversed()
+}
+
 /** Tool-result image support varies by provider. Deliver only the newest screen frame and compact historical screen steps. */
 internal fun withScreenCaptureForModel(
     messages: List<UIMessage>,
     vision: Boolean,
     currentUserId: Uuid? = null,
+    originalMessages: List<UIMessage> = messages,
 ): List<UIMessage> {
     val currentStart = messages.indexOfFirst { it.id == currentUserId }.takeIf { it >= 0 } ?: messages.lastIndex
     var latestScreen: UIMessagePart.Image? = null
     val viewedImages = mutableListOf<UIMessagePart.Image>()
+    val generatedImages = if (vision) recentGeneratedImages(originalMessages) else emptyList()
 
     // Locate the most recent completed screen-control tool call across messages so earlier
     // historical screen-control steps can be slimmed into compact 1-line text summaries.
@@ -660,6 +686,8 @@ internal fun withScreenCaptureForModel(
                 (index < latestScreenToolMsgIndex || (index == latestScreenToolMsgIndex && partIdx < latestScreenToolPartIndex))
 
             val output = when {
+                active && !vision && part.toolName == "generate_image" && imgs.isNotEmpty() ->
+                    textOutput + UIMessagePart.Text("当前主模型不支持看图，仅收到生成结果和 URI，不能声称已检视图片。")
                 active && !vision && part.toolName == "view_image" && imgs.isNotEmpty() ->
                     textOutput + UIMessagePart.Text("The current model cannot see images. Use ocr_image for text in the image.")
                 isHistoricalScreenStep -> {
@@ -687,7 +715,7 @@ internal fun withScreenCaptureForModel(
             part.copy(output = output)
         })
     }
-    if (!vision || (latestScreen == null && viewedImages.isEmpty())) return prompt
+    if (!vision || (latestScreen == null && viewedImages.isEmpty() && generatedImages.isEmpty())) return prompt
     return prompt + UIMessage(
         role = MessageRole.USER,
         parts = buildList {
@@ -699,11 +727,34 @@ internal fun withScreenCaptureForModel(
                 add(UIMessagePart.Text("Observation from view_image:"))
                 addAll(viewedImages.takeLast(4))
             }
+            if (generatedImages.isNotEmpty()) {
+                add(UIMessagePart.Text("Observation from generate_image (recent results, in image_uris order):"))
+                generatedImages.forEach { image ->
+                    add(image.copy(metadata = buildJsonObject { put("generated_preview", true) }))
+                }
+            }
         },
     )
 }
 
-private val MODEL_TOOL_IMAGE_HANDLING_TOOLS = setOf("screen_screenshot", "view_image", "send_to_chat", "device_call", "device_screen_snapshot")
+/** This synthetic observation is excluded from context storage and the streaming accumulator. */
+internal suspend fun materializeGeneratedImages(observation: UIMessage, directory: File?): UIMessage {
+    if (observation.parts.none { it.metadata?.containsKey("generated_preview") == true }) return observation
+    return withContext(Dispatchers.IO) {
+        observation.copy(parts = observation.parts.map { part ->
+            if (part !is UIMessagePart.Image || part.metadata?.containsKey("generated_preview") != true) return@map part
+            try {
+                val file = requireNotNull(localFileFromUrl(part.url)).canonicalFile
+                require(directory != null && file.parentFile == directory.canonicalFile && file.isFile)
+                UIMessagePart.Image(file.generatedImagePreview())
+            } catch (_: Exception) {
+                UIMessagePart.Text("生成图预览不可用，请使用回执中的 URI，勿假设已看见图片。")
+            }
+        })
+    }
+}
+
+private val MODEL_TOOL_IMAGE_HANDLING_TOOLS = setOf("generate_image", "screen_screenshot", "view_image", "send_to_chat", "device_call", "device_screen_snapshot")
 
 private fun UIMessage.replyContextPart(visible: List<UIMessage>): UIMessagePart.Text? {
     val reply = replyTo ?: return null
@@ -792,6 +843,11 @@ internal fun prepareOutboundMediaMessages(
     }
 }
 
+/**
+ * Strips timeline-only live-interjection messages (status replies / steer acks / stop acks)
+ * and merges consecutive USER messages (e.g. after thinking-phase draft retraction) so
+ * provider role alternation stays strictly valid without altering timeline bubbles.
+ */
 internal fun sanitizeMessagesForModelRound(
     messages: List<UIMessage>,
     onUser: (UIMessage, Uuid) -> Unit = { _, _ -> },

@@ -71,6 +71,10 @@ fun createAgentPromptConfigTool(
                     put("type", "string")
                     put("description", "New prompt content.")
                 })
+                put("persona_reference", buildJsonObject {
+                    put("type", "boolean")
+                    put("description", "Allow explicit persona image references using the current agent avatar.")
+                })
                 put("negative_prompt", buildJsonObject {
                     put("type", "string")
                     put("description", "For image_generation: constraints to avoid or de-emphasize.")
@@ -138,6 +142,8 @@ fun createAgentPromptConfigTool(
                 val next = ImagePromptInjectionConfig(
                     enabled = obj["enabled"]?.jsonPrimitive?.contentOrNull?.toBooleanStrictOrNull()
                         ?: current.enabled,
+                    personaReference = obj["persona_reference"]?.jsonPrimitive?.contentOrNull?.toBooleanStrictOrNull()
+                        ?: current.personaReference,
                     defaultPrompt = obj["prompt"]?.jsonPrimitive?.contentOrNull?.trim()
                         ?: current.defaultPrompt,
                     negativePrompt = obj["negative_prompt"]?.jsonPrimitive?.contentOrNull?.trim()

@@ -32,4 +32,5 @@ interface ImageModelGateway<T : ProviderSetting> {
     ): ImageGenerationResult
 
     fun supportsImageEdit(providerSetting: T): Boolean = false
+    fun supportsImageEdit(providerSetting: T, model: Model): Boolean = supportsImageEdit(providerSetting)
 }

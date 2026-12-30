@@ -551,9 +551,10 @@ internal fun geminiOAuthResultIsCurrent(
 
 /* enrich a picked model with the static registry knowledge base */
 private fun Model.withRegistryMetadata(provider: ProviderSetting): Model = copy(
+    type = ModelRegistry.registrationType(modelId, type),
     inputModalities = ModelRegistry.MODEL_INPUT_MODALITIES.getData(modelId),
     outputModalities = ModelRegistry.MODEL_OUTPUT_MODALITIES.getData(modelId),
-    abilities = if (abilitiesExplicit) abilities else ModelRegistry.registrationAbilities(modelId, type, provider),
+    abilities = if (abilitiesExplicit) abilities else ModelRegistry.registrationAbilities(modelId, ModelRegistry.registrationType(modelId, type), provider),
     contextWindowTokens = ModelRegistry.MODEL_CONTEXT_WINDOW.getData(modelId),
 )
 

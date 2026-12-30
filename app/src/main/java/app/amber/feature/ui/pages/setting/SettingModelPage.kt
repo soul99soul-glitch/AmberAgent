@@ -438,6 +438,7 @@ private fun ImagePromptInjectionSheet(
         }
         var enabled by remember(config) { mutableStateOf(config.enabled) }
         var prompt by remember(config) { mutableStateOf(config.defaultPrompt) }
+        var personaReference by remember(config) { mutableStateOf(config.personaReference) }
         var negativePrompt by remember(config) { mutableStateOf(config.negativePrompt) }
         Column(
             modifier = Modifier
@@ -482,6 +483,10 @@ private fun ImagePromptInjectionSheet(
                 }
                 ProviderToggle(checked = enabled, onCheckedChange = { enabled = it })
             }
+            Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Text(stringResource(R.string.image_persona_reference), modifier = Modifier.weight(1f), style = type.body, color = t.ink)
+                ProviderToggle(checked = personaReference, onCheckedChange = { personaReference = it })
+            }
             ProviderFieldLabel(stringResource(R.string.setting_model_page_image_prompt_default_label))
             ProviderTextField(
                 value = prompt,
@@ -501,6 +506,7 @@ private fun ImagePromptInjectionSheet(
                 onReset = {
                     enabled = true
                     prompt = DEFAULT_IMAGE_PROMPT_INJECTION
+                    personaReference = false
                     negativePrompt = DEFAULT_IMAGE_NEGATIVE_PROMPT_INJECTION
                 },
                 cancelText = stringResource(R.string.cancel),
@@ -513,6 +519,7 @@ private fun ImagePromptInjectionSheet(
                                 enabled = enabled,
                                 defaultPrompt = prompt,
                                 negativePrompt = negativePrompt,
+                                personaReference = personaReference,
                             )
                         )
                         onDismissRequest()

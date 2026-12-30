@@ -102,6 +102,8 @@ import app.amber.feature.voice.CloudTtsClient
 import app.amber.feature.voice.CodexRealtimeVoice
 import app.amber.feature.voice.CodexVoiceAccountResolver
 import app.amber.feature.voice.CodexVoiceAccountSummary
+import app.amber.feature.voice.DashScopeVoiceOptions
+import app.amber.feature.voice.withRealtimeOption
 import app.amber.feature.voice.GeminiLiveCredentialResolver
 import app.amber.feature.voice.GeminiLiveModel
 import app.amber.feature.voice.GeminiLiveVoice
@@ -143,6 +145,9 @@ private enum class VoiceOptionSheetKind {
     GEMINI_MODEL,
     GEMINI_VOICE,
     GEMINI_PROVIDER,
+    DASH_MODEL,
+    DASH_VOICE,
+    DASH_REGION,
     SPEECH_SPEED,
     INTERRUPT_MODE,
     ASR_MODE,
@@ -210,6 +215,8 @@ fun SettingTtsPage() {
     ) {
         voiceSettingsStore.resolvedGeminiVoiceCredential(appSettings.providers)
     }
+    val dash = voiceSettings.dashScopeVoice
+    fun setOption(key: String, value: String) = voiceSettingsStore.update { it.withRealtimeOption(key, value) }
     val dedicatedGeminiKey = resolvedGeminiVoiceCredential?.takeIf { it.isDedicatedVoiceSlot }?.apiKey.orEmpty()
     val activeSpeechSpeed = activeProfile.clampedSpeed
     val selectedSpeed = remember(activeSpeechSpeed) {
@@ -321,7 +328,7 @@ fun SettingTtsPage() {
                                 value = voiceSettings.geminiLiveVoice.wireId,
                                 onClick = { activePickerSheet = VoiceOptionSheetKind.GEMINI_VOICE },
                             )
-                            if (dedicatedGeminiKey.isEmpty() && geminiProviders.isNotEmpty()) {
+                            if (dedicatedGeminiKey.isEmpty() && voiceSettings.geminiVoiceBaseUrl.isBlank() && geminiProviders.isNotEmpty()) {
                                 VoiceRowDivider()
                                 VoiceValueRow(
                                     title = stringResource(R.string.voice_settings_gemini_provider_label),
@@ -331,7 +338,51 @@ fun SettingTtsPage() {
                                 )
                             }
                             if (!appSettings.init) {
+                                RealtimeField("接口地址", voiceSettings.geminiVoiceBaseUrl, GeminiLiveCredentialResolver.DEFAULT_BASE_URL) {
+                                    setOption("geminiVoiceBaseUrl", it)
+                                }
                                 GeminiApiKeyField(dedicatedGeminiKey, voiceSettingsStore)
+                                val custom = remember(geminiVoiceKeyRevision, voiceSettings.geminiVoiceBaseUrl) {
+                                    voiceSettingsStore.geminiCustomVoice()
+                                }
+                                GeminiApiKeyField(custom, voiceSettingsStore, customVoice = true,
+                                    label = if (voiceSettings.geminiLiveModel == GeminiLiveModel.DUPLEX)
+                                        "自定义音色（复刻 ID 回退 Fola）" else "自定义音色名或复刻 ID")
+                            }
+                        } else if (voiceSettings.callEngineMode == VoiceCallEngineMode.DASHSCOPE_REALTIME) {
+                            VoiceRowDivider()
+                            VoiceValueRow("模型", if (dash.live) "Qwen-Audio-4-Live" else dash.model) {
+                                activePickerSheet = VoiceOptionSheetKind.DASH_MODEL
+                            }
+                            VoiceRowDivider()
+                            VoiceValueRow("音色", dash.effectiveVoice) { activePickerSheet = VoiceOptionSheetKind.DASH_VOICE }
+                            RealtimeField("自定义 voice_id", dash.voice.takeUnless { it in dash.voices }.orEmpty(), dash.voices.first()) {
+                                setOption("dashScopeVoice", it)
+                            }
+                            if (dash.live || dash.omni) {
+                                RealtimeField("业务空间 ID", dash.workspaceId, "已填专属地址可留空") {
+                                    setOption("dashScopeWorkspaceId", it)
+                                }
+                                VoiceValueRow("地域", if (dash.region == "cn-beijing") "北京" else "新加坡") {
+                                    activePickerSheet = VoiceOptionSheetKind.DASH_REGION
+                                }
+                            }
+                            if (!dash.live) VoiceSwitchRow("语义优先断句", checked = dash.semanticVad,
+                                onCheckedChange = { setOption("dashScopeSemanticVad", it.toString()) })
+                            RealtimeField("接口地址", dash.baseUrl, DashScopeVoiceOptions.DEFAULT_BASE) {
+                                setOption("dashScopeBaseUrl", it)
+                            }
+                            val target = remember(dash) { runCatching { dash.socketTarget() }.getOrNull() }
+                            if (!appSettings.init && target != null) {
+                                val slot = voiceSettingsStore.dashScopeSlot(target)
+                                val saved = remember(geminiVoiceKeyRevision, slot) { voiceSettingsStore.realtimeSecret(slot) }
+                                val reuse = remember(saved, appSettings.providers, target, voiceSettings.profiles) {
+                                    saved.isBlank() && voiceSettingsStore.resolveDashScopeKey(appSettings.providers, target) != null
+                                }
+                                androidx.compose.runtime.key(slot) {
+                                    val label = if (reuse) "百炼 API Key（已复用）" else "百炼 API Key"
+                                    RealtimeSecretField(saved, label, {}) { voiceSettingsStore.saveRealtimeSecret(it, slot) }
+                                }
                             }
                         } else {
                             VoiceRowDivider()
@@ -556,7 +607,7 @@ fun SettingTtsPage() {
         VoiceOptionSheetKind.REALTIME_ENGINE -> {
             VoiceOptionPickerSheet(
                 title = stringResource(R.string.voice_settings_realtime_engine_picker_title),
-                options = listOf(VoiceCallEngineMode.CODEX_REALTIME, VoiceCallEngineMode.GEMINI_LIVE),
+                options = VoiceCallEngineMode.entries.filter { it.isRealtime },
                 selected = voiceSettings.callEngineMode,
                 optionTitle = { stringResource(it.realtimeEngineLabelRes()) },
                 optionSubtitle = { stringResource(it.realtimeEngineDescRes()) },
@@ -573,6 +624,24 @@ fun SettingTtsPage() {
             )
         }
 
+        VoiceOptionSheetKind.DASH_MODEL -> VoiceOptionPickerSheet(
+            title = "百炼模型", options = DashScopeVoiceOptions.models,
+            selected = if (dash.live) DashScopeVoiceOptions.LIVE else dash.model,
+            optionTitle = { if (it == DashScopeVoiceOptions.LIVE) "Qwen-Audio-4-Live · 原生全双工" else it },
+            onSelect = { setOption("dashScopeModel", it); activePickerSheet = null },
+            onDismiss = { activePickerSheet = null },
+        )
+        VoiceOptionSheetKind.DASH_VOICE -> VoiceOptionPickerSheet(
+            title = "音色", options = dash.voices, selected = dash.effectiveVoice, optionTitle = { it },
+            onSelect = { setOption("dashScopeVoice", it); activePickerSheet = null },
+            onDismiss = { activePickerSheet = null },
+        )
+        VoiceOptionSheetKind.DASH_REGION -> VoiceOptionPickerSheet(
+            title = "地域", options = DashScopeVoiceOptions.regions, selected = dash.region,
+            optionTitle = { if (it == "cn-beijing") "北京" else "新加坡" },
+            onSelect = { setOption("dashScopeRegion", it); activePickerSheet = null },
+            onDismiss = { activePickerSheet = null },
+        )
         VoiceOptionSheetKind.CODEX_VOICE -> {
             VoiceOptionPickerSheet(
                 title = stringResource(R.string.voice_settings_voice_picker_title),
@@ -879,11 +948,43 @@ private fun VoiceChoiceRow(
 }
 
 @Composable
+private fun RealtimeField(label: String, saved: String, hint: String, save: (String) -> Unit) {
+    var draft by remember(saved) { mutableStateOf(saved) }
+    var invalid by remember(saved) { mutableStateOf(false) }
+    OutlinedTextField(
+        value = draft,
+        onValueChange = { input ->
+            draft = input
+            invalid = try {
+                save(input)
+                false
+            } catch (_: IllegalArgumentException) { true }
+        },
+        label = { Text(if (invalid) "$label（无效，未保存）" else label) },
+        placeholder = { Text(hint) },
+        isError = invalid,
+        singleLine = true,
+        shape = RoundedCornerShape(12.dp),
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp),
+    )
+}
+
+@Composable
 private fun GeminiApiKeyField(
     savedKey: String,
     voiceSettingsStore: VoiceSettingsStore,
+    customVoice: Boolean = false,
+    label: String = stringResource(R.string.voice_settings_gemini_api_key),
     onFocusChange: (Boolean) -> Unit = {},
 ) {
+    val slot = voiceSettingsStore.geminiSlot(voiceSettingsStore.current.geminiVoiceBaseUrl, customVoice)
+    androidx.compose.runtime.key(slot) {
+        RealtimeSecretField(savedKey, label, onFocusChange) { voiceSettingsStore.saveRealtimeSecret(it, slot) }
+    }
+}
+
+@Composable
+private fun RealtimeSecretField(savedKey: String, label: String, onFocusChange: (Boolean) -> Unit, persist: (String) -> Unit) {
     val appScope: AppScope = koinInject()
     val toaster = LocalToaster.current
     val context = LocalContext.current
@@ -903,7 +1004,7 @@ private fun GeminiApiKeyField(
         pendingWrite = key
         appScope.launch {
             try {
-                withContext(Dispatchers.IO) { voiceSettingsStore.setGeminiVoiceApiKey(key) }
+                withContext(Dispatchers.IO) { persist(key) }
                 if (draft?.trim() == key) draft = null
             } catch (error: CancellationException) {
                 throw error
@@ -926,7 +1027,8 @@ private fun GeminiApiKeyField(
     OutlinedTextField(
         value = draft ?: savedKey,
         onValueChange = { draft = it },
-        label = { Text(stringResource(R.string.voice_settings_gemini_api_key)) },
+        label = { Text(label) },
+        visualTransformation = androidx.compose.ui.text.input.PasswordVisualTransformation(),
         singleLine = true,
         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
         textStyle = type.body,
@@ -1903,6 +2005,7 @@ private fun CodexRealtimeVoice.shortName(): String = when (this) {
 
 @StringRes
 private fun VoiceCallEngineMode.realtimeEngineLabelRes(): Int = when (this) {
+    VoiceCallEngineMode.DASHSCOPE_REALTIME -> R.string.voice_settings_engine_dashscope
     VoiceCallEngineMode.GEMINI_LIVE -> R.string.voice_settings_engine_gemini_live
     VoiceCallEngineMode.CODEX_REALTIME,
     VoiceCallEngineMode.CASCADED,
@@ -1911,6 +2014,7 @@ private fun VoiceCallEngineMode.realtimeEngineLabelRes(): Int = when (this) {
 
 @StringRes
 private fun VoiceCallEngineMode.realtimeEngineDescRes(): Int = when (this) {
+    VoiceCallEngineMode.DASHSCOPE_REALTIME -> R.string.voice_settings_engine_dashscope_desc
     VoiceCallEngineMode.GEMINI_LIVE -> R.string.voice_settings_engine_gemini_live_desc
     VoiceCallEngineMode.CODEX_REALTIME,
     VoiceCallEngineMode.CASCADED,
@@ -1919,18 +2023,21 @@ private fun VoiceCallEngineMode.realtimeEngineDescRes(): Int = when (this) {
 
 @StringRes
 private fun GeminiLiveModel.shortLabelRes(): Int = when (this) {
-    GeminiLiveModel.GEMINI_3_8_LIVE -> R.string.voice_settings_gemini_model_standard
-    GeminiLiveModel.GEMINI_3_8_LIVE_EXTENDED_THINKING -> R.string.voice_settings_gemini_model_thinking
+    GeminiLiveModel.DUPLEX -> R.string.voice_settings_gemini_model_duplex
+    GeminiLiveModel.STANDARD -> R.string.voice_settings_gemini_model_standard
+    GeminiLiveModel.THINKING -> R.string.voice_settings_gemini_model_thinking
 }
 
 @StringRes
 private fun GeminiLiveModel.descriptionRes(): Int = when (this) {
-    GeminiLiveModel.GEMINI_3_8_LIVE -> R.string.voice_settings_gemini_model_standard_desc
-    GeminiLiveModel.GEMINI_3_8_LIVE_EXTENDED_THINKING -> R.string.voice_settings_gemini_model_thinking_desc
+    GeminiLiveModel.DUPLEX -> R.string.voice_settings_gemini_model_duplex_desc
+    GeminiLiveModel.STANDARD -> R.string.voice_settings_gemini_model_standard_desc
+    GeminiLiveModel.THINKING -> R.string.voice_settings_gemini_model_thinking_desc
 }
 
 @StringRes
 private fun GeminiLiveVoice.descriptionRes(): Int = when (this) {
+    GeminiLiveVoice.FOLA -> R.string.voice_settings_gemini_voice_fola_desc
     GeminiLiveVoice.KORE -> R.string.voice_settings_gemini_voice_kore_desc
     GeminiLiveVoice.PUCK -> R.string.voice_settings_gemini_voice_puck_desc
     GeminiLiveVoice.CHARON -> R.string.voice_settings_gemini_voice_charon_desc

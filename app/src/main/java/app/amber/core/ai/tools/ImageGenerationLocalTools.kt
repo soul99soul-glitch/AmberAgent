@@ -2,6 +2,7 @@ package app.amber.core.ai.tools
 
 import app.amber.ai.core.MessageRole
 import app.amber.ai.core.Tool
+import app.amber.ai.ui.UIMessage
 import app.amber.ai.ui.UIMessagePart
 import app.amber.core.repository.ConversationRepository
 import app.amber.core.repository.ImageGenerationRepository
@@ -14,6 +15,7 @@ class ImageGenerationLocalTools(
     private val settingsStore: SettingsAggregator,
     private val imageGenerationRepository: ImageGenerationRepository,
     private val conversationRepository: ConversationRepository,
+    private val activeMessages: (Uuid) -> List<UIMessage>? = { null },
 ) {
     fun getTool(conversationId: Uuid?): Tool? {
         // Output files require a real conversation owner; debug catalogs have none.
@@ -24,20 +26,23 @@ class ImageGenerationLocalTools(
             conversationId = conversationId,
             settingsStore = settingsStore,
             imageGenerationRepository = imageGenerationRepository,
-            sourceImageResolver = { resolveLatestUserMessageImage(conversationId) },
+            imageHistory = { id ->
+                activeMessages(id)?.takeIf { it.isNotEmpty() }
+                    ?: conversationRepository.getConversationById(id)?.currentMessages.orEmpty()
+            },
         )
     }
-
-    // The model cannot supply a trusted local URL. Resolve the last local image
-    // from selected user messages in this conversation, as attached by the UI.
-    private suspend fun resolveLatestUserMessageImage(conversationId: Uuid): String? {
-        val conversation = conversationRepository.getConversationById(conversationId) ?: return null
-        return conversation.messageNodes.asReversed().firstNotNullOfOrNull { node ->
-            val message = node.messages.getOrNull(node.selectIndex) ?: return@firstNotNullOfOrNull null
-            if (message.role != MessageRole.USER) return@firstNotNullOfOrNull null
-            message.parts.filterIsInstance<UIMessagePart.Image>()
-                .lastOrNull { it.url.startsWith("file://") && it.url.isNotBlank() }
-                ?.url
-        }
-    }
 }
+
+internal fun List<UIMessage>.attachmentSources(): List<String> =
+    asReversed().firstNotNullOfOrNull { message ->
+        if (message.role != MessageRole.USER) return@firstNotNullOfOrNull null
+        message.parts.filterIsInstance<UIMessagePart.Image>().map { it.url }.filter { it.isNotBlank() }
+            .takeIf { it.isNotEmpty() }
+    }.orEmpty()
+
+internal fun List<UIMessage>.latestGeneratedSource(): String? =
+    asReversed().asSequence().filter { it.role == MessageRole.ASSISTANT }
+        .flatMap { it.getTools().asReversed() }
+        .filter { it.toolName == "generate_image" && it.isExecuted }
+        .firstNotNullOfOrNull { it.output.filterIsInstance<UIMessagePart.Image>().lastOrNull()?.url }

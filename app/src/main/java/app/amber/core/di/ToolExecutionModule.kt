@@ -30,6 +30,9 @@ val toolExecutionModule = module {
             settingsStore = get(),
             imageGenerationRepository = get(),
             conversationRepository = get(),
+            activeMessages = { id ->
+                get<app.amber.core.service.ConversationStore>().getConversationFlowOrNull(id)?.value?.currentMessages
+            },
         )
     }
     single { SshProfileTools(sshProfileStore = get()) }

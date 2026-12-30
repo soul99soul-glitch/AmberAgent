@@ -279,7 +279,14 @@ class VoiceCallTranscriptAndCardTest {
         assertTrue(store.nodes.mapNotNull { it.mainTimelineNode(session.callId) }.isEmpty())
 
         // Reconnect builds initial_items from recent persisted messages (must include transcripts!)
-        val initialItems = CodexRealtimePromptBuilder.buildInitialItems(store.nodes.map { it.currentMessage })
+        val otherCall = UIMessage(
+            role = MessageRole.USER,
+            parts = listOf(UIMessagePart.Text("别的通话")),
+            annotations = listOf(UIMessageAnnotation.VoiceCallTranscript("other-call")),
+        )
+        val initialItems = CodexRealtimePromptBuilder.buildInitialItems(
+            store.nodes.map { it.currentMessage } + otherCall, callId = session.callId,
+        )
         assertEquals(
             listOf("第一句", "收到第一句", "断线前说了一半"),
             initialItems.map { it.text },

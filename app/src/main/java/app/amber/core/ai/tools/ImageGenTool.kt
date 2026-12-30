@@ -1,56 +1,120 @@
 package app.amber.core.ai.tools
 
-import kotlinx.serialization.json.add
-import kotlinx.serialization.json.buildJsonArray
-import kotlinx.serialization.json.buildJsonObject
-import kotlinx.serialization.json.contentOrNull
-import kotlinx.serialization.json.jsonObject
-import kotlinx.serialization.json.jsonPrimitive
-import kotlinx.serialization.json.put
+import kotlinx.serialization.json.*
 import app.amber.ai.core.InputSchema
 import app.amber.ai.core.Tool
-import app.amber.ai.provider.ImageGenerationMode
+import app.amber.ai.provider.*
 import app.amber.ai.ui.ImageAspectRatio
+import app.amber.ai.ui.UIMessage
 import app.amber.ai.ui.UIMessagePart
+import app.amber.core.settings.Settings
 import app.amber.core.settings.getCurrentImageGenerationModel
+import app.amber.core.settings.findProvider
 import app.amber.core.settings.prefs.SettingsAggregator
 import app.amber.core.repository.ImageGenerationRepository
 import kotlin.uuid.Uuid
 
-/**
- * Factory for the `generate_image` agent tool.
- *
- * Each invocation must be bound to a concrete [conversationId] because the
- * execute lambda writes the resulting images to a per-conversation subdir on
- * disk. The tool is built per-conversation (LocalTools wires this from
- * `getTools(options, conversationId)` only when global Settings resolves to
- * a real image-generation model).
- *
- * Reads the current `Settings.getCurrentImageGenerationModel()` at execute
- * time (not bind time) so the tool always picks up the latest configured
- * model even if the user switches it mid-conversation.
- *
- * P6-02: edit mode. When the resolved provider declares image-edit support
- * the schema exposes `mode` (create|edit) + `source_image_url`, and
- * `mode=edit` routes through [ImageGenerationRepository]'s controlled-source
- * gate. The model usually cannot know local file URLs, so the source is
- * resolved from the user's latest message by [sourceImageResolver] — the UI's
- * 修改 entry sends exactly such a message (text + the image attachment).
- * Unsupported providers keep the historic create-only schema and never get a
- * fake edit path.
- *
- * Extracted from `LocalTools.buildImageGenTool` in M1.4 continuation.
- */
+private fun String.shortImageName() = substringAfterLast('/').lowercase()
+    .filter(Char::isLetterOrDigit).removePrefix("gemini")
+
+private fun Settings.keyedImageModels(): List<Model> = providers.filter { it.enabled }.flatMap { provider ->
+    provider.models.filter { model ->
+        if (model.type != ModelType.IMAGE) return@filter false
+        val effective = model.providerOverwrite ?: provider
+        effective.enabled && when (effective) {
+            is ProviderSetting.Google -> effective.authMode == GoogleAuthMode.API_KEY && effective.apiKey.isNotBlank()
+            is ProviderSetting.OpenAI -> effective.authMode == OpenAIAuthMode.API_KEY && effective.apiKey.isNotBlank()
+            else -> false
+        }
+    }
+}
+
+internal fun Settings.resolveImageModel(requested: String?): Model {
+    val name = requested.orEmpty().trim()
+    val available = keyedImageModels()
+    val default = getCurrentImageGenerationModel()
+    if (name.isEmpty()) {
+        if (default != null && available.any { it.id == default.id }) return default
+        // Preserve credential-backed default routes such as Codex OAuth and Vertex.
+        val provider = default?.findProvider(providers)
+        if (default != null && provider?.hasUsableAuth() == true &&
+            providers.any { it.enabled && default in it.models } &&
+            ((provider is ProviderSetting.OpenAI && provider.authMode == OpenAIAuthMode.CODEX_OAUTH) ||
+                (provider is ProviderSetting.Google && provider.vertexAI && provider.useServiceAccount))) return default
+    } else {
+        val exact = available.filter { it.modelId.equals(name, true) || it.id.toString() == name }
+        val matches = exact.ifEmpty {
+            val short = name.shortImageName()
+            available.filter { short.isNotBlank() && (it.modelId.shortImageName() == short || it.displayName.shortImageName() == short) }
+        }
+        matches.singleOrNull()?.let { return it }
+        matches.firstOrNull { it.id == default?.id }?.let { return it }
+    }
+    val choices = available.joinToString { it.modelId }.ifEmpty { "无" }
+    error("生图模型未配置、未启用、缺少 API Key 或名称不唯一。可用生图模型：$choices")
+}
+
+private fun JsonObject.text(key: String): String? =
+    (this[key] as? JsonPrimitive)?.takeIf { it.isString }?.content?.trim()?.takeIf { it.isNotEmpty() }
+
+internal fun requestedImageReferences(args: JsonObject): List<ImageReference> {
+    val entries = args["reference_images"]
+    require(entries == null || entries is JsonArray) { "reference_images must be an array" }
+    val requested = entries.orEmpty().map { item ->
+        when (item) {
+            is JsonObject -> ImageReference(
+                requireNotNull(item.text("source") ?: item.text("url")) { "Missing reference source" },
+                item.text("label") ?: item.text("role") ?: item.text("description").orEmpty(),
+            )
+            is JsonPrimitive -> {
+                require(item.isString && item.content.isNotBlank()) { "Invalid reference image" }
+                ImageReference(item.content.trim())
+            }
+            else -> error("Invalid reference image")
+        }
+    }.toMutableList()
+    args.text("source_image_url")?.let { requested.add(ImageReference(it)) }
+    if (requested.isEmpty() && args.text("mode") == "edit") requested.add(ImageReference("attached"))
+    return requested
+}
+
+internal suspend fun imageReferences(
+    args: JsonObject,
+    history: suspend () -> List<UIMessage>,
+    legacyAttachment: suspend () -> String?,
+): List<ImageReference> {
+    val requested = requestedImageReferences(args)
+    var cached: List<UIMessage>? = null
+    suspend fun messages() = cached ?: history().also { cached = it }
+    val resolved = mutableListOf<ImageReference>()
+    for (ref in requested) {
+        val sources = when (ref.source) {
+            "attached", "latest" -> listOfNotNull(messages().attachmentSources().lastOrNull() ?: legacyAttachment())
+            "all_attached" -> messages().attachmentSources()
+            "latest_generated" -> listOfNotNull(messages().latestGeneratedSource())
+            else -> listOf(ref.source)
+        }
+        require(sources.isNotEmpty()) { "当前会话找不到参考图：${ref.source}" }
+        for (source in sources) {
+            require(!source.startsWith("data:", true) && !source.startsWith("base64,", true)) {
+                "请使用图片 URI 或快捷引用，不接受 base64"
+            }
+            if (ref.label.isBlank() && resolved.any { it.source == source }) continue
+            resolved.add(ref.copy(source = source))
+        }
+    }
+    return resolved
+}
+
 fun createImageGenTool(
     conversationId: Uuid,
     settingsStore: SettingsAggregator,
     imageGenerationRepository: ImageGenerationRepository,
+    imageHistory: suspend (Uuid) -> List<UIMessage> = { emptyList() },
     sourceImageResolver: suspend (conversationId: Uuid) -> String? = { null },
 ): Tool {
-    // Schema is built once per tool instance; the repository resolves the
-    // same model the execute path uses, so the two agree unless the user
-    // switches provider mid-conversation (execute re-validates anyway).
-    val editCapable = imageGenerationRepository.currentModelSupportsImageEdit()
+    val editCapable = imageGenerationRepository.currentModelSupportsImageEdit() ||
+        settingsStore.settingsFlow.value.keyedImageModels().any(imageGenerationRepository::supportsEdit)
     val description = buildString {
         append(
             """
@@ -103,10 +167,35 @@ fun createImageGenTool(
                         put("type", "string")
                         put(
                             "enum",
-                            buildJsonArray { add("1:1"); add("16:9"); add("9:16") }
+                            buildJsonArray { ImageAspectRatio.entries.forEach { add(it.ratio) } }
                         )
                         put("description", "Image aspect ratio. Default 1:1 (square).")
                     })
+                    putJsonObject("model") {
+                        put("type", "string")
+                        put("description", "Optional configured image model ID or short name, for this invocation only.")
+                    }
+                    putJsonObject("resolution") {
+                        put("type", "string")
+                        putJsonArray("enum") { add("1K"); add("2K"); add("4K") }
+                    }
+                    if (editCapable) putJsonObject("reference_images") {
+                        put("type", "array")
+                        put("description", "Ordered references imply edit. Use attached/latest, all_attached, latest_generated, persona (when enabled), an image URI from this chat, a controlled file path or HTTPS URL. Never paste base64. Label each image's role. Gemini max 14, Qwen 3.0 max 3, Qwen 3.5/2.1 max 10.")
+                        putJsonObject("items") {
+                            putJsonArray("anyOf") {
+                                add(buildJsonObject { put("type", "string") })
+                                add(buildJsonObject {
+                                    put("type", "object")
+                                    putJsonObject("properties") {
+                                        for (name in listOf("source", "url", "label", "role", "description")) {
+                                            putJsonObject(name) { put("type", "string") }
+                                        }
+                                    }
+                                })
+                            }
+                        }
+                    }
                     put("count", buildJsonObject {
                         put("type", "integer")
                         put("minimum", 1)
@@ -129,7 +218,7 @@ fun createImageGenTool(
                             put("type", "string")
                             put(
                                 "description",
-                                "Image path or content URI for mode=edit. If omitted the app resolves the latest local image attachment."
+                                "Image path or content URI for mode=edit. Qwen Image and Bailian also accept a public HTTPS image URL. If omitted the app resolves the latest local image attachment."
                             )
                         })
                     }
@@ -141,27 +230,14 @@ fun createImageGenTool(
             val obj = args.jsonObject
             val prompt = obj["prompt"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
             require(prompt.isNotEmpty()) { "prompt is required and must not be blank" }
-            val aspectRatio = when (obj["aspect_ratio"]?.jsonPrimitive?.contentOrNull) {
-                "16:9" -> ImageAspectRatio.LANDSCAPE
-                "9:16" -> ImageAspectRatio.PORTRAIT
-                "1:1", null -> ImageAspectRatio.SQUARE
-                else -> ImageAspectRatio.SQUARE
-            }
-            val count = (obj["count"]?.jsonPrimitive?.contentOrNull?.toIntOrNull() ?: 1).coerceIn(1, 4)
-            val mode = when (obj["mode"]?.jsonPrimitive?.contentOrNull) {
-                "edit" -> ImageGenerationMode.EDIT
-                else -> ImageGenerationMode.CREATE
-            }
-            // The model cannot know local file URLs, so for edits the app-side
-            // resolver (user's latest message attachment) is the primary source.
-            val sourceImageUrl = obj["source_image_url"]?.jsonPrimitive?.contentOrNull
-                ?.takeIf { it.isNotBlank() }
-                ?: if (mode == ImageGenerationMode.EDIT) sourceImageResolver(conversationId) else null
-
-            val settings = settingsStore.settingsFlow.value
-            val model = settings.getCurrentImageGenerationModel()
-                ?: error("No image generation model configured. Please ask the user to configure one in Settings > Models.")
-
+            val aspectRatio = ImageAspectRatio.parse(obj.text("aspect_ratio"))
+            val resolution = obj.text("resolution")?.uppercase()
+            require(resolution == null || resolution in setOf("1K", "2K", "4K")) { "resolution must be 1K, 2K or 4K" }
+            val count = (obj["count"]?.jsonPrimitive?.intOrNull ?: 1).coerceIn(1, 4)
+            val model = settingsStore.settingsFlow.value.resolveImageModel(obj.text("model"))
+            val refs = imageReferences(obj, { imageHistory(conversationId) }, { sourceImageResolver(conversationId) })
+            val mode = if (refs.isNotEmpty()) ImageGenerationMode.EDIT else ImageGenerationMode.CREATE
+            val sourceImageUrl = refs.firstOrNull()?.source
             val files = imageGenerationRepository.generateForConversation(
                 modelId = model.id,
                 prompt = prompt,
@@ -169,7 +245,8 @@ fun createImageGenTool(
                 numOfImages = count,
                 conversationId = conversationId,
                 mode = mode,
-                sourceImageUrl = sourceImageUrl,
+                referenceImages = refs,
+                resolution = resolution,
             ).getOrThrow()
 
             // Build output: Image parts first (so the timeline renders cards
@@ -197,6 +274,11 @@ fun createImageGenTool(
                 put("status", "ok")
                 put("count", files.size)
                 put("model", model.displayName)
+                put("actual_model", model.modelId)
+                put("actual_aspect_ratio", files.first().actualAspectRatio ?: aspectRatio.ratio)
+                put("actual_resolution", files.first().resolution)
+                put("actual_size", files.first().actualSize)
+                putJsonArray("image_uris") { files.forEach { add("file://${it.file.absolutePath}") } }
                 put("prompt", prompt)
                 put("aspect_ratio", aspectRatio.name)
                 put("mode", mode.name)

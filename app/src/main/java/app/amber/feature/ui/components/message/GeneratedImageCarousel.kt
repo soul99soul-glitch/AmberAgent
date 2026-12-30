@@ -116,10 +116,10 @@ fun GeneratedImageCarousel(
     val settingsSnapshot by settingsStore.settingsFlow.collectAsStateWithLifecycle()
     val editModel = settingsSnapshot.getCurrentImageGenerationModel()
     val editProvider = editModel?.findProvider(settingsSnapshot.providers)
-    val editSupported = remember(editModel?.id, editProvider?.id) {
+    val editSupported = remember(editModel, editProvider) {
         val model = editModel ?: return@remember false
         val provider = editProvider ?: return@remember false
-        providerCatalog.image(provider).supportsImageEdit(provider)
+        providerCatalog.image(provider).supportsImageEdit(provider, model)
     }
 
     var lightboxStartIndex by remember { mutableIntStateOf(-1) }

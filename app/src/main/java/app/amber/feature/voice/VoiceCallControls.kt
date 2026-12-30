@@ -85,6 +85,7 @@ internal class VoiceCallControls(
                     VoiceCallEngineMode.CASCADED -> "standard"
                     VoiceCallEngineMode.CODEX_REALTIME,
                     VoiceCallEngineMode.GEMINI_LIVE,
+                    VoiceCallEngineMode.DASHSCOPE_REALTIME,
                     -> "realtime"
                 })
                 put("state", phase.name.lowercase())
@@ -196,7 +197,7 @@ internal class VoiceCallControls(
             if (!queued && !realtimeAudible) onFarewellDrained()
             return
         }
-        if (hangupTimeout != null && !realtimeAudible) endAfterPlayback(1_000L)
+        if (hangupTimeout != null && !queued && !realtimeAudible) endAfterPlayback(1_000L)
     }
 
     fun onRealtimeAudioLevel(level: Float, frames: VoicePlaybackFrames? = null) {
@@ -217,11 +218,13 @@ internal class VoiceCallControls(
             lastPlayedFrame = frames?.played ?: 0L
             return
         }
-        if (ending && realtimeAudible && level > 0.04f) audioProgress = true
-        if (!realtimeAudible && level > 0.04f) {
+        val playing = level > 0.04f || (frames != null && frames.played < frames.received)
+        if (ending && playing && (level > 0.04f || (frames != null && frames.played > lastPlayedFrame))) audioProgress = true
+        lastPlayedFrame = frames?.played ?: 0L
+        if (!realtimeAudible && playing) {
             realtimeAudible = true
             onRealtimeOutputStarted()
-        } else if (realtimeAudible && level <= 0.04f) {
+        } else if (realtimeAudible && !playing) {
             realtimeAudible = false
             onRealtimeOutputFinished()
         }

@@ -41,9 +41,25 @@ data class ImageGenerationParams(
     val customHeight: Int? = null,
     val mode: ImageGenerationMode = ImageGenerationMode.CREATE,
     val sourceImageUrl: String? = null,
+    val referenceImages: List<ImageReference> = emptyList(),
+    val resolution: String? = null,
     val customHeaders: List<CustomHeader> = emptyList(),
     val customBody: List<CustomBody> = emptyList(),
-)
+) {
+    val references: List<ImageReference> get() = referenceImages.ifEmpty {
+        sourceImageUrl?.let { listOf(ImageReference(it)) }.orEmpty()
+    }
+
+    fun labelledPrompt(): String = buildString {
+        references.forEachIndexed { i, ref ->
+            if (ref.label.isNotBlank()) appendLine("[参考图${i + 1}: ${ref.label}]")
+        }
+        append(prompt)
+    }
+}
+
+@Serializable
+data class ImageReference(val source: String, val label: String = "")
 
 @Serializable
 data class CustomHeader(

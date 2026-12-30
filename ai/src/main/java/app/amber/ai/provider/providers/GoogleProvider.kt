@@ -1,6 +1,12 @@
 package app.amber.ai.provider.providers
 
 import android.content.Context
+import app.amber.ai.core.MessageRole
+import app.amber.ai.provider.CustomBody
+import app.amber.ai.provider.GoogleAuthMode
+import app.amber.ai.provider.ImageGenerationMode
+import app.amber.ai.provider.Modality
+import app.amber.ai.registry.ModelRegistry
 import android.util.Log
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.awaitClose
@@ -30,7 +36,6 @@ import app.amber.ai.provider.providers.google.AntigravityAuthStatus
 import app.amber.ai.provider.providers.google.AntigravityOAuthClient
 import app.amber.ai.provider.providers.google.AntigravityAuthStore
 import app.amber.ai.provider.providers.google.GoogleGeminiOAuthCopy
-import app.amber.ai.ui.ImageAspectRatio
 import app.amber.ai.ui.ImageGenerationItem
 import app.amber.ai.ui.ImageGenerationResult
 import app.amber.ai.ui.MessageChunk
@@ -211,7 +216,7 @@ class GoogleProvider(
                     Model(
                         modelId = name.substringAfter("/"),
                         displayName = displayName,
-                        type = if ("generateContent" in supportedGenerationMethods) ModelType.CHAT else ModelType.EMBEDDING,
+                        type = if ("generateContent" in supportedGenerationMethods) ModelRegistry.registrationType(name) else ModelType.EMBEDDING,
                     )
                 }
             } else {
@@ -423,6 +428,52 @@ class GoogleProvider(
         }
     }
 
+    override fun supportsImageEdit(providerSetting: ProviderSetting.Google, model: Model): Boolean =
+        providerSetting.authMode == GoogleAuthMode.API_KEY && ModelRegistry.isGeminiImage(model.modelId)
+
+    private suspend fun generateGeminiImages(
+        provider: ProviderSetting.Google,
+        params: ImageGenerationParams,
+    ): ImageGenerationResult {
+        val refs = params.references
+        require(refs.size <= 14) { "Gemini 最多支持 14 张参考图" }
+        require(params.mode != ImageGenerationMode.EDIT || refs.isNotEmpty()) { "改图需要参考图" }
+        val parts = buildList {
+            add(UIMessagePart.Text(params.prompt))
+            for (ref in refs) {
+                require(ref.source.startsWith("file://") || ref.source.startsWith("https://", true)) {
+                    "Gemini 参考图需要本地文件或 HTTPS 地址"
+                }
+                if (ref.label.isNotBlank()) add(UIMessagePart.Text(ref.label))
+                add(UIMessagePart.Image(ref.source).resolveRemoteImage(client))
+            }
+        }
+        val config = buildJsonObject {
+            putJsonObject("imageConfig") {
+                put("aspectRatio", params.aspectRatio.ratio)
+                params.resolution?.let { put("imageSize", it) }
+            }
+        }
+        val request = TextGenerationParams(
+            model = params.model.copy(outputModalities = listOf(Modality.IMAGE), abilities = emptyList()),
+            customHeaders = params.customHeaders,
+            customBody = params.customBody + CustomBody("generationConfig", config),
+        )
+        val messages = listOf(UIMessage(role = MessageRole.USER, parts = parts))
+        val items = buildList {
+            repeat(params.numOfImages) {
+                val result = complete(provider, messages, request)
+                val image = result.choices.asSequence().flatMap { it.message?.parts.orEmpty() }
+                    .filterIsInstance<UIMessagePart.Image>().firstOrNull()
+                    ?: error("Gemini 未返回生成图")
+                val data = image.url.substringAfter(";base64,", "")
+                require(data.isNotEmpty()) { "Gemini 返回了空图片" }
+                add(ImageGenerationItem(data, image.url.substringAfter("data:").substringBefore(';')))
+            }
+        }
+        return ImageGenerationResult(items)
+    }
+
     override suspend fun generateImage(
         providerSetting: ProviderSetting.Google,
         params: ImageGenerationParams
@@ -431,6 +482,11 @@ class GoogleProvider(
             "Gemini Code Assist OAuth image generation is not supported by this transport."
         }
 
+        if (ModelRegistry.isGeminiImage(params.model.modelId)) {
+            require(supportsImageEdit(providerSetting, params.model)) { "Gemini 生图需要 API Key" }
+            return@withContext generateGeminiImages(providerSetting, params)
+        }
+        require(params.mode == ImageGenerationMode.CREATE) { "当前 Google 模型不支持改图" }
         val requestBody = buildJsonObject {
             putJsonArray("instances") {
                 add(buildJsonObject {
@@ -439,13 +495,7 @@ class GoogleProvider(
             }
             putJsonObject("parameters") {
                 put("sampleCount", params.numOfImages)
-                put(
-                    "aspectRatio", when (params.aspectRatio) {
-                        ImageAspectRatio.SQUARE -> "1:1"
-                        ImageAspectRatio.LANDSCAPE -> "16:9"
-                        ImageAspectRatio.PORTRAIT -> "9:16"
-                    }
-                )
+                put("aspectRatio", params.aspectRatio.ratio)
             }
         }.mergeCustomBody(params.customBody)
 

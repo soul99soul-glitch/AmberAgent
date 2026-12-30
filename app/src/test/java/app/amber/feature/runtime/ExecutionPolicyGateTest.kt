@@ -234,6 +234,15 @@ class ExecutionPolicyGateTest {
     }
 
     @Test
+    fun generatedReferencesHonorPathAndDomainPolicy() {
+        val policy = ExecutionPolicy(allowedPathRoots = listOf("/workspace"), allowedDomains = listOf("images.test"))
+        assertAllowed("generate_image", """{"mode":"edit","reference_images":["a.png",{"url":"https://images.test/a.jpg"}]}""", policy)
+        assertGated("generate_image", """{"reference_images":["a.png",{"source":"file:///elsewhere/private.jpg"}]}""", policy)
+        assertGated("generate_image", """{"reference_images":["a.png",{"url":"https://other.test/a.jpg"}]}""", policy)
+        assertGated("generate_image", """{"reference_images":["persona"]}""", policy)
+    }
+
+    @Test
     fun `media paths respect their actual storage domain`() {
         val workspace = ExecutionPolicy(allowedPathRoots = listOf("/workspace"))
         assertAllowed("view_image", """{"paths":["photos/one.jpg","/workspace/photos/two.jpg"]}""", workspace)

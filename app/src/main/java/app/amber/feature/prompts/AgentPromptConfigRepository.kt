@@ -39,6 +39,7 @@ data class ImagePromptInjectionConfig(
     val enabled: Boolean = true,
     val defaultPrompt: String = DEFAULT_IMAGE_PROMPT_INJECTION,
     val negativePrompt: String = DEFAULT_IMAGE_NEGATIVE_PROMPT_INJECTION,
+    val personaReference: Boolean = false,
 )
 
 data class PromptConfigWriteResult(
@@ -268,6 +269,7 @@ class AgentPromptConfigRepository(
         val enabled = findMetadataValue(markdown, "enabled")?.equals("false", ignoreCase = true) != true
         return ImagePromptInjectionConfig(
             enabled = enabled,
+            personaReference = findMetadataValue(markdown, "persona_reference") == "true",
             defaultPrompt = extractFencedSection(markdown, "Default prompt")
                 .ifBlank { DEFAULT_IMAGE_PROMPT_INJECTION },
             negativePrompt = extractFencedSection(markdown, "Negative prompt")
@@ -279,6 +281,7 @@ class AgentPromptConfigRepository(
         # Image Generation Prompt Injection
 
         enabled: ${config.enabled}
+        persona_reference: ${config.personaReference}
 
         Agent-editable defaults appended to every image-generation request. Keep this file concise:
         it is injected into the provider prompt, not shown as a UI preset.

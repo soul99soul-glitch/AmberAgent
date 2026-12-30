@@ -1182,12 +1182,28 @@ object ModelRegistry {
         QWEN_MT
     )
 
+    fun isQwenImage(id: String) = id.trim().substringAfterLast('/').startsWith("qwen-image", ignoreCase = true)
+
+    fun isGeminiImage(id: String): Boolean {
+        val name = id.trim().substringAfterLast('/').lowercase()
+        return "nano-banana" in name || (name.startsWith("gemini-") && "-image" in name)
+    }
+
+    fun isImageGenerator(id: String) = isQwenImage(id) || isGeminiImage(id)
+
+    fun registrationType(id: String, fallback: ModelType = ModelType.CHAT) =
+        if (isImageGenerator(id)) ModelType.IMAGE else fallback
+
     val MODEL_INPUT_MODALITIES = ModelData { modelId ->
         resolveModalities(modelId) { it.inputModalities }
     }
 
     val MODEL_OUTPUT_MODALITIES = ModelData { modelId ->
-        resolveModalities(modelId) { it.outputModalities }
+        when {
+            isGeminiImage(modelId) -> listOf(Modality.TEXT, Modality.IMAGE)
+            isQwenImage(modelId) -> listOf(Modality.IMAGE)
+            else -> resolveModalities(modelId) { it.outputModalities }
+        }
     }
 
     val MODEL_ABILITIES = ModelData { modelId ->

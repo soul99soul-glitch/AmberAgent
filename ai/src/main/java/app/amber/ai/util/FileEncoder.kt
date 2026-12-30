@@ -453,6 +453,22 @@ fun UIMessagePart.Audio.encodeBase64(withPrefix: Boolean = true): Result<String>
     throw if (error is MediaEncodingException) error else MediaEncodingException(url, error)
 }
 
+/** Small request-only previews for inspecting generated images. Never forward animated originals. */
+fun File.generatedImagePreview(): String {
+    for ((edge, quality) in listOf(1024 to 78, 1024 to 58, 640 to 72)) {
+        val (encoded, mime) = compressAndEncode("image/jpeg", maxDimension = edge, quality = quality)
+        // NO_WRAP keeps padding. Recover the exact JPEG byte count, including on cache hits.
+        val padding = when {
+            encoded.endsWith("==") -> 2
+            encoded.endsWith('=') -> 1
+            else -> 0
+        }
+        val jpegBytes = encoded.length / 4 * 3 - padding
+        if (jpegBytes in 1..524_288) return "data:$mime;base64,$encoded"
+    }
+    throw IllegalArgumentException("Generated preview too large")
+}
+
 private fun File.compressAndEncode(
     mimeType: String,
     maxDimension: Int = 2048,

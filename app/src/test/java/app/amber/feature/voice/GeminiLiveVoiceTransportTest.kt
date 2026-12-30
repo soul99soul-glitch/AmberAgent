@@ -8,6 +8,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.yield
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
@@ -20,6 +21,7 @@ import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import okhttp3.ResponseBody.Companion.toResponseBody
 import kotlin.io.encoding.Base64
 import kotlin.io.encoding.ExperimentalEncodingApi
 
@@ -45,7 +47,7 @@ class GeminiLiveVoiceTransportTest {
         val audio = FakeGeminiAudioEngine()
         val connector = FakeGeminiWebSocketConnector().apply { autoRespondSetup = true }
         val transport = GeminiLiveVoiceTransport(
-            "wss://example.com", "test", GeminiLiveModel.GEMINI_3_8_LIVE, GeminiLiveVoice.PUCK,
+            "wss://example.com", "test", GeminiLiveModel.STANDARD, GeminiLiveVoice.PUCK,
             connector, audio, object : CodexRealtimeDelegationExecutor {
                 override suspend fun executeDelegation(prompt: String, onStatus: (String?) -> Unit) = ""
                 override fun cancelActiveDelegation() = Unit
@@ -142,19 +144,19 @@ class GeminiLiveVoiceTransportTest {
     }
 
     @Test
-    fun `protocol complies with gemini 3 8 live schema without deprecated media field`() {
+    fun `protocol complies with gemini live 1 schema without deprecated media field`() {
         val standardSetup = json.parseToJsonElement(
             GeminiLiveProtocol.buildSetupFrame(
-                model = GeminiLiveModel.GEMINI_3_8_LIVE,
+                model = GeminiLiveModel.STANDARD,
                 voice = GeminiLiveVoice.KORE,
                 instructions = "You are Amber.",
                 resumptionHandle = null,
             ),
         ).jsonObject["setup"]!!.jsonObject
 
-        assertEquals("models/gemini-3.8-live", standardSetup["model"]!!.jsonPrimitive.content)
+        assertEquals("models/gemini-live-1", standardSetup["model"]!!.jsonPrimitive.content)
         val genCfg = standardSetup["generationConfig"]!!.jsonObject
-        assertNull("gemini-3.8-live must omit thinkingConfig", genCfg["thinkingConfig"])
+        assertEquals("MINIMAL", genCfg["thinkingConfig"]!!.jsonObject.string("thinkingLevel"))
         assertEquals(
             "Kore",
             genCfg["speechConfig"]!!.jsonObject["voiceConfig"]!!.jsonObject["prebuiltVoiceConfig"]!!.jsonObject["voiceName"]!!.jsonPrimitive.content,
@@ -168,14 +170,14 @@ class GeminiLiveVoiceTransportTest {
 
         val thinkingSetup = json.parseToJsonElement(
             GeminiLiveProtocol.buildSetupFrame(
-                model = GeminiLiveModel.GEMINI_3_8_LIVE_EXTENDED_THINKING,
+                model = GeminiLiveModel.THINKING,
                 voice = GeminiLiveVoice.ZEPHYR,
                 instructions = "You are Amber.",
                 resumptionHandle = "resume-handle-99",
             ),
         ).jsonObject["setup"]!!.jsonObject
         assertEquals(
-            "low",
+            "MEDIUM",
             thinkingSetup["generationConfig"]!!.jsonObject["thinkingConfig"]!!.jsonObject["thinkingLevel"]!!.jsonPrimitive.content,
         )
         assertEquals(
@@ -191,12 +193,12 @@ class GeminiLiveVoiceTransportTest {
         assertEquals("audio/pcm;rate=16000", audioFrame["audio"]!!.jsonObject["mimeType"]!!.jsonPrimitive.content)
 
         val stdToolResp = json.parseToJsonElement(
-            GeminiLiveProtocol.buildToolResponseFrame("c1", "delegate_to_main_brain", "ok", GeminiLiveModel.GEMINI_3_8_LIVE),
+            GeminiLiveProtocol.buildToolResponseFrame("c1", "delegate_to_main_brain", "ok", GeminiLiveModel.STANDARD),
         ).jsonObject["toolResponse"]!!.jsonObject["functionResponses"]!!.jsonArray[0].jsonObject
         assertEquals("WHEN_IDLE", stdToolResp["scheduling"]!!.jsonPrimitive.content)
 
         val thinkToolResp = json.parseToJsonElement(
-            GeminiLiveProtocol.buildToolResponseFrame("c2", "delegate_to_main_brain", "ok", GeminiLiveModel.GEMINI_3_8_LIVE_EXTENDED_THINKING),
+            GeminiLiveProtocol.buildToolResponseFrame("c2", "delegate_to_main_brain", "ok", GeminiLiveModel.THINKING),
         ).jsonObject["toolResponse"]!!.jsonObject["functionResponses"]!!.jsonArray[0].jsonObject
         assertNull("Extended thinking rejects tool scheduling config", thinkToolResp["scheduling"])
     }
@@ -229,7 +231,7 @@ class GeminiLiveVoiceTransportTest {
             val transport = GeminiLiveVoiceTransport(
                 wsUrl = "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key=unit-test-secret",
                 apiKey = "unit-test-secret",
-                model = GeminiLiveModel.GEMINI_3_8_LIVE,
+                model = GeminiLiveModel.STANDARD,
                 voice = GeminiLiveVoice.PUCK,
                 webSocketConnector = connector,
                 audioEngine = audio,
@@ -383,22 +385,253 @@ class GeminiLiveVoiceTransportTest {
     }
 
     @Test
-    fun `voice settings exposes all 8 gemini native voices and keeps backward compatibility`() {
+    fun `voice settings exposes all 9 gemini native voices and keeps backward compatibility`() {
         assertEquals(
-            listOf("Kore", "Puck", "Charon", "Fenrir", "Aoede", "Leda", "Zephyr", "Orus"),
+            listOf("Fola", "Kore", "Puck", "Charon", "Fenrir", "Aoede", "Leda", "Zephyr", "Orus"),
             GeminiLiveVoice.entries.map { it.wireId },
         )
+        assertEquals(GeminiLiveVoice.FOLA, AndroidVoiceSettings().geminiLiveVoice)
+        assertEquals(GeminiLiveModel.STANDARD, AndroidVoiceSettings().geminiLiveModel)
+        val old = json.decodeFromString<AndroidVoiceSettings>(
+            """{"geminiLiveModel":"gemini-3.8-live-extended-thinking","geminiLiveVoice":"Kore"}""",
+        )
+        assertEquals(GeminiLiveModel.THINKING, old.geminiLiveModel)
+        assertEquals(GeminiLiveVoice.KORE, old.geminiLiveVoice)
         val settings = AndroidVoiceSettings(
             callEngineMode = VoiceCallEngineMode.GEMINI_LIVE,
             lastRealtimeEngineMode = VoiceCallEngineMode.GEMINI_LIVE,
-            geminiLiveModel = GeminiLiveModel.GEMINI_3_8_LIVE_EXTENDED_THINKING,
+            geminiLiveModel = GeminiLiveModel.THINKING,
             geminiLiveVoice = GeminiLiveVoice.AOEDE,
         )
         val roundTripped = json.decodeFromString<AndroidVoiceSettings>(json.encodeToString(settings))
         assertEquals(VoiceCallEngineMode.GEMINI_LIVE, roundTripped.callEngineMode)
         assertTrue(roundTripped.callEngineMode.isRealtime)
-        assertEquals(GeminiLiveModel.GEMINI_3_8_LIVE_EXTENDED_THINKING, roundTripped.geminiLiveModel)
+        assertEquals(GeminiLiveModel.THINKING, roundTripped.geminiLiveModel)
         assertEquals(GeminiLiveVoice.AOEDE, roundTripped.geminiLiveVoice)
+    }
+
+    @Test
+    fun nativeLiveKeepsMicAndFastToolsOpenUntilTaskAndGoodbyeDrain() = runBlocking {
+        val work = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        try {
+            val connector = FakeGeminiWebSocketConnector()
+            val audio = FakeGeminiAudioEngine()
+            val task = CompletableDeferred<String>()
+            val prompts = mutableListOf<String>()
+            val captions = mutableListOf<String>()
+            var sent = 0
+            var ended = false
+            val transport = GeminiLiveVoiceTransport(
+                "wss://test", "key", GeminiLiveModel.DEFAULT, GeminiLiveVoice.DEFAULT,
+                connector, audio, object : CodexRealtimeDelegationExecutor {
+                    override suspend fun executeDelegation(prompt: String, onStatus: (String?) -> Unit): String {
+                        prompts.add(prompt)
+                        return task.await()
+                    }
+                    override fun cancelActiveDelegation() = Unit
+                }, "Amber", scope = work,
+                dashScope = DashScopeVoiceOptions(model = DashScopeVoiceOptions.LIVE, workspaceId = "ws-a"),
+                sendToChat = { _, active ->
+                    if (active()) sent++
+                    voiceChatReceipt("sent", kotlin.uuid.Uuid.random())
+                },
+                ending = { true },
+            )
+            transport.attach(VoiceCallTransportCallbacks(
+                onAssistantTextDelta = {}, onAssistantTurnCompleted = {}, onAssistantTurnFailed = {},
+                onStatusChanged = { _, _ -> }, onSessionEnded = { ended = true },
+                onUserTurnCompleted = { error("Live has no authoritative input transcript") },
+                onCaptionSaved = { _, text -> captions += text }, onAssistantTranscriptCompleted = { captions += it },
+            ))
+            transport.start()
+            val socket = connector.sockets.single()
+            assertEquals(mapOf("Authorization" to "Bearer key"), connector.headersSeen)
+            assertTrue(audio.started)
+            socket.deliver("""{"type":"session.input_transcript.delta","delta":"帮我查一下"}""")
+            repeat(2) { socket.deliver("""{"type":"session.delegation.created","delegation_id":"d1","summary":"查天气"}""") }
+            assertEquals(listOf("查天气"), prompts)
+            assertEquals(listOf("帮我查一下"), captions)
+            audio.onCapturedPcmFrame!!.invoke(byteArrayOf(1, 2), 0.4f)
+            assertTrue(socket.sent.last().contains("session.input_audio.append"))
+            socket.deliver("""{"type":"session.output_audio.delta","delta":"AQI="}""")
+            assertEquals(1, audio.enqueuedChunks.size)
+            val fast = """{"type":"session.event","event":{"type":"response.function_call_arguments.done","call_id":"c1","name":"send_to_chat","arguments":{"content":"资料"}}}"""
+            repeat(2) { socket.deliver(fast) }
+            assertEquals(1, sent)
+            assertTrue(socket.sent.last().contains("function_call_output"))
+            assertFalse(task.isCompleted)
+            task.complete("晴")
+            assertTrue(socket.sent.last().contains("session.commentary.append"))
+            assertTrue(socket.sent.last().contains("d1"))
+            assertFalse(socket.sent.any { it.contains("response.create") })
+            audio.playbackFrames = VoicePlaybackFrames(1, 10)
+            socket.deliver("""{"type":"session.output_transcript.delta","delta":"晚安"}""")
+            connector.serverClosures.single()(1000, "")
+            assertFalse(ended)
+            assertFalse(audio.stopped)
+            assertEquals("晚安", captions.last())
+            audio.playbackFrames = VoicePlaybackFrames(10, 10)
+            kotlinx.coroutines.withTimeout(2000) { while (!ended) kotlinx.coroutines.delay(20) }
+            transport.stop()
+            assertTrue(audio.stopped)
+        } finally {
+            work.cancel()
+        }
+    }
+
+    @Test
+    fun duplexCreatesUnstoredInteractionOnCustomOrigin() = runBlocking {
+        val client = okhttp3.OkHttpClient.Builder().addInterceptor { chain ->
+            val request = chain.request()
+            assertEquals("https://proxy.test/prefix/v1beta/interactions", request.url.toString())
+            assertEquals("POST", request.method)
+            assertEquals("key", request.header("x-goog-api-key"))
+            val body = okio.Buffer().also { request.body!!.writeTo(it) }.readUtf8()
+            assertEquals("false", json.parseToJsonElement(body).jsonObject.string("store"))
+            okhttp3.Response.Builder().request(request).protocol(okhttp3.Protocol.HTTP_1_1)
+                .code(200).message("OK").body("""{"id":"interaction"}""".toResponseBody()).build()
+        }.build()
+        val connector = OkHttpGeminiLiveWebSocketConnector(client)
+        val url = GeminiLiveEndpointResolver.callEndpoint("proxy.test/prefix/v1beta/interactions/live", true)
+        val request = RealtimeVoiceWire(null, "Amber", true, true).interaction("Fola")
+        assertEquals("interaction", connector.createInteraction(url, "key", request))
+    }
+
+    @Test
+    fun duplexUsesInteractionAndRejectsTextButReturnsFunctionResults() = runBlocking {
+        val work = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        try {
+            val connector = FakeGeminiWebSocketConnector()
+            val audio = FakeGeminiAudioEngine()
+            val url = GeminiLiveEndpointResolver.callEndpoint("proxy.test/gemini/v1beta", true)
+            assertEquals("wss://proxy.test/gemini/v1beta/interactions/live", url)
+            val transport = GeminiLiveVoiceTransport(
+                url, "key", GeminiLiveModel.DUPLEX, GeminiLiveVoice.KORE, connector, audio,
+                object : CodexRealtimeDelegationExecutor {
+                    override suspend fun executeDelegation(prompt: String, onStatus: (String?) -> Unit) = "查到了"
+                    override fun cancelActiveDelegation() = Unit
+                }, "Amber", scope = work, customVoice = "voicekey_private",
+                createInteraction = { endpoint, key, request ->
+                    assertEquals(url, endpoint)
+                    assertEquals("key", key)
+                    assertTrue(request.contains("gemini-live-duplex-1"))
+                    assertTrue(request.contains("Fola"))
+                    assertFalse(request.contains("voicekey_private"))
+                    "i-1"
+                },
+            )
+            val finished = CompletableDeferred<Unit>()
+            transport.attach(VoiceCallTransportCallbacks(
+                onAssistantTextDelta = {}, onAssistantTurnCompleted = {}, onAssistantTurnFailed = {},
+                onStatusChanged = { _, _ -> }, onSessionEnded = { finished.complete(Unit) },
+                onConnectionClosed = { error("A completed interaction must not reconnect") },
+            ))
+            transport.start()
+            val socket = connector.sockets.single()
+            assertTrue(socket.sent.single().contains("interaction.connect"))
+            val resume = checkNotNull(transport.resumeToken())
+            assertEquals("i-1", resume.forConnection(url, GeminiLiveModel.DUPLEX, "key"))
+            assertNull(resume.forConnection(url, GeminiLiveModel.STANDARD, "key"))
+            assertNull(resume.forConnection("wss://other", GeminiLiveModel.DUPLEX, "key"))
+            assertNull(resume.forConnection(url, GeminiLiveModel.DUPLEX, "other"))
+            assertTrue(runCatching { transport.injectContext("回执") }.isFailure)
+            assertTrue(runCatching { transport.submitUserUtterance("文字") }.isFailure)
+            assertEquals(1, socket.sent.size)
+            audio.onCapturedPcmFrame!!.invoke(byteArrayOf(2, 3), 0.4f)
+            assertTrue(socket.sent.last().contains("input.audio.append"))
+            socket.deliver("""{"event_type":"function_call","call_id":"a","name":"delegate_to_main_brain","arguments":{"task":"查天气"}}""")
+            assertTrue(socket.sent.last().contains("function_result"))
+            assertTrue(socket.sent.last().contains("查到了"))
+            assertFalse(socket.sent.any { it.contains("clientContent") || it.contains("realtimeInput") })
+            audio.playbackFrames = VoicePlaybackFrames(0, 30)
+            socket.deliver("""{"event_type":"interaction.completed"}""")
+            connector.serverClosures.single()(1000, "")
+            assertFalse(finished.isCompleted)
+            assertFalse(audio.stopped)
+            audio.playbackFrames = VoicePlaybackFrames(30, 30)
+            kotlinx.coroutines.withTimeout(2000) { finished.await() }
+            transport.stop()
+        } finally {
+            work.cancel()
+        }
+    }
+
+    private fun testTransport(
+        scope: CoroutineScope, connector: FakeGeminiWebSocketConnector, audio: FakeGeminiAudioEngine,
+        dash: DashScopeVoiceOptions?, nowMs: () -> Long = { 0L },
+    ) = GeminiLiveVoiceTransport(
+        "wss://test", "key", if (dash == null) GeminiLiveModel.DUPLEX else GeminiLiveModel.DEFAULT,
+        GeminiLiveVoice.DEFAULT, connector, audio, object : CodexRealtimeDelegationExecutor {
+            override suspend fun executeDelegation(prompt: String, onStatus: (String?) -> Unit) = ""
+            override fun cancelActiveDelegation() = Unit
+        }, "Amber", scope = scope, dashScope = dash, createInteraction = { _, _, _ -> "i-test" }, nowMs = nowMs,
+    )
+
+    @Test
+    fun dashScopeOnlyCompletedTranscriptCanApprove() = runTest {
+        val pending = PendingVoiceInteraction.ToolApproval("id", "tool", "测试", false)
+        for (completed in listOf(false, true)) {
+            val connector = FakeGeminiWebSocketConnector().apply { sendSessionCreated = true }
+            val transport = testTransport(backgroundScope, connector, FakeGeminiAudioEngine(), DashScopeVoiceOptions())
+            var approvals = 0
+            val saved = mutableListOf<String>()
+            transport.attach(VoiceCallTransportCallbacks(
+                onAssistantTextDelta = {}, onAssistantTurnCompleted = {}, onAssistantTurnFailed = {},
+                onStatusChanged = { _, _ -> },
+                onCaptionSaved = { _, text -> saved += text },
+                onUserTurnCompleted = {
+                    if (VoiceInteractiveDecisionMatcher.match(it, pending) is VoiceDecisionMatch.Approve) approvals++
+                },
+            ))
+            transport.start()
+            val socket = connector.sockets.single()
+            socket.deliver("""{"type":"conversation.item.input_audio_transcription.delta","item_id":"u","text":"可","stash":"以"}""")
+            if (completed) repeat(2) {
+                socket.deliver("""{"type":"conversation.item.input_audio_transcription.completed","item_id":"u","transcript":"可以"}""")
+            }
+            connector.serverClosures.single()(1006, "")
+            testScheduler.runCurrent()
+            assertTrue(socket.closed)
+            assertEquals(if (completed) 1 else 0, approvals)
+            assertEquals(if (completed) emptyList() else listOf("可以"), saved)
+        }
+    }
+
+    @Test
+    fun mutedDuplexAndLiveSendSilenceAndOnlyCloseOnHangup() = runTest {
+        for (dash in listOf(null, DashScopeVoiceOptions(model = DashScopeVoiceOptions.LIVE, workspaceId = "w"))) {
+            for (reconnect in listOf(false, true)) {
+                val connector = FakeGeminiWebSocketConnector()
+                val audio = FakeGeminiAudioEngine()
+                val transport = testTransport(backgroundScope, connector, audio, dash) { testScheduler.currentTime }
+                transport.start()
+                val socket = connector.sockets.single()
+                testScheduler.advanceTimeBy(150)
+                audio.onCapturedPcmFrame!!.invoke(byteArrayOf(1, 2), 0.1f)
+                testScheduler.advanceTimeBy(51)
+                assertEquals(1, socket.sent.count { "audio.append" in it })
+                testScheduler.advanceTimeBy(200)
+                assertEquals(2, socket.sent.count { "audio.append" in it })
+                transport.setInputMuted(true)
+                testScheduler.advanceTimeBy(400)
+                val frames = socket.sent.filter { it.contains("audio.append") }.drop(2)
+                assertEquals(2, frames.size)
+                val key = if (dash == null) "data" else "audio"
+                for (frame in frames) {
+                    val pcm = Base64.decode(json.parseToJsonElement(frame).jsonObject.string(key)!!)
+                    assertTrue(pcm.contentEquals(ByteArray(6400)))
+                }
+                if (reconnect) {
+                    connector.serverClosures.single()(1006, "")
+                    testScheduler.runCurrent()
+                }
+                transport.stop()
+                val close = if (dash == null) "interaction.complete" else "session.close"
+                assertEquals(if (reconnect) 0 else 1, socket.sent.count { close in it })
+                if (!reconnect && dash == null) assertEquals("""{"event_type":"interaction.complete"}""", socket.sent.last())
+                assertTrue(socket.closed)
+            }
+        }
     }
 
     private class FakeGeminiSocket(
@@ -414,6 +647,8 @@ class GeminiLiveVoiceTransportTest {
             if (autoSetup() && text.contains("\"setup\"")) {
                 onMessage("""{"setupComplete":{}}""")
             }
+            if (autoSetup() && text.contains("session.update")) onMessage("""{"type":"session.updated"}""")
+            if (autoSetup() && text.contains("interaction.connect")) onMessage("""{"event_type":"interaction.connected"}""")
             return true
         }
 
@@ -429,7 +664,9 @@ class GeminiLiveVoiceTransportTest {
     private class FakeGeminiWebSocketConnector : GeminiLiveWebSocketConnector {
         val sockets = mutableListOf<FakeGeminiSocket>()
         val serverClosures = mutableListOf<(Int, String) -> Unit>()
+        var sendSessionCreated = false
         var autoRespondSetup = true
+        var headersSeen = emptyMap<String, String>()
 
         override suspend fun connect(
             url: String,
@@ -438,14 +675,17 @@ class GeminiLiveVoiceTransportTest {
             onClosed: (code: Int, reason: String) -> Unit,
             onFailure: (Throwable) -> Unit,
         ): GeminiLiveWebSocketSession {
+            headersSeen = headers
             val socket = FakeGeminiSocket(onTextMessage) { autoRespondSetup }
             sockets += socket
             serverClosures += onClosed
+            if (sendSessionCreated) onTextMessage("""{"type":"session.created"}""")
             return socket
         }
     }
 
     private class FakeGeminiAudioEngine : GeminiLiveAudioEngine {
+        override var playbackFrames: VoicePlaybackFrames? = null
         override var onAudioError: ((String) -> Unit)? = null
         override var onCapturedPcmFrame: ((pcmBytes: ByteArray, inputLevel: Float) -> Unit)? = null
         override var onOutputLevelChanged: ((outputLevel: Float) -> Unit)? = null

@@ -31,6 +31,7 @@ internal fun parseMagpieModels(body: String): List<Model> {
         val defaults = ModelRegistry.MODEL_ABILITIES.getData(id)
         Model(
             modelId = id,
+            type = ModelRegistry.registrationType(id),
             displayName = text("display_name") ?: text("magpie_label") ?: id,
             contextWindowTokens = number("context_length") ?: number("context_window")
                 ?: ModelRegistry.MODEL_CONTEXT_WINDOW.getData(id),

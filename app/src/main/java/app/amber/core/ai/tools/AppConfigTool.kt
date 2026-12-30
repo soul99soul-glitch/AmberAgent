@@ -20,6 +20,7 @@ import app.amber.feature.tools.LocalHeartbeatTools
 import app.amber.feature.voice.VoiceSettingsStore
 import app.amber.feature.voice.CustomVocabularyBuilder
 import app.amber.feature.voice.VoiceCallInterruptMode
+import app.amber.feature.voice.withRealtimeOption
 import app.amber.feature.macgateway.PeerDirectRouter
 import app.amber.feature.plugin.safePluginText
 import kotlinx.serialization.json.*
@@ -147,7 +148,11 @@ internal class AppConfigTool(
                             it.copy(customVocabulary = clean)
                         }
                         "speechSpeed" -> it.withActiveSpeechSpeed(value.number(0.5, 2.0))
-                        else -> error("unsupported")
+                        "dashScopeSemanticVad" -> it.withRealtimeOption(key, value.flag().toString())
+                        else -> {
+                            require(value.isString)
+                            it.withRealtimeOption(key, value.content)
+                        }
                     }
                 }
                 "sync", "cloud" -> {
@@ -268,6 +273,16 @@ internal class AppConfigTool(
                     put("speakerPrivacy", speakerPrivacy)
                     put("speechSpeed", activeSpeechSpeed)
                     put("callInterruptMode", callInterruptMode.name)
+                    put("callEngineMode", callEngineMode.name)
+                    put("geminiLiveModel", geminiLiveModel.id)
+                    put("geminiLiveVoice", geminiLiveVoice.wireId)
+                    put("geminiVoiceBaseUrl", geminiVoiceBaseUrl)
+                    put("dashScopeModel", dashScopeVoice.model)
+                    put("dashScopeVoice", dashScopeVoice.voice)
+                    put("dashScopeRegion", dashScopeVoice.region)
+                    put("dashScopeWorkspaceId", dashScopeVoice.workspaceId)
+                    put("dashScopeBaseUrl", dashScopeVoice.baseUrl)
+                    put("dashScopeSemanticVad", dashScopeVoice.semanticVad)
                     put("showLiveTranscriptInCall", showLiveTranscriptInCall)
                     put("customVocabulary", CustomVocabularyBuilder.sanitize(customVocabulary).joinToString("\n"))
                 }
