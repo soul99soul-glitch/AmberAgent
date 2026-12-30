@@ -202,7 +202,7 @@ internal fun ModelSettingsForm(
     fun setModelId(id: String) {
         val inputModality = ModelRegistry.MODEL_INPUT_MODALITIES.getData(id)
         val outputModality = ModelRegistry.MODEL_OUTPUT_MODALITIES.getData(id)
-        val abilities = ModelRegistry.MODEL_ABILITIES.getData(id)
+        val abilities = if (model.abilitiesExplicit) model.abilities else ModelRegistry.registrationAbilities(id, model.type, parentProvider)
         val contextWindowTokens = ModelRegistry.MODEL_CONTEXT_WINDOW.getData(id)
         onModelChange(
             model.copy(
@@ -263,7 +263,11 @@ internal fun ModelSettingsForm(
                         )
                     },
                     selected = model.type,
-                    onSelected = { onModelChange(model.copy(type = it)) },
+                    onSelected = { selected ->
+                        val abilities = if (model.abilitiesExplicit) model.abilities else
+                            ModelRegistry.registrationAbilities(model.modelId, selected, parentProvider)
+                        onModelChange(model.copy(type = selected, abilities = abilities))
+                    },
                     modifier = Modifier.fillMaxWidth(),
                     height = 36.dp,
                 )
@@ -316,7 +320,7 @@ internal fun ModelSettingsForm(
                     title = stringResource(R.string.setting_provider_page_tool),
                     checked = ModelAbility.TOOL in model.abilities,
                     onCheckedChange = { enabled ->
-                        onModelChange(model.copy(abilities = model.abilities.withAbility(ModelAbility.TOOL, enabled)))
+                        onModelChange(model.copy(abilitiesExplicit = true, abilities = model.abilities.withAbility(ModelAbility.TOOL, enabled)))
                     },
                 )
                 ProviderRowDivider()
@@ -324,7 +328,7 @@ internal fun ModelSettingsForm(
                     title = stringResource(R.string.setting_provider_page_reasoning),
                     checked = ModelAbility.REASONING in model.abilities,
                     onCheckedChange = { enabled ->
-                        onModelChange(model.copy(abilities = model.abilities.withAbility(ModelAbility.REASONING, enabled)))
+                        onModelChange(model.copy(abilitiesExplicit = true, abilities = model.abilities.withAbility(ModelAbility.REASONING, enabled)))
                     },
                 )
             }

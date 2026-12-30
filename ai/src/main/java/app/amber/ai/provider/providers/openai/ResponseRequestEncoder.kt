@@ -12,6 +12,7 @@ import app.amber.ai.provider.TextGenerationParams
 import app.amber.ai.provider.providers.PartGroup
 import app.amber.ai.provider.providers.groupPartsByToolBoundary
 import app.amber.ai.registry.ModelRegistry
+import app.amber.ai.registry.ReasoningProfile
 import app.amber.ai.ui.UIMessage
 import app.amber.ai.ui.UIMessagePart
 import app.amber.ai.util.encodeBase64
@@ -43,6 +44,7 @@ internal object ResponseRequestEncoder {
     ): JsonObject {
         val host = providerSetting.baseUrl.toHttpUrl().host
         val capabilities = resolveResponseProviderCapabilities(host)
+        val profile = ModelRegistry.reasoningProfile(params.model.modelId)
         val isSiwc = providerSetting.authMode == OpenAIAuthMode.CHATGPT_SIWC
         val effectiveStream = if (isSiwc) true else stream
         return buildJsonObject {
@@ -86,17 +88,20 @@ internal object ResponseRequestEncoder {
             put("input", buildMessages(messages))
 
             // reasoning
-            if (params.model.abilities.contains(ModelAbility.REASONING) && params.reasoningLevel != ReasoningLevel.OFF) {
-                val level = params.reasoningLevel
+            val level = params.model.openAIReasoningLevel(params.reasoningLevel, profile)
+            val supportsReasoning = host != "grok.com" && ModelAbility.REASONING in params.model.abilities
+            if (supportsReasoning && profile == ReasoningProfile.KIMI_32_FLASH) {
+                put("reasoning_effort", level.effort)
+            } else if (supportsReasoning && (level.isEnabled || profile == ReasoningProfile.TERRA)) {
                 put("reasoning", buildJsonObject {
-                    if (capabilities.supportsReasoningSummary) {
+                    if (level.isEnabled && capabilities.supportsReasoningSummary) {
                         put("summary", "auto")
                     }
-                    openAIReasoningEffort(level, params.model, directResponses = host == "api.openai.com")?.let { effort ->
+                    openAIReasoningEffort(level, params.model, directResponses = host == "api.openai.com", profile = profile)?.let { effort ->
                         put("effort", effort)
                     }
                 })
-                if (capabilities.supportEncryptedContent) {
+                if (level.isEnabled && capabilities.supportEncryptedContent) {
                     put("include", buildJsonArray {
                         add("reasoning.encrypted_content")
                     })
@@ -144,7 +149,7 @@ internal object ResponseRequestEncoder {
             if (toolDefinitions.isNotEmpty()) {
                 put("tools", toolDefinitions)
             }
-        }.mergeCustomBody(params.customBody)
+        }.mergeCustomBody(if (profile == ReasoningProfile.KIMI_32_FLASH) params.kimiFlashCustomBody() else params.customBody)
             .withoutSamplingParamsIfNeeded(params.model)
             .withSiwcPreviewSanitizationIfNeeded(isSiwc)
             .withForcedStream(effectiveStream)
@@ -411,19 +416,37 @@ private fun isModelAllowTemperature(model: Model): Boolean {
 
 private val directXhighModels = Regex("""gpt-5[.](?:[24](?:-mini|-nano)?|[23]-codex|1-codex-max)(?:-[0-9]{4}-[0-9]{2}-[0-9]{2})?""")
 
-internal fun openAIReasoningEffort(level: ReasoningLevel, model: Model, directResponses: Boolean = false): String? = when (level) {
-    ReasoningLevel.AUTO -> null
-    ReasoningLevel.OFF -> "low"
-    ReasoningLevel.LOW -> "low"
-    ReasoningLevel.MEDIUM -> "medium"
-    ReasoningLevel.HIGH -> "high"
-    ReasoningLevel.XHIGH, ReasoningLevel.MAX ->
-        when {
-            level in model.supportedReasoningLevels -> level.effort
-            directResponses && level == ReasoningLevel.XHIGH && model.supportedReasoningLevels.isEmpty() &&
-                directXhighModels.matches(model.modelId) -> level.effort
-            else -> "high"
-        }
+// Keep stale catalog overrides from reintroducing a second thinking control after encoding.
+internal fun TextGenerationParams.kimiFlashCustomBody() = customBody.filterNot {
+    it.key == "thinking" || it.key == "reasoning" || it.key == "thinking_budget" ||
+        it.key == "enable_thinking" || it.key == "reasoning_effort"
+}
+
+internal fun Model.openAIReasoningLevel(requested: ReasoningLevel, profile: ReasoningProfile?): ReasoningLevel {
+    // Gateways can explicitly advertise max even for a model absent from the built-in catalog.
+    if (profile == ReasoningProfile.GENERIC && requested in supportedReasoningLevels) return requested
+    return profile?.resolve(requested) ?: requested
+}
+
+internal fun openAIReasoningEffort(
+    level: ReasoningLevel,
+    model: Model,
+    directResponses: Boolean = false,
+    profile: ReasoningProfile? = ModelRegistry.reasoningProfile(model.modelId),
+): String? {
+    val effort = model.openAIReasoningLevel(level, profile)
+    return when {
+        effort == ReasoningLevel.AUTO -> null
+        effort == ReasoningLevel.OFF && profile == ReasoningProfile.TERRA -> "none"
+        effort == ReasoningLevel.OFF && profile == ReasoningProfile.GENERIC -> null
+        effort == ReasoningLevel.OFF -> "low"
+        effort in model.supportedReasoningLevels -> effort.effort
+        effort != ReasoningLevel.XHIGH && effort != ReasoningLevel.MAX -> effort.effort
+        model.supportedReasoningLevels.isNotEmpty() -> "high"
+        profile != null || directResponses && effort == ReasoningLevel.XHIGH &&
+            directXhighModels.matches(model.modelId) -> effort.effort
+        else -> "high"
+    }
 }
 
 private fun List<UIMessagePart>.isOnlyTextPart(): Boolean {

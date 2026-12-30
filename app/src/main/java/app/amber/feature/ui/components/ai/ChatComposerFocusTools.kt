@@ -73,6 +73,7 @@ import app.amber.ai.core.MessageRole
 import app.amber.ai.core.ReasoningLevel
 import app.amber.ai.provider.Model
 import app.amber.ai.provider.ModelAbility
+import app.amber.ai.registry.ModelRegistry
 import app.amber.core.context.ConversationContextPlanner
 import app.amber.core.context.CompactLifecycleState
 import app.amber.core.context.ContextFootprintEstimator
@@ -191,7 +192,12 @@ internal fun resolveComposerReasoningState(
     return ComposerReasoningUiState(
         hasModel = true,
         available = hasAdjustableLevels,
-        selectedLevel = if (hasAdjustableLevels) currentLevel else ReasoningLevel.OFF,
+        selectedLevel = when {
+            !hasAdjustableLevels -> ReasoningLevel.OFF
+            currentLevel in levels -> currentLevel
+            else -> ModelRegistry.reasoningProfile(model.modelId)?.resolve(currentLevel)
+                ?.takeIf { it in levels } ?: currentLevel
+        },
         levels = if (hasAdjustableLevels) levels else emptyList(),
     )
 }

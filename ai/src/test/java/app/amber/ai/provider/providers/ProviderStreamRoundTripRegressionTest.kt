@@ -217,7 +217,9 @@ class ProviderStreamRoundTripRegressionTest {
         assertEquals("high", opus46.getValue("output_config").jsonObject.getValue("effort").jsonPrimitive.content)
     }
 
-    private fun anthropicRequest(modelId: String, level: ReasoningLevel, maxTokens: Int? = null): JsonObject =
+    private fun anthropicRequest(
+        modelId: String, level: ReasoningLevel, maxTokens: Int? = null, temperature: Float? = null,
+    ): JsonObject =
         AnthropicMessagesAdapter().encodeRequest(
             setting = ProviderSetting.Claude(apiKey = "test"),
             messages = listOf(UIMessage.user("hello")),
@@ -225,6 +227,7 @@ class ProviderStreamRoundTripRegressionTest {
                 model = Model(modelId = modelId, abilities = listOf(ModelAbility.REASONING)),
                 reasoningLevel = level,
                 maxTokens = maxTokens,
+                temperature = temperature,
             ),
             streaming = true,
         )
@@ -269,4 +272,28 @@ class ProviderStreamRoundTripRegressionTest {
         Response.Builder().request(chain.request()).protocol(Protocol.HTTP_1_1)
             .code(200).message("OK").body(sse.toResponseBody("text/event-stream".toMediaType())).build()
     }.build()
+
+    @Test fun modernClaudeUsesAdaptiveEffortExceptWhenHaikuIsOff() {
+        for (id in listOf("claude-opus-5-6", "claude-sonnet-5-6", "claude-haiku-5-5",
+            "claude-fable-5-2", "claude-mythos-5-2")) {
+            for (level in ReasoningLevel.entries) {
+                val body = anthropicRequest(id, level, temperature = 0.25f)
+                val type = body.getValue("thinking").jsonObject.getValue("type").jsonPrimitive.content
+                if (id == "claude-haiku-5-5" && level == ReasoningLevel.OFF) {
+                    assertEquals("disabled", type)
+                    assertTrue("output_config" !in body)
+                    assertEquals("0.25", body.getValue("temperature").jsonPrimitive.content)
+                    continue
+                }
+                assertEquals("adaptive", type)
+                assertTrue("temperature" !in body)
+                val expected = when (level) {
+                    ReasoningLevel.OFF -> "low"
+                    ReasoningLevel.AUTO -> if (id.endsWith("5-2")) "high" else "medium"
+                    else -> level.effort
+                }
+                assertEquals(expected, body.getValue("output_config").jsonObject.getValue("effort").jsonPrimitive.content)
+            }
+        }
+    }
 }

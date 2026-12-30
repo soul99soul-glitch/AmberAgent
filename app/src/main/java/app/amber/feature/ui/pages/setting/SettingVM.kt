@@ -60,7 +60,7 @@ internal fun refreshMagpieSelection(previous: List<Model>, fetched: List<Model>)
         old.copy(
             displayName = model.displayName,
             inputModalities = model.inputModalities,
-            abilities = model.abilities,
+            abilities = if (old.abilitiesExplicit) old.abilities else model.abilities,
             contextWindowTokens = model.contextWindowTokens,
             supportedReasoningLevels = model.supportedReasoningLevels,
         )

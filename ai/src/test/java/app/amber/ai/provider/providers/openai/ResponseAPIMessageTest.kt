@@ -516,4 +516,27 @@ class ResponseAPIMessageTest {
             output = listOf(UIMessagePart.Text(output))
         )
     }
+
+    @Test fun responsesDistinguishTerraOffFromAlwaysOnGpt6() {
+        for (id in listOf("gpt-6.3-astra", "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.1-terra")) {
+            for (level in ReasoningLevel.entries) {
+                val params = createReasoningParams(level)
+                val body = invokeBuildRequestBody(providerSetting = ProviderSetting.OpenAI(),
+                    params = params.copy(model = params.model.copy(modelId = id)))
+                val expected = when (level) {
+                    ReasoningLevel.OFF -> if (id.endsWith("terra")) "none" else "low"
+                    ReasoningLevel.AUTO -> "medium"
+                    else -> level.effort
+                }
+                assertEquals(expected, body.getValue("reasoning").jsonObject.getValue("effort").jsonPrimitive.content)
+            }
+        }
+    }
+
+    @Test fun explicitMaxSurvivesGenericChatDefaults() {
+        val params = createReasoningParams(ReasoningLevel.MAX)
+        val model = params.model.copy(supportedReasoningLevels = listOf(ReasoningLevel.HIGH, ReasoningLevel.MAX))
+        val body = invokeBuildRequestBody(providerSetting = ProviderSetting.OpenAI(), params = params.copy(model = model))
+        assertEquals("max", body.getValue("reasoning").jsonObject.getValue("effort").jsonPrimitive.content)
+    }
 }

@@ -20,6 +20,7 @@ data class Model(
     val contextWindowTokens: Int? = null,
     val providerOverwrite: ProviderSetting? = null,
     val supportedReasoningLevels: List<ReasoningLevel> = emptyList(),
+    val abilitiesExplicit: Boolean = false,
 )
 
 @Serializable

@@ -146,4 +146,24 @@ class GoogleThinkingRequestTest {
         model = Model(modelId = modelId, abilities = listOf(ModelAbility.REASONING)),
         reasoningLevel = level,
     )
+
+    @Test fun gemini4NeverSendsMinimalAndOnlyNeonAndHydrogenAcceptXhigh() {
+        val adapter = GeminiGenerateContentAdapter()
+        for (variant in listOf("neon", "hydrogen", "carbon", "argon")) {
+            val extended = variant in listOf("neon", "hydrogen")
+            for (level in ReasoningLevel.entries) {
+                val body = adapter.encodeRequest(listOf(UIMessage.user("hello")), params("gemini-4-$variant", level),
+                    codeAssistTransport = false)
+                val config = body.getValue("generationConfig").jsonObject.getValue("thinkingConfig").jsonObject
+                val expected = when (level) {
+                    ReasoningLevel.AUTO -> if (extended) "high" else "medium"
+                    ReasoningLevel.OFF -> "low"
+                    ReasoningLevel.XHIGH, ReasoningLevel.MAX -> if (extended) "xhigh" else "high"
+                    else -> level.effort
+                }
+                assertEquals(expected, config.getValue("thinkingLevel").jsonPrimitive.content)
+                assertFalse("thinkingBudget" in config)
+            }
+        }
+    }
 }

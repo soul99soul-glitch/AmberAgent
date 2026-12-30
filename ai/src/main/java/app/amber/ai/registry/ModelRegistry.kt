@@ -2,6 +2,9 @@ package app.amber.ai.registry
 
 import app.amber.ai.provider.Modality
 import app.amber.ai.provider.ModelAbility
+import app.amber.ai.provider.ModelType
+import app.amber.ai.provider.ProviderSetting
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 
 fun interface ModelData<T> {
     fun getData(modelId: String): T
@@ -320,7 +323,7 @@ object ModelRegistry {
     private val CLAUDE_SONNET_3_5 = defineModel {
         tokens("claude", "3", "5", "sonnet")
         visionInput()
-        toolReasoningAbility()
+        toolAbility()
         contextWindow(200_000)
     }
 
@@ -767,8 +770,16 @@ object ModelRegistry {
         contextWindow(262_144)
     }
 
+    private val KIMI_32_FLASH = defineModel {
+        tokens("kimi", "k", "3", "2", "flash")
+        input(Modality.TEXT, Modality.IMAGE, Modality.VIDEO)
+        toolReasoningAbility()
+        contextWindow(1_048_576)
+    }
+
     val KIMI_K3 = defineModel {
         tokens("kimi", "k", "3")
+        notTokens("kimi", "k", "2", "3")
         visionInput()
         toolReasoningAbility()
         contextWindow(1_048_576)
@@ -791,6 +802,27 @@ object ModelRegistry {
         visionInput()
         toolReasoningAbility()
         contextWindow(262_144)
+    }
+
+    private val STEP_5 = defineModel {
+        tokens("step", "5")
+        input(Modality.TEXT, Modality.IMAGE, Modality.VIDEO)
+        toolReasoningAbility()
+        contextWindow(1_000_000)
+    }
+
+    private val GLM_5_4 = defineModel {
+        tokens("glm", "5", "4")
+        input(Modality.TEXT, Modality.IMAGE, Modality.VIDEO)
+        toolReasoningAbility()
+        contextWindow(1_048_576)
+    }
+
+    private val MINIMAX_M4 = defineModel {
+        tokens("minimax", "m", "4")
+        input(Modality.TEXT, Modality.IMAGE, Modality.VIDEO)
+        toolReasoningAbility()
+        contextWindow(1_000_000)
     }
 
     private val STEP_3 = defineModel {
@@ -941,7 +973,7 @@ object ModelRegistry {
 
     private val XIAOMI_MIMO_V2_6 = defineModel {
         tokens("mimo", "v", "2", "6", "pro|flash")
-        audioVisionInput()
+        fullMultimodalInput()
         toolReasoningAbility()
         contextWindow(1_000_000)
     }
@@ -1159,9 +1191,9 @@ object ModelRegistry {
     }
 
     val MODEL_ABILITIES = ModelData { modelId ->
-        val abilities = resolveModels(modelId)
-            .flatMap { it.abilities }
-            .toSet()
+        val matches = resolveModels(modelId)
+        if (matches.isEmpty() && isChatCandidate(modelId)) return@ModelData listOf(ModelAbility.TOOL, ModelAbility.REASONING)
+        val abilities = matches.flatMap { it.abilities }.toSet()
         buildList {
             if (ModelAbility.TOOL in abilities) add(ModelAbility.TOOL)
             if (ModelAbility.REASONING in abilities) add(ModelAbility.REASONING)
@@ -1174,11 +1206,47 @@ object ModelRegistry {
             .maxOrNull()
     }
 
+    // Registration only. Never add inferred abilities back to a saved, manually edited model.
+    fun registrationAbilities(id: String, type: ModelType, provider: ProviderSetting?): List<ModelAbility> {
+        if (type != ModelType.CHAT) return emptyList()
+        val abilities = MODEL_ABILITIES.getData(id)
+        return if (provider is ProviderSetting.OpenAI && provider.baseUrl.toHttpUrlOrNull()?.host == "grok.com") {
+            abilities - ModelAbility.REASONING
+        } else abilities
+    }
+
+    fun reasoningProfile(modelId: String): ReasoningProfile? =
+        nativeReasoningProfile(modelId) ?: ReasoningProfile.GENERIC.takeIf {
+            isChatCandidate(modelId) && resolveModels(modelId).isEmpty()
+        }
+
+    private fun isChatCandidate(modelId: String): Boolean {
+        val id = modelId.trim().lowercase().substringAfterLast('/')
+        if (id.isBlank() || id == "grok.com" || id.startsWith("qwen-mt")) return false
+        if (id.startsWith("gpt-3.5") || id.startsWith("gpt-4-") || id == "gpt-4" ||
+            id.startsWith("claude-3-") || id.startsWith("claude-3.") || id.startsWith("gemini-1.")) return false
+        return id.split('-', '_', '.').none { it in nonChatTokens }
+    }
+
+    private val nonChatTokens = setOf("embed", "embedding", "embeddings", "rerank", "reranker", "whisper",
+        "tts", "transcribe", "moderation", "image", "imagen", "dall", "asr")
+
     private fun resolveModels(modelId: String): List<ModelDefinition> {
+        // The DSL permits intervening tokens. Use bounded ids before overlapping series selectors.
+        when (nativeReasoningProfile(modelId)) {
+            ReasoningProfile.KIMI_32_FLASH -> return listOf(KIMI_32_FLASH)
+            ReasoningProfile.KIMI_3 -> return listOf(KIMI_K3)
+            ReasoningProfile.STEP_5 -> return listOf(STEP_5)
+            ReasoningProfile.MINIMAX_M4 -> return listOf(MINIMAX_M4)
+            ReasoningProfile.GLM_54 -> return listOf(GLM_5_4)
+            else -> Unit
+        }
+        if (modelId.substringAfterLast('/').startsWith("qwen-mt", ignoreCase = true)) return listOf(QWEN_MT)
+        val tokens = tokenize(modelId)
         var bestScore: Int? = null
         val matches = mutableListOf<ModelDefinition>()
         for (model in ALL_MODELS) {
-            val score = model.matchScore(modelId) ?: continue
+            val score = model.matchScore(modelId, tokens) ?: continue
             when {
                 bestScore == null || score > bestScore -> {
                     bestScore = score

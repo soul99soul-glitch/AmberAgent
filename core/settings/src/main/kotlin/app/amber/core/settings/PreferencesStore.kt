@@ -11,11 +11,13 @@ import app.amber.ai.core.ReasoningLevel
 import app.amber.ai.provider.CustomBody
 import app.amber.ai.provider.CustomHeader
 import app.amber.ai.provider.Model
+import app.amber.ai.provider.ModelAbility
 import app.amber.ai.provider.ModelType
 import app.amber.ai.provider.magpie.MagpieRoute
 import app.amber.ai.provider.ProviderSetting
 import app.amber.ai.provider.hasUsableAuth
 import app.amber.ai.registry.ModelRegistry
+import app.amber.ai.registry.ReasoningProfile
 import app.amber.core.ai.mcp.McpServerConfig
 import app.amber.core.ai.prompts.DEFAULT_COMPRESS_PROMPT
 import app.amber.core.ai.prompts.DEFAULT_OCR_PROMPT
@@ -516,6 +518,12 @@ fun Settings.defaultReasoningLevelForModel(model: Model): ReasoningLevel {
 }
 
 fun Model.defaultReasoningLevel(): ReasoningLevel {
+    if (abilitiesExplicit && ModelAbility.REASONING !in abilities) return ReasoningLevel.OFF
+    ModelRegistry.reasoningProfile(modelId)?.let { profile ->
+        if (profile == ReasoningProfile.KIMI_32_FLASH) return profile.default
+        return profile.default.takeIf { supportedReasoningLevels.isEmpty() || it in supportedReasoningLevels }
+            ?: supportedReasoningLevels.first()
+    }
     val id = modelId.lowercase()
     return when {
         id.contains("gpt") ||

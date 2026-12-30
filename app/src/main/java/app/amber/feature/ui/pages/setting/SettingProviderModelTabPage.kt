@@ -550,10 +550,10 @@ internal fun geminiOAuthResultIsCurrent(
 ): Boolean = currentProvider.modelListRequestKey() == requestKey
 
 /* enrich a picked model with the static registry knowledge base */
-private fun Model.withRegistryMetadata(): Model = copy(
+private fun Model.withRegistryMetadata(provider: ProviderSetting): Model = copy(
     inputModalities = ModelRegistry.MODEL_INPUT_MODALITIES.getData(modelId),
     outputModalities = ModelRegistry.MODEL_OUTPUT_MODALITIES.getData(modelId),
-    abilities = ModelRegistry.MODEL_ABILITIES.getData(modelId),
+    abilities = if (abilitiesExplicit) abilities else ModelRegistry.registrationAbilities(modelId, type, provider),
     contextWindowTokens = ModelRegistry.MODEL_CONTEXT_WINDOW.getData(modelId),
 )
 
@@ -840,7 +840,7 @@ internal fun ModelPickerSheet(
                     if (!expanded) return@forEach
                     itemsIndexed(group.models) { index, model ->
                         val on = model.modelId in draftIds
-                        val modelMeta = remember(model, preserveMetadata) { if (preserveMetadata) model else model.withRegistryMetadata() }
+                        val modelMeta = remember(model, preserveMetadata, parentProvider) { if (preserveMetadata) model else model.withRegistryMetadata(parentProvider) }
                         Column {
                             if (index > 0) ProviderRowDivider(inset = 20.dp)
                             Row(
@@ -932,7 +932,7 @@ internal fun ModelPickerSheet(
                     val addedModels = models
                         .filter { it.modelId in draftIds && it.modelId !in initialIds }
                         .filterNot { isCodex && it.isCodexOAuthReviewModel() }
-                        .map { if (preserveMetadata) it else it.withRegistryMetadata() }
+                        .map { if (preserveMetadata) it else it.withRegistryMetadata(parentProvider) }
                     val finalModels = buildList {
                         addAll(selectedModels.filter { it.modelId in draftIds })
                         addAll(addedModels)

@@ -2,6 +2,8 @@ package app.amber.ai
 
 import app.amber.ai.provider.Modality
 import app.amber.ai.provider.ModelAbility
+import app.amber.ai.provider.ModelType
+import app.amber.ai.provider.ProviderSetting
 import app.amber.ai.registry.ModelRegistry
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -186,12 +188,48 @@ class ModelRegistryTest {
         assertEquals(vision, ModelRegistry.MODEL_INPUT_MODALITIES.getData("MiniMax-M3.1"))
         assertEquals(204_800, ModelRegistry.MODEL_CONTEXT_WINDOW.getData("minimax-m2.7"))
 
-        assertEquals(1_000_000, ModelRegistry.MODEL_CONTEXT_WINDOW.getData("mimo-v2.6-pro"))
-        assertEquals(audioVision, ModelRegistry.MODEL_INPUT_MODALITIES.getData("mimo-v2.6-pro"))
+        for (id in listOf("mimo-v2.6-pro", "mimo-v2.6-flash")) {
+            assertEquals(id, 1_000_000, ModelRegistry.MODEL_CONTEXT_WINDOW.getData(id))
+            assertEquals(id, fullMultimodal, ModelRegistry.MODEL_INPUT_MODALITIES.getData(id))
+            assertEquals(id, toolReasoning, ModelRegistry.MODEL_ABILITIES.getData(id))
+        }
 
         assertEquals(1_000_000, ModelRegistry.MODEL_CONTEXT_WINDOW.getData("doubao-seed-2.1-pro"))
         assertEquals(audioVision, ModelRegistry.MODEL_INPUT_MODALITIES.getData("doubao-seed-2.1-pro"))
         assertEquals(256_000, ModelRegistry.MODEL_CONTEXT_WINDOW.getData("seed-2.1-turbo"))
         assertEquals(vision, ModelRegistry.MODEL_INPUT_MODALITIES.getData("seed-2.1-turbo"))
+    }
+
+    @Test fun newChatDefaultsExcludeLegacyAndNonChatModels() {
+        val both = listOf(ModelAbility.TOOL, ModelAbility.REASONING)
+        assertEquals(both, ModelRegistry.MODEL_ABILITIES.getData("vendor/new-chat"))
+        for (id in listOf("gpt-4o", "gpt-4.1", "claude-3-5-sonnet", "gemini-2.0-flash", "qwen-mt-plus",
+            "gpt-5-chat", "gpt-5.3", "tts-1", "bge-reranker", "grok.com", "text-embedding-3-large", "whisper-1", "")) {
+            assertFalse(id, ModelAbility.REASONING in ModelRegistry.MODEL_ABILITIES.getData(id))
+        }
+        for (type in listOf(ModelType.EMBEDDING, ModelType.IMAGE)) {
+            assertTrue(ModelRegistry.registrationAbilities("vendor/special", type, null).isEmpty())
+        }
+        val web = ProviderSetting.OpenAI(baseUrl = "https://grok.com/v1")
+        assertEquals(listOf(ModelAbility.TOOL), ModelRegistry.registrationAbilities("grok-4.7",
+            ModelType.CHAT, web))
+    }
+
+    @Test fun videoFlagshipAliasesKeepVersionBoundaries() {
+        val video = listOf(Modality.TEXT, Modality.IMAGE, Modality.VIDEO)
+        val flashIds = listOf("k3.2-flash", "kimi-k3.2-flash", "kimi-3.2-flash", "moonshot/k3.2-flash", "moonshot/kimi-3.2-flash")
+        for (id in flashIds + listOf("glm-5.4", "glm-5-4",
+            "MiniMax-M4", "MiniMax-M4-Highspeed", "step-5", "step-5-preview")) {
+            assertEquals(id, video, ModelRegistry.MODEL_INPUT_MODALITIES.getData(id))
+            assertEquals(id, if (id.startsWith("glm") || id in flashIds) 1_048_576 else 1_000_000,
+                ModelRegistry.MODEL_CONTEXT_WINDOW.getData(id))
+            assertEquals(id, listOf(ModelAbility.TOOL, ModelAbility.REASONING), ModelRegistry.MODEL_ABILITIES.getData(id))
+        }
+        assertEquals(1_048_576, ModelRegistry.MODEL_CONTEXT_WINDOW.getData("kimi-3.1-pro"))
+        assertEquals(null, ModelRegistry.MODEL_CONTEXT_WINDOW.getData("kimi-30"))
+        assertEquals(null, ModelRegistry.reasoningProfile("step-3.5"))
+        assertEquals(listOf(Modality.TEXT, Modality.IMAGE), ModelRegistry.MODEL_INPUT_MODALITIES.getData("step-3.5"))
+        assertEquals(null, ModelRegistry.MODEL_CONTEXT_WINDOW.getData("step-3.5"))
+        assertEquals(1_000_000, ModelRegistry.MODEL_CONTEXT_WINDOW.getData("deepseek-chat"))
     }
 }

@@ -40,6 +40,7 @@ import app.amber.ai.provider.providers.StreamTerminationGuard
 import app.amber.ai.provider.providers.groupPartsByToolBoundary
 import app.amber.ai.provider.providers.grok.grokHeaders
 import app.amber.ai.registry.ModelRegistry
+import app.amber.ai.registry.ReasoningProfile
 import app.amber.ai.ui.MessageChunk
 import app.amber.ai.ui.STREAM_TOOL_INDEX_METADATA_KEY
 import app.amber.ai.ui.UIMessage
@@ -357,6 +358,7 @@ class ChatCompletionsAPI(
     ): JsonObject {
         val host = providerSetting.baseUrl.toHttpUrl().host
         val isMiMo = isMiMoProvider(providerSetting, host, params.model.modelId)
+        val profile = ModelRegistry.reasoningProfile(params.model.modelId)
         val forceReasoningContentForToolCalls =
             shouldForceReasoningContentForToolCalls(providerSetting, host, params.model, params.reasoningLevel)
         return buildJsonObject {
@@ -399,9 +401,11 @@ class ChatCompletionsAPI(
                 }
             }
 
-            if (params.model.abilities.contains(ModelAbility.REASONING)) {
-                val level = params.reasoningLevel
+            if (host != "grok.com" && ModelAbility.REASONING in params.model.abilities) {
+                val level = params.model.openAIReasoningLevel(params.reasoningLevel, profile)
                 when {
+                    profile == ReasoningProfile.KIMI_32_FLASH -> put("reasoning_effort", level.effort)
+
                     isMiMo -> {
                         // MiMo thinking mode uses the OpenAI-compatible extra_body field `thinking`.
                         put("thinking", buildJsonObject {
@@ -418,6 +422,21 @@ class ChatCompletionsAPI(
                                 else -> put("effort", level.effort)
                             }
                         })
+                    }
+
+                    profile == ReasoningProfile.QWEN_4 -> {
+                        put("enable_thinking", level.isEnabled)
+                        if (level.isEnabled) put("reasoning_effort", level.effort)
+                    }
+
+                    profile == ReasoningProfile.GLM_54 || profile == ReasoningProfile.DEEPSEEK_FLASH -> {
+                        put("thinking", buildJsonObject { put("type", if (level.isEnabled) "enabled" else "disabled") })
+                        if (level.isEnabled) put("reasoning_effort", level.effort)
+                    }
+
+                    profile == ReasoningProfile.KIMI_3 ||
+                        profile == ReasoningProfile.MINIMAX_M4 || profile == ReasoningProfile.STEP_5 -> {
+                        put("reasoning_effort", level.effort)
                     }
 
                     host == "dashscope.aliyuncs.com" -> {
@@ -506,7 +525,7 @@ class ChatCompletionsAPI(
                     }
 
                     else -> {
-                        openAIReasoningEffort(level, params.model)?.let { put("reasoning_effort", it) }
+                        openAIReasoningEffort(level, params.model, profile = profile)?.let { put("reasoning_effort", it) }
                     }
                 }
             }
@@ -537,8 +556,13 @@ class ChatCompletionsAPI(
                     }
                 }
             }
-        }.mergeCustomBody(params.customBody)
-            .withoutSamplingParamsIfNeeded(params.model)
+        }.mergeCustomBody(when (profile) {
+            ReasoningProfile.QWEN_4 -> params.customBody.filterNot { it.key == "thinking_budget" }
+            ReasoningProfile.KIMI_32_FLASH -> params.kimiFlashCustomBody()
+            ReasoningProfile.KIMI_3,
+            ReasoningProfile.MINIMAX_M4, ReasoningProfile.STEP_5 -> params.customBody.filterNot { it.key == "thinking" }
+            else -> params.customBody
+        }).withoutSamplingParamsIfNeeded(params.model)
             .withForcedStream(stream)
     }
 

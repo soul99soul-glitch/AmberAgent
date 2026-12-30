@@ -8,6 +8,8 @@ import app.amber.ai.provider.Modality
 import app.amber.ai.provider.ModelAbility
 import app.amber.ai.provider.TextGenerationParams
 import app.amber.ai.registry.ModelRegistry
+import app.amber.ai.registry.ReasoningProfile
+import app.amber.ai.registry.nativeReasoningProfile
 import app.amber.ai.ui.MessageChunk
 import app.amber.ai.ui.UIMessage
 import app.amber.ai.ui.UIMessageAnnotation
@@ -210,8 +212,12 @@ internal class GeminiGenerateContentAdapter(
         codeAssistTransport: Boolean,
     ): JsonObject = buildJsonObject {
         put("includeThoughts", true)
-        val usesLevels = ModelRegistry.GEMINI_3_SERIES.match(params.model.modelId) ||
-            ModelRegistry.GEMINI_4.match(params.model.modelId)
+        val profile = nativeReasoningProfile(params.model.modelId)
+        if (profile == ReasoningProfile.GEMINI_4 || profile == ReasoningProfile.GEMINI_4_XHIGH) {
+            put("thinkingLevel", profile.resolve(params.reasoningLevel).effort)
+            return@buildJsonObject
+        }
+        val usesLevels = ModelRegistry.GEMINI_3_SERIES.match(params.model.modelId)
         // Pro has no minimal level; original 3 Pro also rejects medium.
         val gemini3Pro = ModelRegistry.GEMINI_3_PRO.match(params.model.modelId)
         val gemini31Pro = ModelRegistry.GEMINI_3_1_PRO.match(params.model.modelId)

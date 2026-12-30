@@ -11,11 +11,13 @@ import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import app.amber.ai.core.MessageRole
 import app.amber.ai.core.ReasoningLevel
+import app.amber.ai.provider.CustomBody
 import app.amber.ai.provider.Model
 import app.amber.ai.provider.ModelAbility
 import app.amber.ai.provider.OpenAIBrand
 import app.amber.ai.provider.ProviderSetting
 import app.amber.ai.provider.TextGenerationParams
+import app.amber.ai.registry.ModelRegistry
 import app.amber.ai.ui.MessageChunk
 import app.amber.ai.ui.MessageStreamAccumulator
 import app.amber.ai.ui.UIMessage
@@ -641,5 +643,102 @@ class ChatCompletionsAPIMessageTest {
             input = input,
             output = listOf(UIMessagePart.Text(output))
         )
+    }
+
+    @Test fun mimo26EncodesVideoFromRegisteredModalities() {
+        val url = "https://example.org/input.mp4"
+        val message = UIMessage(role = MessageRole.USER, parts = listOf(UIMessagePart.Video(url)))
+        for (id in listOf("mimo-v2.6-pro", "mimo-v2.6-flash")) {
+            val model = Model(modelId = id, inputModalities = ModelRegistry.MODEL_INPUT_MODALITIES.getData(id))
+            val body = invokeBuildChatCompletionRequest(listOf(message), TextGenerationParams(model = model),
+                ProviderSetting.OpenAI(baseUrl = "https://api.xiaomimimo.com/v1"))
+            val part = body.getValue("messages").jsonArray.single().jsonObject.getValue("content").jsonArray.single().jsonObject
+            assertEquals(id, "video_url", part.getValue("type").jsonPrimitive.content)
+            assertEquals(id, url, part.getValue("video_url").jsonObject.getValue("url").jsonPrimitive.content)
+        }
+    }
+
+    @Test fun flagshipThinkingFieldsMatchOpenAICompatibleEndpoints() {
+        fun body(id: String, host: String, level: ReasoningLevel, enabled: Boolean = true) =
+            invokeBuildChatCompletionRequest(listOf(UIMessage.user("hello")), TextGenerationParams(
+                model = Model(modelId = id, abilities = if (enabled) listOf(ModelAbility.REASONING) else emptyList()),
+                reasoningLevel = level), ProviderSetting.OpenAI(baseUrl = "https://$host/v1"))
+        for ((id, host) in listOf("MiniMax-M4-Highspeed" to "api.minimax.io", "step-5-preview" to "api.stepfun.com",
+            "gpt-6.3-astra" to "api.openai.com")) {
+            for (level in ReasoningLevel.entries) {
+                val request = body(id, host, level)
+                val expected = when (level) {
+                    ReasoningLevel.OFF -> "low"
+                    ReasoningLevel.AUTO -> when {
+                        id.startsWith("step") -> "high"
+                        id.startsWith("gpt") -> "medium"
+                        else -> "max"
+                    }
+                    else -> level.effort
+                }
+                assertEquals(id, expected, request.getValue("reasoning_effort").jsonPrimitive.content)
+                assertFalse("thinking" in request)
+            }
+        }
+        for (id in listOf("kimi-k3", "kimi-3.1-pro", "kimi-k3.1-pro", "glm-5-4")) {
+            val request = body(id, if (id.startsWith("glm")) "open.bigmodel.cn" else "api.moonshot.cn", ReasoningLevel.XHIGH)
+            assertEquals("max", request.getValue("reasoning_effort").jsonPrimitive.content)
+            if (id.startsWith("glm")) assertEquals("enabled", request.getValue("thinking").jsonObject.getValue("type").jsonPrimitive.content)
+            else assertFalse("thinking" in request)
+        }
+        for ((level, expected) in listOf(ReasoningLevel.OFF to "low", ReasoningLevel.AUTO to "max", ReasoningLevel.MEDIUM to "high")) {
+            val request = body("glm-5-4", "open.bigmodel.cn", level)
+            assertEquals("enabled", request.getValue("thinking").jsonObject.getValue("type").jsonPrimitive.content)
+            assertEquals(expected, request.getValue("reasoning_effort").jsonPrimitive.content)
+        }
+        for (level in listOf(ReasoningLevel.OFF, ReasoningLevel.LOW, ReasoningLevel.HIGH, ReasoningLevel.XHIGH)) {
+            val request = body("qwen-4-max", "dashscope.aliyuncs.com", level)
+            assertEquals(JsonPrimitive(level.isEnabled), request["enable_thinking"])
+            assertEquals(level.effort.takeIf { level.isEnabled }, request["reasoning_effort"]?.jsonPrimitive?.content)
+            assertFalse("thinking_budget" in request)
+        }
+        assertEquals("none", body("gpt-6.1-terra", "api.openai.com", ReasoningLevel.OFF)["reasoning_effort"]?.jsonPrimitive?.content)
+        assertFalse("reasoning_effort" in body("grok-4.7", "grok.com", ReasoningLevel.HIGH))
+        assertFalse("reasoning_effort" in body("unknown-chat", "example.org", ReasoningLevel.HIGH, false))
+    }
+
+    @Test fun kimiFlashOnlySendsTopLevelLowHighOrMax() {
+        for ((id, host) in listOf("k3.2-flash" to "api.moonshot.cn", "kimi-k3.2-flash" to "api.moonshot.cn",
+            "kimi-3.2-flash" to "api.moonshot.ai", "moonshot/k3.2-flash" to "openrouter.ai")) {
+            val provider = ProviderSetting.OpenAI(baseUrl = "https://$host/v1")
+            val messages = listOf(UIMessage.user("hello"))
+            for (level in ReasoningLevel.entries) {
+                val expected = when (level) {
+                    ReasoningLevel.LOW, ReasoningLevel.OFF -> "low"
+                    ReasoningLevel.AUTO, ReasoningLevel.MEDIUM, ReasoningLevel.HIGH -> "high"
+                    ReasoningLevel.XHIGH, ReasoningLevel.MAX -> "max"
+                }
+                val params = TextGenerationParams(
+                    model = Model(modelId = id, abilities = listOf(ModelAbility.REASONING)),
+                    reasoningLevel = level,
+                    customBody = listOf(CustomBody("reasoning_effort", JsonPrimitive("xhigh")),
+                        CustomBody("thinking", buildJsonObject { put("type", "enabled") })),
+                )
+                for (body in listOf(invokeBuildChatCompletionRequest(messages, params, provider),
+                    ResponseRequestEncoder.buildRequestBody(provider, messages, params, stream = true))) {
+                    assertEquals("$id $level", expected, body.getValue("reasoning_effort").jsonPrimitive.content)
+                    assertFalse("thinking" in body)
+                    assertFalse("reasoning" in body)
+                }
+            }
+        }
+    }
+
+    @Test fun retiredThinkingFieldsAreNotRestoredBySavedCustomBodies() {
+        for ((id, field) in listOf("qwen4-max" to "thinking_budget", "kimi-k3.2-flash" to "thinking")) {
+            val params = TextGenerationParams(
+                model = Model(modelId = id, abilities = listOf(ModelAbility.REASONING)),
+                reasoningLevel = ReasoningLevel.HIGH,
+                customBody = listOf(CustomBody(field, JsonPrimitive(2048)), CustomBody("other", JsonPrimitive(42))),
+            )
+            val body = invokeBuildChatCompletionRequest(listOf(UIMessage.user("hello")), params, ProviderSetting.OpenAI())
+            assertFalse(field in body)
+            assertEquals(JsonPrimitive(42), body["other"])
+        }
     }
 }

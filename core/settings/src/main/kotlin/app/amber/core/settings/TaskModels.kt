@@ -1,6 +1,7 @@
 package app.amber.core.settings
 
 import app.amber.ai.registry.ModelRegistry
+import app.amber.ai.registry.ReasoningProfile
 import app.amber.ai.core.ReasoningLevel
 import app.amber.ai.provider.Model
 import app.amber.ai.provider.ModelAbility
@@ -20,7 +21,12 @@ fun Settings.voiceModel(): Model? = resolveTaskChatModel(taskModels.voiceModelId
 
 /** Use the same family defaults as the chat composer, with catalog levels taking precedence. */
 fun Model.reasoningOptions(): List<ReasoningLevel> {
+    if (abilitiesExplicit && ModelAbility.REASONING !in abilities) return emptyList()
+    val profile = ModelRegistry.reasoningProfile(modelId)
+    // Older catalogs advertised unsupported medium and xhigh levels for K3.2 Flash.
+    if (profile == ReasoningProfile.KIMI_32_FLASH) return profile.levels
     if (supportedReasoningLevels.isNotEmpty()) return supportedReasoningLevels.distinct()
+    profile?.let { return it.levels }
     val id = modelId.lowercase()
     return when {
         ModelRegistry.GEMINI_3_SERIES.match(id) || ModelRegistry.GEMINI_4.match(id) -> buildList {

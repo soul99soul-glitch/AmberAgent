@@ -9,6 +9,8 @@ import app.amber.ai.core.TokenUsage
 import app.amber.ai.provider.ProviderSetting
 import app.amber.ai.provider.ModelAbility
 import app.amber.ai.provider.TextGenerationParams
+import app.amber.ai.registry.ReasoningProfile
+import app.amber.ai.registry.nativeReasoningProfile
 import app.amber.ai.ui.MessageChunk
 import app.amber.ai.ui.UIMessage
 import app.amber.ai.ui.UIMessageChoice
@@ -50,6 +52,12 @@ internal class AnthropicMessagesAdapter(
         params: TextGenerationParams,
         streaming: Boolean,
     ): JsonObject {
+        val profile = nativeReasoningProfile(params.model.modelId)
+        val level = when (profile) {
+            ReasoningProfile.CLAUDE, ReasoningProfile.CLAUDE_HAIKU_55, ReasoningProfile.FABLE ->
+                profile.resolve(params.reasoningLevel)
+            else -> params.reasoningLevel
+        }
         val systemParts = messages.asSequence()
             .filter { it.role == MessageRole.SYSTEM }
             .flatMap { message ->
@@ -64,16 +72,16 @@ internal class AnthropicMessagesAdapter(
             put("messages", encodeConversation(messages, setting.promptCaching))
 
             params.temperature
-                ?.takeUnless { params.reasoningLevel.isEnabled }
+                ?.takeUnless { level.isEnabled }
                 ?.let { put("temperature", it) }
             params.topP?.let { put("top_p", it) }
 
             if (systemParts.isNotEmpty()) {
                 put("system", encodeSystem(systemParts, setting.promptCaching))
             }
-            encodeThinking(params)?.let { thinking ->
+            encodeThinking(params, level)?.let { thinking ->
                 put("thinking", thinking)
-                thinkingEffort(params)?.let { effort ->
+                thinkingEffort(params, level)?.let { effort ->
                     put("output_config", buildJsonObject {
                         put("effort", effort)
                     })
@@ -241,10 +249,10 @@ internal class AnthropicMessagesAdapter(
         }
     }
 
-    private fun encodeThinking(params: TextGenerationParams): JsonObject? {
+    private fun encodeThinking(params: TextGenerationParams, level: ReasoningLevel): JsonObject? {
         if (!params.model.abilities.contains(ModelAbility.REASONING)) return null
         return buildJsonObject {
-            if (params.reasoningLevel == ReasoningLevel.OFF) {
+            if (level == ReasoningLevel.OFF) {
                 put("type", "disabled")
             } else if (usesManualThinking(params.model.modelId)) {
                 // Claude <= 4.5 rejects adaptive. Its manual budget includes thinking
@@ -253,7 +261,7 @@ internal class AnthropicMessagesAdapter(
                 require(maxTokens > 1_024) {
                     "Claude extended thinking requires max_tokens greater than 1024"
                 }
-                val requestedBudget = params.reasoningLevel.budgetTokens.takeIf { it > 0 }
+                val requestedBudget = level.budgetTokens.takeIf { it > 0 }
                     ?: ReasoningLevel.HIGH.budgetTokens
                 put("type", "enabled")
                 put("budget_tokens", requestedBudget.coerceIn(1_024, maxTokens - 1))
@@ -268,8 +276,7 @@ internal class AnthropicMessagesAdapter(
         major < 4 || major == 4 && minor <= 5
     } ?: false
 
-    private fun thinkingEffort(params: TextGenerationParams): String? {
-        val level = params.reasoningLevel
+    private fun thinkingEffort(params: TextGenerationParams, level: ReasoningLevel): String? {
         if (level == ReasoningLevel.OFF || level == ReasoningLevel.AUTO) return null
         val version = claudeVersion(params.model.modelId)
         if (usesManualThinking(params.model.modelId)) {

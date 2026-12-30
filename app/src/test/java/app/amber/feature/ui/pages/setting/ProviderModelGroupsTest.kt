@@ -1,6 +1,9 @@
 package app.amber.feature.ui.pages.setting
 
+import app.amber.ai.core.ReasoningLevel
 import app.amber.ai.provider.Model
+import app.amber.feature.ui.components.ai.resolveComposerReasoningState
+import app.amber.ai.provider.ModelAbility
 import app.amber.ai.provider.ModelType
 import app.amber.ai.provider.ProviderSetting
 import app.amber.feature.ui.components.ai.buildModelProviderIndex
@@ -82,5 +85,17 @@ class ProviderModelGroupsTest {
             refreshMagpieSelection(selection, catalog),
         )
         assertEquals(selection, refreshMagpieSelection(selection, emptyList()))
+    }
+
+    @Test fun refreshingMagpiePreservesManuallyDisabledReasoning() {
+        val saved = Model(modelId = "new-chat", abilitiesExplicit = true, abilities = listOf(ModelAbility.TOOL))
+        val fetched = saved.copy(abilitiesExplicit = false, abilities = listOf(ModelAbility.TOOL, ModelAbility.REASONING))
+        assertEquals(saved, refreshMagpieSelection(listOf(saved), listOf(fetched)).single())
+    }
+
+    @Test fun composerUsesLegalLevelsForSavedGeminiFourPreferences() {
+        val model = Model(modelId = "gemini-4-hydrogen", abilities = listOf(ModelAbility.REASONING))
+        assertEquals(ReasoningLevel.LOW, resolveComposerReasoningState(model, ReasoningLevel.OFF).selectedLevel)
+        assertEquals(ReasoningLevel.HIGH, resolveComposerReasoningState(model, ReasoningLevel.AUTO).selectedLevel)
     }
 }

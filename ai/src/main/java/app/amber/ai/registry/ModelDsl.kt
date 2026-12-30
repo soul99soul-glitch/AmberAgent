@@ -189,7 +189,7 @@ private fun parseTokenSpec(spec: String): TokenSpec {
 
 private const val EXACT_ID_BONUS = 1000
 
-private fun tokenize(modelId: String): List<String> {
+internal fun tokenize(modelId: String): List<String> {
     if (modelId.isEmpty()) return emptyList()
 
     val tokens = ArrayList<String>()
