@@ -16,11 +16,11 @@
 
 ## 自动化模型
 
-iOS「辅助任务」管手机和网页，Mac「辅助模型」管桌面。「跟随聊天模型」时也可单设思考等级，两项默认都跟随聊天。另选工具模型时，观察、操作或重规划后可能向该服务商发送对话和画面。配置失效、媒体不兼容、超窗或 iOS 工具预算耗尽时回聊天。首轮、新消息、深度纠偏和总结仍用聊天。快速判断独立配置。
+iOS「辅助任务」管手机和网页，Mac「辅助模型」管桌面。默认跟聊天，可单设思考等级。另选工具模型时，观察、操作或重规划后可能向其服务商发送对话和画面。配置失效、媒体不兼容、超窗或 iOS 工具预算耗尽时回聊天。首轮、新消息、深度纠偏和总结仍用聊天。快速判断独立配置。
 
 ## 思考等级
 
-四端对未收录的新聊天模型默认支持工具调用和深度思考，手动开关优先。已知非推理模型、非聊天模型除外。iOS 可在服务商中编辑，关闭工具后自动化列表隐藏该模型。
+四端未收录的新聊天模型默认支持工具和深度思考，手动优先，已知非推理模型除外。iOS 关闭工具后自动化列表隐藏该模型。
 
 2026 Q4 新模型选档
 
@@ -42,7 +42,7 @@ iOS、Mac、Android 语音默认或失效时跟聊天，压缩与视觉默认关
 
 ## 界面操作
 
-iOS「设置 → 运行环境 → 快速判断模型」和 Mac「桌面操作决策」可选阿里云百炼（decision-model，每次最多 16 题、1 张授权截图）或 Gemini 原生（默认 gemini-decision-2，保留已选的 gemini-decision-1）。密钥按供应商独立保存。iOS 遇 Gemini 400 可在「测试连接」查原因、核对模型 ID。
+iOS「设置 → 运行环境 → 快速判断模型」、Mac「桌面操作决策」可选百炼（decision-model，最多 16 题、1 张授权截图）或 Gemini（默认 gemini-decision-2，保留 gemini-decision-1）。密钥分开保存。iOS 遇 Gemini 400 用「测试连接」核对模型 ID。iOS「接口地址」可填域名或完整网址，清空恢复默认。百炼可复用语音业务空间。
 
 Android 虚拟屏无需判断模型，鸿蒙请求配对设备操作，云端无本机界面，不能代授权。
 
@@ -69,4 +69,4 @@ Android 虚拟屏无需判断模型，鸿蒙请求配对设备操作，云端无
 
 ### 助手自控
 
-`app_config` 的 models 域可改 automation，iOS 用 reasoning.automation，Mac 用 automationThinking。iOS 以 `jev.apiStyle` 选供应商。settings 域中，iOS 用 `phoneControlDriver`（main_llm 或 decision_first），可分别改手机操作和效果检查的模式与数据授权。Mac 用 macUIMode、macUIProvider、macUIModel、macUIControls、macUIScreenshots。`runtime_status` 查路由与降级原因，不回显密钥。
+`app_config` 的 models 域可改 automation，iOS 用 reasoning.automation，Mac 用 automationThinking。iOS 用 `jev.apiStyle` 选供应商、`jev.endpoint` 改址。settings 中 iOS 用 `phoneControlDriver`（main_llm 或 decision_first），分设手机操作和效果检查的模式与数据授权。Mac 用 macUIMode、macUIProvider、macUIModel、macUIControls、macUIScreenshots。`runtime_status` 查路由与降级原因，不回显密钥。
