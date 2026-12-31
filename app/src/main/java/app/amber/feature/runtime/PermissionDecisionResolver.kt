@@ -385,7 +385,7 @@ class PermissionDecisionResolver(
         // A capability denial wins. A capability ASK must retain the stricter per-call
         // confirmation below so generic continuation cannot approve a tainted action.
         if (capabilityDecision?.action == PermissionDecisionAction.DENY) return capabilityDecision
-        if (policy.alwaysAsk && tool.toolName in setOf("app_config", "data_manage", "provider_config_apply", "memory_tool")) {
+        if (policy.alwaysAsk && tool.toolName in setOf("app_config", "data_manage", "provider_config_apply")) {
             return decision(PermissionDecisionAction.ASK, localized.alwaysAsk, "explicit_confirmation", policy)
         }
         val unattendedTurn = autoApproveHighRiskTools && invocationContext == ToolInvocationContext.Normal &&

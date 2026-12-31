@@ -4,6 +4,7 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
@@ -344,6 +345,7 @@ private val pageVisualQuestion = Regex("配图|图片|图中|图表|插图|看�
 fun pageNeedsImages(question: String?): Boolean = pageVisualQuestion.containsMatchIn(question.orEmpty())
 
 fun Tool.invocationPolicy(input: JsonElement?): ToolInvocationPolicy {
+    val alwaysAsk = alwaysAsk(input)
     val baseMutates = mutatesState()
     val baseRiskProfile = riskProfile()
     val baseRisk = baseRiskProfile.risk
@@ -431,13 +433,12 @@ fun Tool.invocationPolicy(input: JsonElement?): ToolInvocationPolicy {
 
         "app_config", "data_manage" -> {
             val read = input.stringValue("action") in setOf("list_domains", "get", "list", "read", "sync_status")
-            val confirm = alwaysAsk(input)
             mutates = !read
-            risk = if (confirm) ToolRisk.High else ToolRisk.Normal
+            risk = if (alwaysAsk || isHighRiskControlWrite(input)) ToolRisk.High else ToolRisk.Normal
             riskExplicit = true
             needsApproval = !read
-            mandatoryApprovalEffective = confirm
-            autoApprovable = !confirm
+            mandatoryApprovalEffective = alwaysAsk
+            autoApprovable = risk == ToolRisk.Normal
             concurrencySafe = read
         }
 
@@ -450,12 +451,11 @@ fun Tool.invocationPolicy(input: JsonElement?): ToolInvocationPolicy {
             val readOnly = op.lowercase(Locale.ROOT) in setOf("read", "get", "list", "search", "status", "query", "history")
             mutates = !readOnly
             val reversible = op in setOf("create", "edit", "merge", "archive", "unarchive", "pin", "unpin")
-            val confirm = alwaysAsk(input)
-            mandatoryApprovalEffective = mandatoryApprovalEffective || confirm
-            risk = if (!confirm && (readOnly || reversible)) ToolRisk.Normal else ToolRisk.High
+            val enablesSync = op == "edit" && input.stringValue("local_only") == "false"
+            risk = if (!enablesSync && (readOnly || reversible)) ToolRisk.Normal else ToolRisk.High
             riskExplicit = true
             needsApproval = !readOnly
-            autoApprovable = !confirm && (readOnly || (allowsAutoApproval && reversible))
+            autoApprovable = !enablesSync && (readOnly || (allowsAutoApproval && reversible))
             concurrencySafe = readOnly
         }
 
@@ -677,7 +677,6 @@ fun Tool.invocationPolicy(input: JsonElement?): ToolInvocationPolicy {
     if (requiresFailClosedAutoApproval(mutates = mutates, category = category, riskExplicit = riskExplicit)) {
         autoApprovable = false
     }
-    val alwaysAsk = alwaysAsk(input)
     val foregroundRequirement = foregroundPackageRequirement()
     // For wm_* tools we want concurrent execution across different sessions
     // but strict serialization within a session, regardless of mutates/risk.
@@ -929,16 +928,14 @@ private fun Tool.riskProfile(): RiskProfile = when {
 // An external service's side effects cannot be inferred from its input schema.
 private fun Tool.isExternalMcpCall(): Boolean = name == "mcp_call_tool" || name.startsWith("mcp__")
 
-private fun Tool.alwaysAsk(input: JsonElement?): Boolean = when {
-    name == "memory_tool" -> input.stringValue("action") == "edit" && input.stringValue("local_only") == "false"
+// Keep the risk floor for ordinary auto-approval and tainted turns, while allowing full autonomy.
+private fun Tool.isHighRiskControlWrite(input: JsonElement?): Boolean = when {
     name == "data_manage" -> when (input.stringValue("action")) {
-        "clear", "clear_completed", "unpair", "revoke", "bind", "rollback" -> true
-        "delete" -> input.stringValue("domain") in setOf("conversation", "artifact", "miniapp")
+        "bind", "rollback" -> true
         "update" -> input.stringValue("domain") in setOf("recipe", "miniapp")
         "enable" -> input.stringValue("domain") == "recipe"
         else -> false
     }
-    name == "provider_config_apply" -> (input as? JsonObject)?.keys?.any { it in setOf("api_key", "base_url", "chat_completions_path") } == true
     name == "app_config" && input.stringValue("action") in setOf("set", "upsert") -> {
         val enable = input.booleanValue("value")
         when (input.stringValue("domain")) {
@@ -948,10 +945,35 @@ private fun Tool.alwaysAsk(input: JsonElement?): Boolean = when {
                 "mcpEnabled", "pluginEnabled" -> enable
                 else -> false
             }
-            "permissions" -> if (input.stringValue("key") == "smartRiskReview") !enable else enable
             "notifications" -> input.stringValue("key") == "hideSensitive" && !enable
             else -> false
         }
+    }
+    else -> false
+}
+
+private fun Tool.alwaysAsk(input: JsonElement?): Boolean = when {
+    name == "data_manage" -> when (input.stringValue("action")) {
+        "clear", "clear_completed", "unpair", "revoke" -> true
+        "delete" -> input.stringValue("domain") in setOf("conversation", "artifact", "miniapp")
+        else -> false
+    }
+    name == "provider_config_apply" -> (input as? JsonObject)?.keys?.any { it in setOf("api_key", "base_url", "chat_completions_path") } == true
+    name == "app_config" -> when (input.stringValue("action")) {
+        // persona_bots.delete is the same single-bot operation as data_manage(bot, delete).
+        "delete" -> input.stringValue("domain") != "persona_bots"
+        "set", "upsert" -> when (input.stringValue("domain")) {
+            "ssh_hosts" -> true
+            "cloud" -> input.stringValue("key") == "provider" ||
+                ((input as? JsonObject)?.get("values") as? JsonObject)?.containsKey("provider") == true
+            "permissions" -> when (input.stringValue("key")) {
+                "smartRiskReview" -> (input as? JsonObject)?.get("value") == JsonPrimitive(false)
+                "autoApprove", "autoApproveHighRisk" -> (input as? JsonObject)?.get("value") == JsonPrimitive(true)
+                else -> false
+            }
+            else -> false
+        }
+        else -> false
     }
     name in ACCESSIBILITY_L3_ACTION_TOOLS -> true
     name == "sms_send" || name == "contacts_write" -> true

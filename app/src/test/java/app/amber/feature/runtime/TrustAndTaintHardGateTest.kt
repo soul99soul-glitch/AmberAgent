@@ -10,6 +10,7 @@ import app.amber.core.settings.AgentRuntimeSetting
 import app.amber.feature.macgateway.ApprovalResolveRequest
 import app.amber.feature.macgateway.CrossDeviceWave2Contract
 import app.amber.feature.macgateway.MacGatewayClient
+import app.amber.feature.macgateway.MacGatewayException
 import app.amber.feature.tools.Capability
 import app.amber.feature.tools.CapabilityPolicy
 import app.amber.feature.webview.WebViewLink
@@ -26,6 +27,7 @@ import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -459,9 +461,11 @@ class TrustAndTaintHardGateTest {
                 ),
             )
             capturedDecisionBody.set(ex.requestBody.readBytes().decodeToString())
-            val out = """{"ok":true}""".toByteArray()
+            val verified = capturedDecisionHeaders.get()["bio"] == "true"
+            val out = (if (verified) """{"ok":true}""" else
+                """{"error":"verify","requiresLocalApproval":false,"riskLevel":"L2"}""").toByteArray()
             ex.responseHeaders.add("Content-Type", "application/json")
-            ex.sendResponseHeaders(200, out.size.toLong())
+            ex.sendResponseHeaders(if (verified) 200 else 403, out.size.toLong())
             ex.responseBody.use { it.write(out) }
         }
         server.start()
@@ -482,13 +486,20 @@ class TrustAndTaintHardGateTest {
             assertTrue(resolveJson["trustedForeground"]!!.jsonPrimitive.boolean)
             assertTrue(resolveJson["biometricVerified"]!!.jsonPrimitive.boolean)
 
-            // 2) /v1/amber/decision with highRisk + biometric foreground verification
+            // L3 stays on the Mac even when the phone could verify foreground presence.
+            val denied = runCatching {
+                client.decide("sess-1", "tc-l3", allow = true, highRisk = true, riskLevel = "L3",
+                    verifyForeground = { true })
+            }.exceptionOrNull()
+            assertTrue(denied is MacGatewayException.Forbidden && denied.requiresLocalApproval)
+            assertNull(capturedDecisionBody.get())
+
+            // 2) /v1/amber/decision retries an L2 challenge with biometric foreground verification.
             client.decide(
                 sessionKey = "sess-1",
-                toolCallId = "tc-l3",
+                toolCallId = "tc-l2",
                 allow = true,
-                highRisk = true,
-                riskLevel = "L3",
+                riskLevel = "L2",
                 verifyForeground = { true },
             )
             assertEquals("app", capturedDecisionHeaders.get()["surface"])

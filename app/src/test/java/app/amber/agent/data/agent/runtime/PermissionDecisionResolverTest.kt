@@ -35,26 +35,13 @@ class PermissionDecisionResolverTest {
     }
 
     @Test
-    fun jevAndMiniAppDeletionRequireExplicitConfirmation() {
-        for ((name, input) in listOf(
-            "app_config" to """{"action":"set","domain":"extensions","key":"jevEnabled","value":false}""",
-            "app_config" to """{"action":"set","domain":"extensions","key":"jevEnabled","value":true}""",
-            "data_manage" to """{"domain":"miniapp","action":"delete"}""",
-        )) {
-            val result = resolver.resolve(approvalTool(name), toolCall(name, input), true, true)
-            assertEquals(PermissionDecisionAction.ASK, result.action)
-            assertEquals("explicit_confirmation", result.trace.source)
-        }
-    }
-
-    @Test
     fun registryPreservesReversibleMemoryApprovalOnly() {
         val tool = app.amber.feature.tools.ToolRegistry.from(listOf(approvalTool("memory_tool"))).tools().single()
         for (action in listOf("archive", "pin", "edit")) {
             assertEquals(PermissionDecisionAction.ALLOW,
                 resolver.resolve(tool, toolCall(tool.name, """{"action":"$action"}"""), true, false).action)
         }
-        assertEquals(PermissionDecisionAction.ASK,
+        assertEquals(PermissionDecisionAction.ALLOW,
             resolver.resolve(tool, toolCall(tool.name, """{"action":"edit","local_only":false}"""), true, true).action)
     }
 
@@ -78,27 +65,109 @@ class PermissionDecisionResolverTest {
         }
     }
 
-    @Test
-    fun selfControlRequiresFreshConfirmationEvenWhenUnattended() {
-        fun decision(name: String, input: String) = resolver.resolve(
-            approvalTool(name, allowsAutoApproval = true), toolCall(name, input),
+    private fun assertUnattended(name: String, input: String, confirm: Boolean) {
+        val result = resolver.resolve(
+            approvalTool(name), toolCall(name, input),
             autoApproveTools = true, autoApproveHighRiskTools = true, autoApprovedToolNames = setOf(name),
-        ).action
-        for (input in listOf(
-            """{"action":"set","domain":"permissions","key":"smartRiskReview","value":false}""",
-            """{"action":"set","domain":"permissions","key":"autoApproveHighRisk","value":true}""",
-            """{"action":"upsert","domain":"sync","key":"memory","value":true}""",
-            """{"action":"set","domain":"cloud","key":"dialogue","value":true}""",
-        )) assertEquals(PermissionDecisionAction.ASK, decision("app_config", input))
-        assertEquals(PermissionDecisionAction.ASK, decision("data_manage", """{"domain":"note","action":"clear","source":"local"}"""))
-        for (action in listOf("unpair", "revoke", "clear_completed", "rollback", "bind")) {
-            assertEquals(PermissionDecisionAction.ASK, decision("data_manage", """{"action":"$action"}"""))
+        )
+        val case = "$name $input"
+        assertEquals(case, if (confirm) PermissionDecisionAction.ASK else PermissionDecisionAction.ALLOW, result.action)
+        assertEquals(case, if (confirm) "explicit_confirmation" else "settings_unattended", result.source)
+        assertEquals(case, confirm, result.trace.policy?.alwaysAsk)
+    }
+
+    @Test
+    fun routineChangesUseFullAutonomyButKeepSmartReviewForTaintedTurns() {
+        val calls = listOf(
+            "memory_tool" to """{"action":"edit","local_only":false}""",
+            "data_manage" to """{"domain":"miniapp","action":"bind"}""",
+            "data_manage" to """{"domain":"miniapp","action":"rollback"}""",
+            "data_manage" to """{"domain":"miniapp","action":"update"}""",
+            "data_manage" to """{"domain":"recipe","action":"rollback"}""",
+            "data_manage" to """{"domain":"recipe","action":"update"}""",
+            "data_manage" to """{"domain":"recipe","action":"enable"}""",
+            "app_config" to """{"action":"upsert","domain":"sync","key":"memory","value":true}""",
+            "app_config" to """{"action":"set","domain":"sync","key":"clipboard","value":true}""",
+            "app_config" to """{"action":"set","domain":"cloud","key":"dialogue","value":true}""",
+            "app_config" to """{"action":"set","domain":"extensions","key":"jevEnabled","value":false}""",
+            "app_config" to """{"action":"set","domain":"extensions","key":"jevEnabled","value":true}""",
+            "app_config" to """{"action":"set","domain":"extensions","key":"pluginEnabled","value":true}""",
+            "app_config" to """{"action":"set","domain":"extensions","key":"mcpEnabled","value":true}""",
+            "app_config" to """{"action":"set","domain":"notifications","key":"hideSensitive","value":false}""",
+        )
+        for ((name, input) in calls) {
+            assertUnattended(name, input, confirm = false)
+            val call = toolCall(name, input)
+            val tool = approvalTool(name)
+            assertEquals(input, PermissionDecisionAction.ASK, resolver.resolve(tool, call, true, false).action)
+            for (review in listOf(false, true)) {
+                val result = resolver.resolve(tool, call, true, true, turnTainted = true, smartRiskReviewEnabled = review)
+                assertEquals(input, if (review) PermissionDecisionAction.ASK else PermissionDecisionAction.ALLOW, result.action)
+                if (review) assertEquals(input, TurnTaintPolicy.SOURCE_TAINT_OUTBOUND_GATE, result.source)
+            }
         }
-        assertEquals(PermissionDecisionAction.ASK, decision("memory_tool", """{"action":"edit","local_only":false}"""))
-        assertEquals(PermissionDecisionAction.ASK, decision("app_config", """{"action":"set","domain":"sync","key":"clipboard","value":true}"""))
-        assertEquals(PermissionDecisionAction.ASK, decision("provider_config_apply", """{"api_key":""}"""))
-        assertEquals(PermissionDecisionAction.ALLOW, decision("app_config", """{"domain":"sync","action":"set","key":"memory","value":false}"""))
-        assertEquals(PermissionDecisionAction.ALLOW, decision("memory_tool", """{"action":"archive","id":1}"""))
+    }
+
+    @Test
+    fun destructiveDataActionsRequireFreshConfirmationEvenWhenUnattended() {
+        for ((domain, action) in listOf("note" to "clear", "todo" to "clear_completed",
+            "device" to "unpair", "device" to "revoke")) {
+            assertUnattended("data_manage", """{"domain":"$domain","action":"$action"}""", confirm = true)
+        }
+        for (domain in listOf("conversation", "artifact", "miniapp")) {
+            assertUnattended("data_manage", """{"domain":"$domain","action":"delete"}""", confirm = true)
+        }
+        for (domain in listOf("todo", "bot", "schedule")) {
+            assertUnattended("data_manage", """{"domain":"$domain","action":"delete"}""", confirm = false)
+        }
+        assertUnattended("data_manage", """{"domain":"schedule","action":"update"}""", confirm = false)
+        assertUnattended("app_config", """{"action":"delete","domain":"persona_bots","id":"bot"}""", confirm = false)
+        assertUnattended("memory_tool", """{"action":"archive","id":1}""", confirm = false)
+    }
+
+    @Test
+    fun onlyLooseningPermissionsRequiresFreshConfirmation() {
+        for (value in listOf(false, true)) {
+            for (key in listOf("autoApprove", "autoApproveHighRisk", "smartRiskReview")) {
+                assertUnattended("app_config", """{"action":"set","domain":"permissions","key":"$key","value":$value}""",
+                    confirm = if (key == "smartRiskReview") !value else value)
+            }
+        }
+        assertUnattended("app_config", """{"action":"set","domain":"permissions","key":"smartRiskReview"}""", confirm = false)
+        assertUnattended("app_config", """{"action":"set","domain":"permissions","key":"camera","value":true}""", confirm = false)
+        assertUnattended("app_config", """{"action":"set","domain":"sync","key":"memory","value":false}""", confirm = false)
+    }
+
+    @Test
+    fun providerHostAndDeleteConfirmationIsLimitedToWrites() {
+        for (input in listOf("""{"api_key":""}""", """{"base_url":"https://example.org"}""",
+            """{"chat_completions_path":"/v1/chat/completions"}""")) {
+            assertUnattended("provider_config_apply", input, confirm = true)
+        }
+        assertUnattended("provider_config_apply", """{"enabled":true}""", confirm = false)
+        for (input in listOf(
+            """{"action":"delete","domain":"providers"}""",
+            """{"action":"delete","domain":"ssh_hosts"}""",
+            """{"action":"upsert","domain":"ssh_hosts"}""",
+            """{"action":"set","domain":"cloud","key":"provider","value":"new"}""",
+            """{"action":"upsert","domain":"cloud","values":{"provider":"new"}}""",
+        )) assertUnattended("app_config", input, confirm = true)
+        assertUnattended("app_config", """{"action":"get","domain":"ssh_hosts"}""", confirm = false)
+        assertUnattended("app_config", """{"action":"get","domain":"cloud","key":"provider"}""", confirm = false)
+    }
+
+    @Test
+    fun crossDeviceApprovalStillRequiresPairedTargetAndNormalTurn() {
+        val tool = approvalTool("delegate_to")
+        fun resolve(target: String, context: ToolInvocationContext) = resolver.resolve(
+            tool, toolCall(tool.name, """{"target":"$target"}"""), true, true, invocationContext = context,
+        )
+        assertEquals(PermissionDecisionAction.ALLOW, resolve("cloud", ToolInvocationContext.Normal).action)
+        for (result in listOf(resolve("unknown", ToolInvocationContext.Normal),
+            resolve("cloud", ToolInvocationContext.SubAgent), resolve("cloud", ToolInvocationContext.Cron))) {
+            assertEquals(PermissionDecisionAction.ASK, result.action)
+            assertEquals("cross_device_approval", result.source)
+        }
     }
 
     @Test

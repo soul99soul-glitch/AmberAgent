@@ -58,7 +58,7 @@ internal class AppConfigTool(
             virtual_display controls windowMode (FLOATING or DOCKED), screenOff and autoMute. proactive.interval_minutes schedules checks, check_in_interval_minutes spaces greetings.
             sync collaboration controls device access, clipboard enables clipboard sharing. LAN is automatic with OS permission.
             persona_bots upsert(name,instructions[,id,tagline]) or delete(id).
-            Approval reductions, new sharing and reporting require explicit user confirmation.
+            Enabling auto-approval or disabling smart risk review requires explicit user confirmation.
         """.trimIndent(),
         parameters = {
             InputSchema.Obj(buildJsonObject {
