@@ -311,6 +311,25 @@ class ProviderConfigToolsTest {
     }
 
     @Test
+    fun appConfigSelectsCascadedAsrForNextCallAndReadsCanonicalMode() = runBlocking {
+        seed(app.amber.core.settings.Settings.dummy().copy(init = false))
+        val voice = app.amber.feature.voice.VoiceSettingsStore(context, secretStore)
+        val control = AppConfigTool(context, settingsStore, voice, app.amber.feature.bot.SpecialistBotStore(), tools()).tool()
+        suspend fun set(mode: String) = runTool(control,
+            """{"action":"set","domain":"voice_tts","key":"asrMode","value":"$mode"}""")
+        for (mode in listOf("QWEN_AUDIO_4_ASR", "on_device_preferred", "Qwen_Audio_4_Asr", "gemini_transcribe_live", "qwen_audio_4_asr")) {
+            val result = set(mode)
+            assertEquals("ok", result.field("status"))
+            assertEquals("next_call", result.field("effective"))
+            assertEquals(mode.lowercase(), result.getValue("after").jsonObject.field("asrMode"))
+            assertEquals(mode.uppercase(), app.amber.feature.voice.VoiceSettingsStore(context, secretStore).current.asrMode.name)
+        }
+        assertEquals("invalid_arguments", set("unknown").field("status"))
+        val get = runTool(control, """{"action":"get","domain":"voice_tts","key":"asrMode"}""")
+        assertEquals("qwen_audio_4_asr", get.field("value"))
+    }
+
+    @Test
     fun appConfigReadsPersistedValuesAndNeverProjectsProviderSecrets() = runBlocking {
         val key = "test-only-credential-p0"
         seed(app.amber.core.settings.Settings.dummy().copy(init = false,

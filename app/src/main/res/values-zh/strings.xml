@@ -3658,6 +3658,11 @@
   <string name="voice_settings_asr_picker_title">语音识别</string>
   <string name="voice_settings_asr_system">系统识别</string>
   <string name="voice_settings_asr_system_desc">本机实时识别，默认</string>
+  <string name="voice_settings_asr_qwen">Qwen-Audio-4-ASR</string>
+  <string name="voice_settings_asr_qwen_desc">百炼流式高精度识别（153 语种）</string>
+  <string name="voice_settings_asr_qwen_reused">已复用百炼 API Key</string>
+  <string name="voice_settings_asr_qwen_missing">未配置百炼 API Key，将使用系统识别</string>
+  <string name="voice_settings_asr_qwen_invalid">百炼接口或业务空间配置无效</string>
   <string name="voice_settings_asr_gemini_transcribe">Gemini Transcribe Live 1</string>
   <string name="voice_settings_asr_gemini_transcribe_desc">高精度多语种流式识别</string>
   <string name="voice_settings_asr_gemini_key_reused">已复用 Gemini API Key</string>

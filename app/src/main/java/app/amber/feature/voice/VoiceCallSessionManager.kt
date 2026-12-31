@@ -1750,64 +1750,84 @@ class VoiceCallSessionManager(
         soulState: AgentSoulState,
     ): CascadedSpeechRecognizer {
         val voiceSettings = voiceSettingsStore.current
+        val providers = settingsStore.settingsFlow.value.providers
+        fun system(notice: String): CascadedSpeechRecognizer {
+            showTransientFallbackNotice(notice)
+            return createSystemSpeechRecognizer(generation)
+        }
+
+        fun audioLevel(level: Float) {
+            if (callGeneration != generation) return
+            val effectiveLevel = if (_uiState.value.isMuted) 0f else level
+            // During playback the streaming recognizers apply their own AEC and pre-roll gate.
+            if (_uiState.value.phase != VoiceCallPhase.SPEAKING) handleAutomaticBargeInAudioLevel(effectiveLevel)
+            _audioLevels.update { current ->
+                if (current.inputLevel == effectiveLevel) current else current.copy(inputLevel = effectiveLevel)
+            }
+        }
+
+        val ptt = { _uiState.value.interruptMode == VoiceCallInterruptMode.PUSH_TO_TALK }
+        val headworn = { _uiState.value.audioRoute.isHeadworn }
+        val partial: (String) -> Unit = { if (callGeneration == generation) handleCascadedPartialTranscript(it) }
+        val final: (CascadedTranscript) -> Unit = { if (callGeneration == generation) handleCascadedFinalTranscript(it) }
+        val ready: (Boolean) -> Unit = { onRecognitionReady(generation, it) }
+        val committing: (Boolean) -> Unit = { value ->
+            if (callGeneration == generation) _uiState.update { it.copy(isPushToTalkCommitting = value) }
+        }
+        val fallback: (String) -> Unit = { if (callGeneration == generation) fallbackCascadedAsrToSystem(generation, it) }
+        val bargeIn = {
+            if (callGeneration == generation && _uiState.value.phase == VoiceCallPhase.SPEAKING) detectSpeech()
+        }
+
+        if (voiceSettings.asrMode == VoiceAsrMode.QWEN_AUDIO_4_ASR) {
+            val dash = voiceSettings.dashScopeVoice
+            val target = runCatching { QwenAudio4AsrProtocol.target(dash) }.getOrNull()
+                ?: return system(QwenAudio4AsrProtocol.Failure.UNSUPPORTED.notice)
+            val apiKey = voiceSettingsStore.resolveDashScopeKey(providers, target)
+                ?: return system(QwenAudio4AsrProtocol.MISSING_KEY)
+            return QwenAudio4AsrSpeechRecognizer(
+                wsUrl = QwenAudio4AsrProtocol.socketUrl(target),
+                apiKey = apiKey,
+                workspaceId = dash.workspaceId,
+                webSocketConnector = OkHttpGeminiLiveWebSocketConnector(okHttpClient),
+                audioCapture = AndroidGeminiTranscribeAudioCapture(cascadedRouteController),
+                isPushToTalkMode = ptt,
+                isHeadworn = headworn,
+                onPartialResult = partial,
+                onFinalResult = final,
+                onAudioLevelChanged = ::audioLevel,
+                onReadyChanged = ready,
+                onPttCommitChanged = committing,
+                onFallbackToSystemRequested = fallback,
+                onBargeInTriggered = bargeIn,
+                scope = scope,
+            )
+        }
         if (voiceSettings.asrMode == VoiceAsrMode.GEMINI_TRANSCRIBE_LIVE) {
-            val credential = voiceSettingsStore.resolvedGeminiVoiceCredential(
-                settingsStore.settingsFlow.value.providers,
-            )
-            if (credential == null) {
-                showTransientFallbackNotice(GeminiTranscribeProtocol.NOTICE_MISSING_API_KEY)
-                return createSystemSpeechRecognizer(generation)
-            }
+            val credential = voiceSettingsStore.resolvedGeminiVoiceCredential(providers)
+                ?: return system(GeminiTranscribeProtocol.NOTICE_MISSING_API_KEY)
             val wsUrl = runCatching {
-                GeminiTranscribeProtocol.buildWebSocketUrl(
-                    baseUrl = credential.baseUrl,
-                    apiKey = credential.apiKey,
-                )
-            }.getOrNull()
-            if (wsUrl == null) {
-                showTransientFallbackNotice(GeminiTranscribeProtocol.NOTICE_UNSUPPORTED_ENDPOINT)
-                return createSystemSpeechRecognizer(generation)
-            }
-            val vocabulary = CustomVocabularyBuilder.build(
-                agentDisplayName = soulState.displayName,
-                userNickname = soulState.userAddressing,
-                extraTerms = voiceSettings.customVocabulary,
-            )
+                GeminiTranscribeProtocol.buildWebSocketUrl(credential.baseUrl, credential.apiKey)
+            }.getOrNull() ?: return system(GeminiTranscribeProtocol.NOTICE_UNSUPPORTED_ENDPOINT)
             return GeminiTranscribeSpeechRecognizer(
                 wsUrl = wsUrl,
                 apiKey = credential.apiKey,
-                customVocabulary = vocabulary,
+                customVocabulary = CustomVocabularyBuilder.build(
+                    agentDisplayName = soulState.displayName,
+                    userNickname = soulState.userAddressing,
+                    extraTerms = voiceSettings.customVocabulary,
+                ),
                 webSocketConnector = OkHttpGeminiLiveWebSocketConnector(okHttpClient),
                 audioCapture = AndroidGeminiTranscribeAudioCapture(cascadedRouteController),
-                onReadyChanged = { onRecognitionReady(generation, it) },
-                isPushToTalkMode = { _uiState.value.interruptMode == VoiceCallInterruptMode.PUSH_TO_TALK },
-                isHeadworn = { _uiState.value.audioRoute.isHeadworn },
-                onPartialResult = { partial ->
-                    if (callGeneration == generation) handleCascadedPartialTranscript(partial)
-                },
-                onFinalResult = { finalText ->
-                    if (callGeneration == generation) handleCascadedFinalTranscript(finalText)
-                },
-                onAudioLevelChanged = { level ->
-                    if (callGeneration != generation) return@GeminiTranscribeSpeechRecognizer
-                    val effectiveLevel = if (_uiState.value.isMuted) 0f else level
-                    // During playback Gemini applies its own AEC and pre-roll gate.
-                    if (_uiState.value.phase != VoiceCallPhase.SPEAKING) handleAutomaticBargeInAudioLevel(effectiveLevel)
-                    _audioLevels.update { current ->
-                        if (current.inputLevel == effectiveLevel) current else current.copy(inputLevel = effectiveLevel)
-                    }
-                },
-                onPttCommitChanged = { committing ->
-                    if (callGeneration == generation) _uiState.update { it.copy(isPushToTalkCommitting = committing) }
-                },
-                onFallbackToSystemRequested = { notice ->
-                    if (callGeneration == generation) fallbackCascadedAsrToSystem(generation, notice)
-                },
-                onBargeInTriggered = {
-                    if (callGeneration == generation && _uiState.value.phase == VoiceCallPhase.SPEAKING) {
-                        detectSpeech()
-                    }
-                },
+                isPushToTalkMode = ptt,
+                isHeadworn = headworn,
+                onPartialResult = partial,
+                onFinalResult = final,
+                onAudioLevelChanged = ::audioLevel,
+                onReadyChanged = ready,
+                onPttCommitChanged = committing,
+                onFallbackToSystemRequested = fallback,
+                onBargeInTriggered = bargeIn,
                 scope = scope,
             )
         }

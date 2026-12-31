@@ -767,7 +767,7 @@ class GeminiTranscribeProtocolTest {
         val unknownDecoded = json.decodeFromString<AndroidVoiceSettings>("""{"asrMode":"future_unknown_asr"}""")
         assertEquals(VoiceAsrMode.ON_DEVICE_PREFERRED, unknownDecoded.asrMode)
         assertEquals(
-            listOf(VoiceAsrMode.ON_DEVICE_PREFERRED, VoiceAsrMode.GEMINI_TRANSCRIBE_LIVE),
+            listOf(VoiceAsrMode.ON_DEVICE_PREFERRED, VoiceAsrMode.GEMINI_TRANSCRIBE_LIVE, VoiceAsrMode.QWEN_AUDIO_4_ASR),
             VoiceAsrMode.selectableModes,
         )
     }

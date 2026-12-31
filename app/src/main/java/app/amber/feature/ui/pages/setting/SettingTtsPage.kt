@@ -110,6 +110,7 @@ import app.amber.feature.voice.GeminiLiveVoice
 import app.amber.feature.voice.OpenAICompatibleProviderSummary
 import app.amber.feature.voice.TtsEngineProfile
 import app.amber.feature.voice.TtsProviderKind
+import app.amber.feature.voice.QwenAudio4AsrProtocol
 import app.amber.feature.voice.VoiceAsrMode
 import app.amber.feature.voice.VoiceCallEngineMode
 import app.amber.feature.voice.VoiceCallInterruptMode
@@ -567,6 +568,25 @@ fun SettingTtsPage() {
                         value = stringResource(voiceSettings.asrMode.shortLabelRes()),
                         onClick = { activePickerSheet = VoiceOptionSheetKind.ASR_MODE },
                     )
+                    if (voiceSettings.asrMode == VoiceAsrMode.QWEN_AUDIO_4_ASR && !appSettings.init) {
+                        val hint = remember(dash, geminiVoiceKeyRevision, appSettings.providers, voiceSettings.profiles) {
+                            val target = runCatching { QwenAudio4AsrProtocol.target(dash) }.getOrNull()
+                            when {
+                                target == null -> R.string.voice_settings_asr_qwen_invalid
+                                voiceSettingsStore.resolveDashScopeKey(appSettings.providers, target) == null ->
+                                    R.string.voice_settings_asr_qwen_missing
+                                else -> R.string.voice_settings_asr_qwen_reused
+                            }
+                        }
+                        Text(
+                            text = stringResource(hint),
+                            style = type.secondary,
+                            color = colors.muted,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.padding(start = 16.dp, end = 16.dp, bottom = 10.dp),
+                        )
+                    }
                     if (isGeminiTranscribeAsr) {
                         val showInlineAsrKeyField = !showingTopGeminiKeyField &&
                             !appSettings.init &&
@@ -2100,6 +2120,7 @@ private fun VoiceCallInterruptMode.descriptionRes(): Int = when (this) {
 private fun VoiceAsrMode.shortLabelRes(): Int = when (this) {
     VoiceAsrMode.ON_DEVICE_PREFERRED -> R.string.voice_settings_asr_system
     VoiceAsrMode.GEMINI_TRANSCRIBE_LIVE -> R.string.voice_settings_asr_gemini_transcribe
+    VoiceAsrMode.QWEN_AUDIO_4_ASR -> R.string.voice_settings_asr_qwen
     VoiceAsrMode.CLOUD_OPENAI -> R.string.voice_settings_asr_cloud
 }
 
@@ -2107,6 +2128,7 @@ private fun VoiceAsrMode.shortLabelRes(): Int = when (this) {
 private fun VoiceAsrMode.descriptionRes(): Int = when (this) {
     VoiceAsrMode.ON_DEVICE_PREFERRED -> R.string.voice_settings_asr_system_desc
     VoiceAsrMode.GEMINI_TRANSCRIBE_LIVE -> R.string.voice_settings_asr_gemini_transcribe_desc
+    VoiceAsrMode.QWEN_AUDIO_4_ASR -> R.string.voice_settings_asr_qwen_desc
     VoiceAsrMode.CLOUD_OPENAI -> R.string.voice_settings_asr_cloud_desc
 }
 

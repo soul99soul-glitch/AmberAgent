@@ -66,6 +66,20 @@ class VoiceProfileStorageTest {
     private fun store() = VoiceSettingsStore(RuntimeEnvironment.getApplication(), SecretStore(backend, cipher))
 
     @Test
+    fun dashScopeAsrUsesRealtimeSlotAndNeverLeaksToAnotherOrigin() {
+        val voice = store()
+        val options = DashScopeVoiceOptions(workspaceId = "ws-1", model = DashScopeVoiceOptions.LIVE)
+        val asr = QwenAudio4AsrProtocol.target(options.copy(model = DashScopeVoiceOptions.AUDIO))
+        assertNull(voice.resolveDashScopeKey(emptyList(), asr))
+        voice.saveRealtimeSecret("test-key", voice.dashScopeSlot(options.socketTarget()))
+        assertEquals("test-key", voice.resolveDashScopeKey(emptyList(), asr))
+        for (different in listOf(options.copy(workspaceId = "ws-2"), options.copy(region = "ap-southeast-1"),
+            options.copy(baseUrl = "https://proxy.test"))) {
+            assertNull(voice.resolveDashScopeKey(emptyList(), QwenAudio4AsrProtocol.target(different)))
+        }
+    }
+
+    @Test
     fun dashScopeCredentialsFollowResolvedWorkspaceAndRegion() {
         val voice = store()
         val options = DashScopeVoiceOptions(model = DashScopeVoiceOptions.LIVE, workspaceId = "ws-b", region = "ap-southeast-1")

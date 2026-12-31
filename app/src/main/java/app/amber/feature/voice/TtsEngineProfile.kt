@@ -180,6 +180,12 @@ enum class VoiceAsrMode(val title: String, val detail: String) {
         detail = "高精度多语种流式识别",
     ),
 
+    @SerialName("qwen_audio_4_asr")
+    QWEN_AUDIO_4_ASR(
+        title = "Qwen-Audio-4-ASR",
+        detail = "百炼流式高精度识别（153 语种）",
+    ),
+
     @SerialName("cloud_openai")
     CLOUD_OPENAI(
         title = "云端高精度转写（Whisper）",
@@ -190,6 +196,7 @@ enum class VoiceAsrMode(val title: String, val detail: String) {
         val selectableModes: List<VoiceAsrMode> = listOf(
             ON_DEVICE_PREFERRED,
             GEMINI_TRANSCRIBE_LIVE,
+            QWEN_AUDIO_4_ASR,
         )
     }
 }

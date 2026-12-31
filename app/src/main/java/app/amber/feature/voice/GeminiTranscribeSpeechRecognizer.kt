@@ -924,7 +924,7 @@ private class GeminiTranscribeTransportException(
     val detail: String = "",
 ) : Exception(detail.ifBlank { "Gemini Transcribe transport error" })
 
-private class ByteRingBuffer(
+internal class ByteRingBuffer(
     private val maxBytes: Int,
 ) {
     private val chunks = ArrayDeque<ByteArray>()

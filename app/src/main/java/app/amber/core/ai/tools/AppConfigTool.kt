@@ -53,6 +53,7 @@ internal class AppConfigTool(
             Models use enabled model UUIDs, reasoning levels by name (follow = inherit for task levels).
             For providers set enabled/name with id. Use provider_config_apply for credentials, never echo secrets.
             For extensions set mcpEnabled with server id or pluginEnabled with plugin id. voice_tts customVocabulary uses one term per line.
+            voice_tts.asrMode for cascaded calls accepts on_device_preferred, gemini_transcribe_live or qwen_audio_4_asr.
             voice_tts lists ttsProfiles for activeTtsProfileId. extensions.subAgentModelPool takes an array of enabled chat model UUIDs.
             extensions.subAgentMaxTurns (2–8), subAgentOutputBudgetChars (8000–200000). memory.contextCompactionEnabled and contextCompactionNotifyOnly are mutually exclusive.
             virtual_display controls windowMode (FLOATING or DOCKED), screenOff and autoMute. proactive.interval_minutes schedules checks, check_in_interval_minutes spaces greetings.
@@ -338,6 +339,7 @@ internal class AppConfigTool(
                     put("speakerPrivacy", speakerPrivacy)
                     put("speechSpeed", activeSpeechSpeed)
                     put("callInterruptMode", callInterruptMode.name)
+                    put("asrMode", asrMode.name.lowercase())
                     put("callEngineMode", callEngineMode.name)
                     put("geminiLiveModel", geminiLiveModel.id)
                     put("geminiLiveVoice", geminiLiveVoice.wireId)

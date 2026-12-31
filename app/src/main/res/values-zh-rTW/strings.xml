@@ -3401,6 +3401,11 @@
   <string name="voice_settings_asr_picker_title">語音辨識</string>
   <string name="voice_settings_asr_system">系統辨識</string>
   <string name="voice_settings_asr_system_desc">本機即時辨識，預設</string>
+  <string name="voice_settings_asr_qwen">Qwen-Audio-4-ASR</string>
+  <string name="voice_settings_asr_qwen_desc">百煉串流高精度辨識（153 語種）</string>
+  <string name="voice_settings_asr_qwen_reused">已沿用百煉 API Key</string>
+  <string name="voice_settings_asr_qwen_missing">未設定百煉 API Key，將使用系統辨識</string>
+  <string name="voice_settings_asr_qwen_invalid">百煉介面或業務空間設定無效</string>
   <string name="voice_settings_asr_gemini_transcribe">Gemini Transcribe Live 1</string>
   <string name="voice_settings_asr_gemini_transcribe_desc">高精度多語種串流辨識</string>
   <string name="voice_settings_asr_gemini_key_reused">已共用 Gemini API Key</string>

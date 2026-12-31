@@ -17,8 +17,8 @@ data class CascadedTranscript(val text: String, val isFinal: Boolean) {
 }
 
 /**
- * Unified streaming ASR interface for cascaded voice calls, implemented by both
- * [AndroidSpeechRecognizerService] and [GeminiTranscribeSpeechRecognizer].
+ * Unified streaming ASR interface for cascaded voice calls, implemented by
+ * [AndroidSpeechRecognizerService], [GeminiTranscribeSpeechRecognizer] and [QwenAudio4AsrSpeechRecognizer].
  */
 interface CascadedSpeechRecognizer {
     /**

@@ -3660,6 +3660,11 @@ My task:</string>
   <string name="voice_settings_asr_picker_title">Speech Recognition</string>
   <string name="voice_settings_asr_system">System Recognition</string>
   <string name="voice_settings_asr_system_desc">On-device real-time recognition, default</string>
+  <string name="voice_settings_asr_qwen">Qwen-Audio-4-ASR</string>
+  <string name="voice_settings_asr_qwen_desc">High-accuracy Bailian streaming recognition (153 languages)</string>
+  <string name="voice_settings_asr_qwen_reused">Using the existing Bailian API key</string>
+  <string name="voice_settings_asr_qwen_missing">No Bailian API key · System recognition will be used</string>
+  <string name="voice_settings_asr_qwen_invalid">Invalid Bailian endpoint or workspace</string>
   <string name="voice_settings_asr_gemini_transcribe">Gemini Transcribe Live 1</string>
   <string name="voice_settings_asr_gemini_transcribe_desc">High-accuracy multilingual streaming recognition</string>
   <string name="voice_settings_asr_gemini_key_reused">Reusing Gemini API Key</string>

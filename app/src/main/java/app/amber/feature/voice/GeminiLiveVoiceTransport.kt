@@ -49,6 +49,7 @@ import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import okio.ByteString
+import okio.ByteString.Companion.toByteString
 import okhttp3.logging.HttpLoggingInterceptor
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
@@ -472,6 +473,7 @@ internal data class GeminiLiveServerMessage(
 
 internal interface GeminiLiveWebSocketSession {
     fun sendText(text: String): Boolean
+    fun sendBinary(bytes: ByteArray): Boolean = false
     fun close(code: Int = 1000, reason: String = "normal")
 }
 
@@ -533,6 +535,7 @@ internal class OkHttpGeminiLiveWebSocketConnector(
                 override fun onOpen(webSocket: WebSocket, response: Response) {
                     val session = object : GeminiLiveWebSocketSession {
                         override fun sendText(text: String): Boolean = webSocket.send(text)
+                        override fun sendBinary(bytes: ByteArray): Boolean = webSocket.send(bytes.toByteString())
                         override fun close(code: Int, reason: String) {
                             runCatching { webSocket.close(code, reason) }
                         }

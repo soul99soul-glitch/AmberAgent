@@ -82,7 +82,7 @@ data class DashScopeVoiceOptions(
             "ap-southeast-1" to "dashscope-intl.aliyuncs.com",
             "us-east-1" to "dashscope-us.aliyuncs.com",
         )
-        private val shared = sharedByRegion.values
+        internal val shared = sharedByRegion.values
         private val liveVoices = listOf("yunshu", "zhixia", "xiaoman", "wanfeng", "qingyou", "poxiao", "maiya", "wulong", "xuesong")
         private val omniVoices = listOf("Tina", "Cindy", "Raymond", "Serena", "longanlingxin")
         private val audioVoices = listOf("longanqian_v3.1")
@@ -111,6 +111,7 @@ internal fun AndroidVoiceSettings.withRealtimeOption(key: String, input: String)
     val value = input.trim()
     val dash = dashScopeVoice
     return when (key) {
+        "asrMode" -> copy(asrMode = requireNotNull(VoiceAsrMode.selectableModes.find { it.name.equals(value, true) }))
         "callEngineMode" -> {
             val engine = VoiceCallEngineMode.valueOf(value.uppercase())
             copy(callEngineMode = engine, lastRealtimeEngineMode = if (engine.isRealtime) engine else lastRealtimeEngineMode)
