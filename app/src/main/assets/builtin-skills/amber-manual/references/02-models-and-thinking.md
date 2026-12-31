@@ -1,17 +1,19 @@
 # 02 默认模型与思考等级
 
-启用服务商后下次生效。手机选「默认模型」，Mac 选「服务商与模型→默认模型→辅助模型」（⌘S 保存）。语音默认跟聊天，极速见 01。
+手机选「默认模型」。服务商下轮生效。语音跟聊天，极速见 01。
+
+Mac「服务商与模型」改类型（⌘S）。按 ID 推断，默认聊天。「默认模型→辅助模型→图片生成」只列生图，空时先标记并启用。其余选聊天，嵌入不列。
 
 - iOS 语音失效回聊天。Mac 辅助项失效按所选服务商解析，未单选视觉模型隐藏等级。
 - Android 按 ID 查，通话优先可用聊天类语音模型，否则回聊天。标题、建议、压缩优先指定可用项。
 - 鸿蒙依次选助手、全局、首个认证可用聊天模型，精确指定另算。主动陪伴跟聊天，语音、标题、建议、压缩可回聊天。
-- amberd 按快照路由，配对端查配置。Worker 优先偏好再用默认，配置移除报错。默认 claude/claude-sonnet-4-5-20250929，L2 深查用 deepseek/deepseek-chat，Gemini 决策默认关。以部署为准。
+- amberd 按快照路由，配对端查配置。Worker 先偏好后默认，移除报错。默认 claude/claude-sonnet-4-5-20250929，L2 深查用 deepseek/deepseek-chat，Gemini 决策默认关。以部署为准。
 
-自动化模型默认跟聊天，可单设思考。iOS「辅助任务」管手机和网页，Mac 管桌面。操作、观察或重规划后可能向该服务商发对话和画面。失效、媒体不兼容、超窗、iOS 工具预算耗尽回聊天。首轮、新消息、深度纠偏、总结用聊天。快速判断独立。
+自动化默认跟聊天，可单设思考。iOS「辅助任务」管手机和网页，Mac 管桌面。操作、观察或重规划可发对话和画面给服务商。失效、媒体不兼容、超窗、iOS 工具预算耗尽回聊天。首轮、新消息、深度纠偏、总结用聊天。快速判断独立。
 
 ## 思考等级
 
-未知聊天模型默认支持工具和思考，手动优先。iOS 关工具后自动化列表隐藏该项。
+未知聊天模型默认支持工具和思考，手动优先。iOS、Mac 关工具后自动化列表隐藏该项。
 
 - Kimi `k3.2-flash` 支持 1M、图片和视频，仅 low/high/max，默认 high。
 - Gemini 4 Neon/Hydrogen 最高 xhigh，Carbon/Argon 最高 high。GPT-6.1 Terra 可关，6.2 Astra/Sol、6.3 Astra 最低 low。
@@ -25,12 +27,12 @@ Apple、Android 压缩和视觉默认关，辅助档不支持取最低。iOS 保
 
 ## 对话生图与改图
 
-Mac 本机主助手普通聊天开启工具及图片生成插件，辅助模型选「图片生成」。
+Mac 本机主助手聊天需开工具和图片生成插件。
 
-- `generate_image` v2 用 `prompt` 描述需求，`count` 1–4 张，默认 1。可选 `aspect_ratio`（如 16:9）、`resolution`（1K/2K/4K）。`model` 填已启用的生图模型 ID，仅本次生效。
+- `generate_image` v2 传 `prompt`，`count` 1–4 张，默认 1。可选 `aspect_ratio`（如 16:9）、`resolution`（1K/2K/4K）。`model` 用启用的生图 ID，仅本次。
 - `reference_images` 数组逐图标注，如 Apple 端 `{"source":"attached:1","label":"人物"}`。`attached:N` 从 1 起，Android、鸿蒙逐张用图片 URI。勿贴 base64。
 - `all_attached` 取本条全部附图（Android、鸿蒙取最近含图消息），`latest_generated` 续改上批末张。Apple 用 `files[].url` 指定某张，`latest` 指用户图。`persona` 用角色图，iOS、Android 须启用，鸿蒙用静态头像，Mac 请附图。
-- Google 原生 Nano Banana 3/2.1 支持改图，最多 14 张参考图。百炼 `qwen-image-3.5` 最多 10 张，本地每张≤10 MB。旧域名会被拦截以防 404，换用 01 章专属地址。4K 降至 2K，见回执 `actual_resolution`。
+- Google 原生 Nano Banana 3/2.1 支持改图，最多 14 张参考图。百炼 `qwen-image-3.5` 最多 10 张，本地每张≤10 MB。旧域名被拦，改用 01 专属地址。4K 降至 2K，见回执 `actual_resolution`。
 - 四端视觉主模型近两轮用户消息合计最多收 4 张预览，长边≤1024px，单张原始 JPEG≤512 KiB。Android 分三档压缩，仍超限则跳过。鸿蒙通话或密集看屏时仅取本轮最近一次生图。预览随请求发，不存入会话库。纯文本主模型收回执和引用，鸿蒙可附描述，不能声称看过。
 
 ## 识图与线路
@@ -42,7 +44,7 @@ Mac 本机主助手普通聊天开启工具及图片生成插件，辅助模型�
 
 ## 快速判断
 
-iOS「运行环境→快速判断模型」、Mac「服务商与模型→桌面操作决策」可选百炼（decision-model，最多16题、1张授权截图）或 Gemini（默认 gemini-decision-2，可选旧版 1）。密钥分存，地址留空用默认，百炼可复用语音空间。iOS 遇 Gemini 400 点「测试连接」核对 ID。
+iOS「运行环境→快速判断模型」、Mac「服务商与模型→桌面操作决策」选百炼（decision-model，限16题、1张授权截图）或 Gemini（默认 gemini-decision-2，可选 1）。密钥分存，地址留空用默认，百炼可复用语音空间。iOS 遇 Gemini 400 点「测试连接」核对 ID。
 
 ### iPhone 操作主导
 
