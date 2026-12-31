@@ -283,6 +283,7 @@ fun ChatMessage(
                     loading = loading,
                     model = model,
                     messageId = message.id.toString(),
+                    localCronReport = message.isLocalCronReport,
                     onToolApproval = onToolApproval,
                     onToolAnswer = onToolAnswer,
                     onOpenWorkspaceFile = onOpenWorkspaceFile,

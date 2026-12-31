@@ -67,7 +67,8 @@ internal class DataManageTool(
             bot: list/update(name,tagline,instructions,avatarEmoji)/rename(name)/set_model(modelId UUID or default)/pin/unpin/archive/unarchive/delete.
             todo clear_completed requires confirmation. conversation: list/rename(title)/pin/unpin/export/delete.
             artifact: list/read/rename(title)/export/delete. Export creates a local managed file.
-            schedule: update/enable/disable/run_now/delete by id. params carries cron_task_update fields except task_id.
+            schedule (alias cron): get/read/update/enable/disable/run_now/delete by id. params carries cron_task_update fields except task_id.
+            For style changes read first, then pass ui_template, reset_ui_template:true or ui_template_disabled plus optional expected ui_template_revision.
             recipe: read/update(params: manifest,preview_digest from recipe_preview)/enable/disable/rollback. id is recipe name.
             miniapp: list/read/rename(title)/export/delete/update/data_write/bind/rollback. Export saves redacted HTML. Pass original appId, normal miniapp tool arguments in params without appId.
             Rollback params require version and expectedBaseVersion. Never recreate on error.
@@ -89,7 +90,7 @@ internal class DataManageTool(
         require(args.keys.all { it == "params" || args.field(it) != null })
         val params = args["params"]?.jsonObject ?: buildJsonObject {}
         val domain = args.field("domain")
-        if ("params" in args && domain !in setOf("schedule", "recipe", "miniapp")) return statusResult("unsupported")
+        if ("params" in args && domain !in setOf("schedule", "cron", "recipe", "miniapp")) return statusResult("unsupported")
         val action = requireNotNull(args.field("action"))
         if ("appId" in args) require(domain == "miniapp" && "id" !in args)
         val id = (args.field("id") ?: args.field("appId"))?.trim().orEmpty()
@@ -108,7 +109,10 @@ internal class DataManageTool(
                 it == mainId || bots.findByConversationId(it) != null
             } ?: unsupported
             "artifact" -> records?.artifact(action, id, args.field("title")) ?: unsupported
-            "schedule" -> delegates.manageSchedule(action, id, params)
+            "schedule", "cron" -> {
+                require(args.keys.all { it in setOf("domain", "action", "id", "params") })
+                delegates.manageSchedule(action, id, params)
+            }
             "recipe" -> records?.recipe(action, id, params, delegates) ?: unsupported
             "miniapp" -> records?.miniApp(action, id, params, delegates, args.field("title")) ?: unsupported
             "storyline" -> {

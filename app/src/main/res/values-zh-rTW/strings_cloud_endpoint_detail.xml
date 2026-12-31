@@ -23,6 +23,8 @@
     <string name="cloud_detail_submit_retry">可先查看任務看板，或重試同一請求。</string>
     <string name="cloud_detail_send">傳送</string>
     <string name="cloud_detail_task">雲端任務</string>
+    <string name="cloud_detail_full_report">查看完整報告</string>
+    <string name="cloud_detail_hide_report">收合報告</string>
     <string name="cloud_detail_cancel_task">取消任務</string>
     <string name="cloud_detail_close">關閉</string>
     <string name="cloud_detail_access_denied">目前的配對無法存取此功能。</string>

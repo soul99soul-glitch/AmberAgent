@@ -264,6 +264,42 @@ class ChatGenerationRoundEngineTest : DurableRuntimeTestBase() {
         assertTrue(safe.toText().contains("预览不可用"))
     }
 
+    @Test
+    fun scheduledProviderCopyStartsAtTriggerWithoutOlderCompactsOrMarkdown() = runBlocking {
+        val rendered = UIMessagePart.Tool("old", "render_native_ui", """{"fallback":"OLD_ARGUMENT"}""",
+            output = listOf(UIMessagePart.Text("OLD_SURFACE")))
+        val previous = listOf(
+            UIMessage.user("OLD_PROMPT <recent_bot_conversation_context>OLD_CONTEXT"), UIMessage.assistant("OLD_MARKDOWN"),
+            UIMessage.user("OLD_UNCOMPRESSED"), UIMessage.assistant("OLD_TEXT").let { it.copy(parts = it.parts + rendered) },
+        )
+        val trigger = UIMessage.user("run").copy(parts = listOf(
+            UIMessagePart.Text("CURRENT_TRIGGER", buildJsonObject { put("cron_task_id", "task") }),
+        ))
+        val inputs = previous + trigger + UIMessage.assistant("CURRENT_RESULT") + UIMessage.user("CURRENT_STEER")
+        val conversation = conversationFor(inputs)
+        contextRepository().insertCompact(ConversationCompact(
+            id = "old-summary", conversationId = conversation.id.toString(), summary = validHandoff("OLD_COMPACT"),
+            level = 1, sourceStartIndex = 0, sourceEndIndex = 1, sourceMessageIds = previous.take(2).map { it.id.toString() },
+            tokenEstimate = 120, createdAt = 1, updatedAt = 1, status = "completed",
+        ))
+        val model = visionModel()
+        val gateway = ScriptedGateway(List(2) { ScriptedGateway.Attempt(listOf(completeChunk("Ready"))) })
+        val engine = engine(gateway)
+        val settings = archiveSettings(model)
+        var emitted = emptyList<UIMessage>()
+        engine.generateRound(request(model, settings, inputs, conversation, stream = false, firstTurnUserId = trigger.id)) {
+            emitted = it.messages
+        }
+        val sent = gateway.received.single().joinToString("\n") { it.toText() }
+        assertFalse(sent.contains("OLD_"))
+        for (value in listOf("CURRENT_TRIGGER", "CURRENT_RESULT", "CURRENT_STEER")) assertTrue(sent.contains(value))
+        assertEquals(inputs, emitted.take(inputs.size))
+        engine.generateRound(request(model, settings, inputs, conversation, stream = false)) {}
+        val ordinary = gateway.received.last().joinToString("\n") { it.toText() }
+        assertTrue(ordinary.contains("OLD_COMPACT"))
+        assertTrue(ordinary.contains("OLD_TEXT"))
+    }
+
     private fun visionModel() = Model(
         modelId = "engine-test-model",
         displayName = "Engine Test Model",

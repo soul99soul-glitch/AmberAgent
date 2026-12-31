@@ -46,6 +46,8 @@ import app.amber.feature.macgateway.CloudRuleAction
 import app.amber.feature.macgateway.MacBoardItem
 import app.amber.feature.macgateway.MacGatewayException
 import app.amber.feature.macgateway.MacGatewayRepository
+import app.amber.feature.ui.components.message.GenUiNativeSurface
+import app.amber.feature.ui.context.LocalSettings
 import app.amber.feature.ui.components.richtext.MarkdownNew
 import app.amber.feature.ui.components.ui.WorkspaceLeadingIcon
 import app.amber.feature.ui.components.ui.WorkspaceTone
@@ -406,15 +408,29 @@ private fun CloudDestructiveConfirmation(
 }
 
 @Composable
-private fun CloudTaskContent(task: CloudDetailTask) {
+internal fun CloudTaskContent(task: CloudDetailTask) {
     Text(task.workItem.title, style = MaterialTheme.typography.titleSmall)
     CloudDetailNote(stringResource(cloudTaskStatus(task.workItem.state)))
     task.workItem.progress?.takeIf(String::isNotBlank)?.let { CloudDetailNote(it) }
     Text(task.brief)
     task.failure?.takeIf(String::isNotBlank)?.let { CloudDetailNote(it) }
+    val enabled = LocalSettings.current.agentRuntime.generativeUi.enabled
+    val snapshot = remember(task, enabled) { if (enabled) task.validatedSnapshot() else null }
+    if (snapshot != null) {
+        HorizontalDivider()
+        GenUiNativeSurface(snapshot, readOnly = true)
+    }
     task.resultMarkdown?.takeIf(String::isNotBlank)?.let { result ->
         HorizontalDivider()
-        SelectionContainer { MarkdownNew(content = result, style = MaterialTheme.typography.bodyMedium) }
+        var expanded by remember(task.workItem.id) { mutableStateOf(false) }
+        if (snapshot != null) {
+            TextButton(onClick = { expanded = !expanded }) {
+                Text(stringResource(if (expanded) R.string.cloud_detail_hide_report else R.string.cloud_detail_full_report))
+            }
+        }
+        if (snapshot == null || expanded) {
+            SelectionContainer { MarkdownNew(content = result, style = MaterialTheme.typography.bodyMedium) }
+        }
     }
 }
 

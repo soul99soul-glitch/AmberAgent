@@ -1546,6 +1546,8 @@
   <string name="setting_cron_tasks_detail_status">状态</string>
   <string name="setting_cron_tasks_detail_status_value">%1$s · 已运行 %2$d 次</string>
   <string name="setting_cron_tasks_more_actions">更多操作</string>
+  <string name="cron_view_execution">查看执行过程</string>
+  <string name="cron_missing_report">定时卡片缺少 Markdown 报告。</string>
   <string name="setting_cron_tasks_open_conversation">打开会话</string>
   <string name="setting_cron_tasks_run_now">立即运行</string>
   <string name="setting_cron_tasks_view_details">查看详情</string>

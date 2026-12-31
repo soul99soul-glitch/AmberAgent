@@ -241,11 +241,14 @@ internal fun GenUiNativeSurface(
     snapshot: GenUiSurfaceSnapshot,
     modifier: Modifier = Modifier,
     preview: Boolean = false,
+    readOnly: Boolean = false,
 ) {
     val draftKey = remember(snapshot.sourceMessageId, snapshot.surfaceId, snapshot.revision) {
         "${snapshot.sourceMessageId}|${snapshot.surfaceId}|${snapshot.revision}"
     }
-    val draftState = remember(draftKey) { GenUiDraftStore.obtain(draftKey) }
+    val draftState = remember(draftKey, readOnly) {
+        if (readOnly) GenUiDraftStore.DraftState() else GenUiDraftStore.obtain(draftKey)
+    }
     var draftVersion by remember(draftKey) { mutableIntStateOf(0) }
     val branchReceipts = LocalGenUiBranchReceipts.current
     val eventSubmitter = LocalGenUiEventSubmitter.current

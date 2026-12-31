@@ -298,7 +298,7 @@ internal fun buildChatMessageVirtualItems(
                     val part = block.part
                     val keyBase = nextContentKey(part)
                     if (part is UIMessagePart.Text) {
-                        if (app.amber.core.ai.generative.GenUiAndroidRuntime.textSurfaceJson(part) != null) {
+                        if (part.isCronReport || app.amber.core.ai.generative.GenUiAndroidRuntime.textSurfaceJson(part) != null) {
                             add(ChatMessageVirtualItem.Content(block, keyBase))
                             return@fastForEachIndexed
                         }
@@ -557,7 +557,9 @@ internal fun ChatMessageVirtualItemContent(
                     LocalSearchImageUrls provides searchImageUrls,
                 ) {
                     ProvideTextStyle(textStyle) {
-                        if (item.block.part is UIMessagePart.Text) {
+                        if (item.block.part is UIMessagePart.Text && item.block.part.isCronReport) {
+                            CronReportCard(item.block.part, message.isLocalCronReport)
+                        } else if (item.block.part is UIMessagePart.Text) {
                             VirtualizedAssistantText(
                                 fullMessageParts = message.parts,
                                 part = item.block.part,

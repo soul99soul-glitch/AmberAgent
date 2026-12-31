@@ -53,6 +53,11 @@ import app.amber.core.sync.core.SyncRestoreWriteEpoch
 import app.amber.core.sync.core.SyncRestoreWriteGate
 import app.amber.core.sync.core.SyncRestoreWriteRejectedException
 import app.amber.feature.cron.projectLocalProactiveResultToConversation
+import app.amber.feature.cron.AgentCronTask
+import app.amber.feature.cron.CronReport
+import app.amber.feature.cron.CronUiRun
+import app.amber.feature.cron.deliveredFirstEdit
+import app.amber.core.ai.generative.GenUiStreamReducer
 import app.amber.feature.voice.VoiceCallRuntimeRegistry
 import app.amber.feature.voice.VoiceChatDelivery
 import app.amber.feature.voice.finishVoiceDelivery
@@ -94,6 +99,39 @@ import org.junit.Test
 import org.junit.rules.TemporaryFolder
 
 class ConversationStoreTest : DurableRuntimeTestBase() {
+    @Test
+    fun firstCronTemplateRequiresTheSameDeliveredSnapshot() = runBlocking {
+        val fixture = fixture()
+        val source = Uuid.random()
+        val target = Uuid.random().toString()
+        val task = AgentCronTask("task", "简报", "查天气", "0 9 * * *", "UTC", source.toString(), true, 1, 2, nextRunAtMs = 3)
+        val run = CronUiRun(task, "occurrence")
+        val snapshot = GenUiStreamReducer.fromRenderNativeToolInput(
+            """{"nodes":[{"id":"root","type":"Text","bind":"/data/plan"}],"data":{"plan":"晴"},"fallback":"**天气晴**"}""",
+            "native_report", "execution",
+        ).snapshot!!
+        val report = CronReport(snapshot.fallback, "天气晴", snapshot)
+        suspend fun deliver(id: String?, body: String? = report.body) = projectLocalProactiveResultToConversation(
+            fixture.store, id, source, run.projectionKey, task.title, body, run, snapshot,
+        )
+        for (id in listOf(null, "missing", source.toString())) {
+            val rejected = deliver(id)
+            assertEquals(DialogueNodeAppendResult.Rejected, rejected)
+            assertNull(run.deliveredFirstEdit(rejected, id, report, fixture.repo))
+        }
+        assertNull(run.deliveredFirstEdit(DialogueNodeAppendResult.AlreadyPresent, target, report, fixture.repo))
+        assertNull(run.deliveredFirstEdit(deliver(target, "[WATCH_SILENT]"), target, report, fixture.repo))
+        val inserted = deliver(target)
+        assertEquals(DialogueNodeAppendResult.Inserted, inserted)
+        assertTrue(run.deliveredFirstEdit(inserted, target, report, fixture.repo) != null)
+        val replay = deliver(target)
+        assertEquals(DialogueNodeAppendResult.AlreadyPresent, replay)
+        assertTrue(run.deliveredFirstEdit(replay, target, report, fixture.repo) != null)
+        assertNull(run.deliveredFirstEdit(replay, target, report.copy(body = "不同内容"), fixture.repo))
+        fixture.store.markDeleted(Uuid.parse(target), fixture.gate.currentEpoch())
+        assertNull(run.deliveredFirstEdit(deliver(target), target, report, fixture.repo))
+    }
+
     @get:Rule val queueDirectory = TemporaryFolder()
     private val fixtures = mutableListOf<Fixture>()
 

@@ -27,15 +27,13 @@ internal suspend fun List<Tool>.runManaged(name: String, args: JsonObject): Json
 
 internal suspend fun List<Tool>.manageSchedule(action: String, id: String, params: JsonObject): JsonObject {
     val op = when (action) {
+        "get", "read" -> "get"
         "update", "enable", "disable" -> "update"
         "run_now", "delete" -> action
         else -> return statusResult("unsupported")
     }
     if (action == "update") {
-        if (params.isEmpty() || params.keys.any { it !in setOf("title", "prompt", "cron_expression", "timezone",
-                "enabled", "target_bot_id", "target_bot_name") }) return statusResult("unsupported")
-        require(params.all { (k, v) -> if (k == "enabled") v == JsonPrimitive(true) || v == JsonPrimitive(false)
-            else v is JsonPrimitive && v.isString && v.content.isNotBlank() })
+        app.amber.feature.tools.validateCronChanges(params)
     } else require(params.isEmpty())
     return runManaged("cron_task_$op", buildJsonObject {
         put("task_id", id)

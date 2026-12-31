@@ -46,7 +46,7 @@ internal fun cronForegroundNotificationId(taskId: String): Int = taskId.hashCode
 internal fun cronResultNotificationId(taskId: String): Int = taskId.hashCode() xor Int.MIN_VALUE
 
 internal fun shouldNotifyCronResult(success: Boolean, reply: String?): Boolean =
-    !success || reply.isNullOrBlank() || !isSilentProactiveReply(reply)
+    !success || reply.isNullOrBlank() || !isSilentCronReply(reply)
 
 class AgentCronWorker(
     appContext: Context,
@@ -71,6 +71,7 @@ class AgentCronWorker(
                 onDenied = { Log.w(TAG, "Continuing scheduled task without foreground promotion", it) },
             )
             val conversationId = Uuid.parse(task.conversationId)
+            val run = CronUiRun(task, id.toString())
             val repository = get<ConversationRepository>()
             val mainSessionStore = get<PersonalAgentMainSessionStore>()
             val routingTarget = resolveCronRoutingTarget(
@@ -83,6 +84,7 @@ class AgentCronWorker(
                 repository = repository,
                 targetConversationId = routingTarget?.conversationId,
                 excludeConversationId = conversationId,
+                excludeCronId = task.id,
             )
             val prompt = buildString {
                 appendLine("This is an AmberAgent on-device scheduled proactive task trigger.")
@@ -104,14 +106,17 @@ class AgentCronWorker(
             val chatService = get<ChatService>()
             val assignment = buildJsonObject {
                 put("cron_task_id", taskId)
+                put(CRON_RUN_KEY, run.workerId)
                 if (task.lostTargetBot) put("cron_lost_target_bot", true)
                 boundBot?.let { put(CRON_SPECIALIST_BOT_ID_METADATA_KEY, it.id) }
             }
             val result = withTimeout(CRON_GENERATION_TIMEOUT_MS) {
-                chatService.startTaskMessage(
-                    conversationId = conversationId,
-                    content = listOf(UIMessagePart.Text(prompt, metadata = assignment)),
-                ).awaitTerminal()
+                run.duringRun {
+                    chatService.startTaskMessage(
+                        conversationId = conversationId,
+                        content = listOf(UIMessagePart.Text(prompt, metadata = assignment)),
+                    ).awaitTerminal()
+                }
             }
             if (result.status != RunStatus.COMPLETED) {
                 throw IllegalStateException(
@@ -119,11 +124,12 @@ class AgentCronWorker(
                     result.error,
                 )
             }
-            val replyText = readProactiveRunReplyText(repository, conversationId, result)
-            val summary = readProactiveRunSummary(repository, conversationId, result)
+            val report = readCronReport(repository, conversationId, result, run)
+            val replyText = report?.body
+            val summary = report?.summary
             // A replaced worker no longer owns this result or its visible side effects.
-            if (!manager.markRunCompleted(taskId, id, resultSummary = summary)) return Result.success()
-            val projectionKey = "cron:${task.id}:$id"
+            if (!manager.ownsRun(taskId, id)) return Result.success()
+            val projectionKey = run.projectionKey
             val deliveryTarget = resolveCronRoutingTarget(task.targetBotId, specialistBotStore::findById, mainSessionStore)
             val projection = projectLocalProactiveResultToConversation(
                 conversationStore = get<ConversationStore>(),
@@ -131,8 +137,14 @@ class AgentCronWorker(
                 sourceConversationId = conversationId,
                 projectionKey = projectionKey,
                 taskTitle = task.title,
+                cron = run,
+                surface = report?.surface,
                 replyText = replyText ?: summary,
             )
+            val firstTemplate = run.deliveredFirstEdit(projection, deliveryTarget?.conversationId, report, repository)
+            currentCoroutineContext().ensureActive()
+            // Recheck the worker and template revision together after the conversation write.
+            if (!manager.markRunCompleted(taskId, id, resultSummary = summary, firstTemplate = firstTemplate)) return Result.success()
             if (deliveryTarget?.specialistBot != null && projection == DialogueNodeAppendResult.Inserted) {
                 specialistBotStore.recordIncomingReply(
                     conversationId = deliveryTarget.conversationId,
@@ -143,7 +155,7 @@ class AgentCronWorker(
             val resolvedConversationId = deliveryTarget?.conversationId
                 ?.takeUnless { projection == DialogueNodeAppendResult.Rejected } ?: task.conversationId
             val noteBody = (replyText ?: summary)?.trim().orEmpty()
-            if (noteBody.isNotEmpty() && !isSilentProactiveReply(replyText)) {
+            if (noteBody.isNotEmpty() && !isSilentCronReply(replyText)) {
                 runCatching {
                     val notesStore = getKoin().getOrNull<AgentNotesStore>() ?: return@runCatching
                     val bot = deliveryTarget?.specialistBot

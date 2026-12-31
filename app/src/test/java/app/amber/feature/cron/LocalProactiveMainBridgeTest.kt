@@ -1,6 +1,8 @@
 package app.amber.feature.cron
 
 import app.amber.ai.core.MessageRole
+import app.amber.ai.ui.LOCAL_ORIGIN_LEDGER_ID
+import app.amber.ai.ui.MessageOriginRef
 import app.amber.ai.ui.UIMessage
 import app.amber.ai.ui.UIMessageAnnotation
 import app.amber.ai.ui.UIMessagePart
@@ -96,6 +98,31 @@ class LocalProactiveMainBridgeTest {
         val idB = deterministicLocalProactiveMessageId("cron:task-1:run-2")
         assertEquals(idA, idA2)
         assertNotEquals(idA, idB)
+    }
+
+    @Test
+    fun sameTaskResultsDoNotFeedBackThroughRecentContextWhileHeartbeatKeepsItsContext() {
+        val metadata = kotlinx.serialization.json.buildJsonObject {
+            put(CRON_CARD_KEY, kotlinx.serialization.json.buildJsonObject {
+                put("taskId", kotlinx.serialization.json.JsonPrimitive("one"))
+            })
+        }
+        val message = UIMessage(role = MessageRole.ASSISTANT, parts = listOf(UIMessagePart.Text("昨天的报告", metadata)))
+        val conversation = Conversation(assistantId = AMBER_AGENT_ID, messageNodes = listOf(MessageNode.of(message)))
+        assertNull(formatMainConversationRecentContext(conversation, excludeCronId = "one"))
+        assertEquals("[助手] 昨天的报告", formatMainConversationRecentContext(conversation))
+        assertEquals("[助手] 昨天的报告", formatMainConversationRecentContext(conversation, excludeCronId = "two"))
+    }
+
+    @Test
+    fun legacyCronOriginsExcludeOnlyThisTaskFromItsRecentContext() {
+        val id = Uuid.random()
+        fun delivered(task: String) = MessageNode.of(UIMessage.assistant(task).copy(
+            originRef = MessageOriginRef(id.toString(), LOCAL_ORIGIN_LEDGER_ID, "local-proactive:cron:$task:run"),
+        ))
+        val conversation = Conversation(id, AMBER_AGENT_ID, messageNodes = listOf(delivered("one"), delivered("one-more")))
+        assertEquals("[助手] one-more", formatMainConversationRecentContext(conversation, excludeCronId = "one"))
+        assertEquals("[助手] one\n[助手] one-more", formatMainConversationRecentContext(conversation))
     }
 
     @Test

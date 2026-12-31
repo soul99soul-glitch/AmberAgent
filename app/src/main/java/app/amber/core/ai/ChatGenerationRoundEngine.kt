@@ -1,6 +1,8 @@
 package app.amber.core.ai
 
 import app.amber.feature.voice.voiceClip
+import app.amber.feature.cron.cronAssignment
+import app.amber.core.ai.generative.GenerativeUiWidgetRequirement
 import android.content.Context
 import android.util.Log
 import kotlinx.coroutines.currentCoroutineContext
@@ -134,13 +136,18 @@ class ChatGenerationRoundEngine(
         var messages: List<UIMessage> = request.messages
         val sessionDefaults = settings.defaults
         val contextStartedAt = if (perfEnabled) System.nanoTime() else 0L
+        val triggerIndex = messages.indexOfLast { it.id == request.firstTurnUserId }
+        val scheduled = messages.getOrNull(triggerIndex)?.cronAssignment() != null
+        // Only the provider copy starts at this trigger. With no earlier IDs in scope, prior
+        // execution summaries are ineligible for injection by ConversationContextEngine too.
+        val historySource = if (scheduled) messages.drop(triggerIndex) else messages
         val history = if (conversation != null) {
-            PreparedContextEditor.projectHistory(messages, request.firstTurnUserId)
+            PreparedContextEditor.projectHistory(historySource, request.firstTurnUserId)
         } else {
-            messages
+            historySource
         }
         val vision = Modality.IMAGE in model.inputModalities
-        val withObservations = withScreenCaptureForModel(history, vision, request.firstTurnUserId, messages)
+        val withObservations = withScreenCaptureForModel(history, vision, request.firstTurnUserId, historySource)
         val observation = withObservations.getOrNull(history.size)?.let {
             materializeGeneratedImages(it, conversation?.id?.let { id -> File(context.filesDir, "chat_images/$id") })
         }
@@ -213,6 +220,7 @@ class ChatGenerationRoundEngine(
             settings = settings,
             model = model,
             messages = promptMessages,
+            scheduled = scheduled,
             tools = tools,
             memoryContextPrompt = memoryContextPrompt,
             loopBudgetPrompt = loopBudgetPrompt,
@@ -293,7 +301,7 @@ class ChatGenerationRoundEngine(
             // Stable conversation owner; standalone calls get a fresh UUID here.
             sessionId = conversation?.id?.toString() ?: Uuid.random().toString(),
         )
-        val requirement =
+        val requirement = if (scheduled) GenerativeUiWidgetRequirement.None else
             GenerativeUiPlanner.widgetRequirement(settings.generativeUi, messages)
         suspend fun runAttempt(
             providerMessages: List<UIMessage>,
@@ -420,6 +428,7 @@ class ChatGenerationRoundEngine(
         settings: GenerationSettings,
         model: app.amber.ai.provider.Model,
         messages: List<UIMessage>,
+        scheduled: Boolean,
         tools: List<app.amber.ai.core.Tool>,
         memoryContextPrompt: String,
         loopBudgetPrompt: String,
@@ -453,7 +462,7 @@ class ChatGenerationRoundEngine(
             if (continuityContextPrompt.isNotBlank()) add(continuityContextPrompt)
             if (extraSystemPrompt.isNotBlank()) add(extraSystemPrompt)
             if (loopBudgetPrompt.isNotBlank()) add(loopBudgetPrompt)
-            buildGenerativeUiPrompt(settings.generativeUi, model).takeIf { it.isNotBlank() }?.let(::add)
+            if (!scheduled) buildGenerativeUiPrompt(settings.generativeUi, model).takeIf { it.isNotBlank() }?.let(::add)
             val hasImageGenTool = tools.any { it.name == "generate_image" }
             val hasNativeUiTool = tools.any {
                 it.name == app.amber.core.ai.generative.GenUiNativeContract.RENDER_NATIVE_UI_TOOL_NAME
@@ -478,7 +487,7 @@ class ChatGenerationRoundEngine(
             val allowGenUiFence = app.amber.ai.provider.ModelAbility.TOOL !in model.abilities && tools.isEmpty()
             val allowLiveFence = allowGenUiFence && settings.generativeUi.enableLiveWidgets &&
                 app.amber.feature.ui.components.message.GenUiLiveSandbox.supportsMessageChannel()
-            GenerativeUiPlanner.buildPrompt(
+            if (!scheduled) GenerativeUiPlanner.buildPrompt(
                 setting = settings.generativeUi,
                 messages = messages,
                 hasImageGenTool = hasImageGenTool,

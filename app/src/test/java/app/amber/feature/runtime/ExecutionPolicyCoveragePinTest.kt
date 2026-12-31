@@ -237,7 +237,7 @@ class ExecutionPolicyCoveragePinTest {
             // Session/history reads (approval-gated at the Tool factory).
             "session_expand", "session_list", "session_read", "session_search",
             // Cron / proactive check-in / agent-task schedulers (durable owner).
-            "cron_task_create", "cron_task_delete", "cron_task_list", "cron_task_run_now", "cron_task_update",
+            "cron_task_create", "cron_task_delete", "cron_task_get", "cron_task_list", "cron_task_run_now", "cron_task_update",
             "proactive_checkin_configure", "proactive_checkin_run_now", "proactive_checkin_status",
             "agent_runtime_status",
             "agent_task_cancel", "agent_task_cleanup", "agent_task_list", "agent_task_read",

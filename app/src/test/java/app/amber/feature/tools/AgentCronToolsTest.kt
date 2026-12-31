@@ -1,6 +1,13 @@
 package app.amber.feature.tools
 
 import app.amber.core.ai.tools.manageSchedule
+import app.amber.core.ai.tools.DataManageTool
+import app.amber.core.settings.Settings
+import app.amber.feature.bot.SpecialistBotStore
+import app.amber.feature.notes.AgentNotesStore
+import app.amber.feature.todo.PersonalTodoStore
+import app.amber.feature.cron.CronUiEdit
+import kotlinx.serialization.json.JsonPrimitive
 import android.app.Application
 import android.content.Context
 import androidx.work.Configuration
@@ -69,6 +76,7 @@ class AgentCronToolsTest {
     private lateinit var manager: AgentCronManager
     private lateinit var tools: AgentCronTools
     private var nowMs: Long = 1_795_939_200_000L // 2026-11-29T08:00:00Z
+    private val alarms = FakeCronAlarmOps()
     private val createdIds = mutableListOf<String>()
 
     @Before
@@ -92,7 +100,7 @@ class AgentCronToolsTest {
             context = context,
             json = json,
             agentTaskStore = AgentTaskStore(context, json),
-            alarmOperations = FakeCronAlarmOps(),
+            alarmOperations = alarms,
             exactAlarmAllowed = { true },
             nowProvider = { nowMs },
         )
@@ -127,10 +135,10 @@ class AgentCronToolsTest {
     }
 
     @Test
-    fun `all five cron task tools are approval-free both directly and via ToolRegistry`() {
+    fun `all six cron task tools are approval-free both directly and via ToolRegistry`() {
         val rawTools = tools.getTools()
         assertEquals(
-            setOf("cron_task_list", "cron_task_create", "cron_task_update", "cron_task_delete", "cron_task_run_now"),
+            setOf("cron_task_list", "cron_task_get", "cron_task_create", "cron_task_update", "cron_task_delete", "cron_task_run_now"),
             rawTools.map { it.name }.toSet(),
         )
         rawTools.forEach { tool ->
@@ -280,5 +288,98 @@ class AgentCronToolsTest {
         assertEquals("正在修改定时任务", describeToolActivityNaturally("cron_task_update"))
         assertEquals("正在删除定时任务", describeToolActivityNaturally("cron_task_delete"))
         assertEquals("正在运行定时任务", describeToolActivityNaturally("cron_task_run_now"))
+    }
+
+    private val style = Json.parseToJsonElement(
+        """{"nodes":[{"id":"root","type":"Metric","label":"温度","bind":"/data/temp"}]}""",
+    ).jsonObject
+
+    @Test
+    fun scheduleStyleEditsAreAtomicAndNeverRequeueOrResetARunningWorker() = runBlocking {
+        val delegates = tools.getTools()
+        val managed = DataManageTool(PersonalTodoStore(), AgentNotesStore(), SpecialistBotStore(),
+            { Settings() }, "main", delegates = delegates).tool()
+        val task = manager.createTask("日报", "天气", "30 8 * * *", "UTC", true)
+        createdIds += task.id
+        suspend fun manage(params: JsonObject? = null) = parsePayload(managed.execute(buildJsonObject {
+            put("domain", if (params == null) "schedule" else "cron")
+            put("action", if (params == null) "get" else "update")
+            put("id", task.id)
+            params?.let { put("params", it) }
+        }))
+        fun active() = workManager.getWorkInfosForUniqueWork("amberagent_cron_${task.id}").get().single { !it.state.isFinished }
+        val worker = active()
+        val dao = (workManager as WorkManagerImpl).workDatabase.workSpecDao()
+        withContext(Dispatchers.IO) { dao.setState(WorkInfo.State.RUNNING, worker.id.toString()) }
+        val start = manager.prepareTriggeredRun(task.id, worker.id)!!
+        assertTrue(manager.markRunStarted(task.id, worker.id))
+        suspend fun current() = manager.listTasks().single { it.id == task.id }
+        val before = current()
+        val alarm = alarms.scheduled.toMap()
+        nowMs += 86_400_000
+        val replaced = manage(buildJsonObject { put("ui_template", style); put("ui_template_revision", 0) })
+        assertEquals("updated", replaced["status"]!!.jsonPrimitive.content)
+        val stored = current()
+        assertEquals(before.copy(uiTemplate = stored.uiTemplate, uiTemplateRevision = 1), stored)
+        assertEquals(stored.uiTemplate, manage()["task"]!!.jsonObject["ui_template"])
+        val list = parsePayload(delegates.single { it.name == "cron_task_list" }.execute(buildJsonObject {}))
+        val item = list["tasks"]!!.jsonArray.single { it.jsonObject["id"] == JsonPrimitive(task.id) }.jsonObject
+        assertEquals(JsonPrimitive(true), item["has_ui_template"])
+        assertEquals(JsonPrimitive(1), item["ui_template_revision"])
+        assertFalse("nodes" in item.toString())
+        for (invalid in listOf(
+            "{}", """{"ui_template":{}}""", """{"reset_ui_template":false}""",
+            """{"ui_template_disabled":"true"}""", """{"foo":true}""",
+            """{"ui_template":$style,"reset_ui_template":true}""",
+            """{"ui_template_disabled":false,"reset_ui_template":true}""",
+            """{"reset_ui_template":true,"ui_template_revision":0}""",
+        )) {
+            assertEquals("invalid_arguments", manage(Json.parseToJsonElement(invalid).jsonObject)["status"]!!.jsonPrimitive.content)
+            assertEquals(stored, current())
+        }
+        manage(buildJsonObject { put("ui_template_disabled", true) })
+        assertEquals(stored.copy(uiTemplateDisabled = true, uiTemplateRevision = 2), current())
+        manage(buildJsonObject { put("reset_ui_template", true) })
+        assertEquals(before.copy(uiTemplateRevision = 3), current())
+        assertEquals(worker.id, active().id)
+        assertEquals(alarm, alarms.scheduled)
+        assertTrue(alarms.cancelled.isEmpty())
+        // Even though the layout is empty again, the old worker must not erase this reset.
+        assertTrue(manager.markRunCompleted(task.id, worker.id, "done", CronUiEdit.first(stored.uiTemplate!!, start.uiTemplateRevision)))
+        assertEquals(null, current().uiTemplate)
+        assertEquals(3, current().uiTemplateRevision)
+        assertEquals("done", current().lastResultSummary)
+    }
+
+    @Test
+    fun createdStyleSurvivesRenameAndOnlyMatchingWorkerCanInitializeOtherTask() = runBlocking {
+        val catalog = tools.getTools().associateBy { it.name }
+        val created = parsePayload(catalog.getValue("cron_task_create").execute(buildJsonObject {
+            put("title", "日报")
+            put("prompt", "天气")
+            put("cron_expression", "30 8 * * *")
+            put("ui_template", style)
+        }))["task"]!!.jsonObject
+        val id = created.getValue("id").jsonPrimitive.content
+        createdIds += id
+        assertEquals(JsonPrimitive(1), created["ui_template_revision"])
+        val other = manager.createTask("日报", "天气", "30 8 * * *", "UTC", true)
+        createdIds += other.id
+        val renamed = manager.updateTask(id, title = "晨报")
+        assertNotNull(renamed.uiTemplate)
+        assertEquals(1, renamed.uiTemplateRevision)
+        val work = workManager.getWorkInfosForUniqueWork("amberagent_cron_${other.id}").get().single { !it.state.isFinished }
+        val dao = (workManager as WorkManagerImpl).workDatabase.workSpecDao()
+        withContext(Dispatchers.IO) { dao.setState(WorkInfo.State.RUNNING, work.id.toString()) }
+        val start = manager.prepareTriggeredRun(other.id, work.id)!!
+        assertTrue(manager.markRunStarted(other.id, work.id))
+        val first = CronUiEdit.first(renamed.uiTemplate!!, start.uiTemplateRevision)
+        assertFalse(manager.markRunCompleted(other.id, java.util.UUID.randomUUID(), firstTemplate = first))
+        assertTrue(manager.markRunCompleted(other.id, work.id, firstTemplate = first))
+        assertTrue(manager.markRunCompleted(other.id, work.id, firstTemplate = first))
+        val saved = manager.listTasksSnapshot().single { it.id == other.id }
+        assertEquals(renamed.uiTemplate, saved.uiTemplate)
+        assertEquals(1, saved.uiTemplateRevision)
+        assertEquals(1, saved.runCount)
     }
 }

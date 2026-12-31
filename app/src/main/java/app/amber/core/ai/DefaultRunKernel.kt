@@ -1,6 +1,13 @@
 package app.amber.core.ai
 
 import app.amber.feature.voice.voiceClip
+import app.amber.feature.cron.CronUiRun
+import app.amber.feature.cron.cronAssignment
+import app.amber.feature.cron.cronFallback
+import app.amber.feature.cron.isSilentCronReply
+import app.amber.core.ai.generative.CronUiContract
+import app.amber.core.ai.generative.GenUiAndroidRuntime
+import app.amber.core.ai.generative.GenUiToolExecutionResult
 import app.amber.ai.core.MessageRole
 import android.content.Context
 import android.util.Log
@@ -128,6 +135,84 @@ class DefaultRunKernel(
             runCatching { context.assets.open(assetPath).close() }.isSuccess
         }
 
+    private suspend fun executeRenderTools(
+        calls: List<UIMessagePart.Tool>,
+        available: Set<String>,
+        currentAssistantId: String,
+        setting: app.amber.core.settings.GenerativeUiSetting,
+        genUiArbiter: app.amber.core.ai.generative.GenUiTurnArbiter,
+        preparedEffects: Map<String, ToolEffect>,
+        runId: String?,
+        scheduled: Boolean,
+        cron: CronUiRun?,
+    ): List<UIMessagePart.Tool> = calls.map { renderTool ->
+        val arguments = if (!scheduled) renderTool.input else runCatching {
+            require(cron != null && renderTool.toolName == GenUiNativeContract.RENDER_NATIVE_UI_TOOL_NAME)
+            CronUiContract.arguments(renderTool.input, cron.template)
+        }.getOrNull()
+        val result = when {
+            arguments == null -> GenUiToolExecutionResult.Failure("Invalid scheduled card. Use Markdown.")
+            renderTool.toolName !in available ->
+                GenUiToolExecutionResult.Failure(
+                    "disabled: This render tool is unavailable for the current turn.",
+                )
+            renderTool.toolName == GenUiNativeContract.RENDER_NATIVE_UI_TOOL_NAME ->
+                GenUiAndroidRuntime.executeRenderNativeUiTool(
+                    arguments = arguments,
+                    toolCallId = renderTool.toolCallId,
+                    sourceMessageId = currentAssistantId,
+                    setting = setting,
+                    arbiter = genUiArbiter,
+                    scheduled = scheduled,
+                )
+            renderTool.toolName == GenUiNativeContract.RENDER_LIVE_WIDGET_TOOL_NAME ->
+                GenUiAndroidRuntime.executeRenderLiveWidgetTool(
+                    arguments = arguments,
+                    toolCallId = renderTool.toolCallId,
+                    sourceMessageId = currentAssistantId,
+                    setting = setting,
+                    arbiter = genUiArbiter,
+                    liveExecutionAllowed = GenUiLiveSandbox.supportsMessageChannel(),
+                    liveDocumentIssue = ::liveDocumentIssue,
+                )
+            else -> GenUiToolExecutionResult.Failure(
+                "unknown_render_tool: Unsupported render tool ${renderTool.toolName}",
+            )
+        }
+        val settledParts = when (result) {
+            is GenUiToolExecutionResult.Success -> result.output
+            is GenUiToolExecutionResult.Failure -> result.toToolOutputParts()
+        }
+        if (runId != null) {
+            val effect = (preparedEffects[renderTool.toolCallId]
+                ?: toolEffectLedger!!.getByToolCallId(renderTool.toolCallId)?.takeIf { it.runId == runId })
+                ?.takeIf { it.status == ToolEffectStatus.PREPARED }
+            if (effect != null) {
+                runCatching {
+                    when (result) {
+                        is GenUiToolExecutionResult.Success -> {
+                            toolEffectLedger!!.markStarted(effect.effectId, "auto")
+                            toolEffectLedger.finish(
+                                effectId = effect.effectId,
+                                output = result.output,
+                            )
+                        }
+                        is GenUiToolExecutionResult.Failure -> {
+                            toolEffectLedger!!.fail(
+                                effectId = effect.effectId,
+                                errorCategory = "genui_validation_failed",
+                                output = settledParts,
+                            )
+                        }
+                    }
+                }.onFailure { err ->
+                    Log.w(TAG, "render tool ledger transition failed for ${effect.effectId}", err)
+                }
+            }
+        }
+        renderTool.copy(output = settledParts)
+    }
+
     override fun run(session: GenerationRunSession): Flow<GenerationChunk> = flow {
         var parked = false
         try {
@@ -191,7 +276,14 @@ class DefaultRunKernel(
 
         var messages: List<UIMessage> = session.messages
         val baselineMessageIds = messages.mapTo(HashSet()) { it.id }
-        val firstTurnUserId = messages.lastOrNull { it.role == MessageRole.USER }?.id
+        val trigger = messages.lastOrNull { it.role == MessageRole.USER }
+        val firstTurnUserId = trigger?.id
+        val assignment = trigger?.cronAssignment()
+        val scheduled = assignment != null
+        val cron = CronUiRun.find(assignment, conversation?.id?.toString())?.takeIf {
+            it.enabled && settings.generativeUi.enabled && settings.generativeUi.enableSemanticGeneration &&
+                ModelAbility.TOOL in model.abilities
+        }
         val genUiArbiter = app.amber.core.ai.generative.GenUiTurnArbiter(
             owner = app.amber.core.ai.generative.GenUiTurnOwnerKey(
                 conversationId = conversation?.id?.toString().orEmpty(),
@@ -204,7 +296,7 @@ class DefaultRunKernel(
                 messages = messages,
                 triggeringUserMessageId = firstTurnUserId,
             )
-            if (app.amber.core.ai.generative.GenerativeUiPlanner.widgetRequirement(settings.generativeUi, messages).required) {
+            if (!scheduled && app.amber.core.ai.generative.GenerativeUiPlanner.widgetRequirement(settings.generativeUi, messages).required) {
                 arbiter.reserve(
                     kind = app.amber.core.ai.generative.GenUiSurfaceSourceKind.REQUIRED_DELIVERY,
                     sourceId = "required_delivery",
@@ -213,6 +305,7 @@ class DefaultRunKernel(
             }
         }
         fun mayOfferGenUi(currentMessages: List<UIMessage>): Boolean {
+            if (scheduled) return cron != null
             val latestUserText = currentMessages.lastOrNull { it.role == MessageRole.USER }?.toText().orEmpty()
             return GenerativeUiPlanner.shouldOfferAutonomousNativeUi(
                 setting = settings.generativeUi,
@@ -282,7 +375,10 @@ class DefaultRunKernel(
             },
         )
 
-        val toolExposure = ToolExposureState.from(session.tools).apply {
+        val runTools = if (assignment == null) session.tools else
+            CronUiRun.toolsForReport(session.tools, assignment["cron_task_id"], cron)
+        val toolExposure = ToolExposureState.from(runTools).apply {
+            if (cron != null) exposeToolNames(listOf(GenUiNativeContract.RENDER_NATIVE_UI_TOOL_NAME))
             restoreFromHistory(
                 messages = messages,
                 isToolAllowed = { tool ->
@@ -492,7 +588,7 @@ class DefaultRunKernel(
                     brokeEarly = true
                     break
                 }
-                val allowsGenUiFence = ModelAbility.TOOL !in model.abilities && toolsInternal.isEmpty() &&
+                val allowsGenUiFence = !scheduled && ModelAbility.TOOL !in model.abilities && toolsInternal.isEmpty() &&
                     mayOfferGenUi(preRoundMessages)
                 val preRoundMessageIds = preRoundMessages.mapTo(hashSetOf()) { it.id }
                 var streamingVisualBaselineReady = false
@@ -529,7 +625,7 @@ class DefaultRunKernel(
                     projectQuoteIds = session.projectQuoteIds,
                     useConversationContinuity = session.useConversationContinuity,
                 )
-                val nativePreview = if (genUiArbiter.checkpoint().winnerKind == null) {
+                val nativePreview = if (!scheduled && genUiArbiter.checkpoint().winnerKind == null) {
                     app.amber.core.ai.generative.GenUiStreamingPreview(
                         fences = allowsGenUiFence,
                         tools = toolsInternal.any { it.name == GenUiNativeContract.RENDER_NATIVE_UI_TOOL_NAME },
@@ -1003,7 +1099,7 @@ class DefaultRunKernel(
             val currentUserPrompt = messages.lastOrNull { it.role == MessageRole.USER }?.toText().orEmpty()
             val businessExecuted = businessExecutedRaw.map { settledTool ->
                 genUiArbiter.markBusinessToolSettled()
-                if (!toolOutputIsFailure(settledTool.output)) {
+                if (!scheduled && !toolOutputIsFailure(settledTool.output)) {
                     app.amber.core.ai.generative.GenUiAndroidRuntime.attachDirectBoundSurfaceIfEligible(
                         tool = settledTool,
                         userPrompt = currentUserPrompt,
@@ -1015,67 +1111,17 @@ class DefaultRunKernel(
                     settledTool
                 }
             }
-            val renderExecuted = renderToExecute.map { renderTool ->
-                val result = when {
-                    renderTool.toolName !in toolDefinitionsForBatch ->
-                        app.amber.core.ai.generative.GenUiToolExecutionResult.Failure(
-                            "disabled: This render tool is unavailable for the current turn.",
-                        )
-                    renderTool.toolName == GenUiNativeContract.RENDER_NATIVE_UI_TOOL_NAME ->
-                        app.amber.core.ai.generative.GenUiAndroidRuntime.executeRenderNativeUiTool(
-                            arguments = renderTool.input,
-                            toolCallId = renderTool.toolCallId,
-                            sourceMessageId = currentAssistantId,
-                            setting = settings.generativeUi,
-                            arbiter = genUiArbiter,
-                        )
-                    renderTool.toolName == GenUiNativeContract.RENDER_LIVE_WIDGET_TOOL_NAME ->
-                        app.amber.core.ai.generative.GenUiAndroidRuntime.executeRenderLiveWidgetTool(
-                            arguments = renderTool.input,
-                            toolCallId = renderTool.toolCallId,
-                            sourceMessageId = currentAssistantId,
-                            setting = settings.generativeUi,
-                            arbiter = genUiArbiter,
-                            liveExecutionAllowed = GenUiLiveSandbox.supportsMessageChannel(),
-                            liveDocumentIssue = ::liveDocumentIssue,
-                        )
-                    else -> app.amber.core.ai.generative.GenUiToolExecutionResult.Failure(
-                        "unknown_render_tool: Unsupported render tool ${renderTool.toolName}",
-                    )
-                }
-                val settledParts = when (result) {
-                    is app.amber.core.ai.generative.GenUiToolExecutionResult.Success -> result.output
-                    is app.amber.core.ai.generative.GenUiToolExecutionResult.Failure -> result.toToolOutputParts()
-                }
-                if (durablePath) {
-                    val effect = (preparedEffects[renderTool.toolCallId]
-                        ?: toolEffectLedger!!.getByToolCallId(renderTool.toolCallId)?.takeIf { it.runId == runId })
-                        ?.takeIf { it.status == ToolEffectStatus.PREPARED }
-                    if (effect != null) {
-                        runCatching {
-                            when (result) {
-                                is app.amber.core.ai.generative.GenUiToolExecutionResult.Success -> {
-                                    toolEffectLedger!!.markStarted(effect.effectId, "auto")
-                                    toolEffectLedger.finish(
-                                        effectId = effect.effectId,
-                                        output = result.output,
-                                    )
-                                }
-                                is app.amber.core.ai.generative.GenUiToolExecutionResult.Failure -> {
-                                    toolEffectLedger!!.fail(
-                                        effectId = effect.effectId,
-                                        errorCategory = "genui_validation_failed",
-                                        output = settledParts,
-                                    )
-                                }
-                            }
-                        }.onFailure { err ->
-                            Log.w(TAG, "render tool ledger transition failed for ${effect.effectId}", err)
-                        }
-                    }
-                }
-                renderTool.copy(output = settledParts)
+            val renderExecuted = executeRenderTools(
+                renderToExecute, toolDefinitionsForBatch.keys, currentAssistantId, settings.generativeUi,
+                genUiArbiter, preparedEffects, runId.takeIf { durablePath }, scheduled,
+                cron?.takeIf { toolsToProcess.size == 1 },
+            )
+            // A standalone scheduled report is the conclusion. Keep a readable fallback even
+            // if the supplied layout is invalid, without asking the model for a repair round.
+            val cronRender = renderExecuted.singleOrNull()?.takeIf {
+                scheduled && toolsToProcess.size == 1 && it.toolName == GenUiNativeContract.RENDER_NATIVE_UI_TOOL_NAME
             }
+            val cronFallback = cronRender?.cronFallback()
             val settledByCallId = (businessExecuted + renderExecuted).associateBy(UIMessagePart.Tool::toolCallId)
             val orderedExecuted = classification.toExecute.mapNotNull { settledByCallId[it.toolCallId] }
             val rawExecutedTools = protocolFailures + classification.skipped + orderedExecuted
@@ -1096,7 +1142,13 @@ class DefaultRunKernel(
                         else listOf(settled.copy(output = listOf(UIMessagePart.Text("语音已发送"))), clip)
                     },
                 )
-                messages = messages.dropLast(1) + mergedAssistant
+                messages = messages.dropLast(1) + if (cronRender != null && cronFallback != null &&
+                    (isSilentCronReply(cronFallback) || GenUiAndroidRuntime.toolSurfaceJson(cronRender) == null)
+                ) {
+                    // A transition phrase is not the report. In particular it must never prefix a silent sentinel.
+                    mergedAssistant.copy(parts = mergedAssistant.parts.filterNot { it is UIMessagePart.Text } +
+                        UIMessagePart.Text(cronFallback))
+                } else mergedAssistant
                 // Write-only credentials must not survive in the transcript:
                 // the call is now settled, so mask its credential arguments
                 // before this turn is projected, checkpointed, exported or
@@ -1145,6 +1197,11 @@ class DefaultRunKernel(
                 break
             }
 
+            if (cronRender != null) {
+                checkNotNull(cronFallback) { context.getString(R.string.cron_missing_report) }
+                brokeEarly = true
+                break
+            }
             val steerMessages = drainSteer()
             if (steerMessages.isNotEmpty()) {
                 messages = appendUniqueMessages(messages, steerMessages)

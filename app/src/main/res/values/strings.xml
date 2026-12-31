@@ -1550,6 +1550,8 @@ What would you like to talk about today?</string>
   <string name="setting_cron_tasks_detail_status">Status</string>
   <string name="setting_cron_tasks_detail_status_value">%1$s · %2$d runs</string>
   <string name="setting_cron_tasks_more_actions">More actions</string>
+  <string name="cron_view_execution">View execution</string>
+  <string name="cron_missing_report">The scheduled card is missing its Markdown report.</string>
   <string name="setting_cron_tasks_open_conversation">Open conversation</string>
   <string name="setting_cron_tasks_run_now">Run now</string>
   <string name="setting_cron_tasks_view_details">View details</string>

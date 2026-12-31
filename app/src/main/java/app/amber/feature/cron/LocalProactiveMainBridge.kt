@@ -10,6 +10,13 @@ import app.amber.ai.ui.UIMessagePart
 import app.amber.ai.ui.isEphemeralInterjectionMessage
 import app.amber.ai.ui.isVoiceCallSummary
 import app.amber.core.agent.runtime.AgentRunSnapshot
+import app.amber.core.ai.generative.GenUiAndroidRuntime
+import app.amber.core.ai.generative.GenUiNativeContract
+import app.amber.core.ai.generative.GenUiSurfaceSnapshot
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 import app.amber.core.model.Conversation
 import app.amber.core.model.toMessageNode
 import app.amber.core.repository.ConversationRepository
@@ -47,12 +54,18 @@ internal fun formatMainConversationRecentContext(
     maxMessages: Int = MAIN_CONTEXT_MAX_MESSAGES,
     maxPerMessageChars: Int = MAIN_CONTEXT_MAX_PER_MESSAGE_CHARS,
     maxTotalChars: Int = MAIN_CONTEXT_MAX_TOTAL_CHARS,
+    excludeCronId: String? = null,
 ): String? {
     if (conversation == null || conversation.messageNodes.isEmpty()) return null
     val candidates = conversation.messageNodes.asSequence()
         .map { it.currentMessage }
         .filter { msg ->
             (msg.role == MessageRole.USER || msg.role == MessageRole.ASSISTANT) &&
+                (excludeCronId == null ||
+                    (msg.originRef?.eventId?.startsWith("local-proactive:cron:$excludeCronId:") != true &&
+                        msg.parts.none {
+                            (it.metadata?.get(CRON_CARD_KEY) as? JsonObject)?.get("taskId") == JsonPrimitive(excludeCronId)
+                        })) &&
                 !msg.isEphemeralInterjectionMessage &&
                 !msg.isVoiceCallSummary &&
                 (msg.virtualScreenRunId == null || msg.virtualScreenResult)
@@ -111,13 +124,14 @@ internal suspend fun readConversationRecentContext(
     repository: ConversationRepository,
     targetConversationId: String?,
     excludeConversationId: Uuid? = null,
+    excludeCronId: String? = null,
 ): String? {
     val rawId = targetConversationId?.trim()?.takeIf { it.isNotEmpty() } ?: return null
     val targetUuid = runCatching { Uuid.parse(rawId) }.getOrNull() ?: return null
     if (excludeConversationId != null && targetUuid == excludeConversationId) return null
     return try {
         val tail = repository.getConversationTailById(targetUuid, MAIN_CONTEXT_WINDOW_NODES)
-        formatMainConversationRecentContext(tail?.conversation)
+        formatMainConversationRecentContext(tail?.conversation, excludeCronId = excludeCronId)
     } catch (cancelled: CancellationException) {
         throw cancelled
     } catch (error: Exception) {
@@ -144,12 +158,14 @@ internal fun Conversation.proactiveRunReplyText(messageId: String): String? {
         .flatMap { it.messages.asSequence() }
         .firstOrNull { it.id.toString() == messageId && it.role == MessageRole.ASSISTANT }
         ?: return null
-    return message.parts.filterIsInstance<UIMessagePart.Text>()
+    return message.replyMarkdown()?.take(PROJECTED_REPLY_MAX_CHARS)
+}
+
+private fun UIMessage.replyMarkdown(): String? =
+    parts.filterIsInstance<UIMessagePart.Text>()
         .joinToString("\n\n") { it.text.trim() }
         .trim()
-        .take(PROJECTED_REPLY_MAX_CHARS)
         .takeIf { it.isNotEmpty() }
-}
 
 internal suspend fun readProactiveRunReplyText(
     repository: ConversationRepository,
@@ -171,7 +187,8 @@ internal fun isSilentTaskReadout(trigger: UIMessage?, reply: UIMessage): Boolean
     if (trigger?.parts?.any { part ->
             part.metadata?.let { "cron_task_id" in it || "heartbeat_id" in it } == true
         } != true) return false
-    return isSilentProactiveReply(reply.parts.filterIsInstance<UIMessagePart.Text>().joinToString("\n") { it.text })
+    val text = reply.parts.filterIsInstance<UIMessagePart.Text>().joinToString("\n") { it.text }
+    return if (trigger.cronAssignment() != null) isSilentCronReply(text) else isSilentProactiveReply(text)
 }
 
 internal fun isSilentProactiveReply(text: String?): Boolean {
@@ -179,6 +196,86 @@ internal fun isSilentProactiveReply(text: String?): Boolean {
     if (trimmed.isEmpty()) return true
     val normalized = trimmed.trim('`', '"', '\'', '.', '。', '!', '！').lowercase()
     return normalized in SILENT_PROACTIVE_SENTINELS
+}
+
+internal fun isSilentCronReply(text: String?): Boolean =
+    isSilentProactiveReply(text) || text?.trimStart()?.startsWith("[WATCH_SILENT]", ignoreCase = true) == true
+
+internal data class CronReport(val body: String?, val summary: String?, val surface: GenUiSurfaceSnapshot?)
+
+internal fun Conversation.cronReport(messageId: String, run: CronUiRun): CronReport? {
+    val message = messageNodes.asSequence().flatMap { it.messages.asSequence() }
+        .firstOrNull { it.id.toString() == messageId && it.role == MessageRole.ASSISTANT } ?: return null
+    val text = message.replyMarkdown()
+    val sealed = message.getTools().firstNotNullOfOrNull { tool ->
+        if (tool.toolName != GenUiNativeContract.RENDER_NATIVE_UI_TOOL_NAME) return@firstNotNullOfOrNull null
+        tool.output.filterIsInstance<UIMessagePart.Text>().firstOrNull { GenUiAndroidRuntime.textSurfaceJson(it) != null }
+    }
+    // A later Markdown answer supersedes a failed render in an earlier mixed tool batch.
+    val last = message.parts.lastOrNull { it is UIMessagePart.Tool || it is UIMessagePart.Text && it.text.isNotBlank() }
+    val fallback = sealed?.text?.takeIf { it.isNotBlank() }
+        ?: (last as? UIMessagePart.Tool)?.takeIf { it.isExecuted }?.cronFallback()
+    if ((text != null && isSilentCronReply(text)) || (fallback != null && isSilentCronReply(fallback))) {
+        val silent = text?.takeIf(::isSilentCronReply) ?: fallback
+        return CronReport(silent, null, null)
+    }
+    val body = (fallback ?: text)?.trim()
+    val summary = body?.replace(Regex("\\s+"), " ")?.take(180)
+    return CronReport(body, summary, if (run.enabled) message.cronSurface() else null)
+}
+
+internal suspend fun readCronReport(
+    repository: ConversationRepository, conversationId: Uuid, terminal: AgentRunSnapshot, run: CronUiRun,
+): CronReport? {
+    val messageId = (terminal.artifact as? ChatTurnArtifact)?.assistantMessageId ?: return null
+    return try {
+        repository.getConversationById(conversationId)?.cronReport(messageId, run)
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (error: Exception) {
+        Log.w(TAG, "Unable to read completed scheduled report", error)
+        null
+    }
+}
+
+internal fun CronUiRun.projectionPart(body: String, surface: GenUiSurfaceSnapshot?): UIMessagePart.Text {
+    val messageId = deterministicLocalProactiveMessageId(projectionKey).toString()
+    val metadata = buildJsonObject {
+        put(CRON_CARD_KEY, buildJsonObject {
+            put("taskId", task.id)
+            put("title", task.title)
+            put("helper", task.resolvedPixelHelperName())
+            put("conversationId", task.conversationId)
+            if (template != null && surface != null) put("templateRevision", task.uiTemplateRevision)
+        })
+        surface?.copy(sourceMessageId = messageId, surfaceId = "cron_$messageId", sourceToolCallId = null)
+            ?.toJsonString()?.takeIf { it.encodeToByteArray().size <= GenUiNativeContract.MAX_NATIVE_BYTES }
+            ?.let { put(GenUiNativeContract.SURFACE_METADATA_KEY, it) }
+    }
+    return UIMessagePart.Text(body, metadata)
+}
+
+/** A duplicate ID alone does not prove that this run delivered this snapshot. */
+internal suspend fun CronUiRun.deliveredFirstEdit(
+    result: DialogueNodeAppendResult,
+    targetId: String?,
+    report: CronReport?,
+    repository: ConversationRepository,
+): CronUiEdit? {
+    if (result != DialogueNodeAppendResult.Inserted && result != DialogueNodeAppendResult.AlreadyPresent) return null
+    val target = targetId?.let(Uuid::parseOrNull) ?: return null
+    val surface = report?.surface ?: return null
+    val body = report.body?.takeUnless(::isSilentCronReply) ?: return null
+    if (template != null || task.nextRunAtMs == null || target.toString() == task.conversationId) return null
+    val expected = projectionPart(formatProjectedProactiveMessage(task.title, body), surface)
+    if (GenUiAndroidRuntime.textSurfaceJson(expected) == null) return null
+    if (result == DialogueNodeAppendResult.AlreadyPresent) {
+        val id = deterministicLocalProactiveMessageId(projectionKey)
+        val saved = repository.selectedMessageById(target, id) ?: return null
+        val origin = MessageOriginRef(target.toString(), LOCAL_ORIGIN_LEDGER_ID, "local-proactive:$projectionKey")
+        if (saved.role != MessageRole.ASSISTANT || saved.originRef != origin || saved.parts.singleOrNull() != expected) return null
+    }
+    return firstEdit(surface)
 }
 
 internal fun formatProjectedProactiveMessage(
@@ -205,18 +302,23 @@ internal suspend fun projectLocalProactiveResultToConversation(
     projectionKey: String,
     taskTitle: String?,
     replyText: String?,
+    cron: CronUiRun? = null,
+    surface: GenUiSurfaceSnapshot? = null,
 ): DialogueNodeAppendResult {
+    if (cron != null && isSilentCronReply(replyText)) return DialogueNodeAppendResult.Rejected
     if (isSilentProactiveReply(replyText)) return DialogueNodeAppendResult.Rejected
     val targetIdRaw = targetConversationId?.trim() ?: return DialogueNodeAppendResult.Rejected
     val targetUuid = runCatching { Uuid.parse(targetIdRaw) }.getOrNull() ?: return DialogueNodeAppendResult.Rejected
-    if (targetUuid == sourceConversationId) return DialogueNodeAppendResult.AlreadyPresent
+    if (targetUuid == sourceConversationId) {
+        return if (cron == null) DialogueNodeAppendResult.AlreadyPresent else DialogueNodeAppendResult.Rejected
+    }
 
     val body = formatProjectedProactiveMessage(taskTitle, replyText!!.trim())
     val messageId = deterministicLocalProactiveMessageId(projectionKey)
     val node = UIMessage(
         id = messageId,
         role = MessageRole.ASSISTANT,
-        parts = listOf(UIMessagePart.Text(body)),
+        parts = listOf(cron?.projectionPart(body, surface) ?: UIMessagePart.Text(body)),
         originRef = MessageOriginRef(
             conversationId = targetIdRaw,
             originLedgerId = LOCAL_ORIGIN_LEDGER_ID,

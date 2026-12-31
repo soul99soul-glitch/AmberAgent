@@ -1,5 +1,10 @@
 package app.amber.feature.macgateway
 
+import app.amber.core.ai.generative.CronUiContract
+import app.amber.core.ai.generative.GenUiSurfaceSnapshot
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.serialization.Serializable
@@ -163,7 +168,18 @@ internal data class CloudDetailTask(
     val brief: String,
     val failure: String? = null,
     val resultMarkdown: String? = null,
-)
+    val uiSnapshot: JsonElement? = null,
+) {
+    fun validatedSnapshot(): GenUiSurfaceSnapshot? {
+        if (workItem.state != "COMPLETED" || !failure.isNullOrBlank()) return null
+        val raw = when (uiSnapshot) {
+            is JsonObject -> uiSnapshot.toString()
+            is JsonPrimitive -> uiSnapshot.takeIf { it.isString }?.content
+            else -> null
+        }
+        return raw?.let(CronUiContract::decode)?.takeIf { it.sourceMessageId == workItem.id }
+    }
+}
 
 @Serializable
 private data class CloudDetailTaskReceipt(val workItem: CloudDetailWorkItem)

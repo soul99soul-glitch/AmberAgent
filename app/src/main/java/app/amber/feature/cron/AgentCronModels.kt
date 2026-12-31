@@ -1,7 +1,11 @@
 package app.amber.feature.cron
 
 import app.amber.feature.subagent.SubAgentPixelSpriteCatalog
+import app.amber.core.ai.generative.CronUiContract
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
 
 @Serializable
 data class AgentCronTask(
@@ -25,10 +29,64 @@ data class AgentCronTask(
     val pixelHelperName: String? = null,
     /** Automatic fallback changes delivery, never the MiniApp authority of the task. */
     val lostTargetBot: Boolean = false,
+    val uiTemplate: JsonObject? = null,
+    val uiTemplateRevision: Int = 0,
+    val uiTemplateDisabled: Boolean = false,
 ) {
     fun resolvedPixelHelperName(): String =
         pixelHelperName?.trim()?.takeIf { it.isNotEmpty() }
             ?: SubAgentPixelSpriteCatalog.spriteName("cron:$id")
+}
+
+class CronUiEdit private constructor(
+    private val replacement: JsonObject?,
+    private val disabled: Boolean?,
+    private val expectedRevision: Int?,
+) {
+    internal fun applyIfCurrent(task: AgentCronTask): AgentCronTask =
+        if (replacement != null && expectedRevision == task.uiTemplateRevision) applyTo(task) else task
+
+    internal fun applyTo(task: AgentCronTask): AgentCronTask {
+        require(expectedRevision == null || expectedRevision == task.uiTemplateRevision) { "Template revision conflict" }
+        return task.copy(
+            uiTemplate = if (disabled != null) task.uiTemplate else replacement,
+            uiTemplateDisabled = disabled ?: false,
+            uiTemplateRevision = task.uiTemplateRevision + 1,
+        )
+    }
+
+    companion object {
+        internal fun first(layout: JsonObject, revision: Int) = CronUiEdit(layout, null, revision)
+
+        internal val keys = setOf("ui_template", "reset_ui_template", "ui_template_disabled")
+        internal fun parse(args: JsonObject, create: Boolean = false): CronUiEdit? {
+            val edits = args.keys.intersect(keys)
+            if (edits.isEmpty()) {
+                require("ui_template_revision" !in args) { "Revision requires a template edit" }
+                return null
+            }
+            require(edits.size == 1) { "Replace, reset and disable are mutually exclusive" }
+            val expected = args["ui_template_revision"]?.let {
+                require(!create && it is JsonPrimitive && !it.isString)
+                requireNotNull(it.content.toIntOrNull()?.takeIf { revision -> revision >= 0 })
+            }
+            val template = args["ui_template"]?.let {
+                require(it is JsonObject) { "ui_template must be an object" }
+                try {
+                    CronUiContract.template(it)
+                } catch (e: IllegalStateException) {
+                    throw IllegalArgumentException("Invalid template field type", e)
+                }
+            }
+            args["reset_ui_template"]?.let { require(!create && it == JsonPrimitive(true)) { "reset_ui_template must be true" } }
+            val disabled = args["ui_template_disabled"]?.let {
+                require(it is JsonPrimitive && !it.isString && it.booleanOrNull != null) { "Expected boolean preference" }
+                it.booleanOrNull
+            }
+            if (create && disabled == false) return null
+            return CronUiEdit(template, disabled, expected)
+        }
+    }
 }
 
 @Serializable

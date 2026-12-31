@@ -24,6 +24,8 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.intOrNull
@@ -95,6 +97,7 @@ class AgentCronManager(
         enabled: Boolean,
         targetBotId: String? = null,
         pixelHelperName: String? = null,
+        uiEdit: CronUiEdit? = null,
     ): AgentCronTask = withContext(Dispatchers.IO) {
         mutationMutex.withLock {
             val safePrompt = prompt.trim()
@@ -128,7 +131,7 @@ class AgentCronManager(
                 nextRunAtMs = nextRunAt,
                 targetBotId = cleanTargetBotId,
                 pixelHelperName = resolvedHelper,
-            )
+            ).let { uiEdit?.applyTo(it) ?: it }
             replaceTasks { tasks -> tasks + task }
             schedule(task)
             agentTaskStore.register(task.toAgentTaskSnapshot())
@@ -159,6 +162,17 @@ class AgentCronManager(
         }
     }
 
+    // A style edit never enters schedule(), even while this task owns a running Worker.
+    private suspend fun updateStyleLocked(id: String, edit: CronUiEdit): AgentCronTask {
+        var updated: AgentCronTask? = null
+        replaceTasks { tasks ->
+            tasks.map { task ->
+                if (task.id != id) task else edit.applyTo(task).also { updated = it }
+            }
+        }
+        return requireNotNull(updated) { "Scheduled task not found: $id" }
+    }
+
     suspend fun updateTask(
         id: String,
         title: String? = null,
@@ -168,8 +182,12 @@ class AgentCronManager(
         enabled: Boolean? = null,
         targetBotId: String? = null,
         clearTargetBot: Boolean = false,
+        uiEdit: CronUiEdit? = null,
     ): AgentCronTask = withContext(Dispatchers.IO) {
         mutationMutex.withLock {
+            if (uiEdit != null && title == null && prompt == null && cronExpression == null &&
+                timezoneId == null && enabled == null && targetBotId == null && !clearTargetBot
+            ) return@withLock updateStyleLocked(id, uiEdit)
             var updated: AgentCronTask? = null
             replaceTasks { tasks ->
                 tasks.map { task ->
@@ -201,7 +219,7 @@ class AgentCronManager(
                         nextRunAtMs = nextRunAt,
                         lastError = null,
                         lastStatus = AgentCronTaskStatus.Idle,
-                    ).also { updated = it }
+                    ).let { uiEdit?.applyTo(it) ?: it }.also { updated = it }
                 }
             }
             val task = requireNotNull(updated) { "Scheduled task not found: $id" }
@@ -378,10 +396,14 @@ class AgentCronManager(
         }
     }
 
+    internal suspend fun ownsRun(id: String, workerId: UUID): Boolean =
+        mutationMutex.withLock { isCurrentWorker(id, workerId) }
+
     suspend fun markRunCompleted(
         id: String,
         workerId: UUID,
         resultSummary: String? = null,
+        firstTemplate: CronUiEdit? = null,
     ): Boolean = withContext(Dispatchers.IO) {
         mutationMutex.withLock {
             if (!isCurrentWorker(id, workerId)) return@withLock false
@@ -389,7 +411,10 @@ class AgentCronManager(
             replaceTasks { tasks ->
                 tasks.map { task ->
                     if (task.id == id) {
-                        task.copy(
+                        val styled = if (task.uiTemplate == null && !task.uiTemplateDisabled && firstTemplate != null) {
+                            firstTemplate.applyIfCurrent(task)
+                        } else task
+                        styled.copy(
                             lastStatus = AgentCronTaskStatus.Succeeded,
                             lastError = null,
                             lastResultSummary = cleanSummary,
@@ -549,6 +574,10 @@ class AgentCronManager(
                 lastResultSummary = obj.string("lastResultSummary"),
                 runCount = obj["runCount"]?.jsonPrimitive?.intOrNull ?: 0,
                 targetBotId = obj.string("targetBotId")?.takeIf { it.isNotBlank() },
+                pixelHelperName = obj.string("pixelHelperName"),
+                uiTemplate = obj["uiTemplate"] as? JsonObject,
+                uiTemplateRevision = (obj["uiTemplateRevision"] as? JsonPrimitive)?.intOrNull ?: 0,
+                uiTemplateDisabled = (obj["uiTemplateDisabled"] as? JsonPrimitive)?.booleanOrNull ?: false,
                 lostTargetBot = obj["lostTargetBot"]?.jsonPrimitive?.booleanOrNull ?: false,
             )
         }

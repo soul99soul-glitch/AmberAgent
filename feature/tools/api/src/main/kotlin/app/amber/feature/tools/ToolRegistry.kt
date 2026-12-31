@@ -498,7 +498,7 @@ fun Tool.invocationPolicy(input: JsonElement?): ToolInvocationPolicy {
             }
         }
 
-        "cron_task_list", "proactive_checkin_status", "agent_task_list", "agent_task_read", "agent_runtime_status", "tool_policy_explain", "tool_search", "tools_list", "provider_config_status", "jev_status", "agent_soul_get", "bot_list", "todo_list", "health_summary", "health_summary_read", "health_detail_read" -> {
+        "cron_task_list", "cron_task_get", "proactive_checkin_status", "agent_task_list", "agent_task_read", "agent_runtime_status", "tool_policy_explain", "tool_search", "tools_list", "provider_config_status", "jev_status", "agent_soul_get", "bot_list", "todo_list", "health_summary", "health_summary_read", "health_detail_read" -> {
             mutates = false
             risk = ToolRisk.Normal
             riskExplicit = true
@@ -976,7 +976,7 @@ private val FAIL_CLOSED_AUTO_APPROVAL_CATEGORIES = setOf(
 
 private fun Tool.concurrencySafe(): Boolean = when {
     name in setOf("terminal_install_packages", "terminal_job_stop", "terminal_execute", "terminal_job_start") -> false
-    (name.startsWith("cron_task_") && name != "cron_task_list") ||
+    (name.startsWith("cron_task_") && name !in setOf("cron_task_list", "cron_task_get")) ||
         (name.startsWith("proactive_checkin_") && name != "proactive_checkin_status") -> false
     name.startsWith("agent_task_") || name in setOf("agent_runtime_status", "tool_policy_explain", "tool_search", "tools_list") -> true
     name.startsWith("subagent_") || name.startsWith("model_council_") -> false
@@ -1006,7 +1006,7 @@ private fun Tool.speculativeBlockReason(
     parallelGroup == null -> "no_parallel_group"
     requiresForegroundAppPackage != null -> "requires_foreground_app"
     category in setOf("terminal", "screen", "office", "external_file", "subagent", "model_council") -> "category_blocked"
-    category == "cron" && name !in setOf("cron_task_list", "proactive_checkin_status") -> "cron_mutation_blocked"
+    category == "cron" && name !in setOf("cron_task_list", "cron_task_get", "proactive_checkin_status") -> "cron_mutation_blocked"
     category == "memory" && mutates -> "memory_write_blocked"
     else -> null
 }

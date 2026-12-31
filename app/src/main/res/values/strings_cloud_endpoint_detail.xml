@@ -23,6 +23,8 @@
     <string name="cloud_detail_submit_retry">Check the task board, or retry the same request.</string>
     <string name="cloud_detail_send">Send</string>
     <string name="cloud_detail_task">Cloud task</string>
+    <string name="cloud_detail_full_report">View full report</string>
+    <string name="cloud_detail_hide_report">Hide report</string>
     <string name="cloud_detail_cancel_task">Cancel task</string>
     <string name="cloud_detail_close">Close</string>
     <string name="cloud_detail_access_denied">This pairing cannot access this feature.</string>

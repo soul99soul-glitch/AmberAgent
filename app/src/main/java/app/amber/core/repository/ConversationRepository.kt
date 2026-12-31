@@ -222,6 +222,13 @@ class ConversationRepository(
         JsonInstant.decodeFromString<List<UIMessage>>(node.messages).getOrNull(node.selectIndex)
     }
 
+    // Works without SQLite json_each and without an FTS entry. A quoted ID is not a delivery.
+    internal suspend fun selectedMessageById(conversationId: Uuid, messageId: Uuid): UIMessage? =
+        messageNodeDAO.getNodesMentioningId(conversationId.toString(), "\"$messageId\"").firstNotNullOfOrNull { node ->
+            JsonInstant.decodeFromString<List<UIMessage>>(node.messages)
+                .getOrNull(node.selectIndex)?.takeIf { it.id == messageId }
+        }
+
     suspend fun findNodeIdForMessage(
         conversationId: Uuid,
         messageId: String,

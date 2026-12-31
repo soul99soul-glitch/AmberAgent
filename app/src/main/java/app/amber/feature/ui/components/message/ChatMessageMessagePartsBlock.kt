@@ -161,6 +161,7 @@ internal fun MessagePartsBlock(
     onStreamingVisualActiveChange: ((Boolean) -> Unit)? = null,
     deferStreamingParse: Boolean = false,
     messageId: String? = null,
+    localCronReport: Boolean = false,
     processScreenshotPolicy: MessageProcessScreenshotPolicy? = null,
     precomputedGroupedParts: List<MessagePartBlock>? = null,
 ) {
@@ -552,6 +553,8 @@ internal fun MessagePartsBlock(
                                         }
                                     }
                                     } // end DisableSelection
+                                } else if (part.isCronReport) {
+                                    CronReportCard(part, localCronReport)
                                 } else if (app.amber.core.ai.generative.GenUiAndroidRuntime.textSurfaceJson(part) != null) {
                                     val rawSurfaceJson = app.amber.core.ai.generative.GenUiAndroidRuntime.textSurfaceJson(part)!!
                                     val dedupKey = app.amber.core.ai.generative.GenUiSurfaceSnapshot.fromJsonString(rawSurfaceJson)?.surfaceId

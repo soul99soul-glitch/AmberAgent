@@ -277,7 +277,7 @@ internal fun describeToolActivityNaturally(
             else -> "正在翻翻记忆"
         }
         // Proactive tasks (scheduled cron tasks & automatic check-in)
-        "cron_task_list" -> "正在查看定时任务"
+        "cron_task_list", "cron_task_get" -> "正在查看定时任务"
         "cron_task_create" -> "正在设置定时任务"
         "cron_task_update" -> "正在修改定时任务"
         "cron_task_delete" -> "正在删除定时任务"

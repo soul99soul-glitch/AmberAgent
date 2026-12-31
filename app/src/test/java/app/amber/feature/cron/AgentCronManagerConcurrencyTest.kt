@@ -19,6 +19,7 @@ import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonObject
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -67,6 +68,38 @@ class AgentCronManagerConcurrencyTest {
         runBlocking {
             taskId?.let { manager.deleteTask(it) }
         }
+    }
+
+    @Test
+    fun templateCommitRechecksOwnershipAndRevisionAfterDelivery() = runBlocking {
+        val task = manager.createTask(
+            title = "Report", prompt = "Test", cronExpression = "*/5 * * * *", timezoneId = "UTC", enabled = true,
+        )
+        taskId = task.id
+        val specs = (workManager as WorkManagerImpl).workDatabase.workSpecDao()
+        suspend fun start(): WorkInfo {
+            val worker = activeWork(task.id)
+            withContext(Dispatchers.IO) { specs.setState(WorkInfo.State.RUNNING, worker.id.toString()) }
+            assertTrue(manager.markRunStarted(task.id, worker.id))
+            assertTrue(manager.ownsRun(task.id, worker.id))
+            return worker
+        }
+        val layout = Json.parseToJsonElement("""{"nodes":[{"id":"root","type":"Text","bind":"/data/plan"}]}""").jsonObject
+        val edit = CronUiEdit.first(layout, task.uiTemplateRevision)
+        val old = start()
+        assertTrue(manager.runTaskNow(task.id))
+        assertFalse(manager.ownsRun(task.id, old.id))
+        assertFalse(manager.markRunCompleted(task.id, old.id, firstTemplate = edit))
+        assertEquals(0, manager.listTasks().single().uiTemplateRevision)
+        val current = start()
+        manager.updateTask(task.id, uiEdit = CronUiEdit.parse(Json.parseToJsonElement("""{"reset_ui_template":true}""").jsonObject))
+        assertTrue(manager.markRunCompleted(task.id, current.id, firstTemplate = edit))
+        assertEquals(null, manager.listTasks().single().uiTemplate)
+        val fresh = CronUiEdit.first(layout, 1)
+        assertTrue(manager.markRunCompleted(task.id, current.id, firstTemplate = fresh))
+        assertTrue(manager.markRunCompleted(task.id, current.id, firstTemplate = fresh))
+        assertEquals(layout, manager.listTasks().single().uiTemplate)
+        assertEquals(2, manager.listTasks().single().uiTemplateRevision)
     }
 
     @Test

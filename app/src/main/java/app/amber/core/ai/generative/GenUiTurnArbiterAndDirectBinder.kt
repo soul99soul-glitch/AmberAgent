@@ -980,6 +980,7 @@ object GenUiAndroidRuntime {
         sourceMessageId: String,
         setting: app.amber.core.settings.GenerativeUiSetting,
         arbiter: GenUiTurnArbiter?,
+        scheduled: Boolean = false,
     ): GenUiToolExecutionResult {
         if (!setting.enabled || !setting.enableSemanticGeneration) {
             return GenUiToolExecutionResult.Failure("disabled: Native UI generation is disabled in settings.")
@@ -1010,7 +1011,7 @@ object GenUiAndroidRuntime {
             return GenUiToolExecutionResult.Failure(formatValidationFailure(outcome.diagnostics))
         }
         val surfaceJson = runCatching { snapshot.toJsonString() }.getOrNull()
-        if (surfaceJson == null) {
+        if (surfaceJson == null || (scheduled && CronUiContract.decode(surfaceJson) == null)) {
             arbiter?.releaseOrDegrade(sourceId = toolCallId)
             return GenUiToolExecutionResult.Failure("surface_serialization_failed: The card could not be saved.")
         }
