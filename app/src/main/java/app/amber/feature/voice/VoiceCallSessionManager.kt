@@ -810,12 +810,15 @@ class VoiceCallSessionManager(
         }
     }
 
+    private val supportsTimedPrompt: Boolean
+        get() = (activeTransport as? GeminiLiveVoiceTransport)?.acceptsText != false
+
     private fun companionAction(id: Uuid, generation: Long, name: String, args: JsonObject?): JsonObject {
         if (activeConversationId != id || generation != callGeneration || !_uiState.value.phase.isActive) {
             return voiceCallResult("not_in_call", false)
         }
         val now = SystemClock.elapsedRealtime()
-        val result = pacing.execute(name, args, now)
+        val result = pacing.execute(name, args, now, supportsTimedPrompt)
         if (name == SET_VOICE_COMPANION && result["ok"] == kotlinx.serialization.json.JsonPrimitive(true)) {
             pulseJob?.cancel()
             controls.cancelAutomaticGoodbye()
@@ -856,7 +859,8 @@ class VoiceCallSessionManager(
     private fun pollProactiveVoice(now: Long = SystemClock.elapsedRealtime()) {
         val companion = pacing.active
         val id = activeConversationId ?: return
-        val pulse = pacing.pulse(now, busy = pulseJob?.isActive == true || !maySpeak())
+        val timed = supportsTimedPrompt
+        val pulse = pacing.pulse(now, busy = pulseJob?.isActive == true || !maySpeak(), supportsTimedPrompt = timed)
         if (companion) syncCompanion(now)
         if (pulse == null) return
         val state = _uiState.value
@@ -870,12 +874,15 @@ class VoiceCallSessionManager(
             VoiceCompanion.Pulse.CHAT -> "$COMPANION_STYLE 顺着刚才的话题自然接着聊，不重复，也不用提醒时间。话题参考：${pacing.topic.orEmpty()}"
         }
         val generation = callGeneration
+        val version = pacing.pacingVersion
+        fun currentCall() = generation == callGeneration && id == activeConversationId && state.callId == _uiState.value.callId
         pulseJob = scope.launch {
             try {
+                if (!currentCall() || version != pacing.pacingVersion) return@launch
                 if (state.isRealtimeFullDuplex) {
                     val instruction = if (checkIn || pulse == VoiceCompanion.Pulse.CHAT) prompt else "请自然地说：$prompt"
                     if (goodbye) controls.beginAutomaticGoodbye()
-                    val sent = deliverSpokenRelay(instruction, "")
+                    val sent = timed && deliverSpokenRelay(instruction, "")
                     if (goodbye && !sent && generation == callGeneration) controls.onFarewellDrained()
                 } else {
                     val text = if (checkIn || pulse == VoiceCompanion.Pulse.CHAT) {
@@ -883,14 +890,16 @@ class VoiceCallSessionManager(
                             (if (it.role == MessageRole.USER) "对方" else "你") + "：" + it.text.take(500)
                         }
                         val persona = specialistBotStore.voicePersona(id, agentSoulStore.state.value).soul
-                        val optional = if (checkIn) "若不必打扰，请只输出 SILENT。" else ""
-                        val input = "$optional 你是${state.agentName}。${persona.soulMarkdown}\n$prompt\n最近对话只供参考：\n$history\n只输出要说的话。"
-                        withTimeoutOrNull(30_000L) { digestLlmClient?.companion(id, input) }
-                            ?.trim()?.takeIf { it.isNotEmpty() && it != "SILENT" } ?: return@launch
+                        val format = if (checkIn) "只输出要说的话，若不必打扰，请只输出 SILENT。" else
+                            """当前 intervalSeconds=${pacing.intervalSeconds}，剩余约 ${(pacing.remaining(now).toLong() + 59) / 60} 分钟。
+                            |只返回口播纯文本、SILENT 或单个 JSON 对象，如 {"say":"喝口水吧","intervalSeconds":60} 或 {"say":null,"nextInSeconds":120}。
+                            |按用户意愿和话题自主调整，可省略节奏字段。intervalSeconds 为 5–3600 整秒，0 安静陪伴。nextInSeconds 为单次预约，至少 5 整秒。""".trimMargin()
+                        val input = "你是${state.agentName}。${persona.soulMarkdown}\n$prompt\n最近对话只供参考：\n$history\n$format"
+                        val raw = withTimeoutOrNull(30_000L) { digestLlmClient?.companion(id, input) } ?: return@launch
+                        val reply = parseCompanionReply(raw) ?: return@launch
+                        if (!isActive || !currentCall() || !maySpeak()) return@launch
+                        pacing.acceptReply(reply, version, SystemClock.elapsedRealtime()) ?: return@launch
                     } else prompt
-                    if (!isActive || generation != callGeneration || !maySpeak() ||
-                        (pulse == VoiceCompanion.Pulse.CHAT && pacing.remaining(SystemClock.elapsedRealtime()) == 0)
-                    ) return@launch
                     if (goodbye) controls.beginAutomaticGoodbye()
                     recordCascadedTranscript(MessageRole.ASSISTANT, text)
                     appendMessageToTimelineSync(id, MessageRole.ASSISTANT, text, annotations =

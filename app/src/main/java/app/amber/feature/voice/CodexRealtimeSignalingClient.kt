@@ -1217,9 +1217,9 @@ object CodexRealtimePromptBuilder {
         val sections = mutableListOf(
             identityLine,
             VoiceCallPromptPolicy.spokenStylePrompt,
-            "希望陪聊或希望你主动带话题时，调用 set_voice_companion_mode；查询用 get_voice_companion_status，以工具结果为准。" +
+            "希望陪聊或希望你主动带话题时，调用 set_voice_companion_mode；查询用 get_voice_companion_status，以工具结果为准。按用户偏好自主调频，intervalSeconds 默认 10，可设 5–3600 或 0 安静陪伴。nextInSeconds 单次预约至少 5 秒，仅调频或预约时省略 durationMinutes，不要承诺不支持的定时发声。" +
                 if (geminiLive) "直接调用这两个工具。" else
-                    """通过 client 委派，prompt 只写 set_voice_companion_mode {"enabled":true,"durationMinutes":30,"contextHint":"话题"} 或 get_voice_companion_status。续时填新增分钟，关闭用 enabled=false。""",
+                    """通过 client 委派，prompt 只写 set_voice_companion_mode {"enabled":true,"durationMinutes":30,"contextHint":"话题"} 、set_voice_companion_mode {"enabled":true,"intervalSeconds":30,"nextInSeconds":15} 或 get_voice_companion_status。续时填新增分钟，关闭用 enabled=false。""",
             if (geminiLive && supportsSendToChat) "当前通道可直接调用 send_to_chat(content, title?)，已由主脑落屏的资料不要重复发送。"
             else "当前通道不能直接发送。需要落屏时必须${delegate}，请主脑真实发送完整资料并回传可见性。",
             """

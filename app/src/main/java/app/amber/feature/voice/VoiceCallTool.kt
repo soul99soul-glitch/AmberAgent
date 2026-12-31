@@ -70,8 +70,8 @@ internal fun createVoiceCallTool(
 )
 
 internal fun companionDescription(name: String) = if (name == SET_VOICE_COMPANION)
-    "用户想有人陪着聊或希望你主动带话题时开启陪聊。enabled=true 开启或续时，默认新增 30 分钟，false 关闭但不挂断。contextHint 可记下话题。"
-else "查询通话中的陪聊状态、剩余分钟数和话题。"
+    "用户想有人陪着聊或希望你主动带话题时开启陪聊。enabled=true 开启或续时，首次默认 30 分钟。已开启时仅调频或预约请省略 durationMinutes，不加时。传时长则累加，旧调用不传节奏仍续 30 分钟。false 关闭但不挂断。contextHint 可记下话题。以 supportsTimedPrompt 为准。"
+else "查询通话中的陪聊状态、剩余分钟数、接话频率、单次预约、定时发声能力和话题。"
 
 internal fun companionProperties(name: String, gemini: Boolean = false) = buildJsonObject {
     if (name == SET_VOICE_COMPANION) {
@@ -79,6 +79,23 @@ internal fun companionProperties(name: String, gemini: Boolean = false) = buildJ
         putJsonObject("durationMinutes") {
             put("type", if (gemini) "INTEGER" else "integer")
             put("minimum", 1)
+        }
+        putJsonObject("intervalSeconds") {
+            put("type", if (gemini) "INTEGER" else "integer")
+            put("description", "按用户偏好与话题调整主动接话的空闲秒数，默认 10，5–3600，0 安静陪伴。单独调整会取消旧预约。")
+        }
+        putJsonObject("nextInSeconds") {
+            put("type", if (gemini) "INTEGER" else "integer")
+            put("minimum", 5)
+            put("description", "单次预约，至少 5 秒后主动一次，之后恢复常态。超过陪聊截止需另行续时。")
+        }
+        putJsonObject("interval_seconds") {
+            put("type", if (gemini) "INTEGER" else "integer")
+            put("description", "intervalSeconds 的别名，二选一。")
+        }
+        putJsonObject("next_in_seconds") {
+            put("type", if (gemini) "INTEGER" else "integer")
+            put("description", "nextInSeconds 的别名，二选一。")
         }
         putJsonObject("contextHint") { put("type", if (gemini) "STRING" else "string") }
     }

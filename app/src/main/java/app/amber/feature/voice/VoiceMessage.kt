@@ -123,9 +123,13 @@ class VoiceMessageService(
 
     fun tool(conversation: Uuid) = Tool(
         name = SEND_VOICE_MESSAGE,
-        description = "想亲口说几句、哄一哄、叫人、提醒或表达温度时可主动发一条语音，最长60秒。口语化，自然停顿，不念 Markdown、列表或代码。查资料和长文用文字。可先补一句短文字，成功后按设置自动播报，单独发送成功即结束本轮，不重复原文。重播请用 media_playback。",
+        description = "想亲口说几句、哄一哄、叫人、提醒或表达温度时可主动发一条语音，最长60秒。口语化，自然停顿，不念 Markdown、列表或代码。查资料和长文用文字。可先补一句短文字，成功后按设置自动播报，单独发送成功默认结束本轮，若发完仍需继续工作请设 continue_after_send=true，不重复原文。重播请用 media_playback。",
         parameters = { InputSchema.Obj(buildJsonObject {
             putJsonObject("text") { put("type", "string") }
+            putJsonObject("continue_after_send") {
+                put("type", "boolean")
+                put("default", false)
+            }
         }, required = listOf("text")) },
         execute = { input ->
             val text = (input.jsonObject["text"] as? JsonPrimitive)?.contentOrNull.orEmpty().trim()

@@ -663,6 +663,36 @@ class DefaultRunKernelTest : DurableRuntimeTestBase() {
         )
     }
 
+    @Test fun sentVoiceEndsOnlyOnSingleSuccessWithoutContinuationOrSteer() = runTest {
+        val name = app.amber.feature.tools.SEND_VOICE_MESSAGE
+        val clip = UIMessagePart.Audio("file:///voice.mp3", metadata = app.amber.feature.voice.VoiceClip("来了", 1).metadata())
+        suspend fun exercise(args: String, success: Boolean, followUp: Boolean, steer: Boolean = false) {
+            var reads = 0
+            val voice = Tool(name, "voice", execute = {
+                listOf(if (success) clip else UIMessagePart.Text("合成失败"))
+            })
+            val read = Tool("read_thing", "read", execute = { reads++; listOf(UIMessagePart.Text("done")) })
+            val engine = FakeRoundEngine(listOf(
+                { toolCallAssistant("voice_1", name, args) },
+                { toolCallAssistant("read_1", read.name) },
+                { textAssistant("完成") },
+            ))
+            val messages = lastMessages(kernel(engine).run(session(
+                listOf(UIMessage.user("看看")), listOf(voice, read),
+                steer = if (steer) listOf(UIMessage.user("接着查")) else emptyList(),
+            )).toList())
+            assertEquals(if (followUp) 1 else 0, reads)
+            assertEquals(if (followUp) 3 else 1, engine.requests.size)
+            assertEquals(if (success) 1 else 0, messages.flatMap { it.parts }.count { it is UIMessagePart.Audio })
+        }
+        exercise("{}", true, false)
+        exercise("""{"continue_after_send":false}""", true, false)
+        exercise("""{"continue_after_send":"true"}""", true, false)
+        exercise("""{"continue_after_send":true}""", true, true)
+        exercise("{}", false, true)
+        exercise("{}", true, true, steer = true)
+    }
+
     @Test fun voiceScreenUsesOneApprovedToolAndOneTimelineReceipt() = runTest {
         val user = UIMessage.user("打开计算器")
         val cmd = app.amber.feature.tools.VoiceScreenCommand.parse(

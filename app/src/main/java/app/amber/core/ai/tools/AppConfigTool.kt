@@ -4,6 +4,11 @@ import android.app.LocaleManager
 import android.content.Context
 import android.os.Build
 import android.os.LocaleList
+import app.amber.agent.BuildConfig
+import app.amber.core.automation.display.*
+import app.amber.feature.subagent.EXTENDED_SUB_AGENT_OUTPUT_BUDGET_CHARS
+import app.amber.feature.subagent.EXTENDED_SUB_AGENT_TIMEOUT_MS
+import app.amber.feature.voice.TtsEngineProfile
 import app.amber.ai.core.InputSchema
 import app.amber.ai.core.ReasoningLevel
 import app.amber.ai.core.Tool
@@ -27,8 +32,8 @@ import kotlinx.serialization.json.*
 import kotlin.uuid.Uuid
 
 private val domains = listOf("settings", "models", "providers", "search", "memory", "voice_tts", "sync",
-    "proactive", "notifications", "execution", "permissions", "extensions", "persona_bots", "cloud")
-private val heartbeatKeys = setOf("enabled", "check_in_enabled", "check_in_prompt", "interval_minutes",
+    "proactive", "notifications", "execution", "permissions", "extensions", "persona_bots", "cloud", "virtual_display")
+private val heartbeatKeys = setOf("enabled", "check_in_enabled", "check_in_prompt", "interval_minutes", "check_in_interval_minutes",
     "quiet_hours_enabled", "quiet_start", "quiet_end", "daily_budget", "battery_guard_percent", "require_charging")
 
 internal class AppConfigTool(
@@ -48,6 +53,9 @@ internal class AppConfigTool(
             Models use enabled model UUIDs, reasoning levels by name (follow = inherit for task levels).
             For providers set enabled/name with id. Use provider_config_apply for credentials, never echo secrets.
             For extensions set mcpEnabled with server id or pluginEnabled with plugin id. voice_tts customVocabulary uses one term per line.
+            voice_tts lists ttsProfiles for activeTtsProfileId. extensions.subAgentModelPool takes an array of enabled chat model UUIDs.
+            extensions.subAgentMaxTurns (2–8), subAgentOutputBudgetChars (8000–200000). memory.contextCompactionEnabled and contextCompactionNotifyOnly are mutually exclusive.
+            virtual_display controls windowMode (FLOATING or DOCKED), screenOff and autoMute. proactive.interval_minutes schedules checks, check_in_interval_minutes spaces greetings.
             sync collaboration controls device access, clipboard enables clipboard sharing. LAN is automatic with OS permission.
             persona_bots upsert(name,instructions[,id,tagline]) or delete(id).
             Approval reductions, new sharing and reporting require explicit user confirmation.
@@ -60,6 +68,10 @@ internal class AppConfigTool(
                 put("value", buildJsonObject {
                     put("anyOf", buildJsonArray {
                         for (kind in listOf("boolean", "number", "string")) add(buildJsonObject { put("type", kind) })
+                        add(buildJsonObject {
+                            put("type", "array")
+                            putJsonObject("items") { put("type", "string") }
+                        })
                     })
                 })
             }, required = listOf("action"), additionalProperties = false)
@@ -86,7 +98,20 @@ internal class AppConfigTool(
             }
         }
         var target = id
-        if (domain == "persona_bots") {
+        if (domain != "persona_bots" && (action !in setOf("set", "upsert") || key == null ||
+                args.keys.any { it !in setOf("action", "domain", "key", "value", "id") })) return unsupported
+        if (domain == "extensions" && key == "subAgentModelPool") {
+            val ids = requireNotNull(args["value"] as? JsonArray).map {
+                require(it is JsonPrimitive && it.isString)
+                Uuid.parse(it.content)
+            }
+            require(ids.distinct().size == ids.size)
+            store.update { settings ->
+                require(ids.all { settings.enabledModel(it)?.type == app.amber.ai.provider.ModelType.CHAT })
+                val runtime = settings.agentRuntime
+                settings.copy(agentRuntime = runtime.copy(subAgent = runtime.subAgent.copy(modelPool = ids)))
+            }
+        } else if (domain == "persona_bots") {
             if (args.keys.any { it !in setOf("action", "domain", "id", "name", "instructions", "tagline") }) return unsupported
             if (action == "delete" && args.keys != setOf("action", "domain", "id")) return unsupported
             when (action) {
@@ -102,7 +127,7 @@ internal class AppConfigTool(
                 else -> return unsupported
             }
         } else {
-            if (action !in setOf("set", "upsert") || key == null || args.keys.any { it !in setOf("action", "domain", "key", "value", "id") }) return unsupported
+            if (key == null) return unsupported
             if (domain == "permissions" && key in setOf("microphone", "camera", "location", "notifications", "accessibility", "contacts")) {
                 return statusResult("requires_user_action")
             }
@@ -134,7 +159,32 @@ internal class AppConfigTool(
                     })
                     if (result["ok"] != JsonPrimitive(true)) return statusResult("failed")
                 } else store.update { it.patchSetting(domain, key, value, id) }
-                "voice_tts" -> voice.update {
+                "virtual_display" -> if (key == "windowMode") {
+                    store.update { it.patchSetting(domain, key, value, id) }
+                } else {
+                    val enabled = value.flag()
+                    if (enabled && (!BuildConfig.PHONE_USE_VIRTUAL_DISPLAY_ALLOWED ||
+                            VirtualDisplayProbeStore(context).compatibility() != VirtualDisplayCompatibility.VERIFIED ||
+                            !isPhoneUseVirtualDisplayEnabled(context))
+                    ) return statusResult("requires_user_action")
+                    val runs = VirtualDisplayRunRegistry.activeRuns.value.values
+                    when (key) {
+                        "screenOff" -> {
+                            setPhoneUseVirtualDisplayScreenOffEnabled(context, enabled)
+                            if (!enabled) runs.forEach { it.restoreMainDisplayPower("setting_disabled") }
+                        }
+                        "autoMute" -> {
+                            setPhoneUseVirtualDisplayAutoMuteEnabled(context, enabled)
+                            runs.forEach { it.setAudioMuted(enabled) }
+                        }
+                        else -> return unsupported
+                    }
+                }
+                "voice_tts" -> if (key == "activeTtsProfileId") {
+                    require(value.isString && (value.content == TtsEngineProfile.SYSTEM_PROFILE_ID ||
+                        voice.current.profiles.any { it.id == value.content }))
+                    voice.selectActiveTtsProfile(value.content)
+                } else voice.update {
                     when (key) {
                         "autoReadout" -> it.copy(autoReadout = value.flag())
                         "speakerPrivacy" -> it.copy(speakerPrivacy = value.flag())
@@ -198,6 +248,7 @@ internal class AppConfigTool(
         }
         val after = snapshot(domain, target) ?: return statusResult("failed")
         val effective = when (domain) {
+            "virtual_display" -> if (key == "autoMute" || (key == "screenOff" && args["value"] == JsonPrimitive(false))) "immediate" else "next_run"
             "voice_tts" -> if (key in setOf("speakerPrivacy", "autoReadout")) "immediate" else "next_call"
             "settings", "notifications", "proactive", "sync", "cloud" -> "immediate"
             else -> "next_turn"
@@ -268,7 +319,21 @@ internal class AppConfigTool(
                     if (id == null) put("providers", JsonArray(profiles))
                     else profiles.singleOrNull()?.forEach { (k, v) -> put(k, v) }
                 }
+                "virtual_display" -> {
+                    put("windowMode", runtime.virtualDisplayWindowMode.name)
+                    put("screenOff", isPhoneUseVirtualDisplayScreenOffEnabled(context))
+                    put("autoMute", isPhoneUseVirtualDisplayAutoMuteEnabled(context))
+                }
                 "voice_tts" -> with(voice.current) {
+                    put("activeTtsProfileId", safePluginText(activeTtsProfile().id))
+                    putJsonArray("ttsProfiles") {
+                        for (profile in listOf(TtsEngineProfile.systemDefault()) + profiles) {
+                            add(buildJsonObject {
+                                put("id", safePluginText(profile.id))
+                                put("name", safePluginText(profile.name))
+                            })
+                        }
+                    }
                     put("autoReadout", autoReadout)
                     put("speakerPrivacy", speakerPrivacy)
                     put("speechSpeed", activeSpeechSpeed)
@@ -287,6 +352,8 @@ internal class AppConfigTool(
                     put("customVocabulary", CustomVocabularyBuilder.sanitize(customVocabulary).joinToString("\n"))
                 }
                 "memory" -> {
+                    put("contextCompactionEnabled", runtime.contextCompaction.enabled)
+                    put("contextCompactionNotifyOnly", runtime.contextCompaction.notifyOnly)
                     put("core", runtime.enableCoreMemory)
                     put("short_term", runtime.enableShortTermMemory)
                     put("long_term", runtime.enableLongTermMemory)
@@ -348,6 +415,9 @@ internal class AppConfigTool(
                 "extensions" -> {
                     put("jevEnabled", s.jev.enabled)
                     put("jevModel", s.jev.modelFor(s.jev.apiMode)?.let(::safePluginText) ?: "default")
+                    put("subAgentMaxTurns", runtime.subAgent.maxTurns)
+                    put("subAgentOutputBudgetChars", runtime.subAgent.outputBudgetChars)
+                    put("subAgentModelPool", JsonArray(runtime.subAgent.modelPool.map { JsonPrimitive(it.toString()) }))
                     put("subAgentEnabled", runtime.subAgent.enabled)
                     put("subAgentMaxConcurrentRuns", runtime.subAgent.maxConcurrentRuns)
                     put("modelCouncilEnabled", runtime.modelCouncil.enabled)
@@ -419,6 +489,17 @@ internal fun Settings.patchSetting(domain: String, key: String, value: JsonPrimi
         "settings.enableVolumeKeyScroll" -> copy(displaySetting = d.copy(enableVolumeKeyScroll = value.flag()))
         "settings.textWeight" -> copy(displaySetting = d.copy(textWeight = TextWeight.valueOf(text)))
         "settings.agentBubbleWidthMode" -> copy(displaySetting = d.copy(agentBubbleWidthMode = AgentBubbleWidthMode.valueOf(text)))
+        "virtual_display.windowMode" -> copy(agentRuntime = r.copy(virtualDisplayWindowMode = VirtualDisplayWindowMode.valueOf(text)))
+        "memory.contextCompactionEnabled", "memory.contextCompactionNotifyOnly" -> {
+            val on = value.flag()
+            val current = r.contextCompaction
+            val next = if (key == "contextCompactionEnabled") {
+                current.copy(enabled = on, notifyOnly = !on && current.notifyOnly)
+            } else {
+                current.copy(notifyOnly = on, enabled = !on && current.enabled)
+            }
+            copy(agentRuntime = r.copy(contextCompaction = next))
+        }
         "memory.maxItems" -> copy(agentRuntime = r.copy(memoryRecall = r.memoryRecall.copy(maxItems = number(1..40))))
         "memory.maxPromptChars" -> copy(agentRuntime = r.copy(memoryRecall = r.memoryRecall.copy(maxPromptChars = number(256..12000))))
         "memory.debug" -> copy(agentRuntime = r.copy(memoryRecall = r.memoryRecall.copy(debug = value.flag())))
@@ -434,6 +515,14 @@ internal fun Settings.patchSetting(domain: String, key: String, value: JsonPrimi
         "execution.terminalInstallTimeoutMs" -> copy(agentRuntime = r.copy(terminalInstallTimeoutMs = number(60000..3600000).toLong()))
         "execution.subAgentTimeoutMs" -> copy(agentRuntime = r.copy(subAgent = r.subAgent.copy(timeoutMs = number(60000..1200000).toLong())))
         "execution.modelCouncilTotalTimeoutMs" -> copy(agentRuntime = r.copy(modelCouncil = r.modelCouncil.copy(totalTimeoutMs = number(60000..2700000).toLong())))
+        "extensions.subAgentMaxTurns" -> copy(agentRuntime = r.copy(subAgent = r.subAgent.copy(maxTurns = number(2..8))))
+        "extensions.subAgentOutputBudgetChars" -> {
+            val budget = number(8_000..EXTENDED_SUB_AGENT_OUTPUT_BUDGET_CHARS)
+            val timeout = if (budget >= EXTENDED_SUB_AGENT_OUTPUT_BUDGET_CHARS) {
+                maxOf(r.subAgent.timeoutMs, EXTENDED_SUB_AGENT_TIMEOUT_MS)
+            } else r.subAgent.timeoutMs
+            copy(agentRuntime = r.copy(subAgent = r.subAgent.copy(outputBudgetChars = budget, timeoutMs = timeout)))
+        }
         "extensions.subAgentEnabled" -> copy(agentRuntime = r.copy(subAgent = r.subAgent.copy(enabled = value.flag())))
         "extensions.subAgentMaxConcurrentRuns" -> copy(agentRuntime = r.copy(subAgent = r.subAgent.copy(maxConcurrentRuns = number(1..5))))
         "extensions.modelCouncilEnabled" -> copy(agentRuntime = r.copy(modelCouncil = r.modelCouncil.copy(enabled = value.flag())))

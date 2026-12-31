@@ -867,8 +867,9 @@ class CodexRealtimeVoiceTransport(
         val trimmedPrompt = prompt.trim()
         if (trimmedPrompt.isEmpty() || !handledDelegationIds.add(itemId)) return
 
-        val control = if (trimmedPrompt.substringBefore(' ') in app.amber.feature.tools.VOICE_COMPANION_TOOLS) {
-            trimmedPrompt
+        val command = trimmedPrompt.takeWhile { !it.isWhitespace() }
+        val control = if (command in app.amber.feature.tools.VOICE_COMPANION_TOOLS) {
+            command + " " + trimmedPrompt.drop(command.length).trimStart().ifEmpty { "{}" }
         } else CodexRealtimePromptBuilder.localVoiceControlAction(trimmedPrompt)
         if (control != null) {
             val result = delegationExecutor.executeVoiceControl(control)

@@ -11,6 +11,19 @@ class RealtimeVoiceWireTest {
     private fun wire(dash: DashScopeVoiceOptions?) = RealtimeVoiceWire(dash, "历史与人设", true, true)
     private fun session(wire: RealtimeVoiceWire) = Json.parseToJsonElement(wire.session()).jsonObject.getValue("session").jsonObject
 
+    @Test fun duplexAndDashScopeExposeTimingButOnlyDashScopeAcceptsPrompts() {
+        val duplex = wire(null)
+        assertFalse(duplex.acceptsText)
+        assertTrue(wire(options).acceptsText)
+        for (setup in listOf(Json.parseToJsonElement(duplex.interaction("test")).jsonObject, session(wire(options)))) {
+            val tool = setup.getValue("tools").jsonArray.single { it.jsonObject.string("name") == "set_voice_companion_mode" }
+            val properties = tool.jsonObject.getValue("parameters").jsonObject.getValue("properties").jsonObject
+            for (key in listOf("intervalSeconds", "nextInSeconds")) {
+                assertEquals("integer", properties.getValue(key).jsonObject.string("type"))
+            }
+        }
+    }
+
     @Test
     fun liveRoutesByWorkspaceAndLeavesCustomVoicesIntact() {
         assertEquals("wss://ws-01.cn-beijing.maas.aliyuncs.com/api-ws/v1/live?model=qwen-audio-3.1-live", options.socketUrl())

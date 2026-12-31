@@ -23,6 +23,7 @@ internal class RealtimeVoiceWire(
     private val companion: Boolean,
 ) {
     val duplex get() = dash == null
+    val acceptsText get() = !duplex
     val live get() = dash?.live == true
     private var updating = false
     private var retriedVad = false
@@ -58,7 +59,7 @@ internal class RealtimeVoiceWire(
     fun interaction(voice: String) = buildJsonObject {
         put("store", false)
         put("model", GeminiLiveModel.DUPLEX.wireId)
-        put("system_instruction", prompt)
+        put("system_instruction", "$prompt\n$DUPLEX_PACING_NOTE")
         put("tools", tools())
         putJsonObject("generation_config") {
             put("thinking_level", "medium")
@@ -130,7 +131,7 @@ internal class RealtimeVoiceWire(
         event(if (live) "session.item.create" else "conversation.item.create") { putJsonObject("item", fields) }
 
     fun text(value: String): String {
-        check(!duplex) { "Gemini Duplex 通话仅支持实时音频输入" }
+        check(acceptsText) { "Gemini Duplex 通话仅支持实时音频输入" }
         return item {
             put("type", "message")
             put("role", "user")

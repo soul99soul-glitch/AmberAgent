@@ -285,6 +285,12 @@ fun createImageGenTool(
                 if (mode == ImageGenerationMode.EDIT && sourceImageUrl != null) {
                     put("edit_source_url", sourceImageUrl)
                 }
+                put(
+                    "edit_hint",
+                    """改本批最后一张生成图用 {"reference_images":["latest_generated"]}。""" +
+                        "指定某张时，在 reference_images 中传 image_uris 里对应的 URI。" +
+                        "latest 指用户附图，改生成图时勿依赖默认附件。"
+                )
             }
             parts.add(UIMessagePart.Text(summary.toString()))
             parts

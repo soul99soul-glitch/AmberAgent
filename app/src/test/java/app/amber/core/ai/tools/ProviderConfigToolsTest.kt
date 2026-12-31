@@ -254,6 +254,63 @@ class ProviderConfigToolsTest {
     }
 
     @Test
+    fun appConfigControlsPacingProfilesBudgetsAndDisplayWithoutExposingSecrets() = runBlocking {
+        seed(app.amber.core.settings.Settings.dummy().copy(init = false, providers = listOf(openAiProvider)))
+        val voice = app.amber.feature.voice.VoiceSettingsStore(context, secretStore)
+        val custom = app.amber.feature.voice.TtsEngineProfile.systemDefault().copy(
+            id = "narrator", name = "朗读", apiKeyRef = "private-ref", baseUrl = "https://private.test",
+            linkedChatProviderId = "private-provider", instructions = "private-prompt",
+        )
+        voice.update { it.copy(profiles = listOf(custom)) }
+        val control = AppConfigTool(
+            context, settingsStore, voice, app.amber.feature.bot.SpecialistBotStore(), tools(),
+            heartbeat = app.amber.feature.tools.LocalHeartbeatToolsTest().toolsForAppConfig(),
+        ).tool()
+        suspend fun set(domain: String, key: String, value: String, expected: String = "ok"): JsonObject {
+            val result = runTool(control, """{"action":"set","domain":"$domain","key":"$key","value":$value}""")
+            assertEquals(key, expected, result.field("status"))
+            return result
+        }
+        val selected = set("voice_tts", "activeTtsProfileId", "\"narrator\"")
+        assertFalse(selected.toString().contains("private"))
+        val profiles = selected.getValue("after").jsonObject.getValue("ttsProfiles").jsonArray
+        assertEquals(2, profiles.size)
+        assertTrue(profiles.all { it.jsonObject.keys == setOf("id", "name") })
+        set("voice_tts", "activeTtsProfileId", "\"unknown\"", "invalid_arguments")
+        assertEquals("narrator", app.amber.feature.voice.VoiceSettingsStore(context, secretStore).current.activeTtsProfileId)
+        set("voice_tts", "activeTtsProfileId", "\"system\"")
+        val proactive = set("proactive", "check_in_interval_minutes", "91").getValue("after").jsonObject
+        assertEquals("91", proactive["check_in_interval_minutes"].toString())
+        assertEquals("60", proactive["interval_minutes"].toString())
+        set("proactive", "check_in_interval_minutes", "29", "invalid_arguments")
+        set("extensions", "subAgentMaxTurns", "8")
+        set("extensions", "subAgentMaxTurns", "9", "invalid_arguments")
+        set("extensions", "subAgentOutputBudgetChars", "200000")
+        set("extensions", "subAgentOutputBudgetChars", "200001", "invalid_arguments")
+        val chat = openAiProvider.models.first().id
+        set("extensions", "subAgentModelPool", """["$chat"]""")
+        set("extensions", "subAgentModelPool", """["$chat","${openAiProvider.models.last().id}"]""", "invalid_arguments")
+        set("extensions", "subAgentModelPool", """["${Uuid.random()}"]""", "invalid_arguments")
+        val limits = settingsStore.settingsFlow.value.agentRuntime.subAgent
+        assertEquals(8, limits.maxTurns)
+        assertEquals(200000, limits.outputBudgetChars)
+        assertEquals(1200000L, limits.timeoutMs)
+        assertEquals(listOf(chat), limits.modelPool)
+        set("extensions", "subAgentModelPool", "[]")
+        set("memory", "contextCompactionNotifyOnly", "true")
+        assertFalse(settingsStore.settingsFlow.value.agentRuntime.contextCompaction.enabled)
+        set("memory", "contextCompactionEnabled", "true")
+        assertFalse(settingsStore.settingsFlow.value.agentRuntime.contextCompaction.notifyOnly)
+        set("virtual_display", "windowMode", "\"docked\"")
+        set("virtual_display", "windowMode", "\"invalid\"", "invalid_arguments")
+        assertEquals("DOCKED", settingsStore.settingsFlow.value.agentRuntime.virtualDisplayWindowMode.name)
+        set("virtual_display", "screenOff", "true", "requires_user_action")
+        set("virtual_display", "screenOff", "false")
+        set("virtual_display", "autoMute", "false")
+        assertFalse(app.amber.core.automation.display.isPhoneUseVirtualDisplayAutoMuteEnabled(context))
+    }
+
+    @Test
     fun appConfigReadsPersistedValuesAndNeverProjectsProviderSecrets() = runBlocking {
         val key = "test-only-credential-p0"
         seed(app.amber.core.settings.Settings.dummy().copy(init = false,

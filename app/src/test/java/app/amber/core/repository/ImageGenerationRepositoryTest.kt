@@ -488,10 +488,19 @@ class ImageGenerationRepositoryTest {
         assertEquals("2K", params.resolution)
         assertEquals(imageModel.id, settingsStore.settingsFlow.value.imageGenerationModelId)
         val receipt = Json.parseToJsonElement(output.filterIsInstance<UIMessagePart.Text>().single().text).jsonObject
+        assertEquals("ok", receipt.getValue("status").jsonPrimitive.content)
+        assertEquals("1", receipt.getValue("count").jsonPrimitive.content)
+        assertEquals("EDIT", receipt.getValue("mode").jsonPrimitive.content)
+        assertEquals("https://8.8.8.8/a.png", receipt.getValue("edit_source_url").jsonPrimitive.content)
         assertEquals("qwen-image-3.5", receipt.getValue("actual_model").jsonPrimitive.content)
         assertEquals("2K", receipt.getValue("actual_resolution").jsonPrimitive.content)
         assertTrue(receipt.getValue("actual_size").jsonPrimitive.content.contains("x"))
         assertEquals(output.filterIsInstance<UIMessagePart.Image>().single().url, receipt.getValue("image_uris").jsonArray.single().jsonPrimitive.content)
+        val hint = receipt.getValue("edit_hint").jsonPrimitive.content
+        assertTrue(hint.contains("""{"reference_images":["latest_generated"]}"""))
+        assertTrue(hint.contains("本批最后一张生成图"))
+        assertTrue(hint.contains("image_uris") && hint.contains("URI"))
+        assertTrue(hint.contains("latest 指用户附图") && hint.contains("勿依赖默认附件"))
     }
 
     @Test

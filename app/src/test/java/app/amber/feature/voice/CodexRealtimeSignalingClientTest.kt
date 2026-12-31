@@ -216,6 +216,12 @@ class CodexRealtimeSignalingClientTest {
         }
     }
 
+    @Test fun companionDelegationExplainsTimingWithoutRenewal() {
+        val prompt = CodexRealtimePromptBuilder.buildInstructions("Amber")
+        assertTrue(prompt.contains("""set_voice_companion_mode {"enabled":true,"intervalSeconds":30,"nextInSeconds":15}"""))
+        assertTrue(prompt.contains("省略 durationMinutes"))
+    }
+
     @Test
     fun farewellDelegatesHangupToTheLocalMainBrain() {
         val instructions = CodexRealtimePromptBuilder.buildInstructions("Amber")

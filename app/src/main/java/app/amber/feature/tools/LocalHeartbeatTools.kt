@@ -67,8 +67,9 @@ class LocalHeartbeatTools(
                     )
                     put(
                         "interval_minutes",
-                        integerProp("Check-in interval in minutes. Supported values: 30, 60, or 120."),
+                        integerProp("Scheduler interval in minutes. Supported values: 30, 60, or 120."),
                     )
+                    put("check_in_interval_minutes", integerProp("Minimum time between periodic greetings, 30–1440 minutes (default 180). Evaluated on scheduler ticks."))
                     put("quiet_hours_enabled", booleanProp("Enable or disable quiet hours (do not disturb window)."))
                     put("quiet_start", stringProp("Quiet hours start time in 24-hour HH:mm format (e.g. '23:00')."))
                     put("quiet_end", stringProp("Quiet hours end time in 24-hour HH:mm format (e.g. '08:00')."))
@@ -109,6 +110,13 @@ class LocalHeartbeatTools(
                         },
                     )
                 }
+            }
+
+            val greetingMinutes = obj.optionalInt("check_in_interval_minutes") {
+                return@Tool errorJson("invalid_check_in_interval_minutes", it)
+            }
+            if (greetingMinutes != null && greetingMinutes !in 30..1440) {
+                return@Tool errorJson("invalid_check_in_interval_minutes", "check_in_interval_minutes must be 30..1440.")
             }
 
             val quietHoursEnabled = obj.optionalBoolean("quiet_hours_enabled") { return@Tool errorJson("invalid_quiet_hours_enabled", it) }
@@ -187,6 +195,7 @@ class LocalHeartbeatTools(
                     minBatteryPercent = batteryGuardPercent ?: current.minBatteryPercent,
                     requireCharging = requireCharging ?: current.requireCharging,
                     dailyBudget = dailyBudget ?: current.dailyBudget,
+                    periodicCheckInIntervalMinutes = greetingMinutes ?: current.periodicCheckInIntervalMinutes,
                     periodicCheckInEnabled = nextCheckInEnabled,
                     periodicCheckInPrompt = nextPrompt,
                 )
@@ -243,6 +252,7 @@ class LocalHeartbeatTools(
         put("check_in_enabled", config.periodicCheckInEnabled)
         put("check_in_prompt", config.periodicCheckInPrompt)
         put("interval_minutes", config.intervalMinutes)
+        put("check_in_interval_minutes", config.periodicCheckInIntervalMinutes)
         put("quiet_hours_enabled", config.quietHoursEnabled)
         put("quiet_start", formatMinutesAsHHmm(config.quietStartMinutes))
         put("quiet_end", formatMinutesAsHHmm(config.quietEndMinutes))

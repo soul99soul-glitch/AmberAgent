@@ -17,6 +17,8 @@ import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.launch
 import kotlinx.datetime.TimeZone
 import kotlinx.datetime.toLocalDateTime
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import app.amber.ai.ui.UIMessage
@@ -1147,7 +1149,7 @@ class DefaultRunKernel(
             if (steerMessages.isNotEmpty()) {
                 messages = appendUniqueMessages(messages, steerMessages)
                 emit(GenerationChunk.Messages(messages))
-            } else if (executedTools.singleOrNull()?.sentVoice() != null) {
+            } else if (executedTools.singleOrNull()?.endsTurnWithVoice() == true) {
                 brokeEarly = true
                 break
             }
@@ -1231,6 +1233,9 @@ class DefaultRunKernel(
         return if (fresh.isEmpty()) current else current + fresh
     }
 }
+
+private fun UIMessagePart.Tool.endsTurnWithVoice() =
+    sentVoice() != null && (inputAsJson() as? JsonObject)?.get("continue_after_send") != JsonPrimitive(true)
 
 private fun UIMessagePart.Tool.sentVoice(): UIMessagePart.Audio? =
     (output.singleOrNull() as? UIMessagePart.Audio)?.takeIf {

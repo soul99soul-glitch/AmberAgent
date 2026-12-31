@@ -103,6 +103,8 @@ class LocalHeartbeatToolsTest {
         val tools: LocalHeartbeatTools,
     )
 
+    internal fun toolsForAppConfig() = createHarness().tools
+
     private fun parsePayload(parts: List<UIMessagePart>): JsonObject {
         val text = (parts.single() as UIMessagePart.Text).text
         return json.parseToJsonElement(text).jsonObject
@@ -335,5 +337,28 @@ class LocalHeartbeatToolsTest {
         assertEquals("正在查看自动巡检", describeToolActivityNaturally("proactive_checkin_status"))
         assertEquals("正在调整自动巡检", describeToolActivityNaturally("proactive_checkin_configure"))
         assertEquals("正在触发自动巡检", describeToolActivityNaturally("proactive_checkin_run_now"))
+    }
+
+    @Test
+    fun checkInIntervalIsIndependentAndInvalidValuesDoNotChangeEitherInterval() = runTest {
+        val tools = createHarness().tools.getTools()
+        val configure = tools.single { it.name == "proactive_checkin_configure" }
+        val status = tools.single { it.name == "proactive_checkin_status" }
+        suspend fun snapshot() = parsePayload(status.execute(buildJsonObject {}))
+        assertEquals("180", snapshot()["check_in_interval_minutes"].toString())
+        for (minutes in listOf(30, 1440)) {
+            val updated = parsePayload(configure.execute(buildJsonObject { put("check_in_interval_minutes", minutes) }))
+            assertEquals("60", updated["interval_minutes"].toString())
+            assertEquals(minutes.toString(), snapshot()["check_in_interval_minutes"].toString())
+        }
+        for (minutes in listOf(29, 1441)) {
+            val invalid = parsePayload(configure.execute(buildJsonObject {
+                put("interval_minutes", 30)
+                put("check_in_interval_minutes", minutes)
+            }))
+            assertEquals("invalid_check_in_interval_minutes", invalid["error"]!!.jsonPrimitive.content)
+            assertEquals("60", snapshot()["interval_minutes"].toString())
+            assertEquals("1440", snapshot()["check_in_interval_minutes"].toString())
+        }
     }
 }

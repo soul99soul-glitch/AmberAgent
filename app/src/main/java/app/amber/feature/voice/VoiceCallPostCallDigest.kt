@@ -21,12 +21,34 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.Json
 import java.util.Locale
 import kotlin.uuid.Uuid
+
+internal data class CompanionReply(val say: String?, val timing: CompanionTiming = CompanionTiming())
+
+internal fun parseCompanionReply(raw: String): CompanionReply? {
+    fun speech(text: String?) = text?.trim()?.takeUnless { it.isEmpty() || it == "SILENT" }
+    val text = raw.trim()
+    val body = if (text.startsWith("```")) {
+        if (!text.endsWith("```") || text.length < 6) return null
+        text.removeSurrounding("```").trim().removePrefix("json").trim()
+    } else if (!text.startsWith("{")) {
+        if ('{' in text || "```" in text) return null
+        return CompanionReply(speech(text))
+    } else text
+    val obj = runCatching { Json.parseToJsonElement(body) as? JsonObject }.getOrNull() ?: return null
+    if (obj.keys.any { it !in setOf("say", "intervalSeconds", "interval_seconds", "nextInSeconds", "next_in_seconds") }) return null
+    val say = obj["say"] as? JsonPrimitive ?: return null
+    if (!say.isString && say != JsonNull) return null
+    val spoken = speech(say.content.takeIf { say.isString })
+    if (spoken != null && ('{' in spoken || "```" in spoken)) return null
+    return CompanionReply(spoken, CompanionTiming.parse(obj) ?: return null)
+}
 
 internal const val MAX_VOICE_CALL_DIGEST_KEY_POINTS = 8
 internal const val VOICE_DIGEST_SINGLE_PASS_CHAR_LIMIT = 12_000

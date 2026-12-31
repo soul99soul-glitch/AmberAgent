@@ -994,7 +994,7 @@ internal class GeminiLiveVoiceTransport(
     private val captionTimers = mutableMapOf<String, Job>()
     private var drainJob: Job? = null
     private var outputTimer: Job? = null
-    val acceptsText get() = wire?.duplex != true
+    val acceptsText get() = wire?.acceptsText != false
     private fun deliver(frame: String): Boolean {
         val socket = activeSocket.get() ?: return false
         if (!socket.sendText(frame)) return false

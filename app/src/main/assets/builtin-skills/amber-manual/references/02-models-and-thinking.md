@@ -27,11 +27,11 @@ Apple、Android 压缩和视觉默认关，辅助档不支持取最低。iOS 保
 
 Mac 本机主助手普通聊天开启工具及图片生成插件，辅助模型选「图片生成」。
 
-- `generate_image` v2 用 `prompt` 描述需求，`count` 出 1–4 张，默认 1。可选比例 `aspect_ratio`（16:9 等）、清晰度 `resolution`（1K/2K/4K）。`model` 仅本次覆盖默认，填已启用的生图模型 ID。
+- `generate_image` v2 用 `prompt` 描述需求，`count` 1–4 张，默认 1。可选 `aspect_ratio`（如 16:9）、`resolution`（1K/2K/4K）。`model` 填已启用的生图模型 ID，仅本次生效。
 - `reference_images` 数组逐图标注，如 Apple 端 `{"source":"attached:1","label":"人物"}`。`attached:N` 从 1 起，Android、鸿蒙逐张用图片 URI。勿贴 base64。
-- `all_attached` 取本条全部附图（Android、鸿蒙取最近含图消息），`latest_generated` 续改上次出图。`persona` 用角色图，iOS、Android 须启用，鸿蒙用静态头像，Mac 请附图。
+- `all_attached` 取本条全部附图（Android、鸿蒙取最近含图消息），`latest_generated` 续改上批末张。Apple 用 `files[].url` 指定某张，`latest` 指用户图。`persona` 用角色图，iOS、Android 须启用，鸿蒙用静态头像，Mac 请附图。
 - Google 原生 Nano Banana 3/2.1 支持改图，最多 14 张参考图。百炼 `qwen-image-3.5` 最多 10 张，本地每张≤10 MB。旧域名会被拦截以防 404，换用 01 章专属地址。4K 降至 2K，见回执 `actual_resolution`。
-- 四端视觉主模型从近 2 个用户轮次（本轮和上一轮）合计最多收 4 张预览，长边≤1024px，单张原始 JPEG≤512 KiB。Android 分三档压缩，仍超限则跳过。鸿蒙通话或密集看屏时仅取本轮最近一次生图。预览随请求发，不存入会话库。纯文本主模型收回执和引用，鸿蒙可附描述，不能声称看过。
+- 四端视觉主模型近两轮用户消息合计最多收 4 张预览，长边≤1024px，单张原始 JPEG≤512 KiB。Android 分三档压缩，仍超限则跳过。鸿蒙通话或密集看屏时仅取本轮最近一次生图。预览随请求发，不存入会话库。纯文本主模型收回执和引用，鸿蒙可附描述，不能声称看过。
 
 ## 识图与线路
 
