@@ -111,6 +111,7 @@ import app.amber.feature.voice.OpenAICompatibleProviderSummary
 import app.amber.feature.voice.TtsEngineProfile
 import app.amber.feature.voice.TtsProviderKind
 import app.amber.feature.voice.QwenAudio4AsrProtocol
+import app.amber.feature.voice.MediaAsrMode
 import app.amber.feature.voice.VoiceAsrMode
 import app.amber.feature.voice.VoiceCallEngineMode
 import app.amber.feature.voice.VoiceCallInterruptMode
@@ -152,6 +153,7 @@ private enum class VoiceOptionSheetKind {
     SPEECH_SPEED,
     INTERRUPT_MODE,
     ASR_MODE,
+    MEDIA_ASR_MODE,
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -611,6 +613,12 @@ fun SettingTtsPage() {
                         }
                     }
                     VoiceRowDivider()
+                    VoiceValueRow(
+                        title = stringResource(R.string.voice_settings_media_asr),
+                        value = stringResource(voiceSettings.mediaAsrMode.shortLabelRes()),
+                        onClick = { activePickerSheet = VoiceOptionSheetKind.MEDIA_ASR_MODE },
+                    )
+                    VoiceRowDivider()
                     VoiceSwitchRow(
                         title = stringResource(R.string.voice_settings_live_captions),
                         checked = voiceSettings.showLiveTranscriptInCall,
@@ -753,6 +761,18 @@ fun SettingTtsPage() {
                 onDismiss = { activePickerSheet = null },
             )
         }
+
+        VoiceOptionSheetKind.MEDIA_ASR_MODE -> VoiceOptionPickerSheet(
+            title = stringResource(R.string.voice_settings_media_asr),
+            options = MediaAsrMode.entries,
+            selected = voiceSettings.mediaAsrMode,
+            optionTitle = { stringResource(it.shortLabelRes()) },
+            onSelect = { mode ->
+                voiceSettingsStore.update { it.copy(mediaAsrMode = mode) }
+                activePickerSheet = null
+            },
+            onDismiss = { activePickerSheet = null },
+        )
 
         VoiceOptionSheetKind.ASR_MODE -> {
             VoiceOptionPickerSheet(
@@ -2114,6 +2134,13 @@ private fun VoiceCallInterruptMode.descriptionRes(): Int = when (this) {
     VoiceCallInterruptMode.AUTO -> R.string.voice_settings_interrupt_auto_desc
     VoiceCallInterruptMode.HEADPHONES_ONLY -> R.string.voice_settings_interrupt_headphones_desc
     VoiceCallInterruptMode.PUSH_TO_TALK -> R.string.voice_settings_interrupt_ptt_desc
+}
+
+@StringRes
+private fun MediaAsrMode.shortLabelRes(): Int = when (this) {
+    MediaAsrMode.ONLINE_FIRST -> R.string.voice_settings_media_asr_online_first
+    MediaAsrMode.LOCAL_FIRST -> R.string.voice_settings_media_asr_local_first
+    MediaAsrMode.LOCAL_ONLY -> R.string.voice_settings_media_asr_local_only
 }
 
 @StringRes

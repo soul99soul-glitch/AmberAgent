@@ -3654,6 +3654,10 @@
   <string name="voice_settings_interrupt_headphones_desc">戴耳机时自动打断，外放时点按打断</string>
   <string name="voice_settings_interrupt_ptt">按住说话</string>
   <string name="voice_settings_interrupt_ptt_desc">按住按钮说话，适合嘈杂环境</string>
+  <string name="voice_settings_media_asr">音视频转写</string>
+  <string name="voice_settings_media_asr_online_first">在线优先</string>
+  <string name="voice_settings_media_asr_local_first">本机优先</string>
+  <string name="voice_settings_media_asr_local_only">仅本机</string>
   <string name="voice_settings_asr_label">语音识别</string>
   <string name="voice_settings_asr_picker_title">语音识别</string>
   <string name="voice_settings_asr_system">系统识别</string>

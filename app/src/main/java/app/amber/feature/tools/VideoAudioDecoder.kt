@@ -89,10 +89,9 @@ internal class PcmWindows(private val start: Int, private val end: Int?) {
     }
 }
 
-internal suspend fun decodeVideoAudio(
-    context: Context, source: ResolvedMediaSource, start: Int, end: Int?,
-    consume: suspend (Int, ByteArray, Int) -> Unit,
-) {
+internal suspend fun <T> withVideoExtractor(
+    context: Context, source: ResolvedMediaSource, read: suspend (MediaExtractor) -> T,
+): T {
     val extractor = MediaExtractor()
     var staged: File? = null
     try {
@@ -115,72 +114,126 @@ internal suspend fun decodeVideoAudio(
                 FileInputStream(temp).use { extractor.setDataSource(it.fd) }
             }
         }
-        val track = (0 until extractor.trackCount).firstOrNull {
-            extractor.getTrackFormat(it).getString(MediaFormat.KEY_MIME)?.startsWith("audio/") == true
-        } ?: error("No audio track")
-        extractor.selectTrack(track)
-        if (start > 0) extractor.seekTo(start * 1_000_000L, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
-        val format = extractor.getTrackFormat(track)
-        val mime = checkNotNull(format.getString(MediaFormat.KEY_MIME))
-        val windows = PcmWindows(start, end)
-        val stop = end?.times(1_000_000L) ?: Long.MAX_VALUE
-        suspend fun output(buffer: ByteBuffer, pts: Long, fmt: MediaFormat) {
-            windows.push(buffer, pts, fmt.getInteger(MediaFormat.KEY_SAMPLE_RATE),
-                fmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT),
-                if (fmt.containsKey(MediaFormat.KEY_PCM_ENCODING)) fmt.getInteger(MediaFormat.KEY_PCM_ENCODING)
-                else AudioFormat.ENCODING_PCM_16BIT, consume)
-        }
-        if (mime == MediaFormat.MIMETYPE_AUDIO_RAW) {
-            val buffer = ByteBuffer.allocateDirect(maxOf(65536, if (format.containsKey(MediaFormat.KEY_MAX_INPUT_SIZE))
-                format.getInteger(MediaFormat.KEY_MAX_INPUT_SIZE).coerceAtMost(1024 * 1024) else 0))
-            while (extractor.sampleTime in 0 until stop) {
-                currentCoroutineContext().ensureActive()
-                buffer.clear()
-                val size = extractor.readSampleData(buffer, 0)
-                if (size < 0) break
-                buffer.position(0).limit(size)
-                output(buffer, extractor.sampleTime, format)
-                if (!extractor.advance()) break
-            }
-        } else {
-            val codec = MediaCodec.createDecoderByType(mime)
-            try {
-                codec.configure(format, null, null, 0)
-                codec.start()
-                val info = MediaCodec.BufferInfo()
-                var inputDone = false
-                while (true) {
-                    currentCoroutineContext().ensureActive()
-                    if (!inputDone) {
-                        val index = codec.dequeueInputBuffer(10_000)
-                        if (index >= 0) {
-                            val pts = extractor.sampleTime
-                            val size = if (pts < 0 || pts >= stop) -1 else
-                                extractor.readSampleData(checkNotNull(codec.getInputBuffer(index)), 0)
-                            inputDone = size < 0
-                            codec.queueInputBuffer(index, 0, maxOf(size, 0), maxOf(pts, 0),
-                                if (inputDone) MediaCodec.BUFFER_FLAG_END_OF_STREAM else 0)
-                            if (!inputDone) extractor.advance()
-                        }
-                    }
-                    val index = codec.dequeueOutputBuffer(info, 10_000)
-                    if (index < 0) continue
-                    try {
-                        if (info.size > 0 && info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG == 0) {
-                            output(checkNotNull(codec.getOutputBuffer(index)), info.presentationTimeUs, codec.getOutputFormat(index))
-                        }
-                    } finally {
-                        codec.releaseOutputBuffer(index, false)
-                    }
-                    if (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) break
-                }
-            } finally {
-                codec.release()
-            }
-        }
-        windows.flush(consume)
+        return read(extractor)
     } finally {
         extractor.release()
         staged?.delete()
     }
+}
+
+// Android exposes MP4 timed text with a big-endian byte count, and plain UTF-8 subtitle samples.
+internal fun subtitleText(mime: String, sample: ByteBuffer): String? {
+    if (mime == "text/3gpp") {
+        if (sample.remaining() < 2) return null
+        val size = sample.short.toInt() and 0xffff
+        if (size > sample.remaining()) return null
+        sample.limit(sample.position() + size)
+    }
+    val bom = if (sample.remaining() >= 2) sample.getShort(sample.position()).toInt() and 0xffff else 0
+    val charset = if (bom == 0xfeff || bom == 0xfffe) Charsets.UTF_16 else Charsets.UTF_8
+    return charset.decode(sample).toString().trim().takeIf { it.isNotEmpty() && '\u0000' !in it && '\uFFFD' !in it }
+}
+
+internal suspend fun MediaExtractor.subtitles(start: Int, end: Int?): List<AudioCue> {
+    val stop = end?.times(1_000_000L) ?: Long.MAX_VALUE
+    for (track in 0 until trackCount) {
+        val mime = getTrackFormat(track).getString(MediaFormat.KEY_MIME) ?: continue
+        if (mime !in setOf("text/3gpp", "application/x-subrip", "text/vtt", "text/plain")) continue
+        selectTrack(track)
+        try {
+            seekTo(start * 1_000_000L, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
+            val buffer = ByteBuffer.allocate(65536)
+            val cues = mutableListOf<AudioCue>()
+            var total = 0
+            while (sampleTime in 0 until stop) {
+                currentCoroutineContext().ensureActive()
+                val second = (sampleTime / 1_000_000L).toInt()
+                if (second >= start) {
+                    buffer.clear()
+                    val size = readSampleData(buffer, 0)
+                    if (size < 0) break
+                    buffer.position(0).limit(size)
+                    subtitleText(mime, buffer)?.let {
+                        total += it.length + 10
+                        check(total <= 1_048_576)
+                        cues.add(AudioCue(second, it))
+                    }
+                }
+                if (!advance()) break
+            }
+            if (cues.isNotEmpty()) return cues
+        } finally {
+            unselectTrack(track)
+        }
+    }
+    return emptyList()
+}
+
+internal suspend fun decodeVideoAudio(
+    extractor: MediaExtractor, start: Int, end: Int?, consume: WindowConsumer,
+) {
+    val track = (0 until extractor.trackCount).firstOrNull {
+        extractor.getTrackFormat(it).getString(MediaFormat.KEY_MIME)?.startsWith("audio/") == true
+    } ?: error("No audio track")
+    extractor.selectTrack(track)
+    extractor.seekTo(start * 1_000_000L, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
+    val format = extractor.getTrackFormat(track)
+    val mime = checkNotNull(format.getString(MediaFormat.KEY_MIME))
+    val windows = PcmWindows(start, end)
+    val stop = end?.times(1_000_000L) ?: Long.MAX_VALUE
+    suspend fun output(buffer: ByteBuffer, pts: Long, fmt: MediaFormat) {
+        windows.push(buffer, pts, fmt.getInteger(MediaFormat.KEY_SAMPLE_RATE),
+            fmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT),
+            if (fmt.containsKey(MediaFormat.KEY_PCM_ENCODING)) fmt.getInteger(MediaFormat.KEY_PCM_ENCODING)
+            else AudioFormat.ENCODING_PCM_16BIT, consume)
+    }
+    if (mime == MediaFormat.MIMETYPE_AUDIO_RAW) {
+        val buffer = ByteBuffer.allocateDirect(maxOf(65536, if (format.containsKey(MediaFormat.KEY_MAX_INPUT_SIZE))
+            format.getInteger(MediaFormat.KEY_MAX_INPUT_SIZE).coerceAtMost(1024 * 1024) else 0))
+        while (extractor.sampleTime in 0 until stop) {
+            currentCoroutineContext().ensureActive()
+            buffer.clear()
+            val size = extractor.readSampleData(buffer, 0)
+            if (size < 0) break
+            buffer.position(0).limit(size)
+            output(buffer, extractor.sampleTime, format)
+            if (!extractor.advance()) break
+        }
+    } else {
+        val codec = MediaCodec.createDecoderByType(mime)
+        try {
+            codec.configure(format, null, null, 0)
+            codec.start()
+            val info = MediaCodec.BufferInfo()
+            var inputDone = false
+            while (true) {
+                currentCoroutineContext().ensureActive()
+                if (!inputDone) {
+                    val index = codec.dequeueInputBuffer(10_000)
+                    if (index >= 0) {
+                        val pts = extractor.sampleTime
+                        val size = if (pts < 0 || pts >= stop) -1 else
+                            extractor.readSampleData(checkNotNull(codec.getInputBuffer(index)), 0)
+                        inputDone = size < 0
+                        codec.queueInputBuffer(index, 0, maxOf(size, 0), maxOf(pts, 0),
+                            if (inputDone) MediaCodec.BUFFER_FLAG_END_OF_STREAM else 0)
+                        if (!inputDone) extractor.advance()
+                    }
+                }
+                val index = codec.dequeueOutputBuffer(info, 10_000)
+                if (index < 0) continue
+                try {
+                    if (info.size > 0 && info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG == 0) {
+                        output(checkNotNull(codec.getOutputBuffer(index)), info.presentationTimeUs, codec.getOutputFormat(index))
+                    }
+                } finally {
+                    codec.releaseOutputBuffer(index, false)
+                }
+                if (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) break
+            }
+        } finally {
+            codec.release()
+        }
+    }
+    windows.flush(consume)
 }

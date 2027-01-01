@@ -3397,6 +3397,10 @@
   <string name="voice_settings_codex_voice_willow_desc">Live API · 愛爾蘭英語 · 女聲</string>
   <string name="voice_settings_codex_voice_stone_desc">Live API · 愛爾蘭英語 · 男聲</string>
   <string name="voice_settings_codex_voice_aabha_desc">Live API · 印度英語 · 女聲</string>
+  <string name="voice_settings_media_asr">音訊與影片轉寫</string>
+  <string name="voice_settings_media_asr_online_first">線上優先</string>
+  <string name="voice_settings_media_asr_local_first">本機優先</string>
+  <string name="voice_settings_media_asr_local_only">僅本機</string>
   <string name="voice_settings_asr_label">語音辨識</string>
   <string name="voice_settings_asr_picker_title">語音辨識</string>
   <string name="voice_settings_asr_system">系統辨識</string>

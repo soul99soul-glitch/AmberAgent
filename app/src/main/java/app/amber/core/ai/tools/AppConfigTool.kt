@@ -24,6 +24,7 @@ import app.amber.feature.macgateway.MacGatewayRepository
 import app.amber.feature.tools.LocalHeartbeatTools
 import app.amber.feature.voice.VoiceSettingsStore
 import app.amber.feature.voice.CustomVocabularyBuilder
+import app.amber.feature.voice.MediaAsrMode
 import app.amber.feature.voice.VoiceCallInterruptMode
 import app.amber.feature.voice.withRealtimeOption
 import app.amber.feature.macgateway.PeerDirectRouter
@@ -53,6 +54,7 @@ internal class AppConfigTool(
             Models use enabled model UUIDs, reasoning levels by name (follow = inherit for task levels).
             For providers set enabled/name with id. Use provider_config_apply for credentials, never echo secrets.
             For extensions set mcpEnabled with server id or pluginEnabled with plugin id. voice_tts customVocabulary uses one term per line.
+            voice_tts.mediaAsrMode for audio/video attachments accepts online_first (default), local_first or local_only (no audio upload).
             voice_tts.asrMode for cascaded calls accepts on_device_preferred, gemini_transcribe_live or qwen_audio_4_asr.
             voice_tts lists ttsProfiles for activeTtsProfileId. extensions.subAgentModelPool takes an array of enabled chat model UUIDs.
             extensions.subAgentMaxTurns (2–8), subAgentOutputBudgetChars (8000–200000). memory.contextCompactionEnabled and contextCompactionNotifyOnly are mutually exclusive.
@@ -189,6 +191,7 @@ internal class AppConfigTool(
                     when (key) {
                         "autoReadout" -> it.copy(autoReadout = value.flag())
                         "speakerPrivacy" -> it.copy(speakerPrivacy = value.flag())
+                        "mediaAsrMode" -> it.copy(mediaAsrMode = MediaAsrMode.valueOf(value.content.trim().uppercase()))
                         "callInterruptMode" -> it.copy(callInterruptMode = VoiceCallInterruptMode.valueOf(value.content.uppercase()))
                         "showLiveTranscriptInCall" -> it.copy(showLiveTranscriptInCall = value.flag())
                         "customVocabulary" -> {
@@ -250,7 +253,7 @@ internal class AppConfigTool(
         val after = snapshot(domain, target) ?: return statusResult("failed")
         val effective = when (domain) {
             "virtual_display" -> if (key == "autoMute" || (key == "screenOff" && args["value"] == JsonPrimitive(false))) "immediate" else "next_run"
-            "voice_tts" -> if (key in setOf("speakerPrivacy", "autoReadout")) "immediate" else "next_call"
+            "voice_tts" -> if (key in setOf("speakerPrivacy", "autoReadout", "mediaAsrMode")) "immediate" else "next_call"
             "settings", "notifications", "proactive", "sync", "cloud" -> "immediate"
             else -> "next_turn"
         }
@@ -339,6 +342,7 @@ internal class AppConfigTool(
                     put("speakerPrivacy", speakerPrivacy)
                     put("speechSpeed", activeSpeechSpeed)
                     put("callInterruptMode", callInterruptMode.name)
+                    put("mediaAsrMode", mediaAsrMode.name.lowercase())
                     put("asrMode", asrMode.name.lowercase())
                     put("callEngineMode", callEngineMode.name)
                     put("geminiLiveModel", geminiLiveModel.id)

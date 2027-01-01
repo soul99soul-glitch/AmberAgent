@@ -167,6 +167,13 @@ enum class VoiceCallInterruptMode(val title: String, val detail: String) {
 }
 
 @Serializable
+enum class MediaAsrMode {
+    @SerialName("online_first") ONLINE_FIRST,
+    @SerialName("local_first") LOCAL_FIRST,
+    @SerialName("local_only") LOCAL_ONLY,
+}
+
+@Serializable
 enum class VoiceAsrMode(val title: String, val detail: String) {
     @SerialName("on_device_preferred")
     ON_DEVICE_PREFERRED(
@@ -536,6 +543,7 @@ data class AndroidVoiceSettings(
     val geminiLiveLinkedProviderId: String? = null,
     val geminiVoiceBaseUrl: String = "",
     val callInterruptMode: VoiceCallInterruptMode = VoiceCallInterruptMode.AUTO,
+    val mediaAsrMode: MediaAsrMode = MediaAsrMode.ONLINE_FIRST,
     val asrMode: VoiceAsrMode = VoiceAsrMode.ON_DEVICE_PREFERRED,
     val customVocabulary: List<String> = emptyList(),
     val cloudAsrBaseUrl: String = "",

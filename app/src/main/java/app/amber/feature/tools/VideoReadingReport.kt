@@ -116,6 +116,7 @@ internal fun videoReport(raw: JsonObject, request: VideoRequest, ref: String?): 
         } else directory))
         put("excerpt", body)
         put("evidence", buildJsonArray { evidence.forEach(::add) })
+        if ("asr" in evidence) raw.string("asr_source")?.let { put("asr_source", it.utf8Prefix(128)) }
         put("limitations", buildJsonArray {
             if (compact) {
                 limits.take(6).forEach { add(it.utf8Prefix(256)) }

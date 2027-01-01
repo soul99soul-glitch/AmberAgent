@@ -1,6 +1,7 @@
 package app.amber.feature.tools
 
 import android.media.AudioFormat
+import app.amber.feature.voice.MediaAsrMode.ONLINE_FIRST
 import app.amber.ai.core.MessageRole
 import app.amber.ai.ui.UIMessage
 import app.amber.ai.ui.UIMessagePart
@@ -62,14 +63,14 @@ class TinyAsrTest {
         try {
             val base = "http://127.0.0.1:${server.address.port}"
             val decode: suspend (WindowConsumer) -> Unit = { consume -> consume(120, ByteArray(64), 64) }
-            val cloud = CloudAsr("$base/audio/transcriptions".toHttpUrl(), "private-key", "whisper-1")
-            val remote = transcribeVideo(request, cloud, { error("unexpected local lookup") },
+            val cloud = whisperAsr("$base/audio/transcriptions".toHttpUrl(), "private-key", "whisper-1")
+            val remote = transcribeVideo(request, ONLINE_FIRST, { listOf(cloud) }, { error("unexpected local lookup") },
                 { _, _, _ -> error("unexpected local ASR") }, decode)
             assertEquals("[02:00] 云端材料", remote.string("excerpt"))
             assertFalse(remote.toString().contains("private-key"))
-            val offline = CloudAsr("$base/unavailable".toHttpUrl(), null, "whisper-1")
+            val offline = whisperAsr("$base/unavailable".toHttpUrl(), null, "whisper-1")
             for (service in listOf(offline, null)) {
-                val local = transcribeVideo(request, service, { setOf("zh") }, { language, _, _ ->
+                val local = transcribeVideo(request, ONLINE_FIRST, { listOfNotNull(service) }, { setOf("zh") }, { language, _, _ ->
                     assertEquals("zh", language)
                     listOf(AudioCue(1, "本地材料"), AudioCue(60, "越界"))
                 }, decode)
@@ -78,7 +79,7 @@ class TinyAsrTest {
                 assertEquals("android_local", local.string("executor"))
                 assertTrue(local.toString().encodeToByteArray().size <= 49152)
             }
-            val missing = transcribeVideo(request, null, { emptySet() }, { _, _, _ -> error("no model") }) { error("no decode") }
+            val missing = transcribeVideo(request, ONLINE_FIRST, { emptyList() }, { emptySet() }, { _, _, _ -> error("no model") }) { error("no decode") }
             assertEquals(JsonPrimitive(false), missing["ok"])
             assertTrue(missing.toString().contains("tinyasr download zh"))
         } finally {
@@ -97,8 +98,8 @@ class TinyAsrTest {
         }
         server.start()
         try {
-            val cloud = CloudAsr("http://127.0.0.1:${server.address.port}/".toHttpUrl(), null, "whisper-1")
-            val report = transcribeVideo(request.copy(frames = false, start = null, end = null), cloud,
+            val cloud = whisperAsr("http://127.0.0.1:${server.address.port}/".toHttpUrl(), null, "whisper-1")
+            val report = transcribeVideo(request.copy(frames = false, start = null, end = null), ONLINE_FIRST, { listOf(cloud) },
                 { error("unexpected local lookup") }, { _, _, _ -> error("unexpected local ASR") }) { consume ->
                 consume(0, ByteArray(64), 64)
                 consume(300, ByteArray(64), 64)
@@ -118,7 +119,7 @@ class TinyAsrTest {
         for ((packs, expected) in listOf(setOf("zh") to "zh", setOf("en") to "en", setOf("zh", "en") to "auto")) {
             var checks = 0
             val languages = mutableListOf<String>()
-            transcribeVideo(request.copy(start = null, end = null), null, { checks++; packs }, { language, _, _ ->
+            transcribeVideo(request.copy(start = null, end = null), ONLINE_FIRST, { emptyList() }, { checks++; packs }, { language, _, _ ->
                 languages += language
                 emptyList()
             }) { consume ->

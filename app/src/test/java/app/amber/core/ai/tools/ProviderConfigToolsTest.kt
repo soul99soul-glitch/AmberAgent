@@ -1,6 +1,9 @@
 package app.amber.core.ai.tools
 
 import android.app.Application
+import app.amber.feature.tools.videoOnlineAsr
+import app.amber.feature.voice.VoiceSettingsStore
+import app.amber.feature.runtime.ExecutionPolicy
 import android.content.Context
 import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
@@ -308,6 +311,45 @@ class ProviderConfigToolsTest {
         set("virtual_display", "screenOff", "false")
         set("virtual_display", "autoMute", "false")
         assertFalse(app.amber.core.automation.display.isPhoneUseVirtualDisplayAutoMuteEnabled(context))
+    }
+
+    @Test
+    fun appConfigReadsAndPersistsMediaAsrIndependently() = runBlocking {
+        seed(app.amber.core.settings.Settings.dummy().copy(init = false))
+        val voice = VoiceSettingsStore(context, secretStore)
+        val control = AppConfigTool(context, settingsStore, voice, app.amber.feature.bot.SpecialistBotStore(), tools()).tool()
+        suspend fun get() = runTool(control, """{"action":"get","domain":"voice_tts","key":"mediaAsrMode"}""").field("value")
+        suspend fun set(mode: String) = runTool(control,
+            """{"action":"set","domain":"voice_tts","key":"mediaAsrMode","value":"$mode"}""")
+        assertEquals("online_first", get())
+        val callMode = voice.current.asrMode
+        for (mode in listOf("local_first", "online_first", "local_only")) {
+            assertEquals("immediate", set(mode).field("effective"))
+            assertEquals(mode, get())
+            assertEquals(mode, VoiceSettingsStore(context, secretStore).current.mediaAsrMode.name.lowercase())
+            assertEquals(callMode, voice.current.asrMode)
+        }
+        assertEquals("invalid_arguments", set("unknown").field("status"))
+        assertEquals("local_only", get())
+    }
+
+    @Test
+    fun videoAsrReusesOnlyConfiguredCredentialsAndAllowedOrigins() {
+        val voice = VoiceSettingsStore(context, secretStore)
+        val chat = openAiProvider.copy(apiKey = "chat-only-key")
+        val dash = chat.copy(baseUrl = "https://dashscope-intl.aliyuncs.com/compatible-mode/v1")
+        val providers = listOf(chat, dash, googleOAuthProvider)
+        fun sources(policy: ExecutionPolicy? = null) = voice.videoOnlineAsr(providers, policy).map { it.source }
+        assertEquals(emptyList<String>(), sources())
+        voice.update { it.copy(dashScopeVoice = it.dashScopeVoice.copy(workspaceId = "ws-test", region = "ap-southeast-1")) }
+        assertEquals(listOf("dashscope"), sources())
+        voice.setGeminiVoiceApiKey("dedicated-test-key")
+        assertEquals(listOf("dashscope", "gemini"), sources())
+        voice.setCloudAsrApiKey("whisper-test-key")
+        assertEquals(listOf("whisper", "dashscope", "gemini"), sources())
+        assertEquals(listOf("dashscope"), sources(ExecutionPolicy(allowedDomains = listOf("ws-test.ap-southeast-1.maas.aliyuncs.com"))))
+        assertEquals(listOf("gemini"), sources(ExecutionPolicy(allowedDomains = listOf("generativelanguage.googleapis.com"))))
+        assertTrue(sources(ExecutionPolicy(allowedDomains = emptyList())).isEmpty())
     }
 
     @Test

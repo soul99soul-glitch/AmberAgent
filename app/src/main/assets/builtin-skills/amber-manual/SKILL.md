@@ -21,7 +21,7 @@ read-resources:
 
 | 问题或关键词 | 章节 | path |
 | --- | --- | --- |
-| 没人说话多久挂断、陪聊续时、打断、伴读、语音条、外放隐私、iSH 和 TinyASR 离线转写 | 01 语音与朗读 | `references/01-voice-and-tts.md` |
+| 没人说话多久挂断、陪聊续时、打断、伴读、语音条、外放隐私、iSH、音视频转写、在线优先、本机优先、仅本机、TinyASR | 01 语音与朗读 | `references/01-voice-and-tts.md` |
 | 聊天和语音模型、识图、生图、思考档位、Magpie 换线、桌面操作决策、mac_ui_run、手机快速判断、操作主导、runtime_status | 02 模型与思考 | `references/02-models-and-thinking.md` |
 | 扫码、本机与云端、派活与回传、iOS 跨端任务看板入口与红点、读网页、配图、看视频、音频、播客、`read_page`、`watch_video`、精读、`focus`、`source_ref`、B 站登录态、YouTube、跨端动态、跨端与来信、静默与来信、全部记录、去重、原文直达、默认静默交付、重试汇总、正文保留期、同步范围、锁屏交接、工具超时 | 03 多终端 | `references/03-cloud-and-cross-device.md` |
 | 盯进展、定时提醒、心跳预算、专职 Bot、任务超时和停止、`data_manage`、主动消息收件箱 | 04 主动关注与任务 | `references/04-proactive-and-tasks.md` |

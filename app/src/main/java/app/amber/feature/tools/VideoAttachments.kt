@@ -5,20 +5,14 @@ import app.amber.ai.core.MessageRole
 import app.amber.ai.ui.UIMessage
 import app.amber.ai.ui.UIMessagePart
 import app.amber.ai.util.mediaDisplayName
-import app.amber.common.http.await
 import app.amber.core.settings.prefs.SettingsAggregator
 import app.amber.feature.runtime.ExecutionPaths
 import app.amber.feature.runtime.ExecutionPolicy
-import app.amber.feature.runtime.ExecutionPolicyGate
-import app.amber.feature.voice.CloudTtsClient
-import app.amber.feature.voice.VoiceAsrMode
+import app.amber.feature.voice.MediaAsrMode
 import app.amber.feature.voice.VoiceSettingsStore
 import app.amber.feature.workspace.WorkspaceManager
 import java.io.File
-import java.nio.ByteBuffer
-import java.nio.ByteOrder
 import java.util.Locale
-import java.util.concurrent.TimeUnit
 import kotlin.coroutines.AbstractCoroutineContextElement
 import kotlin.coroutines.CoroutineContext
 import kotlin.uuid.Uuid
@@ -26,12 +20,6 @@ import kotlinx.coroutines.*
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.json.*
-import okhttp3.HttpUrl
-import okhttp3.MediaType.Companion.toMediaType
-import okhttp3.MultipartBody
-import okhttp3.OkHttpClient
-import okhttp3.Request
-import okhttp3.RequestBody.Companion.toRequestBody
 
 internal class VideoRunPolicy(val policy: ExecutionPolicy) : AbstractCoroutineContextElement(Key) {
     companion object Key : CoroutineContext.Key<VideoRunPolicy>
@@ -75,27 +63,28 @@ internal class VideoAttachments(
                 return@withContext failedReport("此任务无权读取该附件。", "local")
             }
         }
-        val cloud = cloudAsr(policy)
-        val models = TinyAsrModels(context)
         val start = request.start ?: ((request.end ?: 60) - 60).coerceAtLeast(0)
         lock.withLock {
-            transcribeVideo(request, cloud, models::installed,
-                { language, pcm, length -> runTinyAsr(context, models.directory, language, pcm, length) },
-                { consume -> decodeVideoAudio(context, source, start, request.end, consume) })
+            withVideoExtractor(context, source) { extractor ->
+                val subtitles = extractor.subtitles(start, request.end)
+                if (subtitles.isNotEmpty()) {
+                    val transcript = StringBuilder()
+                    subtitles.forEach { transcript.appendCue(0, it) }
+                    return@withVideoExtractor videoReport(buildJsonObject {
+                        put("ok", true)
+                        put("evidence", buildJsonArray { add("subtitles") })
+                        put("transcript_excerpt", transcript.toString().trimEnd())
+                        if (request.frames == true) put("limitations", buildJsonArray { add("仅读取字幕，未提取画面。") })
+                    }, request, null)
+                }
+                val models by lazy { TinyAsrModels(context) }
+                transcribeVideo(request, voice.current.mediaAsrMode,
+                    { voice.videoOnlineAsr(settings.settingsFlow.value.providers, policy) },
+                    { models.installed() },
+                    { language, pcm, length -> runTinyAsr(context, models.directory, language, pcm, length) },
+                    { consume -> decodeVideoAudio(extractor, start, request.end, consume) })
+            }
         }
-    }
-
-    private fun cloudAsr(policy: ExecutionPolicy?): CloudAsr? {
-        val current = voice.current
-        // Never turn an unrelated chat API key into permission to upload a recording.
-        val providers = if (!current.cloudAsrLinkedProviderId.isNullOrBlank() || current.asrMode == VoiceAsrMode.CLOUD_OPENAI)
-            settings.settingsFlow.value.providers else emptyList()
-        val (base, key, model) = voice.resolvedCloudAsrConfiguration(providers)
-        if (key == null && current.cloudAsrBaseUrl.isBlank()) return null
-        val url = CloudTtsClient.httpEndpoint(base, "/audio/transcriptions") ?: return null
-        if (policy != null && ExecutionPolicyGate.denialReason(TOOL_WATCH_VIDEO,
-                buildJsonObject { put("url", url.toString()) }.toString(), policy, Json) != null) return null
-        return CloudAsr(url, key, model)
     }
 }
 
@@ -105,81 +94,80 @@ internal class UnsafeTranscript : Exception()
 internal typealias WindowConsumer = suspend (Int, ByteArray, Int) -> Unit
 internal data class AudioCue(val second: Int, val text: String)
 
+private fun StringBuilder.appendCue(offset: Int, cue: AudioCue) {
+    if (cue.text.isBlank()) return
+    if (hasVideoCredentials(JsonPrimitive(cue.text))) throw UnsafeTranscript()
+    check(length + cue.text.length <= 1_048_576)
+    val sec = offset + cue.second
+    append(String.format(Locale.ROOT, "[%02d:%02d] ", sec / 60, sec % 60))
+        .append(cue.text.trim().replace('\n', ' ')).append('\n')
+}
+
 internal suspend fun transcribeVideo(
     request: VideoRequest,
-    cloud: CloudAsr?,
+    mode: MediaAsrMode,
+    online: () -> List<VideoAsr>,
     installed: suspend () -> Set<String>,
     local: suspend (String, ByteArray, Int) -> List<AudioCue>,
     decode: suspend (WindowConsumer) -> Unit,
 ): JsonObject {
-    // Resolve once, only if local recognition is needed. Only verified packs may enter auto mode.
-    suspend fun localLanguage(): String? {
-        val languages = installed()
-        return if (languages.isEmpty()) null else languages.singleOrNull() ?: "auto"
+    // Resolve each group only when reached. A failed engine stays out for later windows.
+    val tiny: suspend () -> List<VideoAsr> = {
+        val languages = try {
+            installed()
+        } catch (_: java.io.IOException) {
+            emptySet()
+        }
+        if (languages.isEmpty()) emptyList() else {
+            val language = languages.singleOrNull() ?: "auto"
+            listOf(VideoAsr("tinyasr") { bytes, length -> local(language, bytes, length) })
+        }
     }
-    var language = if (cloud == null) localLanguage() ?: return failedReport(TINY_ASR_GUIDE, "local") else null
+    val remote: suspend () -> List<VideoAsr> = { online() }
+    val groups = when (mode) {
+        MediaAsrMode.ONLINE_FIRST -> listOf(remote, tiny)
+        MediaAsrMode.LOCAL_FIRST -> listOf(tiny, remote)
+        MediaAsrMode.LOCAL_ONLY -> listOf(tiny)
+    }.iterator()
+    val sources = ArrayDeque<VideoAsr>()
+    suspend fun next(): VideoAsr? {
+        while (sources.isEmpty() && groups.hasNext()) {
+            val resolve = groups.next()
+            sources.addAll(resolve())
+        }
+        return sources.removeFirstOrNull()
+    }
+    var engine = next() ?: return failedReport(TINY_ASR_GUIDE, "local")
+    val used = linkedSetOf<String>()
     val transcript = StringBuilder()
     val limitations = mutableListOf<String>()
     if (request.frames == true) limitations += "仅转写音轨，未提取画面。"
     decode { offset, bytes, length ->
-        val remote = if (language == null) try {
-            checkNotNull(cloud).transcribe(bytes, length)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (_: Exception) {
-            language = localLanguage() ?: throw AsrUnavailable()
-            limitations += "云端转写未完成，已切换到本机。"
-            null
-        } else null
-        val cues = remote ?: local(checkNotNull(language), bytes, length)
-        for (cue in cues) {
-            if (cue.text.isBlank()) continue
-            if (hasVideoCredentials(JsonPrimitive(cue.text))) throw UnsafeTranscript()
-            check(transcript.length + cue.text.length <= 1_048_576)
-            val sec = offset + cue.second
-            transcript.append(String.format(Locale.ROOT, "[%02d:%02d] ", sec / 60, sec % 60))
-                .append(cue.text.trim().replace('\n', ' ')).append('\n')
+        while (true) {
+            val cues = try {
+                engine.transcribe(bytes, length)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                currentCoroutineContext().ensureActive()
+                engine = next() ?: throw AsrUnavailable()
+                if (engine.source == "tinyasr") limitations += "云端转写未完成，已切换到本机。"
+                continue
+            }
+            if (cues.any { it.text.isNotBlank() }) used += engine.source
+            cues.forEach { transcript.appendCue(offset, it) }
+            break
         }
     }
     val raw = buildJsonObject {
         put("ok", transcript.isNotBlank())
         put("transcript_excerpt", transcript.toString().trimEnd())
         put("evidence", buildJsonArray { if (transcript.isNotBlank()) add("asr") })
+        if (used.isNotEmpty()) put("asr_source", used.joinToString(","))
         if (transcript.isBlank()) put("error", "未在该时段识别到语音。")
         put("limitations", buildJsonArray { limitations.forEach(::add) })
     }
     return videoReport(raw, request, null)
-}
-
-internal class CloudAsr(private val url: HttpUrl, private val key: String?, private val model: String) {
-    suspend fun transcribe(bytes: ByteArray, length: Int): List<AudioCue> {
-        ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN).apply {
-            put("RIFF".toByteArray()).putInt(length - 8).put("WAVEfmt ".toByteArray())
-            putInt(16).putShort(1).putShort(1).putInt(PCM_RATE).putInt(PCM_RATE * 2).putShort(2).putShort(16)
-            put("data".toByteArray()).putInt(length - WAV_HEADER)
-        }
-        val form = MultipartBody.Builder().setType(MultipartBody.FORM)
-            .addFormDataPart("model", model)
-            .addFormDataPart("file", "audio.wav", bytes.toRequestBody("audio/wav".toMediaType(), 0, length))
-            .build()
-        val request = Request.Builder().url(url).post(form)
-            .apply { if (!key.isNullOrBlank()) header("Authorization", "Bearer $key") }.build()
-        return client.newCall(request).await().use { response ->
-            check(response.isSuccessful && !response.body.source().request(1024L * 1024))
-            val field = Json.parseToJsonElement(response.body.string()).jsonObject["text"]
-            check(field is JsonPrimitive && field.isString) { "Invalid ASR text" }
-            val text = field.content
-            if (text.isBlank()) return@use emptyList()
-            check(key.isNullOrEmpty() || !text.contains(key))
-            listOf(AudioCue(0, text))
-        }
-    }
-
-    private companion object {
-        // Keep multipart boundaries and avoid recording the request body in the app's HTTP history.
-        val client = OkHttpClient.Builder().followRedirects(false).retryOnConnectionFailure(false)
-            .callTimeout(90, TimeUnit.SECONDS).build()
-    }
 }
 
 private suspend fun runTinyAsr(context: Context, models: File, language: String, pcm: ByteArray, length: Int): List<AudioCue> {

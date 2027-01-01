@@ -3656,6 +3656,10 @@ My task:</string>
   <string name="voice_settings_interrupt_headphones_desc">Auto on headphones, tap on speaker</string>
   <string name="voice_settings_interrupt_ptt">Push to talk</string>
   <string name="voice_settings_interrupt_ptt_desc">Hold to talk, best in noisy places</string>
+  <string name="voice_settings_media_asr">Audio and video transcription</string>
+  <string name="voice_settings_media_asr_online_first">Online first</string>
+  <string name="voice_settings_media_asr_local_first">On-device first</string>
+  <string name="voice_settings_media_asr_local_only">On-device only</string>
   <string name="voice_settings_asr_label">Speech Recognition</string>
   <string name="voice_settings_asr_picker_title">Speech Recognition</string>
   <string name="voice_settings_asr_system">System Recognition</string>

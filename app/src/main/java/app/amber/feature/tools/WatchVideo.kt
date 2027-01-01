@@ -184,7 +184,7 @@ internal class WatchVideo(
         } catch (_: UnsafeTranscript) {
             videoFailure("转写结果含凭据，已忽略。", "local")
         } catch (_: AsrUnavailable) {
-            videoFailure("云端转写失败。$TINY_ASR_GUIDE", "local")
+            videoFailure("转写不可用。$TINY_ASR_GUIDE", "local")
         } catch (_: MacGatewayException.NotFound) {
             videoFailure("当前云端不支持媒体读取，或请求已失效。")
         } catch (_: MacGatewayException.Forbidden) {

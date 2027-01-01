@@ -19,7 +19,7 @@ import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
 
-internal const val TINY_ASR_GUIDE = "请在「设置 → Agent 运行环境 → 离线转写」安装语言包，或在 Alpine 执行 tinyasr download zh / tinyasr download en。"
+internal const val TINY_ASR_GUIDE = "可配置在线转写（Whisper、百炼或 Gemini）并选择允许联网的转写模式，或在「设置 → Agent 运行环境 → 离线转写」安装 TinyASR 语言包，或在 Alpine 执行 tinyasr download zh / tinyasr download en。"
 
 internal class TinyAsrModels(val directory: File, catalog: List<String>) {
     constructor(context: Context) : this(
