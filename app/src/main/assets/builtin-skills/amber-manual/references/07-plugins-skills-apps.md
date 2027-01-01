@@ -16,6 +16,8 @@
 
 - iOS、Mac 手册只读应用内资源，忽略同名旧副本。iOS 自动加入助手目录，普通技能读取上限 256 KiB。Mac 手册和 plugin-development 默认启用，手动禁用后跨重启保留。普通单文件导入无法读取未随包提供的附件。
 - Android、鸿蒙单文件上限 4 MiB。Android 内置手册固定启用，同名用户文件保留，手册按清单读取。鸿蒙内置项只读，精简工具配置只开放此手册查询，省略路径时返回去掉头信息的说明。若已有同名用户技能，保留用户原件，需先确认来源。
+- Mac 本机主助手用 `app_config` 的 extensions 域管理 stdio MCP。无 id 时 get 列编号，upsert 的 values 传 name、command，可加 args 字符串数组、env 字符串字典、enabled（默认开）。导入用 values.mcpServers，只收 stdio，整批校验后写入。
+- 带 id 用 get 查状态、工具、参数个数和环境变量名。set 只传改动项，env 整体替换，凭据放钥匙串，改凭据须确认。保存不启动，停用即断开。单独 set `refresh=true` 连接并刷新，`reconnect=true` 重启进程。失败时工具列表可能是缓存。移除和工具开关见设置。
 - Android、鸿蒙的 MCP 支持 SSE、Streamable HTTP，工具请求超时 120 秒。鸿蒙连接超时 15 秒，管理器最多重连 5 次，从 1 秒指数退避到最多 30 秒，未提供本地 stdio 进程入口。
 
 ## 动态插件能做什么
