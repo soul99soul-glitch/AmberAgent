@@ -39,7 +39,9 @@ import app.amber.core.context.ConversationCompact
 import app.amber.core.context.ConversationContextEngine
 import app.amber.core.context.ConversationContextRepository
 import app.amber.core.infra.AppScope
+import app.amber.agent.data.db.entity.MemoryEntity
 import app.amber.core.memory.recall.MemoryRecallStore
+import app.amber.feature.subagent.toIsolatedSubAgentSettings
 import app.amber.core.model.AMBER_AGENT_ID
 import app.amber.core.model.Conversation
 import app.amber.core.model.MessageNode
@@ -336,24 +338,52 @@ class ChatGenerationRoundEngineTest : DurableRuntimeTestBase() {
         openAIImageGateway = gateway,
     )
 
-    private fun engine(
-        gateway: ScriptedGateway,
-        providerCatalog: ProviderCatalog = providerCatalog(gateway),
-        agentSoulStore: AgentSoulStore? = null,
-        contextEngine: ConversationContextEngine = contextEngine(providerCatalog),
-    ): ChatGenerationRoundEngine {
-        val conversationRepo = conversationRepository()
-        val memoryRepo = MemoryRepository(
+    @Test
+    fun isolatedSubAgentRoundPreservesMainResidentUsage() = runBlocking {
+        val model = visionModel()
+        val base = settings(model, providerSetting(model))
+        val parent = base.copy(agentRuntime = base.agentRuntime.copy(
+            enableCoreMemory = true,
+            memoryRecall = base.agentRuntime.memoryRecall.copy(residentBudget = 2000),
+        ))
+        val content = "甲".repeat(2200)
+        database.memoryDao().insertMemory(MemoryEntity(assistantId = "__global__", scope = "core", content = content))
+        val store = memoryStore()
+        val gateway = ScriptedGateway(List(2) { ScriptedGateway.Attempt(listOf(completeChunk("Ready"))) })
+        val engine = engine(gateway, memoryRecallStore = store)
+        engine.generateRound(request(model, parent, listOf(UIMessage.user("Main")), stream = false)) {}
+        val usage = requireNotNull(store.residentUsage.value)
+        assertTrue(usage.overBudget)
+        assertTrue(gateway.received.first().any { content in it.toText() })
+
+        engine.generateRound(request(model, parent.toIsolatedSubAgentSettings(), listOf(UIMessage.user("Isolated")),
+            stream = false, isolateAgentPersona = true)) {}
+        assertTrue(gateway.received[1].none { content in it.toText() })
+        assertEquals(usage, store.residentUsage.value)
+    }
+
+    private fun memoryStore() = MemoryRecallStore(
+        MemoryRepository(
             memoryDAO = database.memoryDao(),
             candidateDAO = database.memoryCandidateDao(),
             eventDAO = database.memoryEventDao(),
             appDatabase = database,
         )
+    )
+
+    private fun engine(
+        gateway: ScriptedGateway,
+        providerCatalog: ProviderCatalog = providerCatalog(gateway),
+        agentSoulStore: AgentSoulStore? = null,
+        contextEngine: ConversationContextEngine = contextEngine(providerCatalog),
+        memoryRecallStore: MemoryRecallStore = memoryStore(),
+    ): ChatGenerationRoundEngine {
+        val conversationRepo = conversationRepository()
         return ChatGenerationRoundEngine(
             context = context,
             providerCatalog = providerCatalog,
             json = json,
-            memoryRecallStore = MemoryRecallStore(memoryRepo),
+            memoryRecallStore = memoryRecallStore,
             conversationRepo = conversationRepo,
             aiLoggingManager = AILoggingManager(),
             conversationContextEngine = contextEngine,
@@ -393,10 +423,11 @@ class ChatGenerationRoundEngineTest : DurableRuntimeTestBase() {
         events: AgentEventWriter? = null,
         firstTurnUserId: Uuid? = messages.lastOrNull { it.role == MessageRole.USER }?.id,
         specialistBotPrompt: String? = null,
+        isolateAgentPersona: Boolean = false,
     ): GenerationRoundRequest {
         val resolvedConversation = conversation ?: conversationFor(messages)
         return GenerationRoundRequest(
-            settings = settings.toGenerationSettings(model, specialistBotPrompt),
+            settings = settings.toGenerationSettings(model, specialistBotPrompt, isolateAgentPersona),
             messages = messages,
             transformers = transformers,
             model = model,

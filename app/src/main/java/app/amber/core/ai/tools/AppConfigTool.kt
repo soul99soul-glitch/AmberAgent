@@ -15,6 +15,7 @@ import app.amber.ai.core.Tool
 import app.amber.ai.ui.UIMessagePart
 import app.amber.core.jev.JevMode
 import app.amber.core.jev.JevPurpose
+import app.amber.core.memory.model.ResidentMemoryBudget
 import app.amber.core.settings.*
 import app.amber.core.settings.prefs.SettingsAggregator
 import app.amber.core.utils.appLocale
@@ -37,6 +38,8 @@ private val domains = listOf("settings", "models", "providers", "search", "memor
 private val heartbeatKeys = setOf("enabled", "check_in_enabled", "check_in_prompt", "interval_minutes", "check_in_interval_minutes",
     "quiet_hours_enabled", "quiet_start", "quiet_end", "daily_budget", "battery_guard_percent", "require_charging")
 
+private class ResidentBudgetLocked : Exception()
+
 internal class AppConfigTool(
     private val context: Context,
     private val store: SettingsAggregator,
@@ -58,6 +61,7 @@ internal class AppConfigTool(
             voice_tts.asrMode for cascaded calls accepts on_device_preferred, gemini_transcribe_live or qwen_audio_4_asr.
             voice_tts lists ttsProfiles for activeTtsProfileId. extensions.subAgentModelPool takes an array of enabled chat model UUIDs.
             extensions.subAgentMaxTurns (2–8), subAgentOutputBudgetChars (8000–200000). memory.contextCompactionEnabled and contextCompactionNotifyOnly are mutually exclusive.
+            memory.residentBudget is a soft limit for core memory, separate from dynamic recall. Set an integer or "default". Only the user can lock or unlock it.
             virtual_display controls windowMode (FLOATING or DOCKED), screenOff and autoMute. proactive.interval_minutes schedules checks, check_in_interval_minutes spaces greetings.
             sync collaboration controls device access, clipboard enables clipboard sharing. LAN is automatic with OS permission.
             persona_bots upsert(name,instructions[,id,tagline]) or delete(id).
@@ -101,6 +105,9 @@ internal class AppConfigTool(
             }
         }
         var target = id
+        val requested = if (domain == "memory" && key == "residentBudget" && args["value"] == JsonPrimitive("default")) {
+            JsonPrimitive(ResidentMemoryBudget.DEFAULT)
+        } else args["value"]
         if (domain != "persona_bots" && (action !in setOf("set", "upsert") || key == null ||
                 args.keys.any { it !in setOf("action", "domain", "key", "value", "id") })) return unsupported
         if (domain == "extensions" && key == "subAgentModelPool") {
@@ -135,7 +142,7 @@ internal class AppConfigTool(
                 return statusResult("requires_user_action")
             }
             if (key !in before) return unsupported
-            val value = args["value"] as? JsonPrimitive ?: return statusResult("invalid_arguments")
+            val value = requested as? JsonPrimitive ?: return statusResult("invalid_arguments")
             require(value != JsonNull)
             when (domain) {
                 "permissions" -> {
@@ -241,6 +248,14 @@ internal class AppConfigTool(
                     val result = invoke(heartbeat?.getTools().orEmpty(), "proactive_checkin_configure", buildJsonObject { put(key, value) })
                     if (result.field("status") != "updated") return statusResult("invalid_arguments")
                 }
+                "memory" -> {
+                    if (key.startsWith("residentBudget") && key != "residentBudget") return unsupported
+                    try {
+                        store.update { it.patchSetting(domain, key, value, id) }
+                    } catch (_: ResidentBudgetLocked) {
+                        return statusResult("locked")
+                    }
+                }
                 "settings" -> if (key == "language") {
                     if (Build.VERSION.SDK_INT < 33) return statusResult("requires_user_action")
                     require(value.content in setOf("system", "en", "zh-CN", "zh-TW", "ja", "ko", "ru"))
@@ -259,7 +274,6 @@ internal class AppConfigTool(
         }
         return buildJsonObject {
             val actual = key?.let { after[it] }
-            val requested = args["value"]
             val matched = actual == requested || (actual is JsonPrimitive && requested is JsonPrimitive &&
                 (actual.content.equals(requested.content, true) ||
                     (actual.doubleOrNull != null && actual.doubleOrNull == requested.doubleOrNull)))
@@ -364,9 +378,18 @@ internal class AppConfigTool(
                     put("short_term", runtime.enableShortTermMemory)
                     put("long_term", runtime.enableLongTermMemory)
                     put("recentChats", runtime.enableRecentChatsReference)
-                    put("maxItems", runtime.memoryRecall.maxItems)
-                    put("maxPromptChars", runtime.memoryRecall.maxPromptChars)
-                    put("debug", runtime.memoryRecall.debug)
+                    val recall = runtime.memoryRecall
+                    put("residentBudget", recall.effectiveResidentBudget)
+                    put("residentBudgetEffective", recall.effectiveResidentBudget)
+                    put("residentBudgetDefault", ResidentMemoryBudget.DEFAULT)
+                    put("residentBudgetPresets", JsonArray(ResidentMemoryBudget.presets.map { JsonPrimitive(it) }))
+                    put("residentBudgetMin", ResidentMemoryBudget.range.first)
+                    put("residentBudgetMax", ResidentMemoryBudget.range.last)
+                    put("residentBudgetReset", "default")
+                    put("residentBudgetLocked", recall.residentBudgetLocked)
+                    put("maxItems", recall.maxItems)
+                    put("maxPromptChars", recall.maxPromptChars)
+                    put("debug", recall.debug)
                     put("extractionEnabled", runtime.memoryWorker.extractionEnabled)
                     put("dreamMaintenanceEnabled", runtime.memoryWorker.dreamMaintenanceEnabled)
                     put("maxDailyRuns", runtime.memoryWorker.maxDailyRuns)
@@ -505,6 +528,12 @@ internal fun Settings.patchSetting(domain: String, key: String, value: JsonPrimi
                 current.copy(notifyOnly = on, enabled = !on && current.enabled)
             }
             copy(agentRuntime = r.copy(contextCompaction = next))
+        }
+        "memory.residentBudget" -> {
+            // Use the persisted snapshot under SettingsAggregator's write mutex, including on reset.
+            if (r.memoryRecall.residentBudgetLocked) throw ResidentBudgetLocked()
+            val chars = number(ResidentMemoryBudget.range)
+            copy(agentRuntime = r.copy(memoryRecall = r.memoryRecall.copy(residentBudget = chars)))
         }
         "memory.maxItems" -> copy(agentRuntime = r.copy(memoryRecall = r.memoryRecall.copy(maxItems = number(1..40))))
         "memory.maxPromptChars" -> copy(agentRuntime = r.copy(memoryRecall = r.memoryRecall.copy(maxPromptChars = number(256..12000))))

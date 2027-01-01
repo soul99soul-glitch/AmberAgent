@@ -191,6 +191,7 @@ class ChatGenerationRoundEngine(
             locale = context.appLocale(),
             runKey = request.runId,
             allowSemantic = conversation == null,
+            recordUsage = !settings.isolateAgentPersona,
             conversationId = conversation?.id?.toString(),
         )
         if (perfEnabled) {

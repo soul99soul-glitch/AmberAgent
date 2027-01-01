@@ -3,10 +3,14 @@ package app.amber.core.ai.tools
 import android.app.Application
 import app.amber.feature.tools.videoOnlineAsr
 import app.amber.feature.voice.VoiceSettingsStore
+import app.amber.feature.modelcouncil.ModelCouncilSeat
+import app.amber.feature.prompts.AgentPromptConfigRepository
 import app.amber.feature.runtime.ExecutionPolicy
 import android.content.Context
 import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
+import androidx.datastore.preferences.core.edit
+import app.amber.core.infra.PreferencesKeys
 import androidx.datastore.preferences.core.PreferenceDataStoreFactory
 import app.amber.agent.R
 import app.amber.ai.core.Tool
@@ -254,6 +258,118 @@ class ProviderConfigToolsTest {
         val parts = tool.execute(JsonInstant.parseToJsonElement(input))
         val text = parts.filterIsInstance<UIMessagePart.Text>().joinToString("") { it.text }
         return JsonInstant.parseToJsonElement(text).jsonObject
+    }
+
+    @Test
+    fun residentBudgetUpgradesAndRoundTripsThroughAppConfig() = runBlocking {
+        settingsDataStore.edit {
+            it[PreferencesKeys.AGENT_RUNTIME] = """{"memoryRecall":{"maxItems":17,"maxPromptChars":2150,"debug":true}}"""
+        }
+        withTimeout(5_000) { settingsStore.settingsFlow.first { it.agentRuntime.memoryRecall.maxItems == 17 } }
+        val voice = VoiceSettingsStore(context, secretStore)
+        val control = AppConfigTool(context, settingsStore, voice, app.amber.feature.bot.SpecialistBotStore(), tools()).tool()
+        suspend fun get() = runTool(control, """{"action":"get","domain":"memory"}""").getValue("value").jsonObject
+        suspend fun set(value: String) =
+            runTool(control, """{"action":"set","domain":"memory","key":"residentBudget","value":$value}""")
+        val before = get()
+        assertEquals("4000", before["residentBudget"].toString())
+        assertEquals("4000", before["residentBudgetDefault"].toString())
+        assertEquals("4000", before["residentBudgetEffective"].toString())
+        assertEquals("false", before["residentBudgetLocked"].toString())
+        assertEquals("2000", before["residentBudgetMin"].toString())
+        assertEquals("12000", before["residentBudgetMax"].toString())
+        assertEquals("[2000,4000,8000]", before["residentBudgetPresets"].toString())
+        assertEquals("default", before.field("residentBudgetReset"))
+        for (chars in listOf(2000, 8000, 12000, 3197)) {
+            val changed = set(chars.toString())
+            assertEquals("ok", changed.field("status"))
+            val read = get()
+            assertEquals(read, changed["after"])
+            assertEquals(chars.toString(), read["residentBudget"].toString())
+            assertEquals(chars.toString(), read["residentBudgetEffective"].toString())
+        }
+        for (bad in listOf("1999", "12001", "2000.5", "true", "\"4000\"")) {
+            assertEquals("invalid_arguments", set(bad).field("status"))
+        }
+        assertEquals("3197", get()["residentBudget"].toString())
+        val reset = set("\"default\"")
+        assertEquals("ok", reset.field("status"))
+        assertEquals(before, reset["after"])
+        assertEquals(before, get())
+    }
+
+    @Test
+    fun residentBudgetSurvivesConcurrentPromptWrites() = runBlocking {
+        val prompts = createAgentPromptConfigTool(settingsStore, AgentPromptConfigRepository(context))
+        val control = AppConfigTool(context, settingsStore, VoiceSettingsStore(context, secretStore),
+            app.amber.feature.bot.SpecialistBotStore(), tools()).tool()
+        val seat = ModelCouncilSeat("review", "Review", "reviewer", openAiProvider.models.first().id)
+        settingsStore.update { current ->
+            val runtime = current.agentRuntime
+            current.copy(agentRuntime = runtime.copy(modelCouncil = runtime.modelCouncil.copy(defaultSeats = listOf(seat))))
+        }
+        suspend fun lock(enabled: Boolean) {
+            settingsStore.update { current ->
+                val runtime = current.agentRuntime
+                current.copy(agentRuntime = runtime.copy(memoryRecall = runtime.memoryRecall.copy(residentBudgetLocked = enabled)))
+            }
+        }
+        val actions = listOf(
+            """{"action":"update_subagent_prompt","subagent_id":"explorer","prompt":"Explore carefully"}""",
+            """{"action":"update_council_seat_prompt","seat_id_or_role":"review","prompt":"Review carefully"}""",
+            """{"action":"sync_markdown_to_settings"}""",
+        )
+        for (action in actions) {
+            lock(false)
+            // Read the old snapshot synchronously up to the Markdown IO dispatch. The user
+            // then takes the settings write mutex before the tool can resume on this thread.
+            val write = async(start = CoroutineStart.UNDISPATCHED) { runTool(prompts, action) }
+            lock(true)
+            assertTrue(settingsStore.settingsFlow.value.agentRuntime.memoryRecall.residentBudgetLocked)
+            assertEquals("ok", write.await().field("status"))
+            assertTrue(action, settingsStore.settingsFlow.value.agentRuntime.memoryRecall.residentBudgetLocked)
+            for (value in listOf("8000", "\"default\"")) {
+                val result = runTool(control, """{"action":"set","domain":"memory","key":"residentBudget","value":$value}""")
+                assertEquals(action, "locked", result.field("status"))
+            }
+            assertEquals(4000, settingsStore.settingsFlow.value.agentRuntime.memoryRecall.residentBudget)
+        }
+        val saved = settingsStore.settingsFlow.value.agentRuntime
+        assertEquals("Explore carefully", saved.subAgent.overrides["explorer"]?.systemPrompt)
+        assertEquals("Review carefully", saved.modelCouncil.defaultSeats.single().systemPrompt)
+    }
+
+    @Test
+    fun residentBudgetLockWinsAgainstQueuedAgentAndSurvivesReload() = runBlocking {
+        val voice = VoiceSettingsStore(context, secretStore)
+        val control = AppConfigTool(context, settingsStore, voice, app.amber.feature.bot.SpecialistBotStore(), tools()).tool()
+        suspend fun set(value: String, key: String = "residentBudget") =
+            runTool(control, """{"action":"set","domain":"memory","key":"$key","value":$value}""").field("status")
+        assertEquals("ok", set("6357"))
+        val barrier = settingsDataStore.pauseNextWrite()
+        val lock = async {
+            settingsStore.update { settings ->
+                val runtime = settings.agentRuntime
+                settings.copy(agentRuntime = runtime.copy(memoryRecall = runtime.memoryRecall.copy(residentBudgetLocked = true)))
+            }
+        }
+        withTimeout(5_000) { barrier.entered.await() }
+        val agent = async(start = CoroutineStart.UNDISPATCHED) { set("2000") }
+        barrier.release.complete(Unit)
+        withTimeout(5_000) { lock.await() }
+        assertEquals("locked", agent.await())
+        assertEquals("unsupported", set("false", "residentBudgetLocked"))
+        assertEquals("unsupported", set("8000", "residentBudgetEffective"))
+        assertEquals("locked", set("8000"))
+        assertEquals("locked", set("\"default\""))
+        val read = runTool(control, """{"action":"get","domain":"memory"}""").getValue("value").jsonObject
+        assertEquals("6357", read["residentBudget"].toString())
+        assertEquals("true", read["residentBudgetLocked"].toString())
+        // Reopen a copy of the isolated on-disk preferences with a fresh DataStore and decoder.
+        val file = File(testRoot, "settings.preferences_pb").copyTo(File(testRoot, "reloaded.preferences_pb"))
+        val reloaded = AgentPrefs(PreferenceDataStoreFactory.create { file }, AppScope())
+        val saved = withTimeout(5_000) { reloaded.flow.first { it.agentRuntime.memoryRecall.residentBudgetLocked } }
+        assertEquals(6357, saved.agentRuntime.memoryRecall.effectiveResidentBudget)
     }
 
     @Test

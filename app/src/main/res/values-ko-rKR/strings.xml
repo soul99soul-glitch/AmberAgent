@@ -1906,7 +1906,16 @@
   <string name="memory_run_daydream_now">지금 Daydream 한 번 실행</string>
   <string name="memory_run_unavailable_desc">먼저 로컬 정리 또는 LLM 정리 제안을 켜세요.</string>
   <string name="memory_run_unavailable_title">지금 실행할 수 없음</string>
-  <string name="memory_selective_recall_desc">턴당 최대 %1$d개, %2$d자이며 더 이상 전체를 주입하지 않습니다.</string>
+  <string name="memory_resident_budget">상주 메모리 글자 수 기준</string>
+  <string name="memory_resident_chars">%1$d자</string>
+  <string name="memory_resident_last">지난번 삽입량 %1$d자</string>
+  <string name="memory_resident_pending">첫 집계 대기 중</string>
+  <string name="memory_resident_over">기준 초과</string>
+  <string name="memory_resident_truncated">상주 메모리 일부가 잘렸습니다</string>
+  <string name="memory_resident_lock">도우미가 기준을 변경하지 못하도록 잠금</string>
+  <string name="memory_resident_range">%1$d~%2$d자</string>
+  <string name="memory_resident_hint">기준을 초과해도 알림만 표시하며 핵심 메모리는 모두 삽입됩니다.</string>
+  <string name="memory_selective_recall_desc">동적 회상은 턴당 최대 %1$d개, %2$d자입니다.</string>
   <string name="memory_selective_recall_title">선택적 회상</string>
   <string name="memory_short_title">단기 메모리</string>
   <string name="memory_summary_current_short_term">현재 단기 항목</string>

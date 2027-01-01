@@ -171,11 +171,9 @@ fun createAgentPromptConfigTool(
                     subAgentId = subAgentId,
                     prompt = prompt,
                 )
-                settingsStore.update(
-                    settings.copy(
-                        agentRuntime = settings.agentRuntime.copy(subAgent = nextSubAgent)
-                    )
-                )
+                settingsStore.update { current ->
+                    current.copy(agentRuntime = current.agentRuntime.copy(subAgent = nextSubAgent))
+                }
                 buildWriteResponse(result.file.absolutePath, result.updatedId)
             }
 
@@ -190,11 +188,9 @@ fun createAgentPromptConfigTool(
                     seatKey = seatKey,
                     prompt = prompt,
                 )
-                settingsStore.update(
-                    settings.copy(
-                        agentRuntime = settings.agentRuntime.copy(modelCouncil = nextCouncil)
-                    )
-                )
+                settingsStore.update { current ->
+                    current.copy(agentRuntime = current.agentRuntime.copy(modelCouncil = nextCouncil))
+                }
                 buildWriteResponse(result.file.absolutePath, result.updatedId)
             }
 
@@ -206,14 +202,14 @@ fun createAgentPromptConfigTool(
                 val nextCouncil = promptConfigRepository.applyModelCouncilMarkdownToSetting(
                     settings.agentRuntime.modelCouncil
                 )
-                settingsStore.update(
-                    settings.copy(
-                        agentRuntime = settings.agentRuntime.copy(
+                settingsStore.update { current ->
+                    current.copy(
+                        agentRuntime = current.agentRuntime.copy(
                             subAgent = nextSubAgent,
                             modelCouncil = nextCouncil,
                         )
                     )
-                )
+                }
                 buildJsonObject {
                     put("status", "ok")
                     put("synced", true)

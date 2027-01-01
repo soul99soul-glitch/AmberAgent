@@ -2033,7 +2033,16 @@
   <string name="memory_run_daydream_now">立即运行一次 Daydream</string>
   <string name="memory_run_unavailable_desc">请先开启本地整理或 LLM 整理建议。</string>
   <string name="memory_run_unavailable_title">立即运行不可用</string>
-  <string name="memory_selective_recall_desc">每轮最多 %1$d 条、%2$d 字符，不再全量注入。</string>
+  <string name="memory_resident_budget">常驻注入预算</string>
+  <string name="memory_resident_chars">%1$d 字</string>
+  <string name="memory_resident_last">上次注入 %1$d 字</string>
+  <string name="memory_resident_pending">等待首次统计</string>
+  <string name="memory_resident_over">超出预算</string>
+  <string name="memory_resident_truncated">常驻内容已截断</string>
+  <string name="memory_resident_lock">锁定预算，禁止助手修改</string>
+  <string name="memory_resident_range">%1$d–%2$d 字</string>
+  <string name="memory_resident_hint">超出预算仅提醒，核心记忆仍完整注入。</string>
+  <string name="memory_selective_recall_desc">动态召回每轮最多 %1$d 条、%2$d 字符。</string>
   <string name="memory_selective_recall_title">选择性召回</string>
   <string name="memory_short_title">短期记忆</string>
   <string name="memory_summary_current_short_term">当前短期事项</string>

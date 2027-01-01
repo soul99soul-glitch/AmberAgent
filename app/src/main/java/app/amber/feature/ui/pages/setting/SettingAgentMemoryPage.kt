@@ -272,6 +272,7 @@ fun SettingAgentMemoryPage(
 
                     MemorySettingsSubpage.Recall -> MemoryRecallSubpage(
                         settings = settings,
+                        residentUsage = vm.residentUsage.collectAsStateWithLifecycle().value,
                         onUpdate = vm::updateAgentRuntime,
                     )
 

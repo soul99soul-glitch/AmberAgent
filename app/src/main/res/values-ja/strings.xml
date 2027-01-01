@@ -1906,7 +1906,16 @@
   <string name="memory_run_daydream_now">Daydream を今すぐ1回実行</string>
   <string name="memory_run_unavailable_desc">まずローカル整理または LLM 整理の提案を有効にしてください。</string>
   <string name="memory_run_unavailable_title">今すぐ実行できません</string>
-  <string name="memory_selective_recall_desc">1ターンあたり最大 %1$d 件、%2$d 文字。すべてを注入することはありません。</string>
+  <string name="memory_resident_budget">常駐メモリの文字数目安</string>
+  <string name="memory_resident_chars">%1$d 文字</string>
+  <string name="memory_resident_last">前回の挿入は %1$d 文字</string>
+  <string name="memory_resident_pending">初回の集計待ち</string>
+  <string name="memory_resident_over">目安を超過</string>
+  <string name="memory_resident_truncated">常駐メモリの一部が省略されました</string>
+  <string name="memory_resident_lock">アシスタントによる変更を禁止</string>
+  <string name="memory_resident_range">%1$d～%2$d 文字</string>
+  <string name="memory_resident_hint">超過時は通知のみで、コアメモリはすべて挿入されます。</string>
+  <string name="memory_selective_recall_desc">動的な想起は 1 ターンあたり最大 %1$d 件、%2$d 文字。</string>
   <string name="memory_selective_recall_title">選択的想起</string>
   <string name="memory_short_title">短期メモリ</string>
   <string name="memory_summary_current_short_term">現在の短期項目</string>

@@ -88,6 +88,32 @@ class MemoryRecallSemanticTest {
     }
 
     @Test
+    fun rerankerOmissionDoesNotDropCoreOrReduceDynamicSlots() = runTest {
+        val core = record(1, "core fact")
+        val dynamic = record(2, "plant", scope = MemoryScope.LONG_TERM)
+        val reranker = FakeReranker(MemorySemanticResult(rankedIds = listOf(2), applied = true))
+        val store = MemoryRecallStore(FakeRepo(listOf(core, dynamic)), reranker)
+        val runtime = settings().agentRuntime
+        val limited = settings().copy(agentRuntime = runtime.copy(memoryRecall = runtime.memoryRecall.copy(maxItems = 1)))
+        val prompt = store.buildPrompt(limited, listOf(userMessage("plant")))
+        assertTrue(core.content in prompt && dynamic.content in prompt)
+        assertEquals(false, store.residentUsage.value?.truncated)
+        assertEquals(listOf(2), store.recall(limited, listOf(userMessage("plant"))).map { it.id })
+    }
+
+    @Test
+    fun manyCoreRecordsCannotCrowdDynamicCandidatesOutOfSemanticRecall() = runTest {
+        val core = (1..45).map { record(it, "core fact $it", pinned = true, updatedAt = 10_000L) }
+        val dynamic = record(46, "relevant project", scope = MemoryScope.SHORT_TERM, updatedAt = 1_000L)
+        val reranker = FakeReranker(MemorySemanticResult(rankedIds = listOf(46, 1), applied = true))
+        val store = MemoryRecallStore(FakeRepo(core + dynamic), reranker)
+        val prompt = store.buildPrompt(settings(), listOf(userMessage("project")))
+        assertTrue(dynamic in reranker.lastCandidates)
+        assertTrue(dynamic.content in prompt)
+        assertEquals(core.size, prompt.lineSequence().count { it.startsWith("- [core/") })
+    }
+
+    @Test
     fun pinnedSurvivesEvenWhenDroppedByRerank() = runTest {
         val pinned = record(id = 1, content = "pinned keeper", pinned = true)
         val normal = record(id = 2, content = "normal note about plants")

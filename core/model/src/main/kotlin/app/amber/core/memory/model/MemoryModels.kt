@@ -159,7 +159,18 @@ data class MemoryRecallSetting(
     val maxItems: Int = 12,
     val maxPromptChars: Int = 2_000,
     val debug: Boolean = false,
-)
+    val residentBudget: Int = ResidentMemoryBudget.DEFAULT,
+    val residentBudgetLocked: Boolean = false,
+) {
+    val effectiveResidentBudget: Int
+        get() = residentBudget.takeIf { it in ResidentMemoryBudget.range } ?: ResidentMemoryBudget.DEFAULT
+}
+
+object ResidentMemoryBudget {
+    const val DEFAULT = 4_000
+    val range = 2_000..12_000
+    val presets = listOf(2_000, DEFAULT, 8_000)
+}
 
 @Serializable
 data class MemoryWorkerSetting(

@@ -1906,7 +1906,16 @@
   <string name="memory_run_daydream_now">Запустить Daydream один раз сейчас</string>
   <string name="memory_run_unavailable_desc">Сначала включите локальную обработку или предложения LLM.</string>
   <string name="memory_run_unavailable_title">Запуск сейчас недоступен</string>
-  <string name="memory_selective_recall_desc">Не более %1$d элементов и %2$d символов за ход; полная вставка отключена.</string>
+  <string name="memory_resident_budget">Бюджет постоянной памяти</string>
+  <string name="memory_resident_chars">%1$d симв.</string>
+  <string name="memory_resident_last">В прошлый раз добавлено %1$d симв.</string>
+  <string name="memory_resident_pending">Пока нет данных</string>
+  <string name="memory_resident_over">Бюджет превышен</string>
+  <string name="memory_resident_truncated">Постоянная память обрезана</string>
+  <string name="memory_resident_lock">Запретить ассистенту менять бюджет</string>
+  <string name="memory_resident_range">%1$d–%2$d симв.</string>
+  <string name="memory_resident_hint">При превышении появится предупреждение. Основная память добавляется целиком.</string>
+  <string name="memory_selective_recall_desc">Динамическое извлечение за ход до %1$d записей и %2$d символов.</string>
   <string name="memory_selective_recall_title">Выборочное извлечение</string>
   <string name="memory_short_title">Краткосрочная память</string>
   <string name="memory_summary_current_short_term">Текущие краткосрочные элементы</string>

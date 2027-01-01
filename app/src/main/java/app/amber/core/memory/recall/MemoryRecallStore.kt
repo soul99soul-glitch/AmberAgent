@@ -10,12 +10,19 @@ import app.amber.core.memory.model.MemoryKind
 import app.amber.core.memory.model.MemoryRecord
 import app.amber.core.memory.model.MemoryScope
 import app.amber.core.memory.prompt.MemoryPromptBuilder
+import app.amber.core.memory.prompt.isResident
 import app.amber.core.memory.store.MemoryProfileStore
 import app.amber.core.memory.store.MemoryRepository
 import app.amber.core.memory.time.MemoryFreshness
 import app.amber.core.memory.time.MemoryTimeAnchorParser
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlin.math.max
 import java.util.Locale
+
+data class ResidentMemoryUsage(val chars: Int, val budget: Int, val truncated: Boolean) {
+    val overBudget: Boolean get() = chars > budget
+}
 
 class MemoryRecallStore(
     private val memoryRepository: MemoryRepository,
@@ -28,6 +35,8 @@ class MemoryRecallStore(
      * A record touched within the cooldown counts as already reinforced.
      */
     private val recentTouches = HashMap<Int, Long>()
+    private val latestUsage = MutableStateFlow<ResidentMemoryUsage?>(null)
+    val residentUsage = latestUsage.asStateFlow()
 
     suspend fun buildPrompt(
         settings: Settings,
@@ -43,10 +52,23 @@ class MemoryRecallStore(
         runKey: String? = null,
         allowSemantic: Boolean = true,
         conversationId: String? = null,
+        recordUsage: Boolean = true,
     ): String {
         val scopes = enabledScopes(settings)
-        if (scopes.isEmpty()) return ""
-        val selections = recallSelections(settings, messages, runKey, allowSemantic, conversationId)
+        val budget = settings.recall.effectiveResidentBudget
+        if (scopes.isEmpty()) {
+            if (recordUsage) latestUsage.value = ResidentMemoryUsage(0, budget, truncated = false)
+            return ""
+        }
+        val recallTime = System.currentTimeMillis()
+        val active = memoryRepository.recordsForConversation(scopes, recallTime, conversationId)
+        val scored = scoreAll(messages, active, recallTime)
+        val eligibleCore = scored.selections.filter { it.record.isResident }
+        val ranked = rankedSelections(messages, scored, runKey, allowSemantic, eligibleCore)
+        val (core, dynamic) = ranked.partition { it.record.isResident }
+        // A semantic reranker may reorder or omit candidates. Keep every eligible core record once.
+        val resident = if (core.size == eligibleCore.size) core else (core + eligibleCore).distinctBy { it.record.id }
+        val selections = resident + budgeted(dynamic, settings)
         val records = selections.map { it.record }
         val touchNow = System.currentTimeMillis()
         val freshTouchIds = synchronized(recentTouches) {
@@ -84,6 +106,11 @@ class MemoryRecallStore(
             },
             locale = locale,
             userProfile = userProfile?.content,
+            onResidentChars = { chars ->
+                if (recordUsage) {
+                    latestUsage.value = ResidentMemoryUsage(chars, budget, truncated = resident.size < eligibleCore.size)
+                }
+            },
         )
     }
 
@@ -91,36 +118,37 @@ class MemoryRecallStore(
         recall(settings.toMemoryRecallSettings(), messages, runKey)
 
     suspend fun recall(settings: MemoryRecallSettings, messages: List<UIMessage>, runKey: String? = null): List<MemoryRecord> {
-        return recallSelections(settings, messages, runKey).map { it.record }
-    }
-
-    private suspend fun recallSelections(
-        settings: MemoryRecallSettings,
-        messages: List<UIMessage>,
-        runKey: String? = null,
-        allowSemantic: Boolean = true,
-        conversationId: String? = null,
-    ): List<MemoryRecallSelection> {
         val scopes = enabledScopes(settings)
         if (scopes.isEmpty()) return emptyList()
-
         val now = System.currentTimeMillis()
-        val records = memoryRepository.recordsForConversation(scopes, now, conversationId)
-        if (records.isEmpty()) return emptyList()
-        val reranker = semanticReranker
-        if (!allowSemantic || reranker == null) return rankRecords(settings, messages, records, now)
+        val records = memoryRepository.recordsForConversation(scopes, now, null)
+        if (semanticReranker == null) return rankRecords(settings, messages, records, now).map { it.record }
+        val ranked = rankedSelections(messages, scoreAll(messages, records, now), runKey, allowSemantic = true)
+        return budgeted(ranked, settings).map { it.record }
+    }
 
-        val scored = scoreAll(messages, records, now)
-        val baseline = budgeted(scored.baselineEligible(), settings)
+    private suspend fun rankedSelections(
+        messages: List<UIMessage>,
+        scored: ScoredMemories,
+        runKey: String?,
+        allowSemantic: Boolean,
+        resident: List<MemoryRecallSelection> = emptyList(),
+    ): List<MemoryRecallSelection> {
+        val baseline = scored.baselineEligible()
+        val reranker = semanticReranker
+        if (!allowSemantic || reranker == null) return baseline
 
         // 候选独立于词面 >0 过滤：词面/强保留池 + 新近补充——语义召回的价值
         // 恰恰在零词面命中的候选上，不能先过滤再指望重排。
-        val lexicalPool = scored.selections.take(SEMANTIC_CANDIDATE_LEXICAL_POOL)
-        val recentPool = scored.selections
+        // Reserve the existing candidate pools for dynamic recall. Spare slots can still order core lines.
+        val pool = if (resident.isEmpty()) scored.selections else scored.selections.filterNot { it.record.isResident }
+        val lexicalPool = pool.take(SEMANTIC_CANDIDATE_LEXICAL_POOL)
+        val recentPool = pool
             .sortedByDescending { it.record.updatedAt }
             .take(SEMANTIC_CANDIDATE_RECENT_POOL)
             .filterNot { candidate -> lexicalPool.any { it.record.id == candidate.record.id } }
-        val candidates = (lexicalPool + recentPool).distinctBy { it.record.id }
+        val spare = SEMANTIC_CANDIDATE_LEXICAL_POOL + SEMANTIC_CANDIDATE_RECENT_POOL - lexicalPool.size - recentPool.size
+        val candidates = (lexicalPool + recentPool + resident.take(spare)).distinctBy { it.record.id }
         if (candidates.isEmpty()) return baseline
 
         val taskText = messages.lastOrNull { it.role == MessageRole.USER }?.toText().orEmpty()
@@ -131,7 +159,7 @@ class MemoryRecallStore(
         val selectionById = scored.selections.associateBy { it.record.id }
         val pinnedFirst = candidates.filter { it.record.pinned }.mapNotNull { selectionById[it.record.id] }
         val ordered = rankedIds.mapNotNull { selectionById[it] }
-        return budgeted((pinnedFirst + ordered).distinctBy { it.record.id }, settings)
+        return (pinnedFirst + ordered).distinctBy { it.record.id }
     }
 
     private fun enabledScopes(settings: MemoryRecallSettings): Set<MemoryScope> = buildSet {
@@ -167,6 +195,7 @@ class MemoryRecallStore(
             records: List<MemoryRecord>,
             now: Long = System.currentTimeMillis(),
         ): ScoredMemories {
+            if (records.isEmpty()) return ScoredMemories(emptyList(), hasQueryTerms = false)
             val queryText = messages.takeLast(16).joinToString("\n") { it.toText() }
             val currentText = messages.lastOrNull()?.toText().orEmpty()
             val terms = tokenize("$currentText\n$queryText")

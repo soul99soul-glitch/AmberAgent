@@ -31,6 +31,7 @@ import app.amber.core.memory.model.MemoryWorkerDreamGate
 import app.amber.core.memory.store.bucketForScope
 import app.amber.core.memory.store.MemoryStaleException
 import app.amber.core.model.AssistantMemory
+import app.amber.core.memory.recall.MemoryRecallStore
 import app.amber.core.memory.store.MemoryRepository
 import java.io.File
 
@@ -87,6 +88,7 @@ class SettingAgentMemoryVM(
     private val context: Application,
     private val settingsStore: SettingsAggregator,
     private val memoryRepository: MemoryRepository,
+    memoryRecallStore: MemoryRecallStore,
     private val memoryDreamPlanner: MemoryDreamPlanner,
     private val memoryDreamApplier: MemoryDreamApplier,
     private val memoryDreamPlanStore: MemoryDreamPlanStore,
@@ -105,6 +107,7 @@ class SettingAgentMemoryVM(
     internal val memoryMutation: StateFlow<MemoryMutationState> = _memoryMutation.asStateFlow()
 
     val settings: StateFlow<Settings> = settingsStore.settingsFlow
+    val residentUsage = memoryRecallStore.residentUsage
 
     val memories: StateFlow<List<AssistantMemory>> = memoryRepository.getGlobalMemoriesFlow()
         .stateIn(viewModelScope, memoryFlowSharing, emptyList())

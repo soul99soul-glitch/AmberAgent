@@ -2039,7 +2039,16 @@ Pending candidates: %1$d · recent events: %2$d.</string>
   <string name="memory_run_daydream_now">Run Daydream once now</string>
   <string name="memory_run_unavailable_desc">Enable local maintenance or LLM maintenance suggestions first.</string>
   <string name="memory_run_unavailable_title">Run now unavailable</string>
-  <string name="memory_selective_recall_desc">At most %1$d items and %2$d characters per turn; no longer inject everything.</string>
+  <string name="memory_resident_budget">Resident memory budget</string>
+  <string name="memory_resident_chars">%1$d characters</string>
+  <string name="memory_resident_last">Last prompt · %1$d characters</string>
+  <string name="memory_resident_pending">No prompt yet</string>
+  <string name="memory_resident_over">Over budget</string>
+  <string name="memory_resident_truncated">Resident memory was truncated</string>
+  <string name="memory_resident_lock">Lock budget against assistant changes</string>
+  <string name="memory_resident_range">%1$d–%2$d characters</string>
+  <string name="memory_resident_hint">Exceeding the budget only shows a warning. Core memories stay intact.</string>
+  <string name="memory_selective_recall_desc">Dynamic recall per turn · up to %1$d items and %2$d characters.</string>
   <string name="memory_selective_recall_title">Selective recall</string>
   <string name="memory_short_title">Short-term memory</string>
   <string name="memory_summary_current_short_term">Current short-term items</string>
