@@ -1,9 +1,12 @@
 package app.amber.core.files
 
 import android.app.Application
+import app.amber.ai.core.MessageRole
 import app.amber.ai.provider.Model
+import app.amber.ai.ui.UIMessage
 import app.amber.ai.ui.UIMessagePart
 import app.amber.core.ai.tools.createSkillTools
+import app.amber.core.context.PreparedContextEditor
 import app.amber.core.settings.AMBER_MANUAL
 import app.amber.core.settings.Settings
 import app.amber.core.settings.prefs.SettingsAggregator
@@ -78,5 +81,43 @@ class AmberManualTest {
         listOf("../SKILL.md", "references/../SKILL.md", "/SKILL.md", "references/extra.md").forEach { path ->
             assertTrue(path, runCatching { read(path) }.exceptionOrNull() is IllegalStateException)
         }
+    }
+
+    @Test
+    fun nearTenThousandCharChapterSurvivesUseSkillAndPreparedContextEditor() = runBlocking {
+        val context = RuntimeEnvironment.getApplication()
+        val chapter = "references/04-proactive-and-tasks.md"
+        val sentinel = "MANUAL_TAIL_SENTINEL_10K"
+        val body = "手册长章节内容含参数与端间差异说明。".repeat(540) + sentinel
+        assertTrue(body.length in 9_500..10_000)
+
+        val settings = ReflectionFixture.allocate<SettingsAggregator>()
+        val manager = SkillManager(context, settings)
+        val manual = manager.listSkills().single { it.name == AMBER_MANUAL }
+        manual.skillDir.resolve(chapter).writeText(body)
+        val tools = createSkillTools(Settings().enabledSkills, listOf(manual), manager, settings, WorkspaceManager(context))
+        val useSkill = tools.single { it.name == "use_skill" }
+        val output = (useSkill.execute(buildJsonObject {
+            put("name", AMBER_MANUAL)
+            put("path", chapter)
+        }).single() as UIMessagePart.Text).text
+        assertTrue(output.contains(body))
+        assertTrue(output.endsWith(sentinel))
+
+        val assistant = UIMessage(
+            role = MessageRole.ASSISTANT,
+            parts = listOf(
+                UIMessagePart.Tool(
+                    toolCallId = "manual-10k",
+                    toolName = "use_skill",
+                    input = """{"name":"amber-manual","path":"$chapter"}""",
+                    output = listOf(UIMessagePart.Text(output)),
+                )
+            ),
+        )
+        val edited = PreparedContextEditor.edit(listOf(assistant), keepRecentMessages = 0)
+        val surviving = (edited.messages.single().getTools().single().output.single() as UIMessagePart.Text).text
+        assertEquals(output, surviving)
+        assertTrue(surviving.endsWith(sentinel))
     }
 }
